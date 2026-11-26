@@ -27,12 +27,16 @@ export interface SettingsFocusTarget {
 export function SettingsShell({
   sections,
   focusTarget,
+  targetSection,
 }: {
   sections: Record<SectionId, SectionRender>;
   focusTarget?: SettingsFocusTarget | null;
+  targetSection?: { section: SectionId; tick: number } | null;
 }) {
   const [query, setQuery] = useState("");
-  const [current, setCurrent] = useState<SectionId>("general");
+  const [current, setCurrent] = useState<SectionId>(
+    focusTarget?.section ?? targetSection?.section ?? "general",
+  );
   const [focusTick, setFocusTick] = useState(0);
   const filterId = useId();
   const paneRef = useRef<HTMLDivElement>(null);
@@ -63,6 +67,13 @@ export function SettingsShell({
       el.scrollIntoView?.({ block: "start" });
     }
   }, [focusTarget, current]);
+
+  useEffect(() => {
+    if (!targetSection) return;
+    setQuery("");
+    setCurrent(targetSection.section);
+    setFocusTick((t) => t + 1);
+  }, [targetSection?.tick, targetSection]);
 
   // Opening a section moves focus to its heading (not on first render).
   useEffect(() => {
