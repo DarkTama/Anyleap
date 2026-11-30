@@ -24,11 +24,11 @@ const DIVIDER_STEP = 8;
 const COLLAPSED = 44;
 
 /** Length of the strip along its dock axis, from the grouped model (worst case: in a call). */
-function stripLength(c: ControlConfig, flexDisplay: boolean): number {
+function stripLength(c: ControlConfig, _flexDisplay: boolean): number {
   const model = controlBarGroups({ ...c, collapsed: false }, "display", {
     ...DEFAULT_CONTROL_BAR_STATE,
     inCall: true,
-    showOrient: !flexDisplay,
+    showOrient: true,
   });
   const items = model.groups.reduce((n, g) => n + g.items.length, 0) + (model.more.length > 0 ? 1 : 0);
   const dividers = Math.max(0, model.groups.length - 1) + (model.more.length > 0 ? 1 : 0);
@@ -49,8 +49,7 @@ export function ControlWindow({
 }) {
   const [config, setConfig] = useState<ControlConfig>(DEFAULT_CONTROL_CONFIG);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
-  // Rotate only affects the physical display, so it is hidden while mirroring a
-  // flex (virtual) display.
+  const [isLandscape, setIsLandscape] = useState(true);
 
   // Load config, modeDefaults, and session state + live updates from the main window.
   useEffect(() => {
@@ -132,6 +131,9 @@ export function ControlWindow({
       inFlight = true;
       try {
         const r = await mirrorRect(title);
+        if (r && r.clientWidth > 0 && r.clientHeight > 0) {
+          setIsLandscape(r.clientWidth >= r.clientHeight);
+        }
         const shouldShow = !!r && !r.minimized && r.foreground.startsWith("AnyLeap");
         if (!r || !shouldShow) {
           if (visible) {
@@ -249,7 +251,9 @@ export function ControlWindow({
           serial={serial}
           config={config}
           orientation={orientation}
-          showOrientToggle={!flexDisplay}
+          showOrientToggle
+          flexDisplay={flexDisplay}
+          isLandscape={isLandscape}
           showScroll
           sessionMode="display"
           displayMode={activeDisplayMode}

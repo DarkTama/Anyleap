@@ -51,13 +51,18 @@ describe("defaults and resolver", () => {
     }
   });
 
-  it("resolveLaunchSettings returns all 20 CoreSettings keys", () => {
+  it("resolveLaunchSettings returns all 21 CoreSettings keys", () => {
     const d = defaultModeDefaults();
     for (const m of DISPLAY) {
       expect(Object.keys(resolveLaunchSettings(m, d)).sort()).toEqual(CORE_KEYS);
     }
-    expect(CORE_KEYS).toHaveLength(20);
+    expect(CORE_KEYS).toHaveLength(21);
     expect(CORE_KEYS).toContain("audioBuffer");
+  });
+
+  it("restoreLauncherAfterFlex defaults to true on flex", () => {
+    const d = defaultModeDefaults();
+    expect(resolveLaunchSettings("flex", d).restoreLauncherAfterFlex).toBe(true);
   });
 
   it("flexDisplay is true only for flex", () => {

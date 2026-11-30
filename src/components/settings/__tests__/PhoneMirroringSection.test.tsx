@@ -108,6 +108,10 @@ describe("PhoneMirroringSection", () => {
     await act(async () => tab("Flex").click());
     expect(el.textContent).toContain("Virtual display size");
     expect(el.textContent).toContain("Hide Android taskbar");
+    expect(el.textContent).toContain("Restore phone home screen after Flex");
+    expect(sw("Restore phone home screen after Flex").getAttribute("aria-checked")).toBe("true");
+    await act(async () => sw("Restore phone home screen after Flex").click());
+    expect(useAppStore.getState().modeDefaults.flex.restoreLauncherAfterFlex).toBe(false);
     await act(async () => tab("High fidelity").click());
     expect(el.textContent).not.toContain("Virtual display size");
   });

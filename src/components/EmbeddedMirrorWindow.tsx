@@ -55,6 +55,7 @@ export function EmbeddedMirrorWindow({
   const [reconnecting, setReconnecting] = useState(false);
   const [mode, setMode] = useState<SessionMode>(initialMode);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
+  const [isLandscape, setIsLandscape] = useState(true);
   const win = getCurrentWebviewWindow();
 
   const showToast = useCallback((msg: string, durationMs = 3000) => {
@@ -161,6 +162,18 @@ export function EmbeddedMirrorWindow({
         if (!mounted || latestSessionIdRef.current !== e.payload.id) return;
         try {
           await embedMirror(win.label, serial);
+          if (containerRef.current) {
+            const rect = containerRef.current.getBoundingClientRect();
+            const scale = window.devicePixelRatio || 1;
+            const w = Math.round(rect.width * scale);
+            const h = Math.round(rect.height * scale);
+            const x = Math.round(rect.left * scale);
+            const y = Math.round(rect.top * scale);
+            if (w > 0 && h > 0) {
+              setIsLandscape(w >= h);
+              await resizeEmbeddedMirror(win.label, serial, w, h, x, y).catch(() => {});
+            }
+          }
           break;
         } catch {
           await new Promise((r) => setTimeout(r, 400));
@@ -227,6 +240,7 @@ export function EmbeddedMirrorWindow({
       const h = Math.round(rect.height * scale);
       const x = Math.round(rect.left * scale);
       const y = Math.round(rect.top * scale);
+      if (w > 0 && h > 0) setIsLandscape(w >= h);
       scheduler.push({ w, h, x, y });
     };
 
@@ -444,7 +458,9 @@ export function EmbeddedMirrorWindow({
             serial={serial}
             config={config}
             orientation="vertical"
-            showOrientToggle={!flexDisplay}
+            showOrientToggle={mode !== "camera"}
+            flexDisplay={flexDisplay}
+            isLandscape={isLandscape}
             showScroll={mode !== "camera"}
             sessionMode={mode}
             displayMode={activeDisplayMode}

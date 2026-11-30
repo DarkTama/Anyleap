@@ -53,9 +53,15 @@ describe("controlBarGroups", () => {
     expect(items.find((i) => i.id === "screenOff")).toMatchObject({ kind: "toggle", pressed: true });
   });
 
-  it("hides Rotate in flex, keeps More without Paged scrolling, and hides Scroll when disabled", () => {
-    const m = controlBarGroups(DEFAULT_CONTROL_CONFIG, "display", st({ showOrient: false }));
-    expect(m.groups.flatMap((g) => g.items).some((i) => i.id === "orientToggle")).toBe(false);
+  it("labels orientToggle for Flex orientation switching, keeps More without Paged scrolling, and hides Scroll when disabled", () => {
+    const m = controlBarGroups(DEFAULT_CONTROL_CONFIG, "display", st({ flexDisplay: true, isLandscape: true }));
+    expect(m.groups.flatMap((g) => g.items).find((i) => i.id === "orientToggle")?.label).toBe("Switch to portrait");
+    const portrait = controlBarGroups(DEFAULT_CONTROL_CONFIG, "display", st({ flexDisplay: true, isLandscape: false }));
+    expect(portrait.groups.flatMap((g) => g.items).find((i) => i.id === "orientToggle")?.label).toBe(
+      "Switch to landscape",
+    );
+    const hidden = controlBarGroups(DEFAULT_CONTROL_CONFIG, "display", st({ showOrient: false }));
+    expect(hidden.groups.flatMap((g) => g.items).some((i) => i.id === "orientToggle")).toBe(false);
     expect(m.more.map((i) => i.id)).toEqual(["notifications", "wifi", "bluetooth", "dnd"]);
     expect(m.more.some((i) => i.label === "Paged scrolling")).toBe(false);
     const noScroll = controlBarGroups(

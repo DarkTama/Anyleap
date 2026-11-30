@@ -85,6 +85,7 @@ export interface CoreSettings {
   secureDetection?: boolean;
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
   wakeOnSecure?: boolean;
+  restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
 }
 
 /** Named quality bundles. The UI shows them per mode as Smooth / Balanced / Sharp / Maximum. */
@@ -121,6 +122,7 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   audioBuffer: "auto",
   secureDetection: true,
   wakeOnSecure: true,
+  restoreLauncherAfterFlex: true,
 };
 
 // --- Wireless (M2) ---
