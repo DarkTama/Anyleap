@@ -99,7 +99,6 @@ pub fn decide(
 #[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
-    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -141,7 +140,6 @@ mod imp {
     const VD_REFRESH_TICKS: u32 = 5;
     /// Re-read `wm density` for Mirror sessions every N refresher ticks (~5.1 s).
     const MIRROR_DENSITY_TICKS: u32 = 17;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const MK_SHIFT_FLAG: u16 = 0x0004;
 
     struct SwipeTarget {
@@ -732,14 +730,15 @@ mod imp {
         serial: &str,
         shell_args: &[&str],
     ) -> Option<String> {
-        let out = std::process::Command::new(adb)
-            .env("ADB_MDNS_OPENSCREEN", "0")
-            .env("ADB_MDNS_AUTO_CONNECT", "0")
-            .args(["-s", serial, "shell"])
-            .args(shell_args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
+        let out = crate::proc_util::no_window(
+            std::process::Command::new(adb)
+                .env("ADB_MDNS_OPENSCREEN", "0")
+                .env("ADB_MDNS_AUTO_CONNECT", "0")
+                .args(["-s", serial, "shell"])
+                .args(shell_args),
+        )
+        .output()
+        .ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -1037,7 +1036,7 @@ mod imp {
             &y_to.to_string(),
             "100",
         ]);
-        let _ = cmd.creation_flags(CREATE_NO_WINDOW).output();
+        let _ = crate::proc_util::no_window(&mut cmd).output();
     }
 
     #[cfg(test)]
