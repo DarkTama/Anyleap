@@ -42,7 +42,7 @@ AnyLeap stores configuration, caches, and user-saved files locally on your PC:
 | **Explorer "Open on Linked PC" menu entry (if enabled)** | `HKCU\Software\Classes\*\shell\AnyLeapOpenOnLinked` | Removed when you turn off the setting or uninstall AnyLeap. |
 | **Phone notifications & chat conversations** | Memory (RAM) only, unless you opt in | Cleared on phone disconnect or app exit. |
 | **Saved notification history (opt-in)** | `%LOCALAPPDATA%\id.co.dak.anyleap\phone_hub_history.v1.dpapi` (encrypted) | Per app: 7, 30, or 90 days, then removed automatically. Delete per app or all at once in **Settings → General**. |
-| **Saved transactions (opt-in, planned)** | `%LOCALAPPDATA%\id.co.dak.anyleap\phone_hub_transactions.v1.dpapi` (encrypted) | Created empty today; filled once the transaction reader ships (see section 5). |
+| **Saved transactions (opt-in)** | `%LOCALAPPDATA%\id.co.dak.anyleap\phone_hub_transactions.v1.dpapi` (encrypted) | Amount, direction, category, time and app for money-source notifications; 1 year by default (see section 5). |
 
 AnyLeap does **not** create or upload crash dump files, and it includes **zero analytics, telemetry, or tracking SDKs**.
 
@@ -86,7 +86,8 @@ AnyLeap can keep a history of selected phone notifications on this PC. This is *
 - **Capture while the Phone tab is closed:** Optional and off by default. When on, AnyLeap reads notifications whenever your phone is connected, so history is not limited to the time the Phone tab is open.
 - **Local Hide:** Hiding a notification in AnyLeap only hides it in AnyLeap. It never dismisses anything on your phone.
 
-> **Planned: Money (transactions).** A later release adds a reader for apps you mark as money sources. For apps set to **Transactions only**, it will keep only the direction (in or out), amount, currency, category, time, and app, never the notification text, names, or account and card numbers. Until that ships, **Transactions only** saves nothing.
+- **Money (transactions):** For apps with an enabled money source (Bank, E-wallet, Paylater, or Credit card) and set to **Transactions only** or **Keep history**, AnyLeap reads matching notifications on this PC and keeps only the direction (in or out), amount, currency, category, time, app, and source. It never stores the notification text, sender or merchant names, or account and card numbers: names are turned into a salted one-way hash used only to recognise repeats, and multiple cards are told apart by a salted hash of their last digits, which are then discarded. Promotions and reminders that match no rule are not counted. Money totals are an estimate and exist only on this PC.
+- **Money retention:** Transactions are kept for 1 year by default (2 years or Forever are optional) and are removed with the app's **Delete** button or **Delete all**.
 
 ---
 
