@@ -32,6 +32,7 @@ export interface SessionInfo {
   started_at: number;
   mode: SessionMode;
   recording_path?: string | null;
+  turn_screen_off?: boolean;
 }
 
 export type OpenAppOutcome = "flex" | "mirror" | "newWindow";
@@ -86,6 +87,7 @@ export interface CoreSettings {
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
   wakeOnSecure?: boolean;
   restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
+  keepMirrorOnPowerPress?: boolean; // Mirror mode: wake + screen-off when phone power is pressed
 }
 
 /** Named quality bundles. The UI shows them per mode as Smooth / Balanced / Sharp / Maximum. */
@@ -123,6 +125,7 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   secureDetection: true,
   wakeOnSecure: true,
   restoreLauncherAfterFlex: true,
+  keepMirrorOnPowerPress: true,
 };
 
 // --- Wireless (M2) ---

@@ -135,6 +135,14 @@ export const onMirrorScrollStep = (
 
 export const showMainWindow = () => invoke<void>("show_main_window");
 
+export interface MirrorNoticeEvent {
+  serial: string;
+  text: string;
+}
+
+export const onMirrorNotice = (cb: EventCallback<MirrorNoticeEvent>): Promise<UnlistenFn> =>
+  listen<MirrorNoticeEvent>("mirror-notice", cb);
+
 // --- Wireless (M2) ---
 
 export const discoverWireless = () => invoke<MdnsService[]>("discover_wireless");

@@ -33,6 +33,7 @@ pub struct SessionInfo {
     pub started_at: i64,
     pub mode: String,
     pub recording_path: Option<String>,
+    pub turn_screen_off: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -102,13 +103,16 @@ pub(crate) fn mirror_label_for_serial(serial: &str) -> String {
     )
 }
 
-fn has_active_session_for_serial(app: &AppHandle, serial: &str) -> bool {
+fn has_active_or_restarting_session_for_serial(app: &AppHandle, serial: &str) -> bool {
     app.try_state::<AppState>()
-        .and_then(|st| {
-            st.sessions
+        .map(|st| {
+            let active = st
+                .sessions
                 .lock()
                 .ok()
                 .map(|map| map.values().any(|s| s.serial == serial))
+                .unwrap_or(false);
+            active || st.is_restarting_serial(serial)
         })
         .unwrap_or(false)
 }
@@ -240,6 +244,8 @@ pub struct CoreSettings {
     pub audio_buffer: AudioBufferSetting,
     #[serde(default = "default_true")]
     pub restore_launcher_after_flex: bool,
+    #[serde(default = "default_true")]
+    pub keep_mirror_on_power_press: bool,
 }
 
 fn now_ms() -> i64 {
@@ -860,7 +866,76 @@ fn is_adb_progress_line(line: &str) -> bool {
     false
 }
 
+pub(crate) const UNEXPECTED_EXIT_BANNER: &str = "Mirror stopped unexpectedly";
+
+/// Format the technical log shown under "Show technical log" when scrcpy exits unexpectedly.
+pub(crate) fn format_scrcpy_technical_log(
+    code: Option<i32>,
+    signal: Option<i32>,
+    stderr_lines: &[String],
+    command_error: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    let code_str = code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Some(sig) = signal {
+        parts.push(format!("exit code: {code_str}, signal: {sig}"));
+    } else {
+        parts.push(format!("exit code: {code_str}"));
+    }
+    if let Some(err) = command_error.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(
+            "error: {}",
+            crate::state::strip_notification_text_from_stderr_line(err)
+        ));
+    }
+    if stderr_lines.is_empty() {
+        parts.push("(no stderr output)".to_string());
+    } else {
+        parts.extend(stderr_lines.iter().cloned());
+    }
+    parts.join("\n")
+}
+
+/// Format the concise debug log note for an unexpected scrcpy exit (exit code + last 5 lines).
+pub(crate) fn format_unexpected_exit_debug_note(
+    serial: &str,
+    session_id: &str,
+    pid: u32,
+    code: Option<i32>,
+    signal: Option<i32>,
+    last_5_lines: &[String],
+) -> String {
+    let code_str = code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let sig_str = signal
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let tail = if last_5_lines.is_empty() {
+        "none".to_string()
+    } else {
+        last_5_lines.join(" | ")
+    };
+    format!(
+        "SCRCPY_UNEXPECTED_EXIT serial={serial} id={session_id} pid={pid} code={code_str} signal={sig_str} last_stderr={tail}"
+    )
+}
+
+/// Banner message surfaced when a mirror session stops unexpectedly.
+pub(crate) fn unexpected_exit_summary(
+    stderr_lines: &[String],
+    _command_error: Option<&str>,
+) -> String {
+    if stderr_lines.iter().any(|l| is_input_blocked(l)) {
+        return INPUT_BLOCKED_GUIDANCE.to_string();
+    }
+    UNEXPECTED_EXIT_BANNER.to_string()
+}
+
 /// Error text for a session exit: empty when the user stopped it on purpose.
+#[cfg(test)]
 fn exit_error_summary(user_stopped: bool, stderr: &str, command_error: Option<&str>) -> String {
     if user_stopped {
         String::new()
@@ -1050,7 +1125,9 @@ async fn stop_stale_sessions_for_serial(app: &AppHandle, serial: &str, new_is_fl
             let _ = stop_child_gracefully(old.child, old.pid, serial).await;
         } else {
             let _ = old.child.kill();
+            wait_for_pid_exit(old.pid, 2000).await;
         }
+        crate::embed::remove_embedded_scrcpy_hwnd_for_pid(serial, old.pid);
         if let Some(req) = flex_req {
             run_flex_end_cleanup(app, req).await;
         }
@@ -1086,6 +1163,10 @@ fn recording_path_from_args(args: &[String]) -> Option<String> {
         .find_map(|a| a.strip_prefix("--record=").map(|s| s.to_string()))
 }
 
+pub(crate) fn turn_screen_off_from_args(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--turn-screen-off")
+}
+
 pub(crate) fn spawn_session_inner<'a>(
     app: &'a AppHandle,
     serial: String,
@@ -1101,6 +1182,12 @@ pub(crate) fn spawn_session_inner<'a>(
             let mirror_label = mirror_label_for_serial(&serial);
             if let Some(w) = app.get_webview_window(&mirror_label) {
                 let _ = w.destroy();
+                for _ in 0..16 {
+                    if app.get_webview_window(&mirror_label).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
             }
         }
         let (mut rx, child) = scrcpy_cmd(app)
@@ -1112,6 +1199,9 @@ pub(crate) fn spawn_session_inner<'a>(
         let id = uuid::Uuid::new_v4().to_string();
         let pid = child.pid();
         let started_at = now_ms();
+        let turn_screen_off = turn_screen_off_from_args(&args);
+        let stderr_tail =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::StderrTail::default()));
         let info = SessionInfo {
             id: id.clone(),
             serial: serial.clone(),
@@ -1119,11 +1209,13 @@ pub(crate) fn spawn_session_inner<'a>(
             started_at,
             mode: mode.to_string(),
             recording_path: recording_path_from_args(&args),
+            turn_screen_off,
         };
 
         let is_flex_session = args_is_flex(&args);
         let app_state = app.state::<AppState>();
         let restore_launcher_after_flex = app_state.restore_launcher_for_serial(&serial);
+        let keep_mirror_on_power_press = app_state.keep_mirror_on_power_for_serial(&serial);
         if is_flex_session {
             app_state.clear_pending_launcher_restore(&serial);
             app_state.register_flex_cleanup(&id);
@@ -1150,6 +1242,8 @@ pub(crate) fn spawn_session_inner<'a>(
                 ),
                 watch: None,
                 restore_launcher_after_flex,
+                keep_mirror_on_power_press,
+                stderr_tail: std::sync::Arc::clone(&stderr_tail),
             },
         );
 
@@ -1163,7 +1257,6 @@ pub(crate) fn spawn_session_inner<'a>(
         }
 
         let flex_watch_tx = if args.iter().any(|a| a == "--flex-display") {
-            let turn_screen_off = args.iter().any(|a| a == "--turn-screen-off");
             Some(crate::flex_watch::spawn_flex_watcher(
                 app.clone(),
                 id.clone(),
@@ -1174,6 +1267,14 @@ pub(crate) fn spawn_session_inner<'a>(
             None
         };
 
+        if mode == "display" && !is_flex_session && keep_mirror_on_power_press {
+            crate::mirror_keep_alive::spawn_mirror_keep_alive_watcher(
+                app.clone(),
+                id.clone(),
+                serial.clone(),
+            );
+        }
+
         let _ = app.emit("session-started", info.clone());
 
         // Drain the child's event stream; accumulate stderr, clean up + notify on exit.
@@ -1182,6 +1283,7 @@ pub(crate) fn spawn_session_inner<'a>(
         let serial2 = serial.clone();
         let args2 = args.clone();
         let mode2 = mode.to_string();
+        let stderr_tail2 = std::sync::Arc::clone(&stderr_tail);
         tauri::async_runtime::spawn(async move {
             let mut stderr_buf = String::new();
             let mut command_error: Option<String> = None;
@@ -1218,10 +1320,16 @@ pub(crate) fn spawn_session_inner<'a>(
                                 let _ = tx.send(crate::flex_watch::FpsWatchEvent::FpsSample(fps));
                             }
                         }
+                        if let Ok(mut tail) = stderr_tail2.lock() {
+                            tail.push_chunk(&text);
+                        }
                         stderr_buf.push_str(&text);
                         // Keep the tail; scrcpy's useful ERROR line is near the end.
                         if stderr_buf.len() > 16_384 {
-                            let cut = stderr_buf.len() - 16_384;
+                            let mut cut = stderr_buf.len() - 16_384;
+                            while cut < stderr_buf.len() && !stderr_buf.is_char_boundary(cut) {
+                                cut += 1;
+                            }
                             stderr_buf.drain(..cut);
                         }
                     }
@@ -1234,11 +1342,12 @@ pub(crate) fn spawn_session_inner<'a>(
                         if restarting {
                             if let Some(st) = app2.try_state::<AppState>() {
                                 if let Ok(Some((_, Some(req)))) =
-                                    st.end_session(&id2, crate::state::FlexEndPath::Replaced, true)
+                                    st.end_session_for_exit(&id2, pid, true)
                                 {
                                     run_flex_end_cleanup(&app2, req).await;
                                 }
                             }
+                            crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial2, pid);
                             let _ = app2.emit("session-replaced", &id2);
                             break;
                         }
@@ -1251,19 +1360,23 @@ pub(crate) fn spawn_session_inner<'a>(
                         }
                         let failed = payload.code.map(|c| c != 0).unwrap_or(true);
                         let early = now_ms() - started_at < 3000;
-                        let auto_retry_size =
-                            !retried && failed && stderr_is_size_constrain_failure(&stderr_buf);
-                        let auto_retry_encoder = !retried
+                        let auto_retry_size = !user_stopped
+                            && !retried
+                            && failed
+                            && stderr_is_size_constrain_failure(&stderr_buf);
+                        let auto_retry_encoder = !user_stopped
+                            && !retried
                             && failed
                             && early
                             && stderr_suggests_encoder_failure(&stderr_buf);
                         let auto_retry = auto_retry_size || auto_retry_encoder;
+                        let _retry_guard = if auto_retry {
+                            Some(SerialRestartGuard::new(&app2, &serial2))
+                        } else {
+                            None
+                        };
                         let flex_req = if let Some(st) = app2.try_state::<AppState>() {
-                            match st.end_session(
-                                &id2,
-                                crate::state::FlexEndPath::ProcessExit,
-                                auto_retry,
-                            ) {
+                            match st.end_session_for_exit(&id2, pid, auto_retry) {
                                 Ok(Some((_, req))) => req,
                                 Ok(None) => None,
                                 Err(e) => {
@@ -1275,7 +1388,13 @@ pub(crate) fn spawn_session_inner<'a>(
                             None
                         };
                         crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial2, pid);
-                        if !has_active_session_for_serial(&app2, &serial2) {
+                        if !auto_retry
+                            && !has_active_or_restarting_session_for_serial(&app2, &serial2)
+                        {
+                            crate::mirror_keep_alive::reset_for_serial(&serial2);
+                            if let Some(st) = app2.try_state::<AppState>() {
+                                st.clear_woke_by_us(&serial2);
+                            }
                             let mirror_label = mirror_label_for_serial(&serial2);
                             if let Some(w) = app2.get_webview_window(&mirror_label) {
                                 let _ = w.destroy();
@@ -1286,7 +1405,10 @@ pub(crate) fn spawn_session_inner<'a>(
                             tauri::async_runtime::spawn(async move {
                                 for _ in 0..12 {
                                     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                    if has_active_session_for_serial(&app_clean, &serial_clean) {
+                                    if has_active_or_restarting_session_for_serial(
+                                        &app_clean,
+                                        &serial_clean,
+                                    ) {
                                         break;
                                     }
                                     if let Some(w) =
@@ -1308,7 +1430,58 @@ pub(crate) fn spawn_session_inner<'a>(
                                 });
                             }
                         }
-                        if auto_retry_size {
+                        if auto_retry {
+                            let next_args = if auto_retry_size {
+                                args2.clone()
+                            } else {
+                                toggle_record_args(&degrade_args(&args2), None)
+                            };
+                            let _ = app2.emit(
+                                "session-restarting",
+                                SessionRestarting {
+                                    id: id2.clone(),
+                                    serial: serial2.clone(),
+                                    reason: "auto-retry".into(),
+                                },
+                            );
+                            let _ = app2.emit("session-replaced", &id2);
+                            if let Err(err) = spawn_session_inner(
+                                &app2,
+                                serial2.clone(),
+                                next_args,
+                                true,
+                                &mode2,
+                                false,
+                                opts,
+                            )
+                            .await
+                            {
+                                drop(_retry_guard);
+                                let err_lines =
+                                    vec![crate::state::strip_notification_text_from_stderr_line(
+                                        &err,
+                                    )];
+                                let tech = format_scrcpy_technical_log(
+                                    payload.code,
+                                    payload.signal,
+                                    &err_lines,
+                                    Some(&err),
+                                );
+                                let _ = app2.emit(
+                                    "session-exited",
+                                    SessionExited {
+                                        id: id2.clone(),
+                                        serial: serial2.clone(),
+                                        code: payload.code,
+                                        signal: payload.signal,
+                                        last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                                        stderr: tech,
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                        if user_stopped {
                             let _ = app2.emit(
                                 "session-exited",
                                 SessionExited {
@@ -1317,48 +1490,38 @@ pub(crate) fn spawn_session_inner<'a>(
                                     code: payload.code,
                                     signal: payload.signal,
                                     last_error: String::new(),
-                                    stderr: stderr_buf.clone(),
+                                    stderr: String::new(),
                                 },
                             );
-                            let _ = spawn_session_inner(
-                                &app2,
-                                serial2.clone(),
-                                args2.clone(),
-                                true,
-                                &mode2,
-                                true,
-                                opts,
-                            )
-                            .await;
                             break;
                         }
-                        if auto_retry_encoder {
-                            // Clear the old session in the UI (no error), then retry on safe flags.
-                            let _ = app2.emit(
-                                "session-exited",
-                                SessionExited {
-                                    id: id2.clone(),
-                                    serial: serial2.clone(),
-                                    code: payload.code,
-                                    signal: payload.signal,
-                                    last_error: String::new(),
-                                    stderr: stderr_buf.clone(),
-                                },
-                            );
-                            let _ = spawn_session_inner(
-                                &app2,
-                                serial2.clone(),
-                                toggle_record_args(&degrade_args(&args2), None),
-                                true,
-                                &mode2,
-                                true,
-                                opts,
+                        let (lines_50, last_5) = stderr_tail2
+                            .lock()
+                            .map(|mut tail| {
+                                tail.finish();
+                                (
+                                    tail.last_lines(crate::state::MAX_STDERR_LINES),
+                                    tail.last_lines(5),
+                                )
+                            })
+                            .unwrap_or_default();
+                        crate::kvm::debug_log::note(|| {
+                            format_unexpected_exit_debug_note(
+                                &serial2,
+                                &id2,
+                                pid,
+                                payload.code,
+                                payload.signal,
+                                &last_5,
                             )
-                            .await;
-                            break;
-                        }
-                        let summary =
-                            exit_error_summary(user_stopped, &stderr_buf, command_error.as_deref());
+                        });
+                        let technical_log = format_scrcpy_technical_log(
+                            payload.code,
+                            payload.signal,
+                            &lines_50,
+                            command_error.as_deref(),
+                        );
+                        let summary = unexpected_exit_summary(&lines_50, command_error.as_deref());
                         let _ = app2.emit(
                             "session-exited",
                             SessionExited {
@@ -1367,7 +1530,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                 code: payload.code,
                                 signal: payload.signal,
                                 last_error: summary,
-                                stderr: stderr_buf.clone(),
+                                stderr: technical_log,
                             },
                         );
                         break;
@@ -1398,8 +1561,9 @@ pub async fn start_mirror(
     wake_on_secure: Option<bool>,
     secure_detection: Option<bool>,
 ) -> Result<SessionInfo, String> {
-    app.state::<AppState>()
-        .set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
+    let app_state = app.state::<AppState>();
+    app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
+    app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
     let upload_dir = crate::transfer_paths::phone_upload_dir();
     ensure_phone_upload_dir_on_device(&app, &serial, &upload_dir).await;
     let args = build_scrcpy_args(&serial, &settings);
@@ -1637,6 +1801,47 @@ pub(crate) fn restart_screen_off_args(args: &[String], off: bool) -> Vec<String>
     toggle_record_args(&toggled, None)
 }
 
+/// Preserve standalone scrcpy window position and client size across in-place
+/// restarts (`--window-x`, `--window-y`, `--window-width`, `--window-height`).
+/// No-op for embedded (`--window-borderless`), fullscreen, or minimized windows.
+pub(crate) fn apply_window_geometry_args(
+    args: &[String],
+    rect: Option<&MirrorRect>,
+) -> Vec<String> {
+    if args
+        .iter()
+        .any(|a| a == "--window-borderless" || a == "--fullscreen")
+    {
+        return args.to_vec();
+    }
+    let Some(r) = rect else {
+        return args.to_vec();
+    };
+    if r.minimized
+        || r.client_width <= 0
+        || r.client_height <= 0
+        || r.x <= -30_000
+        || r.y <= -30_000
+    {
+        return args.to_vec();
+    }
+    let mut out: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            !a.starts_with("--window-x=")
+                && !a.starts_with("--window-y=")
+                && !a.starts_with("--window-width=")
+                && !a.starts_with("--window-height=")
+        })
+        .cloned()
+        .collect();
+    out.push(format!("--window-x={}", r.x));
+    out.push(format!("--window-y={}", r.y));
+    out.push(format!("--window-width={}", r.client_width));
+    out.push(format!("--window-height={}", r.client_height));
+    out
+}
+
 /// True when `dumpsys power` reports the device is asleep or dozing (physical screen off
 /// at the OS power layer, which scrcpy's display-power shortcut alone cannot wake).
 pub(crate) fn is_phone_asleep(dumpsys_power: &str) -> bool {
@@ -1670,7 +1875,10 @@ async fn query_phone_wakefulness_asleep(app: &AppHandle, serial: &str) -> bool {
     is_phone_asleep(&String::from_utf8_lossy(&out.stdout))
 }
 
-async fn wake_phone_default_display(app: &AppHandle, serial: &str) -> Result<(), String> {
+pub(crate) async fn wake_phone_default_display(
+    app: &AppHandle,
+    serial: &str,
+) -> Result<(), String> {
     let args = keyevent_args(serial, 224, Some(0));
     let out = adb_cmd(app)
         .await?
@@ -1685,173 +1893,240 @@ async fn wake_phone_default_display(app: &AppHandle, serial: &str) -> Result<(),
     }
 }
 
-/// Toggle scrcpy screen power mode dynamically via shortcut (MOD+o / MOD+Shift+o)
-/// without killing the mirror or dropping the connection.
+static IN_PLACE_RESTART_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn in_place_restart_lock(serial: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let map = IN_PLACE_RESTART_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(serial.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+struct SerialRestartGuard {
+    app: AppHandle,
+    serial: String,
+}
+
+impl SerialRestartGuard {
+    fn new(app: &AppHandle, serial: &str) -> Self {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.begin_serial_restart(serial);
+        }
+        Self {
+            app: app.clone(),
+            serial: serial.to_string(),
+        }
+    }
+
+    fn from_already_begun(app: &AppHandle, serial: &str) -> Self {
+        Self {
+            app: app.clone(),
+            serial: serial.to_string(),
+        }
+    }
+}
+
+impl Drop for SerialRestartGuard {
+    fn drop(&mut self) {
+        if let Some(st) = self.app.try_state::<AppState>() {
+            st.finish_serial_restart(&self.serial);
+        }
+    }
+}
+
+struct InPlaceRestartOptions<'a> {
+    serial: &'a str,
+    expected_session_id: Option<&'a str>,
+    reason: &'a str,
+    missing_err: &'a str,
+    wake_display_first: bool,
+}
+
+/// Single race-free choke point for all in-place session restarts (screen-off toggle,
+/// recording start/stop, audio buffer, Flex idle/orientation recovery).
+async fn restart_session_in_place<P, F>(
+    app: &AppHandle,
+    opts: InPlaceRestartOptions<'_>,
+    pred: P,
+    transform_args: F,
+) -> Result<SessionInfo, String>
+where
+    P: FnMut(&Session) -> bool,
+    F: FnOnce(&[String]) -> Result<Vec<String>, String>,
+{
+    let InPlaceRestartOptions {
+        serial,
+        expected_session_id,
+        reason,
+        missing_err,
+        wake_display_first,
+    } = opts;
+    let lock = in_place_restart_lock(serial);
+    let _restart_guard = lock.lock().await;
+
+    if wake_display_first {
+        let _ = wake_phone_default_display(app, serial).await;
+    }
+
+    let ended = {
+        let state = app.state::<AppState>();
+        state.begin_in_place_restart(serial, expected_session_id, pred)?
+    };
+    let Some((old, flex_req)) = ended else {
+        return Err(missing_err.to_string());
+    };
+    let _serial_guard = SerialRestartGuard::from_already_begun(app, serial);
+
+    let old_id = old.id.clone();
+    let old_pid = old.pid;
+    let old_mode = old.mode.clone();
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
+
+    let live_rect = if !old
+        .args
+        .iter()
+        .any(|a| a == "--window-borderless" || a == "--fullscreen")
+    {
+        mirror_rect(format!("AnyLeap \u{2014} {}", serial))
+    } else {
+        None
+    };
+
+    let base_args = transform_args(&old.args)?;
+    let flex_args = resolve_flex_restart_args(app, serial, &base_args);
+    let new_args = apply_window_geometry_args(&flex_args, live_rect.as_ref());
+
+    let _ = app.emit(
+        "session-restarting",
+        SessionRestarting {
+            id: old_id.clone(),
+            serial: serial.to_string(),
+            reason: reason.to_string(),
+        },
+    );
+
+    let _ = stop_child_gracefully(old.child, old_pid, serial).await;
+    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(serial, old_pid);
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(app, req).await;
+    }
+
+    match spawn_session_inner(
+        app,
+        serial.to_string(),
+        new_args,
+        false,
+        &old_mode,
+        false,
+        opts,
+    )
+    .await
+    {
+        Ok(info) => Ok(info),
+        Err(err) => {
+            let clean_err = crate::state::strip_notification_text_from_stderr_line(&err);
+            crate::kvm::debug_log::note(|| {
+                format!("SCRCPY_RESTART_FAILED serial={serial} id={old_id} reason={reason} err={clean_err}")
+            });
+            let tech = format_scrcpy_technical_log(None, None, &[clean_err], Some(&err));
+            let _ = app.emit(
+                "session-exited",
+                SessionExited {
+                    id: old_id,
+                    serial: serial.to_string(),
+                    code: None,
+                    signal: None,
+                    last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                    stderr: tech,
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+pub(crate) async fn restart_with_screen_off_for_session(
+    app: AppHandle,
+    serial: String,
+    expected_session_id: Option<&str>,
+    off: bool,
+) -> Result<SessionInfo, String> {
+    let res = restart_session_in_place(
+        &app,
+        InPlaceRestartOptions {
+            serial: &serial,
+            expected_session_id,
+            reason: "screen-off",
+            missing_err: "no active mirror for this device",
+            wake_display_first: !off,
+        },
+        |_| true,
+        |args| Ok(restart_screen_off_args(args, off)),
+    )
+    .await;
+
+    if let Some(st) = app.try_state::<AppState>() {
+        st.clear_woke_by_us(&serial);
+    }
+    if res.is_ok() {
+        let _ = app.emit(
+            "screen-power",
+            serde_json::json!({ "serial": serial, "off": off }),
+        );
+    }
+    res
+}
+
+/// Toggle scrcpy screen power mode deterministically by restarting the session
+/// in place with `--turn-screen-off` added or removed, keeping the current
+/// window, size, and embed.
+///
+/// Shortcut injection (`keybd_event` / `PostMessageW`) is not deterministic for
+/// an embedded `WS_CHILD` scrcpy window: WebView2 owns focus inside the
+/// foreground host window so `keybd_event` routes to WebView2, and SDL3
+/// ignores posted `WM_KEYDOWN` messages without matching keyboard state.
+///
+/// Never sends `KEYCODE_POWER` (26) or `KEYCODE_SLEEP` (223).
 #[tauri::command]
 pub async fn restart_with_screen_off(
     app: AppHandle,
     serial: String,
     off: bool,
 ) -> Result<SessionInfo, String> {
-    if !off && query_phone_wakefulness_asleep(&app, &serial).await {
-        let _ = wake_phone_default_display(&app, &serial).await;
-    }
+    restart_with_screen_off_for_session(app, serial, None, off).await
+}
 
+async fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> bool {
     #[cfg(windows)]
     {
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::{HWND, LPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_KEYDOWN,
-            WM_KEYUP,
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
         };
-
-        struct EnumData {
-            target_pid: u32,
-            hwnd: Option<HWND>,
-        }
-
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd).as_bool() {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                let data = &mut *(lparam.0 as *mut EnumData);
-                if pid == data.target_pid {
-                    data.hwnd = Some(hwnd);
-                    return BOOL(0);
-                }
+        tokio::task::spawn_blocking(move || unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let wait = WaitForSingleObject(handle, timeout_ms);
+                let _ = CloseHandle(handle);
+                wait == WAIT_OBJECT_0
+            } else {
+                true
             }
-            BOOL(1)
-        }
-
-        let state = app.state::<AppState>();
-        let target_pid = {
-            let map = state.sessions.lock().map_err(poison_error)?;
-            map.values().find(|s| s.serial == serial).map(|s| s.pid)
-        };
-
-        if let Some(pid) = target_pid {
-            let mut data = EnumData {
-                target_pid: pid,
-                hwnd: None,
-            };
-            let _ = unsafe {
-                EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumData as isize))
-            };
-
-            let hwnd = crate::embed::get_embedded_scrcpy_hwnd(&serial)
-                .map(|h| HWND(h as *mut _))
-                .or(data.hwnd);
-
-            if let Some(hwnd) = hwnd {
-                unsafe {
-                    let (_focus_guard, fg_ok) = focus_scrcpy_for_shortcut(hwnd);
-
-                    const VK_RCONTROL: u8 = 0xA3;
-                    const VK_SHIFT: u8 = 0x10;
-                    const VK_O: u8 = 0x4F;
-
-                    if fg_ok {
-                        inject_scrcpy_mod_chord(VK_O, 0x18, 0, !off);
-                    } else {
-                        // Fallback when foreground could not be acquired (e.g. non-active desktop):
-                        // post the full RCtrl[+Shift]+O sequence directly to the SDL window.
-                        use windows::Win32::Foundation::WPARAM;
-                        let lp_rctrl_down = LPARAM(1 | (0x1Disize << 16) | (1isize << 24));
-                        let lp_rctrl_up = LPARAM(
-                            1 | (0x1Disize << 16) | (1isize << 24) | (0xC000_0000u32 as isize),
-                        );
-                        let lp_shift_down = LPARAM(1 | (0x2Aisize << 16));
-                        let lp_shift_up = LPARAM(1 | (0x2Aisize << 16) | (0xC000_0000u32 as isize));
-                        let lp_o_down = LPARAM(1 | (0x18isize << 16));
-                        let lp_o_up = LPARAM(1 | (0x18isize << 16) | (0xC000_0000u32 as isize));
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_KEYDOWN,
-                            WPARAM(VK_RCONTROL as usize),
-                            lp_rctrl_down,
-                        );
-                        if !off {
-                            let _ = PostMessageW(
-                                Some(hwnd),
-                                WM_KEYDOWN,
-                                WPARAM(VK_SHIFT as usize),
-                                lp_shift_down,
-                            );
-                        }
-                        let _ =
-                            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_O as usize), lp_o_down);
-                        let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_O as usize), lp_o_up);
-                        if !off {
-                            let _ = PostMessageW(
-                                Some(hwnd),
-                                WM_KEYUP,
-                                WPARAM(VK_SHIFT as usize),
-                                lp_shift_up,
-                            );
-                        }
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_KEYUP,
-                            WPARAM(VK_RCONTROL as usize),
-                            lp_rctrl_up,
-                        );
-                    }
-                }
-
-                let mut map = state.sessions.lock().map_err(poison_error)?;
-                if let Some(s) = map.values_mut().find(|s| s.serial == serial) {
-                    s.args = toggle_screen_off_args(&s.args, off);
-                    // SPEC-29 §6.2: the user's choice wins over any wake by AnyLeap.
-                    s.wake.user_toggled(off);
-                    return Ok(SessionInfo {
-                        id: s.id.clone(),
-                        serial: s.serial.clone(),
-                        pid: s.pid,
-                        started_at: s.started_at,
-                        mode: s.mode.clone(),
-                        recording_path: recording_path_from_args(&s.args),
-                    });
-                }
-            }
-        }
+        })
+        .await
+        .unwrap_or(false)
     }
-
-    // Fallback if window not found or non-windows: restart scrcpy
-    let ended = {
-        let state = app.state::<AppState>();
-        let key = {
-            let map = state.sessions.lock().map_err(poison_error)?;
-            map.iter()
-                .find(|(_, s)| s.serial == serial)
-                .map(|(k, _)| k.clone())
-        };
-        match key {
-            Some(k) => {
-                let res = state.end_session(&k, crate::state::FlexEndPath::Replaced, true)?;
-                if let Some((ref old_s, _)) = res {
-                    state.mark_restarting(&old_s.id);
-                }
-                res
-            }
-            None => None,
-        }
-    };
-    let (old, flex_req) = ended.ok_or_else(|| "no active mirror for this device".to_string())?;
-    let args = resolve_flex_restart_args(&app, &serial, &restart_screen_off_args(&old.args, off));
-    if recording_path_from_args(&old.args).is_some() {
-        let _ = stop_child_gracefully(old.child, old.pid, &serial).await;
-    } else {
-        let _ = old.child.kill();
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, timeout_ms);
+        true
     }
-    if let Some(req) = flex_req {
-        run_flex_end_cleanup(&app, req).await;
-    }
-    let opts = WakeOpts {
-        wake_on_secure: old.wake.wake_on_secure,
-        secure_detection: old.wake.secure_detection,
-    };
-    spawn_session(&app, serial, args, false, &old.mode, opts).await
 }
 
 /// Stop a scrcpy child gracefully on Windows (WM_CLOSE -> wait -> fallback kill)
@@ -1864,10 +2139,7 @@ async fn stop_child_gracefully(
     #[cfg(windows)]
     {
         use windows::core::BOOL;
-        use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-        use windows::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        };
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
         };
@@ -1893,7 +2165,7 @@ async fn stop_child_gracefully(
         };
         let _ =
             unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumPids as isize)) };
-        if let Some(emb) = crate::embed::get_embedded_scrcpy_hwnd(serial) {
+        if let Some(emb) = crate::embed::get_embedded_scrcpy_hwnd_for_pid(serial, pid) {
             if !data.hwnds.contains(&emb) {
                 data.hwnds.push(emb);
             }
@@ -1905,19 +2177,7 @@ async fn stop_child_gracefully(
                     PostMessageW(Some(HWND(*h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
                 };
             }
-            let exited = tokio::task::spawn_blocking(move || unsafe {
-                if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                    let wait = WaitForSingleObject(handle, 4000);
-                    let _ = CloseHandle(handle);
-                    wait == WAIT_OBJECT_0
-                } else {
-                    false
-                }
-            })
-            .await
-            .unwrap_or(false);
-
-            if exited {
+            if wait_for_pid_exit(pid, 4000).await {
                 drop(child);
                 return Ok(());
             }
@@ -1926,13 +2186,19 @@ async fn stop_child_gracefully(
     #[cfg(not(windows))]
     let _ = (pid, serial);
 
-    child.kill().map_err(|e| e.to_string())
+    let res = child.kill().map_err(|e| e.to_string());
+    let _ = wait_for_pid_exit(pid, 2000).await;
+    res
 }
 
 fn cleanup_mirror_window_after_end(app: &AppHandle, serial: &str, pid: u32) {
     crate::flex_watch::reset_backoff_for_serial(serial);
     crate::embed::remove_embedded_scrcpy_hwnd_for_pid(serial, pid);
-    if !has_active_session_for_serial(app, serial) {
+    if !has_active_or_restarting_session_for_serial(app, serial) {
+        crate::mirror_keep_alive::reset_for_serial(serial);
+        if let Some(st) = app.try_state::<AppState>() {
+            st.clear_woke_by_us(serial);
+        }
         let mirror_label = mirror_label_for_serial(serial);
         if let Some(w) = app.get_webview_window(&mirror_label) {
             let _ = w.destroy();
@@ -1943,7 +2209,7 @@ fn cleanup_mirror_window_after_end(app: &AppHandle, serial: &str, pid: u32) {
         tauri::async_runtime::spawn(async move {
             for _ in 0..12 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if has_active_session_for_serial(&app_clean, &serial_clean) {
+                if has_active_or_restarting_session_for_serial(&app_clean, &serial_clean) {
                     break;
                 }
                 if let Some(w) = app_clean.get_webview_window(&mirror_label_clean) {
@@ -1969,6 +2235,10 @@ pub async fn stop_mirror(
         let serial = s.serial.clone();
         let pid = s.pid;
         cleanup_mirror_window_after_end(&app, &serial, pid);
+        if !has_active_or_restarting_session_for_serial(&app, &serial) {
+            crate::mirror_keep_alive::reset_for_serial(&serial);
+            state.clear_woke_by_us(&serial);
+        }
         let stop_res = stop_child_gracefully(s.child, pid, &serial).await;
         if let Some(req) = flex_req {
             run_flex_end_cleanup(&app, req).await;
@@ -2312,6 +2582,7 @@ pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>, Str
             started_at: s.started_at,
             mode: s.mode.clone(),
             recording_path: recording_path_from_args(&s.args),
+            turn_screen_off: turn_screen_off_from_args(&s.args),
         })
         .collect())
 }
@@ -2756,6 +3027,7 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         if woke_from_power {
+            crate::mirror_keep_alive::on_user_woke_phone(&serial);
             let had_screen_off = app
                 .try_state::<AppState>()
                 .and_then(|st| {
@@ -3381,6 +3653,7 @@ other _weird._tcp 10.0.0.6:1234\n";
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
+            keep_mirror_on_power_press: true,
         }
     }
 
@@ -3635,6 +3908,77 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         let without_off = toggle_screen_off_args(&with_off, false);
         assert!(!without_off.contains(&"--turn-screen-off".to_string()));
         assert_eq!(without_off, base);
+        assert!(turn_screen_off_from_args(&with_off));
+        assert!(!turn_screen_off_from_args(&without_off));
+    }
+
+    #[test]
+    fn restart_screen_off_args_toggles_flag_and_preserves_other_flags() {
+        let embedded_base = vec![
+            "--serial".to_string(),
+            "TECNO123".to_string(),
+            "--window-borderless".to_string(),
+            "--no-window-aspect-ratio-lock".to_string(),
+            "--shortcut-mod=rctrl".to_string(),
+            "--audio-buffer=150".to_string(),
+            "--record=C:\\Videos\\AnyLeap\\clip.mp4".to_string(),
+        ];
+
+        let with_off = restart_screen_off_args(&embedded_base, true);
+        assert!(with_off.contains(&"--turn-screen-off".to_string()));
+        assert!(with_off.contains(&"--window-borderless".to_string()));
+        assert!(with_off.contains(&"--shortcut-mod=rctrl".to_string()));
+        assert!(with_off.contains(&"--audio-buffer=150".to_string()));
+        assert!(!with_off.iter().any(|a| a.starts_with("--record=")));
+        assert!(turn_screen_off_from_args(&with_off));
+
+        let back_on = restart_screen_off_args(&with_off, false);
+        assert!(!back_on.contains(&"--turn-screen-off".to_string()));
+        assert!(back_on.contains(&"--window-borderless".to_string()));
+        assert!(back_on.contains(&"--audio-buffer=150".to_string()));
+        assert!(!turn_screen_off_from_args(&back_on));
+    }
+
+    #[test]
+    fn apply_window_geometry_args_preserves_standalone_rect_and_skips_embedded() {
+        let rect = MirrorRect {
+            x: 120,
+            y: 80,
+            width: 416,
+            height: 839,
+            minimized: false,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+            client_x: 128,
+            client_y: 111,
+            client_width: 400,
+            client_height: 800,
+            foreground: "AnyLeap — SER1".into(),
+        };
+
+        let standalone = vec![
+            "--serial".to_string(),
+            "SER1".to_string(),
+            "--window-x=10".to_string(),
+        ];
+        let preserved = apply_window_geometry_args(&standalone, Some(&rect));
+        assert!(preserved.contains(&"--window-x=120".to_string()));
+        assert!(preserved.contains(&"--window-y=80".to_string()));
+        assert!(preserved.contains(&"--window-width=400".to_string()));
+        assert!(preserved.contains(&"--window-height=800".to_string()));
+        assert!(!preserved.contains(&"--window-x=10".to_string()));
+
+        let embedded = vec!["--serial".to_string(), "--window-borderless".to_string()];
+        assert_eq!(apply_window_geometry_args(&embedded, Some(&rect)), embedded);
+
+        let mut minimized = rect;
+        minimized.minimized = true;
+        assert_eq!(
+            apply_window_geometry_args(&standalone, Some(&minimized)),
+            standalone
+        );
     }
     #[test]
     fn embedded_mode_emits_borderless_and_no_aspect_ratio_lock() {
@@ -4985,46 +5329,27 @@ pub async fn start_recording(
     state: State<'_, AppState>,
     serial: String,
 ) -> Result<SessionInfo, String> {
-    let existing = {
-        let mut map = state.sessions.lock().map_err(poison_error)?;
-        let target_id = map
-            .iter()
-            .find(|(_, s)| s.serial == serial && s.mode == "display")
-            .or_else(|| map.iter().find(|(_, s)| s.serial == serial))
-            .map(|(id, _)| id.clone());
-        let Some(id) = target_id else {
+    {
+        let map = state.sessions.lock().map_err(poison_error)?;
+        let target = map
+            .values()
+            .find(|s| s.serial == serial && s.mode == "display")
+            .or_else(|| map.values().find(|s| s.serial == serial));
+        let Some(s) = target else {
             return Err("No active mirror session to record".into());
         };
-        if let Some(s) = map.get(&id) {
-            if let Some(rec) = recording_path_from_args(&s.args) {
-                return Ok(SessionInfo {
-                    id: s.id.clone(),
-                    serial: s.serial.clone(),
-                    pid: s.pid,
-                    started_at: s.started_at,
-                    mode: s.mode.clone(),
-                    recording_path: Some(rec),
-                });
-            }
+        if let Some(rec) = recording_path_from_args(&s.args) {
+            return Ok(SessionInfo {
+                id: s.id.clone(),
+                serial: s.serial.clone(),
+                pid: s.pid,
+                started_at: s.started_at,
+                mode: s.mode.clone(),
+                recording_path: Some(rec),
+                turn_screen_off: turn_screen_off_from_args(&s.args),
+            });
         }
-        state.end_session_in_map(&mut map, &id, crate::state::FlexEndPath::Replaced, true)
-    };
-
-    let Some((old, flex_req)) = existing else {
-        return Err("No active mirror session to record".into());
-    };
-    state.mark_restarting(&old.id);
-    if let Some(req) = flex_req {
-        run_flex_end_cleanup(&app, req).await;
     }
-    let _ = app.emit(
-        "session-restarting",
-        SessionRestarting {
-            id: old.id.clone(),
-            serial: serial.clone(),
-            reason: "recording".into(),
-        },
-    );
 
     let model = query_device_model(&app, &serial).await;
     let now_secs = SystemTime::now()
@@ -5036,66 +5361,41 @@ pub async fn start_recording(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let path_str = path.to_string_lossy().to_string();
-    let new_args = resolve_flex_restart_args(
-        &app,
-        &serial,
-        &toggle_record_args(&old.args, Some(&path_str)),
-    );
-    let old_mode = old.mode.clone();
-    let opts = WakeOpts {
-        wake_on_secure: old.wake.wake_on_secure,
-        secure_detection: old.wake.secure_detection,
-    };
 
-    stop_child_gracefully(old.child, old.pid, &serial).await?;
-    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old.pid);
-    spawn_session_inner(&app, serial, new_args, false, &old_mode, false, opts).await
+    restart_session_in_place(
+        &app,
+        InPlaceRestartOptions {
+            serial: &serial,
+            expected_session_id: None,
+            reason: "recording",
+            missing_err: "No active mirror session to record",
+            wake_display_first: false,
+        },
+        |s| recording_path_from_args(&s.args).is_none(),
+        move |args| Ok(toggle_record_args(args, Some(&path_str))),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn stop_recording(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     serial: String,
 ) -> Result<SessionInfo, String> {
-    let existing = {
-        let mut map = state.sessions.lock().map_err(poison_error)?;
-        let target_id = map
-            .iter()
-            .find(|(_, s)| s.serial == serial && recording_path_from_args(&s.args).is_some())
-            .map(|(id, _)| id.clone());
-        let Some(id) = target_id else {
-            return Err("No active recording session".into());
-        };
-        state.end_session_in_map(&mut map, &id, crate::state::FlexEndPath::Replaced, true)
-    };
-
-    let Some((old, flex_req)) = existing else {
-        return Err("No active recording session".into());
-    };
-    state.mark_restarting(&old.id);
-    if let Some(req) = flex_req {
-        run_flex_end_cleanup(&app, req).await;
-    }
-    let _ = app.emit(
-        "session-restarting",
-        SessionRestarting {
-            id: old.id.clone(),
-            serial: serial.clone(),
-            reason: "recording".into(),
+    restart_session_in_place(
+        &app,
+        InPlaceRestartOptions {
+            serial: &serial,
+            expected_session_id: None,
+            reason: "recording",
+            missing_err: "No active recording session",
+            wake_display_first: false,
         },
-    );
-
-    let new_args = resolve_flex_restart_args(&app, &serial, &toggle_record_args(&old.args, None));
-    let old_mode = old.mode.clone();
-    let opts = WakeOpts {
-        wake_on_secure: old.wake.wake_on_secure,
-        secure_detection: old.wake.secure_detection,
-    };
-
-    stop_child_gracefully(old.child, old.pid, &serial).await?;
-    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old.pid);
-    spawn_session_inner(&app, serial, new_args, false, &old_mode, false, opts).await
+        |s| recording_path_from_args(&s.args).is_some(),
+        |args| Ok(toggle_record_args(args, None)),
+    )
+    .await
 }
 
 pub(crate) fn update_audio_buffer_args(args: &[String], buffer_ms: u32) -> Vec<String> {
@@ -5124,97 +5424,41 @@ pub async fn restart_with_audio_buffer(
 ) -> Result<Option<SessionInfo>, String> {
     let target_ms = resolve_audio_buffer_ms(&serial, audio_buffer);
     let target_arg = format!("--audio-buffer={}", target_ms);
-
-    let existing = {
-        let mut map = state.sessions.lock().map_err(poison_error)?;
-        let target_id = map
-            .iter()
-            .find(|(_, s)| {
-                s.serial == serial
-                    && s.mode == "display"
-                    && !s
-                        .args
-                        .iter()
-                        .any(|a| a == "--no-audio" || a == "--no-audio-playback")
-                    && !s.args.iter().any(|a| a == &target_arg)
-            })
-            .map(|(id, _)| id.clone());
-        match target_id {
-            Some(id) => {
-                let res = state.end_session_in_map(
-                    &mut map,
-                    &id,
-                    crate::state::FlexEndPath::Replaced,
-                    true,
-                );
-                if let Some((ref s, _)) = res {
-                    state.mark_restarting(&s.id);
-                }
-                res
-            }
-            None => return Ok(None),
+    let needs_restart = |s: &Session| {
+        s.serial == serial
+            && s.mode == "display"
+            && !s
+                .args
+                .iter()
+                .any(|a| a == "--no-audio" || a == "--no-audio-playback")
+            && !s.args.iter().any(|a| a == &target_arg)
+    };
+    {
+        let map = state.sessions.lock().map_err(poison_error)?;
+        if !map.values().any(&needs_restart) {
+            return Ok(None);
         }
-    };
-
-    let Some((old, flex_req)) = existing else {
-        return Ok(None);
-    };
-    if let Some(req) = flex_req {
-        run_flex_end_cleanup(&app, req).await;
     }
 
-    let old_id = old.id.clone();
-    let old_pid = old.pid;
-    let old_mode = old.mode.clone();
-    let new_args = resolve_flex_restart_args(
+    restart_session_in_place(
         &app,
-        &serial,
-        &toggle_record_args(&update_audio_buffer_args(&old.args, target_ms), None),
-    );
-    let opts = WakeOpts {
-        wake_on_secure: old.wake.wake_on_secure,
-        secure_detection: old.wake.secure_detection,
-    };
-
-    let _ = app.emit(
-        "session-restarting",
-        SessionRestarting {
-            id: old_id.clone(),
-            serial: serial.clone(),
-            reason: "audio-buffer".into(),
+        InPlaceRestartOptions {
+            serial: &serial,
+            expected_session_id: None,
+            reason: "audio-buffer",
+            missing_err: "No active mirror session to restart",
+            wake_display_first: false,
         },
-    );
-
-    let _ = stop_child_gracefully(old.child, old_pid, &serial).await;
-    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old_pid);
-
-    match spawn_session_inner(
-        &app,
-        serial.clone(),
-        new_args,
-        false,
-        &old_mode,
-        false,
-        opts,
+        needs_restart,
+        |args| {
+            Ok(toggle_record_args(
+                &update_audio_buffer_args(args, target_ms),
+                None,
+            ))
+        },
     )
     .await
-    {
-        Ok(info) => Ok(Some(info)),
-        Err(err) => {
-            let _ = app.emit(
-                "session-exited",
-                SessionExited {
-                    id: old_id,
-                    serial,
-                    code: None,
-                    signal: None,
-                    last_error: err.clone(),
-                    stderr: String::new(),
-                },
-            );
-            Err(err)
-        }
-    }
+    .map(Some)
 }
 
 /// Restart a stalled or orientation-mismatched Flex session in place without closing its embedded host window.
@@ -5222,61 +5466,27 @@ pub(crate) async fn restart_flex_session_in_place(
     app: &AppHandle,
     session_id: &str,
 ) -> Result<SessionInfo, String> {
-    let existing = {
+    let serial = {
         let state = app.state::<AppState>();
-        let removed = state.end_session(session_id, crate::state::FlexEndPath::Replaced, true)?;
-        if let Some((ref s, _)) = removed {
-            state.mark_restarting(&s.id);
-        }
-        removed
+        let map = state.sessions.lock().map_err(poison_error)?;
+        map.get(session_id)
+            .map(|s| s.serial.clone())
+            .ok_or_else(|| "Flex session already ended".to_string())?
     };
 
-    let Some((old, flex_req)) = existing else {
-        return Err("Flex session already ended".into());
-    };
-    if let Some(req) = flex_req {
-        run_flex_end_cleanup(app, req).await;
-    }
-
-    let serial = old.serial.clone();
-    let old_id = old.id.clone();
-    let old_pid = old.pid;
-    let old_mode = old.mode.clone();
-    let new_args = resolve_flex_restart_args(app, &serial, &toggle_record_args(&old.args, None));
-    let opts = WakeOpts {
-        wake_on_secure: old.wake.wake_on_secure,
-        secure_detection: old.wake.secure_detection,
-    };
-
-    let _ = app.emit(
-        "session-restarting",
-        SessionRestarting {
-            id: old_id.clone(),
-            serial: serial.clone(),
-            reason: "flex-idle".into(),
+    restart_session_in_place(
+        app,
+        InPlaceRestartOptions {
+            serial: &serial,
+            expected_session_id: Some(session_id),
+            reason: "flex-idle",
+            missing_err: "Flex session already ended",
+            wake_display_first: false,
         },
-    );
-
-    let _ = stop_child_gracefully(old.child, old_pid, &serial).await;
-    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old_pid);
-
-    match spawn_session_inner(app, serial.clone(), new_args, false, &old_mode, false, opts).await {
-        Ok(info) => Ok(info),
-        Err(err) => {
-            let _ = app.emit(
-                "session-exited",
-                SessionExited {
-                    id: old_id,
-                    serial,
-                    code: None,
-                    signal: None,
-                    last_error: err.clone(),
-                    stderr: String::new(),
-                },
-            );
-            Err(err)
-        }
-    }
+        |_| true,
+        |args| Ok(toggle_record_args(args, None)),
+    )
+    .await
 }
 
 pub(crate) fn validate_phone_number(raw: &str) -> Result<String, String> {
@@ -5529,6 +5739,7 @@ mod spec20_tests {
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
+            keep_mirror_on_power_press: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -5561,6 +5772,7 @@ mod spec20_tests {
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
+            keep_mirror_on_power_press: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));
@@ -6048,5 +6260,39 @@ com.example.launcher/com.example.launcher.HomeActivity
         assert_eq!(resets.load(Ordering::SeqCst), 1);
         assert_eq!(restores.load(Ordering::SeqCst), 0);
         assert_eq!(defers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unexpected_exit_formatting_includes_exit_code_banner_and_last_5_lines() {
+        let lines = vec![
+            "INFO: scrcpy 5.0.1".to_string(),
+            "INFO: Device display turned off".to_string(),
+            "WARN: Demuxer closed".to_string(),
+            "ERROR: Connection lost".to_string(),
+            "INFO: Bye".to_string(),
+        ];
+        assert_eq!(
+            unexpected_exit_summary(&lines, None),
+            "Mirror stopped unexpectedly"
+        );
+        let tech = format_scrcpy_technical_log(Some(1), None, &lines, None);
+        assert!(tech.starts_with("exit code: 1\n"));
+        assert!(tech.contains("ERROR: Connection lost"));
+
+        let empty_tech = format_scrcpy_technical_log(Some(0), None, &[], None);
+        assert_eq!(empty_tech, "exit code: 0\n(no stderr output)");
+
+        let note =
+            format_unexpected_exit_debug_note("SER1", "sess-1", 28216, Some(1), None, &lines);
+        assert!(note.contains("SCRCPY_UNEXPECTED_EXIT"));
+        assert!(note.contains("code=1"));
+        assert!(note.contains("pid=28216"));
+        assert!(note.contains("ERROR: Connection lost"));
+
+        let blocked = vec![INPUT_BLOCKED_MARKER.to_string()];
+        assert_eq!(
+            unexpected_exit_summary(&blocked, None),
+            INPUT_BLOCKED_GUIDANCE
+        );
     }
 }

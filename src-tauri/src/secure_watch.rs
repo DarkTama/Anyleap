@@ -1522,15 +1522,26 @@ impl AppEnv {
 impl PollEnv for AppEnv {
     fn view(&self) -> Option<SessionView> {
         let (wake, pid, vd) = self.with_session(|s| (s.wake.clone(), s.pid, s.display_id))?;
+        let keep_alive_active = self.app.try_state::<AppState>().is_some_and(|st| {
+            st.woke_by_us(&self.serial) == Some(crate::state::ScreenWakeSource::MirrorKeepAlive)
+        });
         Some(SessionView {
             wake,
-            hidden: window_hidden(&self.serial, pid),
+            hidden: keep_alive_active || window_hidden(&self.serial, pid),
             virtual_display: vd,
         })
     }
 
     fn mutate(&self, f: &mut dyn FnMut(&mut SessionWake)) {
-        let _ = self.with_session(|s| f(&mut s.wake));
+        let next_wake = self.with_session(|s| {
+            f(&mut s.wake);
+            s.wake.woke_by_us
+        });
+        if let Some(wake) = next_wake {
+            if let Some(st) = self.app.try_state::<AppState>() {
+                st.sync_session_wake(&self.serial, wake);
+            }
+        }
     }
 
     async fn adb_shell(&self, script: &str) -> Result<String, String> {

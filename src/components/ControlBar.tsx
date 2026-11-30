@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -33,6 +33,8 @@ import {
   toggleDeviceOrientation,
   toggleFlexOrientation,
   onScreenPower,
+  onSessionStarted,
+  onMirrorNotice,
   sendCameraShortcut,
   restartWithScreenOff,
   listSessions,
@@ -144,6 +146,8 @@ export function ControlBar({
   const [recBusy, setRecBusy] = useState(false);
   const [inCall, setInCall] = useState(false);
   const [localNotice, setLocalNotice] = useState<ControlBarNotice | null>(null);
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
 
   const recordingSession = sessions.find((s) => s.serial === serial && !!s.recording_path);
   const activeSession = sessions.find((s) => s.serial === serial && s.mode !== "camera");
@@ -166,12 +170,45 @@ export function ControlBar({
       .catch(() => {
         // best-effort when device is offline/unauthorized
       });
+    if (!camera && typeof listSessions === "function") {
+      listSessions()
+        .then((list) => {
+          if (cancelled || !Array.isArray(list)) return;
+          const active = list.find((s) => s.serial === serial && s.mode !== "camera");
+          if (active && typeof active.turn_screen_off === "boolean") {
+            setDeviceToggle(serial, "screenOff", active.turn_screen_off);
+          }
+        })
+        .catch(() => {});
+    }
     let unlistenPower: Promise<() => void> = Promise.resolve(() => {});
+    let unlistenStarted: Promise<() => void> = Promise.resolve(() => {});
+    let unlistenMirrorNotice: Promise<() => void> = Promise.resolve(() => {});
     try {
       if (typeof onScreenPower === "function") {
         unlistenPower = onScreenPower((e) => {
           if (e.payload.serial === serial) {
             setDeviceToggle(serial, "screenOff", e.payload.off);
+          }
+        }).catch(() => () => {});
+      }
+      if (typeof onSessionStarted === "function") {
+        unlistenStarted = onSessionStarted((e) => {
+          if (
+            e.payload.serial === serial &&
+            e.payload.mode !== "camera" &&
+            typeof e.payload.turn_screen_off === "boolean"
+          ) {
+            setDeviceToggle(serial, "screenOff", e.payload.turn_screen_off);
+          }
+        }).catch(() => () => {});
+      }
+      if (typeof onMirrorNotice === "function") {
+        unlistenMirrorNotice = onMirrorNotice((e) => {
+          if (e.payload.serial === serial) {
+            const n = { text: e.payload.text };
+            if (onNoticeRef.current) onNoticeRef.current(n);
+            else setLocalNotice(n);
           }
         }).catch(() => () => {});
       }
@@ -181,8 +218,10 @@ export function ControlBar({
     return () => {
       cancelled = true;
       void unlistenPower.then((fn) => fn()).catch(() => {});
+      void unlistenStarted.then((fn) => fn()).catch(() => {});
+      void unlistenMirrorNotice.then((fn) => fn()).catch(() => {});
     };
-  }, [serial]);
+  }, [serial, camera, setDeviceToggle]);
 
   // End call is only offered during a call: poll the call state while enabled.
   useEffect(() => {
@@ -261,12 +300,13 @@ export function ControlBar({
         .catch(err);
     } else {
       restartWithScreenOff(serial, next)
-        .then(() => setDeviceToggle(serial, "screenOff", next))
-        .catch(() => {
-          sendKeyevent(serial, next ? KEYCODE.SLEEP : KEYCODE.WAKEUP)
-            .then(() => setDeviceToggle(serial, "screenOff", next))
-            .catch(err);
-        });
+        .then((session) => {
+          if (session) {
+            upsertSession(session);
+          }
+          setDeviceToggle(serial, "screenOff", session?.turn_screen_off ?? next);
+        })
+        .catch(err);
     }
   };
   const rotate = () => {

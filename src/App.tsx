@@ -14,6 +14,7 @@ import {
   getDeviceNotifications,
   getDefaultTransferFolders,
   listSessions,
+  onMirrorNotice,
   onSessionExited,
   onSessionReplaced,
   onSessionRestarting,
@@ -57,6 +58,7 @@ import {
 import { resolveLaunchSettings, toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
 import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
 import {
+  isStaleSessionExit,
   mirrorLabelForSerial,
   shouldCloseMirrorWindowOnExit,
   shouldKeepMirrorWindowOpen,
@@ -135,6 +137,7 @@ function App() {
   const wasHudNoticeRef = useRef(false);
   const hudOpIdRef = useRef(0);
   const restartingSerialsRef = useRef<Set<string>>(new Set());
+  const restartingIdsRef = useRef<Map<string, string>>(new Map());
   const restartingModesRef = useRef<Map<string, MirrorMode>>(new Map());
 
   const devices = useAppStore((s) => s.devices);
@@ -289,16 +292,18 @@ function App() {
     const unlisteners = [
       onSessionRestarting((e) => {
         restartingSerialsRef.current.add(e.payload.serial);
+        restartingIdsRef.current.set(e.payload.serial, e.payload.id);
         const prevMode = useAppStore.getState().sessionModes[e.payload.id];
         if (prevMode) {
           restartingModesRef.current.set(e.payload.serial, prevMode);
         }
       }),
       onSessionStarted((e) => {
-        restartingSerialsRef.current.delete(e.payload.serial);
         const savedMode = restartingModesRef.current.get(e.payload.serial);
-        restartingModesRef.current.delete(e.payload.serial);
         upsertSession(e.payload, savedMode);
+        restartingSerialsRef.current.delete(e.payload.serial);
+        restartingIdsRef.current.delete(e.payload.serial);
+        restartingModesRef.current.delete(e.payload.serial);
         if (e.payload.mode !== "camera") {
           const st = useAppStore.getState();
           const sessionMode = st.sessionModes[e.payload.id] ?? savedMode ?? launchMode(st.currentMode);
@@ -306,6 +311,9 @@ function App() {
           const scroll = st.modeDefaults[modeKey].scroll;
           void setScrollFeel(e.payload.serial, toScrollConfig(scroll)).catch(() => {});
           st.setDeviceToggle(e.payload.serial, "swipeScroll", scroll.style === "paged");
+          if (typeof e.payload.turn_screen_off === "boolean") {
+            st.setDeviceToggle(e.payload.serial, "screenOff", e.payload.turn_screen_off);
+          }
         }
       }),
       onSessionReplaced((e) => removeSession(e.payload)),
@@ -315,9 +323,21 @@ function App() {
         const state = useAppStore.getState();
         const endedSession = state.sessions.find((x) => x.id === e.payload.id);
         removeSession(e.payload.id);
-        const targetSerial = e.payload.serial || endedSession?.serial;
+        const targetSerial = e.payload.serial || endedSession?.serial || "";
+        const staleExit = isStaleSessionExit({
+          exitedId: e.payload.id,
+          exitedSerial: targetSerial,
+          activeSessions: useAppStore.getState().sessions,
+          restartingSessionIdForSerial: targetSerial
+            ? restartingIdsRef.current.get(targetSerial)
+            : undefined,
+        });
+        if (staleExit) {
+          return;
+        }
         if (targetSerial) {
           restartingSerialsRef.current.delete(targetSerial);
+          restartingIdsRef.current.delete(targetSerial);
           restartingModesRef.current.delete(targetSerial);
         }
         if (endedSession) {
@@ -368,6 +388,7 @@ function App() {
             })
           ) {
             useAppStore.getState().setDeviceToggle(targetSerial, "swipeScroll", false);
+            useAppStore.getState().setDeviceToggle(targetSerial, "screenOff", false);
           }
           const mirrorLabel = mirrorLabelForSerial(targetSerial);
           const closeMirror = () => {
@@ -388,9 +409,11 @@ function App() {
           setTimeout(closeMirror, 150);
           setTimeout(closeMirror, 500);
         }
-        if (e.payload.last_error) setError(e.payload.last_error);
-        setErrorDetails(e.payload.stderr || null);
-        setShowDetails(false);
+        if (e.payload.last_error) {
+          setError(e.payload.last_error);
+          setErrorDetails(e.payload.stderr || null);
+          setShowDetails(false);
+        }
       }),
       listen<{ reason?: string; proc?: string }>("kvm-leap-blocked", () => {
         const kvmState = useKvmStore.getState();
@@ -422,6 +445,11 @@ function App() {
           tick: (prev?.tick ?? 0) + 1,
         }));
       }),
+      onMirrorNotice((e) => {
+        setToast({ text: e.payload.text });
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(null), 6000);
+      }),
     ];
     const onWindowOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenSettingsPayload>).detail;
@@ -435,7 +463,14 @@ function App() {
     };
     window.addEventListener("anyleap:open-settings", onWindowOpenSettings);
     listSessions()
-      .then(setSessions)
+      .then((list) => {
+        setSessions(list);
+        for (const s of list) {
+          if (s.mode !== "camera" && typeof s.turn_screen_off === "boolean") {
+            useAppStore.getState().setDeviceToggle(s.serial, "screenOff", s.turn_screen_off);
+          }
+        }
+      })
       .catch(() => {});
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -593,10 +628,16 @@ function App() {
       const existingControls = allWindows.find((w) => w.label === "controls");
 
       // Close any mirror windows whose sessions have ended (unless restarting in-place).
+      // Always read live store state after awaiting getAll() so an in-flight
+      // session-started event never races a stale sessions closure.
       for (const w of allWindows) {
         if (
           w.label.startsWith("mirror-") &&
-          !shouldKeepMirrorWindowOpen(w.label, sessions, restartingSerialsRef.current)
+          !shouldKeepMirrorWindowOpen(
+            w.label,
+            useAppStore.getState().sessions,
+            restartingSerialsRef.current,
+          )
         ) {
           await w.destroy().catch(() => w.close().catch(() => {}));
         }

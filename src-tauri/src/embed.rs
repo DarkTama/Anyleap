@@ -241,6 +241,11 @@ pub fn should_remove_embed_for_pid(
     }
 }
 
+/// Return the cached embedded HWND only when its recorded `pid` matches `expected_pid`.
+pub fn embedded_hwnd_for_pid(cached: Option<EmbeddedEntry>, expected_pid: u32) -> Option<isize> {
+    cached.filter(|e| e.pid == expected_pid).map(|e| e.hwnd)
+}
+
 /// Decision for forwarding top-level `WM_ACTIVATE` transitions to a `WS_CHILD` scrcpy window.
 /// Reparented child windows never receive `WM_ACTIVATE` from Windows directly, so without
 /// forwarding it SDL misses focus-loss (`SDL_ResetKeyboard()`) and focus-gain modifier sync
@@ -669,6 +674,14 @@ mod win_embed {
             .lock()
             .ok()
             .and_then(|map| map.get(serial).map(|e| e.hwnd))
+    }
+
+    pub fn get_embedded_hwnd_for_serial_pid(serial: &str, pid: u32) -> Option<isize> {
+        let cached = get_embedded_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(serial).copied());
+        super::embedded_hwnd_for_pid(cached, pid)
     }
 
     pub fn remove_embedded_hwnd_for_serial_if_pid(serial: &str, expected_pid: Option<u32>) {
@@ -1486,6 +1499,17 @@ mod win_embed {
                 // scrcpy may take a brief moment (especially on wireless) to create its window; retry for up to 12 seconds.
                 let mut found_hwnd: Option<isize> = None;
                 for _ in 0..120 {
+                    let still_alive = state
+                        .sessions
+                        .lock()
+                        .map(|map| {
+                            map.values()
+                                .any(|s| s.serial == serial && s.pid == target_pid)
+                        })
+                        .unwrap_or(false);
+                    if !still_alive {
+                        return Err(format!("Session for '{}' exited during embed", serial));
+                    }
                     if let Some(h) = find_hwnd_by_pid(target_pid, tauri_hwnd_raw) {
                         found_hwnd = Some(h);
                         break;
@@ -1828,6 +1852,18 @@ pub fn get_embedded_scrcpy_hwnd(serial: &str) -> Option<isize> {
     }
 }
 
+pub fn get_embedded_scrcpy_hwnd_for_pid(serial: &str, pid: u32) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        win_embed::get_embedded_hwnd_for_serial_pid(serial, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (serial, pid);
+        None
+    }
+}
+
 pub fn remove_embedded_scrcpy_hwnd(serial: &str) {
     #[cfg(windows)]
     {
@@ -2067,6 +2103,10 @@ mod tests {
         assert!(!should_remove_embed_for_pid(Some(entry), Some(43)));
         assert!(should_remove_embed_for_pid(Some(entry), None));
         assert!(!should_remove_embed_for_pid(None, Some(42)));
+
+        assert_eq!(embedded_hwnd_for_pid(Some(entry), 42), Some(111));
+        assert_eq!(embedded_hwnd_for_pid(Some(entry), 43), None);
+        assert_eq!(embedded_hwnd_for_pid(None, 42), None);
     }
 
     #[test]
