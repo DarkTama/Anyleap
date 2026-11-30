@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
+  applyContinuityNoticeConditionClear,
   parseSavedSettings,
   reduceAudioState,
   reduceContinuityNotice,
@@ -482,5 +483,40 @@ describe("kvmStore", () => {
         sizeBytes: 204800,
       },
     ]);
+  });
+
+  it("holds conditional secure notices for at least 6s or until cleared", () => {
+    const notice = reduceContinuityNotice(
+      null,
+      {
+        text: "Secure screen — phone screen turned on",
+        minDurationMs: 6000,
+        condition: { serial: "DEV1", kind: "secure" },
+      },
+      1000,
+    );
+    expect(notice).toMatchObject({
+      text: "Secure screen — phone screen turned on",
+      minDurationMs: 6000,
+      expiresAt: 7000,
+      condition: { serial: "DEV1", kind: "secure" },
+      conditionCleared: false,
+    });
+
+    // Cleared before 6s -> remains with conditionCleared: true until 7000
+    const clearedEarly = applyContinuityNoticeConditionClear(
+      notice,
+      (c) => c.serial === "DEV1",
+      3000,
+    );
+    expect(clearedEarly?.conditionCleared).toBe(true);
+
+    // Cleared after 6s -> dismissed immediately
+    const clearedLate = applyContinuityNoticeConditionClear(
+      notice,
+      (c) => c.serial === "DEV1",
+      7000,
+    );
+    expect(clearedLate).toBeNull();
   });
 });

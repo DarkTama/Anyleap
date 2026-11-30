@@ -4,12 +4,15 @@ import {
   upsertTransferProgress,
   failTransfer,
   setTransferNotice,
+  clearTransferNoticeCondition,
+  doesSecureStateClearNotice,
   expireTransferBar,
   dismissTransferItem,
   dismissTransferNotice,
   getVisibleTransfers,
   getTransferKindLabel,
   formatTransferBytes,
+  SECURE_NOTICE_MIN_MS,
   TRANSFER_AWAITING_FETCH_TTL_MS,
   TRANSFER_COMPLETED_LINGER_MS,
   TRANSFER_SAVED_LINGER_MS,
@@ -310,5 +313,68 @@ describe("same-text notice after expiry", () => {
     expect(state.transfers).toHaveLength(1);
     state = expireTransferBar(state, 2000 + TRANSFER_SAVED_LINGER_MS);
     expect(state.transfers).toHaveLength(0);
+  });
+
+  it("keeps secure notices visible for at least 6s or until the condition clears", () => {
+    // Case 1: condition clears early (at 2s) -> stays until 6s minimum
+    let s1 = setTransferNotice(
+      initialTransferBarState,
+      {
+        text: "Secure screen — phone screen turned on",
+        minDurationMs: SECURE_NOTICE_MIN_MS,
+        condition: { serial: "DEV1", kind: "secure" },
+      },
+      1000,
+    );
+    s1 = clearTransferNoticeCondition(s1, (c) =>
+      doesSecureStateClearNotice(c, {
+        serial: "DEV1",
+        secureFocused: false,
+        keyguardShowing: false,
+        focusedDisplayId: 0,
+      }),
+    );
+    s1 = expireTransferBar(s1, 1000 + 5999);
+    expect(s1.notice).not.toBeNull();
+    s1 = expireTransferBar(s1, 1000 + SECURE_NOTICE_MIN_MS);
+    expect(s1.notice).toBeNull();
+
+    // Case 2: condition persists past 6s -> stays until condition clears
+    let s2 = setTransferNotice(
+      initialTransferBarState,
+      {
+        text: "Secure content can't show in Flex — use your phone",
+        minDurationMs: SECURE_NOTICE_MIN_MS,
+        condition: { serial: "DEV1", kind: "flex-secure" },
+      },
+      1000,
+    );
+    s2 = expireTransferBar(s2, 1000 + 15_000);
+    expect(s2.notice).not.toBeNull();
+    // Returning focus to display 0 clears flex-secure notice
+    s2 = clearTransferNoticeCondition(s2, (c) =>
+      doesSecureStateClearNotice(c, {
+        serial: "DEV1",
+        secureFocused: true,
+        keyguardShowing: false,
+        focusedDisplayId: 0,
+      }),
+    );
+    s2 = expireTransferBar(s2, 1000 + 15_000);
+    expect(s2.notice).toBeNull();
+
+    // Case 3: keyguard clears only when keyguardShowing becomes false
+    expect(
+      doesSecureStateClearNotice(
+        { serial: "DEV1", kind: "keyguard" },
+        { serial: "DEV1", secureFocused: false, keyguardShowing: true, focusedDisplayId: 0 },
+      ),
+    ).toBe(false);
+    expect(
+      doesSecureStateClearNotice(
+        { serial: "DEV1", kind: "keyguard" },
+        { serial: "DEV1", secureFocused: false, keyguardShowing: false, focusedDisplayId: 0 },
+      ),
+    ).toBe(true);
   });
 });
