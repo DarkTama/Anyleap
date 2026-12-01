@@ -8,7 +8,9 @@ pub mod win_ipc;
 
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-pub use nv12::{nv12_frame_size, render_placeholder_nv12, render_test_card_nv12};
+pub use nv12::{
+    nv12_frame_size, nv12_transform_fit, render_placeholder_nv12, render_test_card_nv12,
+};
 
 pub const VCAM_CLSID_STR: &str = "{B8F5C21D-6E3B-4A9F-8D42-9C3F5E2A9B10}";
 pub const VCAM_CLSID_U128: u128 = 0xb8f5c21d_6e3b_4a9f_8d42_9c3f5e2a9b10;
@@ -369,5 +371,50 @@ mod tests {
         let ev = build_event_sddl(sid);
         assert!(ev.contains("(A;;GA;;;S-1-5-19)"));
         assert!(ev.contains(&format!("(A;;0x001F0003;;;{sid})")));
+    }
+
+    #[test]
+    fn nv12_transform_identity_mirror_rotate_and_zoom() {
+        let w = 8u32;
+        let h = 4u32;
+        let sz = nv12_frame_size(w, h);
+        let mut src = vec![0u8; sz];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                src[y * w as usize + x] = 50 + (x as u8) * 10 + (y as u8);
+            }
+        }
+        let y_len = (w * h) as usize;
+        for uv_row in 0..(h as usize / 2) {
+            for uv_col in (0..w as usize).step_by(2) {
+                let idx = y_len + uv_row * w as usize + uv_col;
+                src[idx] = 60 + uv_col as u8; // U
+                src[idx + 1] = 200 - uv_col as u8; // V
+            }
+        }
+
+        // Identity fast path
+        let mut dst = vec![0u8; sz];
+        nv12_transform_fit(&src, w, h, &mut dst, w, h, 0, false, 1.0);
+        assert_eq!(dst, src);
+
+        // Horizontal mirror reverses Y columns and preserves [U, V] pair ordering
+        nv12_transform_fit(&src, w, h, &mut dst, w, h, 0, true, 1.0);
+        assert_eq!(dst[0], src[w as usize - 1]);
+        assert_eq!(dst[w as usize - 1], src[0]);
+        assert_eq!(dst[y_len], src[y_len + w as usize - 2]); // U stays U
+        assert_eq!(dst[y_len + 1], src[y_len + w as usize - 1]); // V stays V
+
+        // 90-degree rotation into same 8x4 landscape canvas creates studio-black pillarbox bars
+        let mut rot_dst = vec![0u8; sz];
+        nv12_transform_fit(&src, w, h, &mut rot_dst, w, h, 90, false, 1.0);
+        assert_eq!(rot_dst[0], 16); // left pillarbox Y=16
+        assert_eq!(rot_dst[w as usize - 1], 16); // right pillarbox Y=16
+        assert!(rot_dst[2] >= 50 && rot_dst[3] >= 50); // centered 2-px wide content
+
+        // 2x digital zoom samples center region (x=2..6)
+        let mut zoom_dst = vec![0u8; sz];
+        nv12_transform_fit(&src, w, h, &mut zoom_dst, w, h, 0, false, 2.0);
+        assert_eq!(zoom_dst[0], src[w as usize + 2]);
     }
 }
