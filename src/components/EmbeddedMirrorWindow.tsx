@@ -130,17 +130,20 @@ export function EmbeddedMirrorWindow({
     let mounted = true;
     const unlistenPromise = onSessionExited(async (e) => {
       useAppStore.getState().removeSession(e.payload.id);
-      if (e.payload.id && sessionRef.current && e.payload.id !== sessionRef.current.id) {
+      const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+      if (e.payload.id && currentId && e.payload.id !== currentId) {
         return;
       }
-      if (mounted) setReconnecting(false);
-      if (e.payload.serial === serial || sessionRef.current?.id === e.payload.id) {
+      const activeSessions = await listSessions().catch(() => []);
+      if (!mounted) return;
+      if (activeSessions.some((s) => s.serial === serial && s.id !== e.payload.id)) {
+        return;
+      }
+      setReconnecting(false);
+      if (e.payload.serial === serial || currentId === e.payload.id) {
         await win.destroy().catch(() => win.close().catch(() => {}));
-      } else {
-        const activeSessions = await listSessions().catch(() => []);
-        if (!activeSessions.some((s) => s.serial === serial)) {
-          await win.destroy().catch(() => win.close().catch(() => {}));
-        }
+      } else if (!activeSessions.some((s) => s.serial === serial)) {
+        await win.destroy().catch(() => win.close().catch(() => {}));
       }
     });
 

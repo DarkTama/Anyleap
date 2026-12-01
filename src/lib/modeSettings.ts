@@ -132,6 +132,7 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       ...PRESET_BUNDLES.medium,
       noWindowAspectRatioLock: false,
       renderFit: "letterbox",
+      keepMirrorOnPowerPress: true,
       scroll: { ...DEFAULT_SCROLL.mirror },
     },
     flex: {
@@ -139,6 +140,7 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       ...PRESET_BUNDLES.medium,
       noWindowAspectRatioLock: true,
       renderFit: "unscaled",
+      keepMirrorOnPowerPress: false,
       scroll: { ...DEFAULT_SCROLL.flex },
     },
     hifi: {
@@ -149,6 +151,7 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       videoCodec: "h265",
       noWindowAspectRatioLock: false,
       renderFit: "letterbox",
+      keepMirrorOnPowerPress: false,
       scroll: { ...DEFAULT_SCROLL.hifi },
     },
     camera: { playAudio: true, bitrate: "balanced", embedded: true },
@@ -328,6 +331,9 @@ export function migrateLegacy(
   mirror.noAudio = false;
   flex.noAudio = false;
   hifi.noAudio = false;
+  mirror.keepMirrorOnPowerPress = true;
+  flex.keepMirrorOnPowerPress = false;
+  hifi.keepMirrorOnPowerPress = false;
 
   // 5. Camera.
   const camera: CameraModeSettings = {
