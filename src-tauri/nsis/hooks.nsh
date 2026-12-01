@@ -40,4 +40,12 @@
   DetailPrint "Removing AnyLeap Explorer context menu..."
   DeleteRegKey HKCU "Software\Classes\*\shell\AnyLeapOpenOnLinked"
   ; --- end SPEC-25c ---
+  ; --- SPEC-32 ---
+  ClearErrors
+  ReadRegStr $0 HKLM "SOFTWARE\Classes\CLSID\{B8F5C21D-6E3B-4A9F-8D42-9C3F5E2A9B10}\InprocServer32" ""
+  IfErrors +4 0
+    StrCmp $0 "" +3 0
+      DetailPrint "Removing AnyLeap virtual camera registration..."
+      ExecShell "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" `-NoProfile -ExecutionPolicy Bypass -Command "Remove-Item -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{B8F5C21D-6E3B-4A9F-8D42-9C3F5E2A9B10}' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Path '$COMMONPROGRAMDATA\AnyLeap\vcam' -Recurse -Force -ErrorAction SilentlyContinue"` SW_HIDE
+  ; --- end SPEC-32 ---
 !macroend

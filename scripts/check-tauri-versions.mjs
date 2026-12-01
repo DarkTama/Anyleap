@@ -214,7 +214,10 @@ export function formatVersionTable(pairs) {
 function main() {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const root = path.resolve(__dirname, "..");
-  const cargoLockPath = path.join(root, "src-tauri", "Cargo.lock");
+  const rootLockPath = path.join(root, "Cargo.lock");
+  const cargoLockPath = fs.existsSync(rootLockPath)
+    ? rootLockPath
+    : path.join(root, "src-tauri", "Cargo.lock");
   const packageLockPath = path.join(root, "package-lock.json");
 
   const cargoLockText = fs.readFileSync(cargoLockPath, "utf8");
