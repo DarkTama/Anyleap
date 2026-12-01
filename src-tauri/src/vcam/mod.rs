@@ -23,9 +23,12 @@ pub struct VcamStatus {
     pub supported: bool,
     pub registered: bool,
     pub active: bool,
+    pub enumerable: bool,
     pub in_use: bool,
+    pub paused: bool,
     pub consumer_count: u32,
     pub state: String,
+    pub last_error: Option<String>,
     pub dll_path: Option<String>,
 }
 
@@ -49,6 +52,8 @@ $old = Join-Path $dir 'anyleap_vcam.old'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 & icacls $dir /grant '*S-1-5-19:(OI)(CI)(RX)' '*S-1-15-2-1:(OI)(CI)(RX)' '*S-1-5-32-545:(OI)(CI)(RX)' | Out-Null
 if (Test-Path $old) {{ Remove-Item -Force $old -ErrorAction SilentlyContinue }}
+Stop-Service -Name FrameServer -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
 if (Test-Path $dst) {{
   try {{ Remove-Item -Force $dst }} catch {{
     Move-Item -Force $dst $old
@@ -60,6 +65,7 @@ $regPath = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{clsid_esc}\Inpr
 New-Item -Path $regPath -Force | Out-Null
 Set-ItemProperty -Path $regPath -Name '(default)' -Value $dst
 Set-ItemProperty -Path $regPath -Name 'ThreadingModel' -Value 'Both'
+Start-Service -Name FrameServer -ErrorAction SilentlyContinue
 "#
     )
 }
@@ -117,9 +123,12 @@ impl VcamState {
             supported: false,
             registered: false,
             active: false,
+            enumerable: false,
             in_use: false,
+            paused: false,
             consumer_count: 0,
             state: "unsupported".to_string(),
+            last_error: None,
             dll_path: None,
         }
     }
@@ -128,7 +137,7 @@ impl VcamState {
         None
     }
 
-    pub fn stop_if_session(&self, _session_id: &str) -> bool {
+    pub fn stop_if_session(&self, _app: &AppHandle, _session_id: &str) -> bool {
         false
     }
 
@@ -137,6 +146,23 @@ impl VcamState {
     }
 
     pub fn set_mirror_horizontal(&self, _enabled: bool) {}
+
+    pub fn set_framing(
+        &self,
+        _rotation_deg: u16,
+        _mirror_horizontal: bool,
+        _fit_mode: anyleap_vcam_ipc::FitMode,
+        _zoom_x: f32,
+        _pan_x: f32,
+        _pan_y: f32,
+    ) {
+    }
+
+    pub fn set_paused(&self, _paused: bool) {}
+
+    pub fn preview_jpeg_base64(&self) -> Option<String> {
+        None
+    }
 
     pub fn stop(&self) {}
 }
@@ -201,6 +227,67 @@ pub fn set_vcam_mirror(app: AppHandle, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub fn set_vcam_framing(
+    app: AppHandle,
+    rotation_deg: u16,
+    mirror_horizontal: bool,
+    fit_mode: String,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> Result<(), String> {
+    let mode = if fit_mode.eq_ignore_ascii_case("fit") {
+        anyleap_vcam_ipc::FitMode::Fit
+    } else {
+        anyleap_vcam_ipc::FitMode::Fill
+    };
+    app.state::<VcamState>()
+        .set_framing(rotation_deg, mirror_horizontal, mode, zoom, pan_x, pan_y);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_vcam_paused(app: AppHandle, paused: bool) -> VcamStatus {
+    let state = app.state::<VcamState>();
+    state.set_paused(paused);
+    state.status()
+}
+
+#[tauri::command]
+pub fn get_vcam_preview_frame(app: AppHandle) -> Option<String> {
+    app.state::<VcamState>().preview_jpeg_base64()
+}
+
+#[tauri::command]
+pub fn capture_vcam_photo(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        app.state::<VcamState>().capture_photo()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("Virtual camera is only supported on Windows 11".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn update_vcam_settings(
+    app: AppHandle,
+    settings: crate::commands::CameraSettings,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        app.state::<VcamState>().update_stream_settings(settings)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, settings);
+        Ok(())
+    }
+}
+
 pub fn on_app_exit(app: &AppHandle) {
     if let Some(state) = app.try_state::<VcamState>() {
         state.stop();
@@ -225,9 +312,12 @@ mod tests {
             supported: true,
             registered: false,
             active: false,
+            enumerable: false,
             in_use: false,
+            paused: false,
             consumer_count: 0,
             state: "stopped".to_string(),
+            last_error: None,
             dll_path: None,
         };
         let json = serde_json::to_string(&status).unwrap();

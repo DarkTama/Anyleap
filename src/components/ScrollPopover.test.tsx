@@ -23,11 +23,14 @@ vi.mock("@/lib/tauri", () => ({
   getVcamStatus: vi.fn(async () => ({
     supported: true,
     registered: true,
+    enumerable: true,
     active: false,
     inUse: false,
+    paused: false,
     consumerCount: 0,
     state: "stopped",
     dllPath: null,
+    lastError: null,
   })),
   setVcamMirror: vi.fn(async () => {}),
 }));

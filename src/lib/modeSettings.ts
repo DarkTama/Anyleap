@@ -90,6 +90,16 @@ export interface CameraModeSettings {
   embedded: boolean;
   virtualCameraEnabled: boolean;
   mirrorHorizontal: boolean;
+  facing: "back" | "front";
+  cameraId: string;
+  size: string;
+  fps: number;
+  torch: boolean;
+  rotationDeg: 0 | 90 | 180 | 270;
+  fitMode: "fill" | "fit";
+  zoom: number;
+  panX: number;
+  panY: number;
 }
 
 export interface ModeDefaultsV2 {
@@ -162,6 +172,16 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       embedded: true,
       virtualCameraEnabled: true,
       mirrorHorizontal: false,
+      facing: "back",
+      cameraId: "",
+      size: "1280x720",
+      fps: 30,
+      torch: false,
+      rotationDeg: 0,
+      fitMode: "fill",
+      zoom: 1,
+      panX: 0,
+      panY: 0,
     },
   };
 }
@@ -184,14 +204,24 @@ export function resolveLaunchSettings(mode: DisplayMode, defaults: ModeDefaultsV
 /** Camera launch dialog pre-fill: persisted defaults, overridden by per-launch choices. */
 export function toCameraSettings(
   camera: CameraModeSettings,
-  choices: Pick<CameraSettings, "facing"> & Partial<CameraSettings>,
+  choices: Partial<CameraSettings> = {},
 ): CameraSettings {
   return {
+    facing: camera.facing,
+    cameraId: camera.cameraId || undefined,
+    size: camera.size || "1280x720",
+    fps: camera.fps || 30,
+    torch: camera.torch,
+    orientation: String(camera.rotationDeg),
     noAudio: !camera.playAudio,
     embedded: camera.embedded,
     videoBitRate: CAMERA_BITRATE_BPS[camera.bitrate],
     virtualCamera: camera.virtualCameraEnabled,
     mirrorHorizontal: camera.mirrorHorizontal,
+    fitMode: camera.fitMode,
+    zoom: camera.zoom,
+    panX: camera.panX,
+    panY: camera.panY,
     ...choices,
   };
 }
@@ -264,6 +294,31 @@ export function normalizeModeDefaults(raw: unknown): ModeDefaultsV2 {
         typeof cam.mirrorHorizontal === "boolean"
           ? cam.mirrorHorizontal
           : d.camera.mirrorHorizontal,
+      facing: cam.facing === "front" ? "front" : "back",
+      cameraId: typeof cam.cameraId === "string" ? cam.cameraId : d.camera.cameraId,
+      size: typeof cam.size === "string" && cam.size.length > 0 ? cam.size : d.camera.size,
+      fps: typeof cam.fps === "number" && (cam.fps === 30 || cam.fps === 60) ? cam.fps : d.camera.fps,
+      torch: typeof cam.torch === "boolean" ? cam.torch : d.camera.torch,
+      rotationDeg:
+        cam.rotationDeg === 0 ||
+        cam.rotationDeg === 90 ||
+        cam.rotationDeg === 180 ||
+        cam.rotationDeg === 270
+          ? cam.rotationDeg
+          : d.camera.rotationDeg,
+      fitMode: cam.fitMode === "fit" ? "fit" : "fill",
+      zoom:
+        typeof cam.zoom === "number" && Number.isFinite(cam.zoom)
+          ? Math.min(3, Math.max(1, cam.zoom))
+          : d.camera.zoom,
+      panX:
+        typeof cam.panX === "number" && Number.isFinite(cam.panX)
+          ? Math.min(1, Math.max(-1, cam.panX))
+          : d.camera.panX,
+      panY:
+        typeof cam.panY === "number" && Number.isFinite(cam.panY)
+          ? Math.min(1, Math.max(-1, cam.panY))
+          : d.camera.panY,
     },
   };
 }
@@ -360,6 +415,16 @@ export function migrateLegacy(
     embedded: S.embedded ?? false,
     virtualCameraEnabled: true,
     mirrorHorizontal: false,
+    facing: "back",
+    cameraId: "",
+    size: "1280x720",
+    fps: 30,
+    torch: false,
+    rotationDeg: 0,
+    fitMode: "fill",
+    zoom: 1,
+    panX: 0,
+    panY: 0,
   };
 
   return {

@@ -8,6 +8,9 @@ import {
   getVcamStatus,
   registerVcam,
   setVcamMirror,
+  startVcamTest,
+  stopVcam,
+  unregisterVcam,
 } from "@/lib/tauri";
 import type { VcamStatus } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
@@ -619,6 +622,39 @@ function CameraPanel() {
     }
   };
 
+  const handleTestVcam = async () => {
+    setSettingUp(true);
+    setSetupError(null);
+    try {
+      if (vcamStatus?.state === "test" && typeof stopVcam === "function") {
+        await stopVcam();
+      } else if (typeof startVcamTest === "function") {
+        await startVcamTest();
+      }
+      if (typeof getVcamStatus === "function") {
+        setVcamStatus(await getVcamStatus());
+      }
+    } catch (e) {
+      setSetupError(String(e));
+    } finally {
+      setSettingUp(false);
+    }
+  };
+
+  const handleRemoveVcam = async () => {
+    if (typeof unregisterVcam !== "function") return;
+    setSettingUp(true);
+    setSetupError(null);
+    try {
+      const next = await unregisterVcam();
+      setVcamStatus(next);
+    } catch (e) {
+      setSetupError(String(e));
+    } finally {
+      setSettingUp(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <Group title="Virtual camera">
@@ -650,6 +686,51 @@ function CameraPanel() {
             >
               {settingUp ? "Setting up..." : "Set up virtual camera"}
             </button>
+          </div>
+        )}
+        {vcamStatus?.supported && camera.virtualCameraEnabled && vcamStatus.registered && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700 bg-ink-950 p-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-text-strong">
+                AnyLeap Camera is registered
+              </p>
+              <p className="text-[11px] text-text-muted">
+                {vcamStatus.enumerable
+                  ? "Visible to Windows & browser apps. Send a test pattern or reinstall if needed."
+                  : "Registered in Windows, but not currently enumerated. Try Reinstall (admin) or Test camera."}
+              </p>
+              {(setupError || vcamStatus.lastError) && (
+                <p className="text-[11px] text-status-danger">
+                  {setupError ?? vcamStatus.lastError}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={settingUp}
+                onClick={() => void handleTestVcam()}
+                className="btn-tactile min-h-8 cursor-pointer rounded-md border border-ink-700 bg-ink-900 px-2.5 text-xs font-medium text-text hover:text-text-strong disabled:opacity-60"
+              >
+                {vcamStatus.state === "test" ? "Stop test" : "Test camera"}
+              </button>
+              <button
+                type="button"
+                disabled={settingUp}
+                onClick={() => void handleSetupVcam()}
+                className="btn-tactile min-h-8 cursor-pointer rounded-md border border-ink-700 bg-ink-900 px-2.5 text-xs font-medium text-text hover:text-text-strong disabled:opacity-60"
+              >
+                Reinstall
+              </button>
+              <button
+                type="button"
+                disabled={settingUp}
+                onClick={() => void handleRemoveVcam()}
+                className="btn-tactile min-h-8 cursor-pointer rounded-md border border-status-danger/40 bg-ink-900 px-2.5 text-xs font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-60"
+              >
+                Remove
+              </button>
+            </div>
           </div>
         )}
         {vcamStatus?.inUse && (

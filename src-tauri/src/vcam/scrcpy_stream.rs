@@ -1,9 +1,10 @@
 //! Direct `scrcpy-server` camera socket client (`--video-source=camera`, H.264).
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
@@ -33,14 +34,8 @@ pub struct VideoPacket {
     pub payload: Vec<u8>,
 }
 
-/// Parses `scrcpy-server 5.0.1` initial handshake:
-/// 1-byte dummy byte + 64-byte NUL-padded device name + 12-byte big-endian codec/width/height.
-pub fn parse_stream_header<R: Read>(reader: &mut R) -> Result<StreamHeader, String> {
-    let mut dummy = [0u8; 1];
-    reader
-        .read_exact(&mut dummy)
-        .map_err(|e| format!("failed to read scrcpy dummy byte: {e}"))?;
-
+/// Parses the 64-byte device name + 12-byte codec/width/height after the 1-byte dummy byte.
+pub fn parse_stream_header_after_dummy<R: Read>(reader: &mut R) -> Result<StreamHeader, String> {
     let mut name_buf = [0u8; 64];
     reader
         .read_exact(&mut name_buf)
@@ -67,6 +62,29 @@ pub fn parse_stream_header<R: Read>(reader: &mut R) -> Result<StreamHeader, Stri
     })
 }
 
+/// Parses `scrcpy-server 5.0.1` initial handshake:
+/// 1-byte dummy byte + 64-byte NUL-padded device name + 12-byte big-endian codec/width/height.
+pub fn parse_stream_header<R: Read>(reader: &mut R) -> Result<StreamHeader, String> {
+    let mut dummy = [0u8; 1];
+    reader
+        .read_exact(&mut dummy)
+        .map_err(|e| format!("failed to read scrcpy dummy byte: {e}"))?;
+    parse_stream_header_after_dummy(reader)
+}
+
+/// Returns `true` when a `scrcpy-server` connect error is a configuration/startup failure
+/// that must not be retried in a loop (prevents hammering Android Camera2 / `system_server`).
+pub fn connect_error_is_fatal(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("exited early")
+        || lower.contains("not found")
+        || lower.contains("cameraexception")
+        || lower.contains("illegalargumentexception")
+        || lower.contains("securityexception")
+        || lower.contains("unsupported")
+        || lower.contains("permission")
+}
+
 /// Reads a single 12-byte-framed `scrcpy-server` video packet.
 /// Returns `Ok(None)` on clean EOF at packet boundary.
 pub fn read_video_packet<R: Read>(reader: &mut R) -> Result<Option<VideoPacket>, String> {
@@ -81,6 +99,9 @@ pub fn read_video_packet<R: Read>(reader: &mut R) -> Result<Option<VideoPacket>,
                 return Err("unexpected EOF in scrcpy packet header".to_string());
             }
             Ok(n) => read_so_far += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err("timed out waiting for video frame from phone camera".to_string());
+            }
             Err(e) => return Err(format!("scrcpy socket read error: {e}")),
         }
     }
@@ -120,7 +141,11 @@ pub fn build_scrcpy_camera_server_args(
         format!("scid={scid:08x}"),
         "video_source=camera".to_string(),
         "video_codec=h264".to_string(),
+        "video_codec_options=i-frame-interval=1".to_string(),
         "tunnel_forward=true".to_string(),
+        "send_dummy_byte=true".to_string(),
+        "send_device_meta=false".to_string(),
+        "send_stream_meta=false".to_string(),
         "send_frame_meta=true".to_string(),
         "audio=false".to_string(),
         "control=false".to_string(),
@@ -206,12 +231,34 @@ fn allocate_local_port() -> Result<u16, String> {
     Ok(port)
 }
 
+fn spawn_log_reader<R: Read + Send + 'static>(reader: Option<R>, sink: Arc<Mutex<String>>) {
+    let Some(mut r) = reader else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let chunk = String::from_utf8_lossy(&buf[..n]);
+            let mut log = sink.lock().unwrap();
+            if log.len() < 4096 {
+                let remaining = 4096 - log.len();
+                let slice: String = chunk.chars().take(remaining).collect();
+                log.push_str(&slice);
+            }
+        }
+    });
+}
+
 pub struct ScrcpyCameraSession {
     adb_path: PathBuf,
     serial: String,
     port: u16,
     child: Child,
     stream: TcpStream,
+    server_log: Arc<Mutex<String>>,
     pub header: StreamHeader,
 }
 
@@ -268,7 +315,7 @@ impl ScrcpyCameraSession {
         let mut child = new_adb_command(&adb_path)
             .args(["-s", serial, "shell", &shell_cmd])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
@@ -278,24 +325,41 @@ impl ScrcpyCameraSession {
                 format!("failed to spawn scrcpy-server: {e}")
             })?;
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let server_log = Arc::new(Mutex::new(String::new()));
+        spawn_log_reader(child.stdout.take(), Arc::clone(&server_log));
+        spawn_log_reader(child.stderr.take(), Arc::clone(&server_log));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
         let addr = format!("127.0.0.1:{port}");
         let mut connected = None;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
+                std::thread::sleep(Duration::from_millis(40));
                 let _ = new_adb_command(&adb_path)
                     .args(["-s", serial, "forward", "--remove", &local_spec])
                     .output();
-                return Err(format!("scrcpy-server exited early with {status}"));
+                let raw = server_log.lock().unwrap().clone();
+                let detail = raw.trim();
+                return Err(if detail.is_empty() {
+                    format!("scrcpy-server exited early with {status}")
+                } else {
+                    format!("scrcpy-server exited early ({status}): {detail}")
+                });
             }
-            if let Ok(s) = TcpStream::connect(&addr) {
-                connected = Some(s);
-                break;
+            // With `adb forward`, TcpStream::connect succeeds before scrcpy-server binds
+            // and immediately EOFs on the dummy byte; retry until the dummy byte arrives.
+            if let Ok(mut s) = TcpStream::connect(&addr) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut dummy = [0u8; 1];
+                if s.read_exact(&mut dummy).is_ok() {
+                    connected = Some(s);
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(100));
         }
 
-        let mut stream = match connected {
+        let stream = match connected {
             Some(s) => s,
             None => {
                 let _ = child.kill();
@@ -303,12 +367,30 @@ impl ScrcpyCameraSession {
                 let _ = new_adb_command(&adb_path)
                     .args(["-s", serial, "forward", "--remove", &local_spec])
                     .output();
-                return Err("timed out connecting to scrcpy-server camera socket".to_string());
+                let raw = server_log.lock().unwrap().clone();
+                let detail = raw.trim();
+                return Err(if detail.is_empty() {
+                    "timed out connecting to scrcpy-server camera socket".to_string()
+                } else {
+                    format!("timed out connecting to scrcpy-server: {detail}")
+                });
             }
         };
 
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let header = parse_stream_header(&mut stream)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+        let (width, height) = settings
+            .size
+            .as_deref()
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+            .unwrap_or((1280, 720));
+        let header = StreamHeader {
+            device_name: serial.to_string(),
+            codec_id: 0x6832_3634,
+            width,
+            height,
+        };
 
         Ok(Self {
             adb_path,
@@ -316,8 +398,13 @@ impl ScrcpyCameraSession {
             port,
             child,
             stream,
+            server_log,
             header,
         })
+    }
+
+    pub fn server_log(&self) -> String {
+        self.server_log.lock().unwrap().trim().to_string()
     }
 
     pub fn read_packet(&mut self) -> Result<Option<VideoPacket>, String> {
@@ -412,15 +499,44 @@ mod tests {
             video_buffer: None,
             virtual_camera: Some(true),
             mirror_horizontal: false,
+            fit_mode: None,
+            zoom: None,
+            pan_x: None,
+            pan_y: None,
         };
         let args = build_scrcpy_camera_server_args(0x1234abcd, &settings, true);
         assert!(args.contains(&"video_source=camera".to_string()));
         assert!(args.contains(&"video_codec=h264".to_string()));
+        assert!(args.contains(&"send_dummy_byte=true".to_string()));
+        assert!(args.contains(&"send_device_meta=false".to_string()));
+        assert!(args.contains(&"send_stream_meta=false".to_string()));
+        assert!(args.contains(&"send_frame_meta=true".to_string()));
         assert!(args.contains(&"audio=false".to_string()));
         assert!(args.contains(&"camera_size=1920x1080".to_string()));
         assert!(args.contains(&"camera_fps=60".to_string()));
         assert!(args.contains(&"camera_torch=true".to_string()));
         assert!(args.contains(&"camera_high_speed=true".to_string()));
         assert!(args.contains(&"video_bit_rate=8000000".to_string()));
+    }
+
+    #[test]
+    fn parses_header_after_dummy_and_detects_fatal_connect_errors() {
+        let mut raw = Vec::new();
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"Test");
+        raw.extend_from_slice(&name);
+        raw.extend_from_slice(&0x6832_3634u32.to_be_bytes());
+        raw.extend_from_slice(&1920u32.to_be_bytes());
+        raw.extend_from_slice(&1080u32.to_be_bytes());
+        let hdr = parse_stream_header_after_dummy(&mut Cursor::new(raw)).unwrap();
+        assert_eq!(hdr.device_name, "Test");
+        assert_eq!((hdr.width, hdr.height), (1920, 1080));
+
+        assert!(connect_error_is_fatal(
+            "scrcpy-server exited early (exit code: 1): IllegalArgumentException: camera"
+        ));
+        assert!(!connect_error_is_fatal(
+            "timed out connecting to scrcpy-server camera socket"
+        ));
     }
 }
