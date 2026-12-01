@@ -163,3 +163,109 @@ pub fn render_placeholder_nv12(dst: &mut [u8], width: u32, height: u32, frame_in
         [210, 104, 148],
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+/// Transforms `src` (`NV12`, `src_w x src_h`) into `dst` (`NV12`, `dst_w x dst_h`) with
+/// rotation (`0/90/180/270`), horizontal mirror, digital zoom (`1.0..=3.0`), and
+/// aspect-preserving letterbox/pillarbox padding (studio black `Y=16, UV=128`).
+pub fn nv12_transform_fit(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    rotation_deg: u16,
+    mirror_h: bool,
+    zoom_x: f32,
+) {
+    let src_needed = nv12_frame_size(src_w, src_h);
+    let dst_needed = nv12_frame_size(dst_w, dst_h);
+    if src.len() < src_needed
+        || dst.len() < dst_needed
+        || src_w < 2
+        || src_h < 2
+        || dst_w < 2
+        || dst_h < 2
+    {
+        return;
+    }
+
+    let rot = match rotation_deg % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    };
+    let zoom = zoom_x.clamp(1.0, 3.0);
+
+    if src_w == dst_w && src_h == dst_h && rot == 0 && !mirror_h && zoom <= 1.001 {
+        dst[..dst_needed].copy_from_slice(&src[..src_needed]);
+        return;
+    }
+
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dst_y_len = dw * dh;
+    let src_y_len = sw * sh;
+
+    // Fill studio black (Y=16, U=128, V=128).
+    dst[..dst_y_len].fill(16);
+    dst[dst_y_len..dst_needed].fill(128);
+
+    let (eff_w, eff_h) = if rot == 90 || rot == 270 {
+        (sh as f32, sw as f32)
+    } else {
+        (sw as f32, sh as f32)
+    };
+
+    let crop_w = eff_w / zoom;
+    let crop_h = eff_h / zoom;
+    let crop_x0 = (eff_w - crop_w) * 0.5;
+    let crop_y0 = (eff_h - crop_h) * 0.5;
+
+    let scale = (dw as f32 / crop_w).min(dh as f32 / crop_h);
+    let fit_w = ((crop_w * scale).round() as usize).clamp(2, dw) & !1;
+    let fit_h = ((crop_h * scale).round() as usize).clamp(2, dh) & !1;
+    let out_x0 = ((dw - fit_w) / 2) & !1;
+    let out_y0 = ((dh - fit_h) / 2) & !1;
+
+    let map_to_src = |ox_f: f32, oy_f: f32| -> (usize, usize) {
+        let mut ox = (ox_f as isize).clamp(0, eff_w as isize - 1) as usize;
+        let oy = (oy_f as isize).clamp(0, eff_h as isize - 1) as usize;
+        if mirror_h {
+            ox = (eff_w as usize - 1).saturating_sub(ox);
+        }
+        match rot {
+            90 => (oy.min(sw - 1), (sh - 1).saturating_sub(ox)),
+            180 => ((sw - 1).saturating_sub(ox), (sh - 1).saturating_sub(oy)),
+            270 => ((sw - 1).saturating_sub(oy), ox.min(sh - 1)),
+            _ => (ox.min(sw - 1), oy.min(sh - 1)),
+        }
+    };
+
+    for dy in 0..fit_h {
+        let oy_f = crop_y0 + ((dy as f32 + 0.5) / fit_h as f32) * crop_h;
+        let dst_row = (out_y0 + dy) * dw;
+        for dx in 0..fit_w {
+            let ox_f = crop_x0 + ((dx as f32 + 0.5) / fit_w as f32) * crop_w;
+            let (sx, sy) = map_to_src(ox_f, oy_f);
+            dst[dst_row + out_x0 + dx] = src[sy * sw + sx];
+        }
+    }
+
+    for dy in (0..fit_h).step_by(2) {
+        let oy_f = crop_y0 + ((dy as f32 + 1.0) / fit_h as f32) * crop_h;
+        let dst_uv_row = dst_y_len + ((out_y0 + dy) / 2) * dw;
+        for dx in (0..fit_w).step_by(2) {
+            let ox_f = crop_x0 + ((dx as f32 + 1.0) / fit_w as f32) * crop_w;
+            let (sx, sy) = map_to_src(ox_f, oy_f);
+            let src_uv = src_y_len + (sy / 2) * sw + (sx & !1);
+            let dst_uv = dst_uv_row + out_x0 + dx;
+            dst[dst_uv] = src[src_uv];
+            dst[dst_uv + 1] = src[src_uv + 1];
+        }
+    }
+}
