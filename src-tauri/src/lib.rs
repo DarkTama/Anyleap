@@ -14,6 +14,7 @@ pub mod phone_hub;
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
+pub mod vcam;
 mod wheel_swipe;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem};
@@ -56,6 +57,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
+        .manage(vcam::VcamState::default())
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
@@ -180,6 +182,13 @@ pub fn run() {
             transfer_paths::set_transfer_folders,
             transfer_paths::get_default_transfer_folders,
             // --- end SPEC-31 ---
+            // --- SPEC-32 ---
+            vcam::get_vcam_status,
+            vcam::register_vcam,
+            vcam::unregister_vcam,
+            vcam::start_vcam_test,
+            vcam::stop_vcam,
+            // --- end SPEC-32 ---
             show_main_window,
         ])
         .setup(|app| {
@@ -324,6 +333,7 @@ pub fn run() {
                 // --- end SPEC-27a ---
                 kvm::audio::on_app_exit();
                 kvm::debug_log::flush();
+                vcam::on_app_exit(app_handle);
             }
         });
 }

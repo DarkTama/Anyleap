@@ -1,0 +1,17 @@
+[package]
+name = "anyleap-vcam-ipc"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-session NV12 shared frame ring, telemetry buffer, and SDDL helpers for AnyLeap virtual camera"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
