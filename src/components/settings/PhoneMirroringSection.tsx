@@ -247,6 +247,14 @@ function DisplayModePanel({ mode }: { mode: DisplayMode }) {
           checked={s.turnScreenOff}
           onChange={(v) => set({ turnScreenOff: v })}
         />
+        {mode === "mirror" && (
+          <SwitchRow
+            label="Keep mirror on when the phone's power button is pressed"
+            hint="Wakes the phone and keeps its screen dark so the mirror stays live. Uses extra battery because the phone does not sleep while mirroring."
+            checked={s.keepMirrorOnPowerPress ?? true}
+            onChange={(v) => set({ keepMirrorOnPowerPress: v })}
+          />
+        )}
         <SwitchRow
           label="Show touches on the phone"
           hint="Draws a dot where a finger or click lands."

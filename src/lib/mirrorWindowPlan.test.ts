@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isStaleSessionExit,
   mirrorLabelForSerial,
   shouldCloseMirrorWindowOnExit,
   shouldKeepMirrorWindowOpen,
@@ -54,5 +55,35 @@ describe("mirrorWindowPlan", () => {
     expect(shouldKeepMirrorWindowOpen(label, [makeSession("s1", "192.168.1.24:36431")], new Set())).toBe(true);
     expect(shouldKeepMirrorWindowOpen(label, [], new Set(["192.168.1.24:36431"]))).toBe(true);
     expect(shouldKeepMirrorWindowOpen(label, [], new Set())).toBe(false);
+  });
+
+  it("treats delayed session-exited from an older spawn as stale when a newer session is active or restarting", () => {
+    const newSession = makeSession("s-new", "SER1");
+    expect(
+      isStaleSessionExit({
+        exitedId: "s-old",
+        exitedSerial: "SER1",
+        activeSessions: [newSession],
+      }),
+    ).toBe(true);
+
+    expect(
+      isStaleSessionExit({
+        exitedId: "s-old",
+        exitedSerial: "SER1",
+        activeSessions: [],
+        restartingSessionIdForSerial: "s-mid",
+      }),
+    ).toBe(true);
+
+    // When the currently restarting session itself fails to respawn, it is NOT stale.
+    expect(
+      isStaleSessionExit({
+        exitedId: "s-mid",
+        exitedSerial: "SER1",
+        activeSessions: [],
+        restartingSessionIdForSerial: "s-mid",
+      }),
+    ).toBe(false);
   });
 });

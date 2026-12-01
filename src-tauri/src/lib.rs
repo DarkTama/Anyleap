@@ -4,6 +4,7 @@ mod embed;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
+mod mirror_keep_alive;
 mod phone_files;
 mod proc_util;
 pub mod secure_watch;
@@ -251,7 +252,10 @@ pub fn run() {
                         .and_then(|state| {
                             state
                                 .end_sessions_matching(
-                                    |s| commands::mirror_label_for_serial(&s.serial) == label,
+                                    |s| {
+                                        commands::mirror_label_for_serial(&s.serial) == label
+                                            && !state.is_restarting_serial(&s.serial)
+                                    },
                                     state::FlexEndPath::WindowClose,
                                     false,
                                     true,
@@ -262,6 +266,10 @@ pub fn run() {
                     for (s, flex_req) in removed_sessions {
                         let _ = s.child.kill();
                         flex_watch::reset_backoff_for_serial(&s.serial);
+                        mirror_keep_alive::reset_for_serial(&s.serial);
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.clear_woke_by_us(&s.serial);
+                        }
                         embed::remove_embedded_scrcpy_hwnd_for_pid(&s.serial, s.pid);
                         if let Some(req) = flex_req {
                             let app_flex = app.clone();

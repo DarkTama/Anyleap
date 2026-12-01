@@ -369,4 +369,23 @@ describe("PhoneMirroringSection", () => {
     await act(async () => tab("High fidelity").click());
     expect(el.textContent).toContain("Currently 50 ms on USB.");
   });
+
+  it("renders 'Keep mirror on when the phone's power button is pressed' on Mirror tab (default ON) and persists changes", async () => {
+    await mount();
+    const toggle = sw("Keep mirror on when the phone's power button is pressed");
+    expect(toggle).toBeTruthy();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(useAppStore.getState().modeDefaults.mirror.keepMirrorOnPowerPress).toBe(true);
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(useAppStore.getState().modeDefaults.mirror.keepMirrorOnPowerPress).toBe(false);
+    expect(saveModeDefaults).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(saveModeDefaults).mock.calls[0][0].mirror.keepMirrorOnPowerPress).toBe(false);
+
+    await act(async () => tab("Flex").click());
+    expect(sw("Keep mirror on when the phone's power button is pressed")).toBeUndefined();
+    await act(async () => tab("High fidelity").click());
+    expect(sw("Keep mirror on when the phone's power button is pressed")).toBeUndefined();
+  });
 });

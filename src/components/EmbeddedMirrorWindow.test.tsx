@@ -226,6 +226,16 @@ describe("EmbeddedMirrorWindow", () => {
       });
     });
     expect(mockWin.destroy).not.toHaveBeenCalled();
+
+    // Even if a replacement session exists on the backend while local state hasn't caught up,
+    // an older session-exited must not destroy the mirror window.
+    mockListSessions.mockResolvedValue([sess2]);
+    await act(async () => {
+      exitedHandler?.({
+        payload: { id: "sess-older", serial: "dev-4", code: 0, signal: null, last_error: "", stderr: "" },
+      });
+    });
+    expect(mockWin.destroy).not.toHaveBeenCalled();
   });
 
   it("shows Scroll button in display mode, hides it in camera, and steps speed on Ctrl+Alt+-/+", async () => {

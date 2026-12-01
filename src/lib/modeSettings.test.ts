@@ -51,13 +51,20 @@ describe("defaults and resolver", () => {
     }
   });
 
-  it("resolveLaunchSettings returns all 21 CoreSettings keys", () => {
+  it("resolveLaunchSettings returns all 22 CoreSettings keys", () => {
     const d = defaultModeDefaults();
     for (const m of DISPLAY) {
       expect(Object.keys(resolveLaunchSettings(m, d)).sort()).toEqual(CORE_KEYS);
     }
-    expect(CORE_KEYS).toHaveLength(21);
+    expect(CORE_KEYS).toHaveLength(22);
     expect(CORE_KEYS).toContain("audioBuffer");
+  });
+
+  it("keepMirrorOnPowerPress defaults to true on mirror and false on flex/hifi", () => {
+    const d = defaultModeDefaults();
+    expect(resolveLaunchSettings("mirror", d).keepMirrorOnPowerPress).toBe(true);
+    expect(resolveLaunchSettings("flex", d).keepMirrorOnPowerPress).toBe(false);
+    expect(resolveLaunchSettings("hifi", d).keepMirrorOnPowerPress).toBe(false);
   });
 
   it("restoreLauncherAfterFlex defaults to true on flex", () => {

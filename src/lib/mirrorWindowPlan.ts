@@ -42,3 +42,32 @@ export function shouldKeepMirrorWindowOpen(
   }
   return false;
 }
+
+/**
+ * Decide whether a `session-exited` event is stale because a newer session for the
+ * same serial is already active or a different session id is undergoing restart.
+ */
+export function isStaleSessionExit(params: {
+  exitedId: string;
+  exitedSerial: string;
+  activeSessions: readonly SessionInfo[];
+  restartingSessionIdForSerial?: string;
+}): boolean {
+  if (!params.exitedSerial) return false;
+  if (
+    params.exitedId &&
+    params.activeSessions.some(
+      (s) => s.serial === params.exitedSerial && s.id !== params.exitedId,
+    )
+  ) {
+    return true;
+  }
+  if (
+    params.exitedId &&
+    params.restartingSessionIdForSerial &&
+    params.restartingSessionIdForSerial !== params.exitedId
+  ) {
+    return true;
+  }
+  return false;
+}
