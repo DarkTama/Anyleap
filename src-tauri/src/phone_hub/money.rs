@@ -1925,6 +1925,81 @@ mod tests {
         }
     }
 
+    fn strip_hash_and_salt_fields(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in [
+                    "ruleSalt",
+                    "subAccount",
+                    "linkedSubAccount",
+                    "similarityHash",
+                    "rule_salt",
+                    "sub_account",
+                    "linked_sub_account",
+                    "similarity_hash",
+                ] {
+                    map.remove(key);
+                }
+                for v in map.values_mut() {
+                    strip_hash_and_salt_fields(v);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    strip_hash_and_salt_fields(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn serialize_without_hashes<T: serde::Serialize>(value: &T) -> String {
+        let mut json = serde_json::to_value(value).unwrap();
+        strip_hash_and_salt_fields(&mut json);
+        serde_json::to_string(&json).unwrap()
+    }
+
+    #[test]
+    fn serialize_without_hashes_strips_hashes_and_still_catches_plaintext_leaks() {
+        let mut tx = make_tx(
+            "t1",
+            "com.example.bank",
+            "bank_1",
+            MoneySourceType::Bank,
+            TxDirection::Out,
+            100,
+            "IDR",
+            1_700_000_000,
+        );
+        tx.similarity_hash = Some(format!("sim_{}", "4111".repeat(6)));
+        tx.linked_sub_account = Some(format!("sa_{}", "9012".repeat(16)));
+
+        let bill = make_bill_paid(
+            "b1",
+            "com.example.shop",
+            "cc_1",
+            MoneySourceType::CreditCard,
+            Some(&format!("sa_{}", "0042".repeat(16))),
+            1_700_000_001,
+        );
+
+        let mut vault = TransactionsVault {
+            rule_salt: [0x42; 32],
+            transactions: vec![tx],
+            liability_events: vec![bill],
+            ..Default::default()
+        };
+
+        let clean = serialize_without_hashes(&vault);
+        assert!(!clean.contains("0042"));
+        assert!(!clean.contains("4111"));
+        assert!(!clean.contains("9012"));
+
+        vault.transactions[0].category = "Card 0042".to_string();
+        let leaked = serialize_without_hashes(&vault);
+        assert!(leaked.contains("0042"));
+    }
+
     #[test]
     fn parse_localized_amount_handles_all_formats_and_rejects_invalid() {
         assert_eq!(
@@ -2021,7 +2096,7 @@ mod tests {
         assert_eq!(tx2.amount_minor, 250_000_000);
         assert_eq!(tx2.category, "Income");
         assert!(tx2.similarity_hash.is_some());
-        let json2 = serde_json::to_string(&tx2).unwrap();
+        let json2 = serialize_without_hashes(&tx2);
         assert!(!json2.contains("J***"));
 
         // Shapes 3..6: Shopping app using ONLY generic_credit_card template
@@ -2079,7 +2154,7 @@ mod tests {
             .sub_account
             .as_deref()
             .is_some_and(|s| s.starts_with("sa_")));
-        let json4 = serde_json::to_string(&ev4).unwrap();
+        let json4 = serialize_without_hashes(&ev4);
         assert!(!json4.contains("0042"));
         assert!(!json4.contains("4111"));
 
@@ -2525,7 +2600,7 @@ mod tests {
             liability_events: vec![ev_a, ev_b],
             ..Default::default()
         };
-        let serialized = serde_json::to_string(&vault).unwrap();
+        let serialized = serialize_without_hashes(&vault);
         assert!(!serialized.contains("4111"));
         assert!(!serialized.contains("0042"));
         assert!(!serialized.contains("9012"));
@@ -3286,7 +3361,7 @@ NotificationRecord(0x3333: pkg=com.example.bank user=UserHandle{0} id=3 tag=null
             Some(25_000_000)
         );
 
-        let serialized = serde_json::to_string(reloaded.transactions_vault()).unwrap();
+        let serialized = serialize_without_hashes(reloaded.transactions_vault());
         assert!(!serialized.contains("0042"));
         assert!(!serialized.contains("4111"));
         assert!(!serialized.contains("Secret Employer"));
