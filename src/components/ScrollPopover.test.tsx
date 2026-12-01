@@ -198,6 +198,9 @@ describe("ScrollPopover", () => {
     // ArrowLeft moves back to Smooth
     await key(radio("Paged (short videos)"), "ArrowLeft");
     expect(useAppStore.getState().modeDefaults.flex.scroll.style).toBe("smooth");
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
 
     // Focus trap: Shift+Tab from first control wraps to last ("All settings")
     const allSettingsBtn = Array.from(dialog()!.querySelectorAll("button")).find(
