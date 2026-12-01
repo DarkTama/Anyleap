@@ -25,6 +25,9 @@ use windows::Win32::UI::Shell::ShellExecuteExW;
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use crate::commands::{CameraSettings, SessionInfo};
+
+use super::pipeline::LiveVcamSession;
 use super::{build_register_ps_script, build_unregister_ps_script, is_build_supported, VcamStatus};
 
 #[repr(C)]
@@ -227,9 +230,14 @@ struct SendVirtualCamera(IMFVirtualCamera);
 unsafe impl Send for SendVirtualCamera {}
 unsafe impl Sync for SendVirtualCamera {}
 
+enum ActiveVcamKind {
+    Test(ActiveTestSession),
+    Live(LiveVcamSession),
+}
+
 #[derive(Default)]
 pub struct VcamState {
-    session: Mutex<Option<ActiveTestSession>>,
+    session: Mutex<Option<ActiveVcamKind>>,
 }
 
 impl VcamState {
@@ -242,23 +250,36 @@ impl VcamState {
             .unwrap_or(false);
 
         let guard = self.session.lock().unwrap();
-        if let Some(ref active) = *guard {
-            let consumer_count = active
-                .telemetry
-                .snapshot()
-                .map(|s| s.consumer_count)
-                .unwrap_or(0);
-            VcamStatus {
-                supported,
-                registered,
-                active: true,
-                in_use: consumer_count > 0,
-                consumer_count,
-                state: "streaming".to_string(),
-                dll_path,
+        match *guard {
+            Some(ActiveVcamKind::Test(ref active)) => {
+                let consumer_count = active
+                    .telemetry
+                    .snapshot()
+                    .map(|s| s.consumer_count)
+                    .unwrap_or(0);
+                VcamStatus {
+                    supported,
+                    registered,
+                    active: true,
+                    in_use: consumer_count > 0,
+                    consumer_count,
+                    state: "streaming".to_string(),
+                    dll_path,
+                }
             }
-        } else {
-            VcamStatus {
+            Some(ActiveVcamKind::Live(ref live)) => {
+                let consumer_count = live.consumer_count();
+                VcamStatus {
+                    supported,
+                    registered,
+                    active: true,
+                    in_use: consumer_count > 0,
+                    consumer_count,
+                    state: "streaming".to_string(),
+                    dll_path,
+                }
+            }
+            None => VcamStatus {
                 supported,
                 registered,
                 active: false,
@@ -266,7 +287,118 @@ impl VcamState {
                 consumer_count: 0,
                 state: if supported { "stopped" } else { "unsupported" }.to_string(),
                 dll_path,
+            },
+        }
+    }
+
+    pub fn start_live_camera(
+        &self,
+        app: &AppHandle,
+        serial: &str,
+        settings: &CameraSettings,
+    ) -> Result<SessionInfo, String> {
+        if !is_mf_vcam_supported() {
+            return Err("Windows 11 (build 22000+) is required".to_string());
+        }
+        if !is_vcam_registered() {
+            return Err("Virtual camera is not registered yet".to_string());
+        }
+        self.stop();
+
+        let session_id = format!("vcam-{}", uuid::Uuid::new_v4());
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let live = LiveVcamSession::start(app, serial, settings, session_id.clone())?;
+        *self.session.lock().unwrap() = Some(ActiveVcamKind::Live(live));
+
+        Ok(SessionInfo {
+            id: session_id,
+            serial: serial.to_string(),
+            pid: std::process::id(),
+            started_at,
+            mode: "camera".to_string(),
+            recording_path: None,
+            turn_screen_off: false,
+        })
+    }
+
+    pub fn active_session_info(&self) -> Option<SessionInfo> {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            Some(SessionInfo {
+                id: live.session_id.clone(),
+                serial: live.serial.clone(),
+                pid: std::process::id(),
+                started_at: 0,
+                mode: "camera".to_string(),
+                recording_path: None,
+                turn_screen_off: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn stop_if_session(&self, session_id: &str) -> bool {
+        let mut guard = self.session.lock().unwrap();
+        let matches = matches!(
+            *guard,
+            Some(ActiveVcamKind::Live(ref live)) if live.session_id == session_id
+        );
+        if !matches {
+            return false;
+        }
+        if let Some(ActiveVcamKind::Live(mut live)) = guard.take() {
+            drop(guard);
+            live.stop();
+        }
+        true
+    }
+
+    pub fn handle_shortcut(&self, serial: &str, action: &str) -> Option<Result<(), String>> {
+        let guard = self.session.lock().unwrap();
+        let Some(ActiveVcamKind::Live(ref live)) = *guard else {
+            return None;
+        };
+        if live.serial != serial {
+            return None;
+        }
+        let res = match action {
+            "torch_on" => {
+                live.set_torch(true);
+                Ok(())
             }
+            "torch_off" => {
+                live.set_torch(false);
+                Ok(())
+            }
+            "zoom_in" => {
+                live.zoom_in();
+                Ok(())
+            }
+            "zoom_out" => {
+                live.zoom_out();
+                Ok(())
+            }
+            "rotate" | "rotate_cw" => {
+                live.rotate_cw();
+                Ok(())
+            }
+            "rotate_ccw" => {
+                live.rotate_ccw();
+                Ok(())
+            }
+            _ => Err(format!("unknown camera shortcut action: {action}")),
+        };
+        Some(res)
+    }
+
+    pub fn set_mirror_horizontal(&self, enabled: bool) {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            live.set_mirror_horizontal(enabled);
         }
     }
 
@@ -327,30 +459,36 @@ impl VcamState {
             }
         });
 
-        *self.session.lock().unwrap() = Some(ActiveTestSession {
+        *self.session.lock().unwrap() = Some(ActiveVcamKind::Test(ActiveTestSession {
             vcam: SendVirtualCamera(vcam),
             telemetry,
             stop_flag,
             feeder: Some(feeder),
-        });
+        }));
 
         Ok(self.status())
     }
 
     pub fn stop(&self) {
         let active = self.session.lock().unwrap().take();
-        if let Some(mut session) = active {
-            session.stop_flag.store(true, Ordering::Release);
-            if let Some(handle) = session.feeder.take() {
-                let _ = handle.join();
+        match active {
+            Some(ActiveVcamKind::Test(mut session)) => {
+                session.stop_flag.store(true, Ordering::Release);
+                if let Some(handle) = session.feeder.take() {
+                    let _ = handle.join();
+                }
+                unsafe {
+                    let _ = session.vcam.0.Stop();
+                    let _ = session.vcam.0.Shutdown();
+                    drop(session.vcam);
+                    let _ = MFShutdown();
+                    CoUninitialize();
+                }
             }
-            unsafe {
-                let _ = session.vcam.0.Stop();
-                let _ = session.vcam.0.Shutdown();
-                drop(session.vcam);
-                let _ = MFShutdown();
-                CoUninitialize();
+            Some(ActiveVcamKind::Live(mut live)) => {
+                live.stop();
             }
+            None => {}
         }
     }
 }

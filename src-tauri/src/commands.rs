@@ -60,6 +60,10 @@ pub struct CameraSettings {
     pub video_bit_rate: Option<u32>,
     #[serde(default)]
     pub video_buffer: Option<u32>,
+    #[serde(default)]
+    pub virtual_camera: Option<bool>,
+    #[serde(default)]
+    pub mirror_horizontal: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -423,7 +427,7 @@ pub(crate) async fn adb_cmd(
 }
 
 /// Locate the scrcpy-server jar across production (bundled resource) and dev layouts.
-fn resolve_server_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_server_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     // Production: bundled as a resource under scrcpy-res/ (kept out of scrcpy/ so
     // it does not collide with the scrcpy sidecar binary on Linux/macOS).
     // Keep scrcpy/scrcpy-server as a fallback for older installs.
@@ -1596,13 +1600,19 @@ pub async fn list_device_cameras(
     Ok(cameras)
 }
 
-/// Launch scrcpy camera mode for a device and track the session.
+/// Launch scrcpy camera mode (or native Windows 11 Media Foundation virtual camera) for a device.
 #[tauri::command]
 pub async fn start_camera_mirror(
     app: AppHandle,
     serial: String,
     settings: CameraSettings,
 ) -> Result<SessionInfo, String> {
+    #[cfg(windows)]
+    if crate::vcam::should_use_native_vcam(&settings) {
+        return app
+            .state::<crate::vcam::VcamState>()
+            .start_live_camera(&app, &serial, &settings);
+    }
     let args = build_scrcpy_camera_args(&serial, &settings);
     spawn_session(&app, serial, args, false, "camera", WakeOpts::default()).await
 }
@@ -1698,6 +1708,12 @@ unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool)
 
 #[tauri::command]
 pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
+    if let Some(res) = app
+        .state::<crate::vcam::VcamState>()
+        .handle_shortcut(&serial, &action)
+    {
+        return res;
+    }
     #[cfg(windows)]
     {
         use windows::core::BOOL;
@@ -2228,6 +2244,12 @@ pub async fn stop_mirror(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
+    if app
+        .state::<crate::vcam::VcamState>()
+        .stop_if_session(&session_id)
+    {
+        return Ok(());
+    }
     // Take ownership out of the map through the single choke point, then stop outside the lock.
     let ended = state.end_session(&session_id, crate::state::FlexEndPath::UserStop, false)?;
     if let Some((s, flex_req)) = ended {
@@ -2569,8 +2591,11 @@ pub async fn reset_device_display(app: AppHandle, serial: String) -> Result<(), 
 
 /// List currently running sessions.
 #[tauri::command]
-pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>, String> {
-    Ok(state
+pub fn list_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<SessionInfo>, String> {
+    let mut sessions: Vec<SessionInfo> = state
         .sessions
         .lock()
         .map_err(poison_error)?
@@ -2584,7 +2609,11 @@ pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>, Str
             recording_path: recording_path_from_args(&s.args),
             turn_screen_off: turn_screen_off_from_args(&s.args),
         })
-        .collect())
+        .collect();
+    if let Some(vcam_session) = app.state::<crate::vcam::VcamState>().active_session_info() {
+        sessions.push(vcam_session);
+    }
+    Ok(sessions)
 }
 
 /// Discover wireless adb services on the LAN via `adb mdns services`.
@@ -3819,6 +3848,8 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             orientation: Some("90".into()),
             video_bit_rate: Some(4_000_000),
             video_buffer: Some(50),
+            virtual_camera: None,
+            mirror_horizontal: false,
         };
         let args = build_scrcpy_camera_args("SER123", &s);
         assert!(args.contains(&"--video-source=camera".to_string()));
@@ -3847,6 +3878,8 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             orientation: None,
             video_bit_rate: None,
             video_buffer: None,
+            virtual_camera: None,
+            mirror_horizontal: false,
         };
         let args_default = build_scrcpy_camera_args("SER123", &s_default);
         assert!(args_default.contains(&"--camera-size=1280x720".to_string()));
@@ -4016,6 +4049,8 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
                 orientation: None,
                 video_bit_rate: None,
                 video_buffer: None,
+                virtual_camera: None,
+                mirror_horizontal: false,
             },
         );
         assert!(cam.contains(&"--shortcut-mod=rctrl".to_string()));

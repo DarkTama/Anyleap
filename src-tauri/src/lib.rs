@@ -188,6 +188,7 @@ pub fn run() {
             vcam::unregister_vcam,
             vcam::start_vcam_test,
             vcam::stop_vcam,
+            vcam::set_vcam_mirror,
             // --- end SPEC-32 ---
             show_main_window,
         ])
