@@ -164,20 +164,50 @@ pub fn render_placeholder_nv12(dst: &mut [u8], width: u32, height: u32, frame_in
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Framing mode for `NV12` virtual camera output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitMode {
+    /// Fills the entire destination frame (center-crops overflow using `pan_x`/`pan_y`).
+    Fill,
+    /// Fits the entire source frame inside the destination with studio-black bars.
+    Fit,
+}
+
+/// Live framing parameters for `nv12_transform`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nv12TransformParams {
+    pub rotation_deg: u16,
+    pub mirror_h: bool,
+    pub fit_mode: FitMode,
+    pub zoom_x: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for Nv12TransformParams {
+    fn default() -> Self {
+        Self {
+            rotation_deg: 0,
+            mirror_h: false,
+            fit_mode: FitMode::Fill,
+            zoom_x: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
 /// Transforms `src` (`NV12`, `src_w x src_h`) into `dst` (`NV12`, `dst_w x dst_h`) with
-/// rotation (`0/90/180/270`), horizontal mirror, digital zoom (`1.0..=3.0`), and
-/// aspect-preserving letterbox/pillarbox padding (studio black `Y=16, UV=128`).
-pub fn nv12_transform_fit(
+/// rotation (`0/90/180/270`), horizontal mirror, `Fill` (16:9 crop) or `Fit` (letterbox),
+/// digital zoom (`1.0..=3.0`), and pan (`-1.0..=1.0`).
+pub fn nv12_transform(
     src: &[u8],
     src_w: u32,
     src_h: u32,
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
-    rotation_deg: u16,
-    mirror_h: bool,
-    zoom_x: f32,
+    params: Nv12TransformParams,
 ) {
     let src_needed = nv12_frame_size(src_w, src_h);
     let dst_needed = nv12_frame_size(dst_w, dst_h);
@@ -191,15 +221,17 @@ pub fn nv12_transform_fit(
         return;
     }
 
-    let rot = match rotation_deg % 360 {
+    let rot = match params.rotation_deg % 360 {
         90 => 90,
         180 => 180,
         270 => 270,
         _ => 0,
     };
-    let zoom = zoom_x.clamp(1.0, 3.0);
+    let zoom = params.zoom_x.clamp(1.0, 3.0);
+    let pan_x = params.pan_x.clamp(-1.0, 1.0);
+    let pan_y = params.pan_y.clamp(-1.0, 1.0);
 
-    if src_w == dst_w && src_h == dst_h && rot == 0 && !mirror_h && zoom <= 1.001 {
+    if src_w == dst_w && src_h == dst_h && rot == 0 && !params.mirror_h && zoom <= 1.001 {
         dst[..dst_needed].copy_from_slice(&src[..src_needed]);
         return;
     }
@@ -221,21 +253,40 @@ pub fn nv12_transform_fit(
         (sw as f32, sh as f32)
     };
 
-    let crop_w = eff_w / zoom;
-    let crop_h = eff_h / zoom;
-    let crop_x0 = (eff_w - crop_w) * 0.5;
-    let crop_y0 = (eff_h - crop_h) * 0.5;
+    let (crop_w, crop_h, fit_w, fit_h, out_x0, out_y0) = match params.fit_mode {
+        FitMode::Fill => {
+            let dst_aspect = dw as f32 / dh as f32;
+            let eff_aspect = eff_w / eff_h;
+            let (base_w, base_h) = if eff_aspect > dst_aspect {
+                (eff_h * dst_aspect, eff_h)
+            } else {
+                (eff_w, eff_w / dst_aspect)
+            };
+            let cw = (base_w / zoom).clamp(1.0, eff_w);
+            let ch = (base_h / zoom).clamp(1.0, eff_h);
+            (cw, ch, dw, dh, 0usize, 0usize)
+        }
+        FitMode::Fit => {
+            let cw = eff_w / zoom;
+            let ch = eff_h / zoom;
+            let scale = (dw as f32 / cw).min(dh as f32 / ch);
+            let fw = ((cw * scale).round() as usize).clamp(2, dw) & !1;
+            let fh = ((ch * scale).round() as usize).clamp(2, dh) & !1;
+            let ox0 = ((dw - fw) / 2) & !1;
+            let oy0 = ((dh - fh) / 2) & !1;
+            (cw, ch, fw, fh, ox0, oy0)
+        }
+    };
 
-    let scale = (dw as f32 / crop_w).min(dh as f32 / crop_h);
-    let fit_w = ((crop_w * scale).round() as usize).clamp(2, dw) & !1;
-    let fit_h = ((crop_h * scale).round() as usize).clamp(2, dh) & !1;
-    let out_x0 = ((dw - fit_w) / 2) & !1;
-    let out_y0 = ((dh - fit_h) / 2) & !1;
+    let max_pan_x = (eff_w - crop_w) * 0.5;
+    let max_pan_y = (eff_h - crop_h) * 0.5;
+    let crop_x0 = (max_pan_x + pan_x * max_pan_x).clamp(0.0, eff_w - crop_w);
+    let crop_y0 = (max_pan_y + pan_y * max_pan_y).clamp(0.0, eff_h - crop_h);
 
     let map_to_src = |ox_f: f32, oy_f: f32| -> (usize, usize) {
         let mut ox = (ox_f as isize).clamp(0, eff_w as isize - 1) as usize;
         let oy = (oy_f as isize).clamp(0, eff_h as isize - 1) as usize;
-        if mirror_h {
+        if params.mirror_h {
             ox = (eff_w as usize - 1).saturating_sub(ox);
         }
         match rot {
@@ -268,4 +319,35 @@ pub fn nv12_transform_fit(
             dst[dst_uv + 1] = src[src_uv + 1];
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Backwards-compatible `Fit` transform helper.
+pub fn nv12_transform_fit(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    rotation_deg: u16,
+    mirror_h: bool,
+    zoom_x: f32,
+) {
+    nv12_transform(
+        src,
+        src_w,
+        src_h,
+        dst,
+        dst_w,
+        dst_h,
+        Nv12TransformParams {
+            rotation_deg,
+            mirror_h,
+            fit_mode: FitMode::Fit,
+            zoom_x,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        },
+    );
 }

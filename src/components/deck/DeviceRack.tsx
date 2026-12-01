@@ -41,12 +41,14 @@ interface DeviceRackProps {
   selectedSerial: string | null;
   onSelectDevice: (serial: string) => void;
   onOpenPair?: () => void;
+  onLaunchCamera?: (serial: string) => void;
 }
 
 export function DeviceRack({
   selectedSerial,
   onSelectDevice,
   onOpenPair,
+  onLaunchCamera,
 }: DeviceRackProps) {
   const devices = useAppStore((s) => s.devices);
   const savedDevices = useAppStore((s) => s.savedDevices);
@@ -215,6 +217,10 @@ export function DeviceRack({
   };
 
   const handleMirror = async (serial: string, saved?: SavedDevice) => {
+    if (useAppStore.getState().currentMode === "camera" && onLaunchCamera) {
+      onLaunchCamera(serial);
+      return;
+    }
     setBusySerial(serial);
     setError(null);
     setFailedSerial(null);

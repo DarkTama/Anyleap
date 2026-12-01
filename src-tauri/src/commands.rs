@@ -64,6 +64,14 @@ pub struct CameraSettings {
     pub virtual_camera: Option<bool>,
     #[serde(default)]
     pub mirror_horizontal: bool,
+    #[serde(default)]
+    pub fit_mode: Option<String>,
+    #[serde(default)]
+    pub zoom: Option<f32>,
+    #[serde(default)]
+    pub pan_x: Option<f32>,
+    #[serde(default)]
+    pub pan_y: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -74,6 +82,8 @@ pub struct CameraDeviceOption {
     pub resolution: String,
     pub fps: Vec<u32>,
     pub zoom_range: Option<(f32, f32)>,
+    #[serde(default)]
+    pub sizes: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -689,7 +699,33 @@ pub fn parse_list_cameras_output(stdout: &str) -> Vec<CameraDeviceOption> {
             resolution,
             fps,
             zoom_range,
+            sizes: Vec::new(),
         });
+    }
+    results
+}
+
+pub fn parse_list_camera_sizes_output(stdout: &str) -> Vec<CameraDeviceOption> {
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("--camera-id=") {
+            results.extend(parse_list_cameras_output(trimmed));
+            continue;
+        }
+        if let Some(size_raw) = trimmed.strip_prefix("- ") {
+            let size_token = size_raw.split_whitespace().next().unwrap_or("");
+            if let Some((w_str, h_str)) = size_token.split_once('x') {
+                if w_str.parse::<u32>().is_ok() && h_str.parse::<u32>().is_ok() {
+                    if let Some(last) = results.last_mut() {
+                        let s = format!("{w_str}x{h_str}");
+                        if !last.sizes.contains(&s) {
+                            last.sizes.push(s);
+                        }
+                    }
+                }
+            }
+        }
     }
     results
 }
@@ -1578,12 +1614,24 @@ pub async fn start_mirror(
     spawn_session(&app, serial, args, false, "display", opts).await
 }
 
-/// Query cameras available on a device via scrcpy --list-cameras.
+/// Query cameras and supported sizes available on a device via scrcpy --list-camera-sizes.
 #[tauri::command]
 pub async fn list_device_cameras(
     app: AppHandle,
     serial: String,
 ) -> Result<Vec<CameraDeviceOption>, String> {
+    let sizes_out = scrcpy_cmd(&app)
+        .await?
+        .args(["--serial", &serial, "--list-camera-sizes"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let sizes_stdout = String::from_utf8_lossy(&sizes_out.stdout);
+    let mut cameras = parse_list_camera_sizes_output(&sizes_stdout);
+    if !cameras.is_empty() {
+        return Ok(cameras);
+    }
+
     let output = scrcpy_cmd(&app)
         .await?
         .args(["--serial", &serial, "--list-cameras"])
@@ -1592,7 +1640,7 @@ pub async fn list_device_cameras(
         .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let cameras = parse_list_cameras_output(&stdout);
+    cameras = parse_list_cameras_output(&stdout);
     if cameras.is_empty() && !output.status.success() {
         let err = summarize_scrcpy_error(&stderr, None);
         return Err(err);
@@ -2246,7 +2294,7 @@ pub async fn stop_mirror(
 ) -> Result<(), String> {
     if app
         .state::<crate::vcam::VcamState>()
-        .stop_if_session(&session_id)
+        .stop_if_session(&app, &session_id)
     {
         return Ok(());
     }
@@ -3835,6 +3883,30 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
     }
 
     #[test]
+    fn test_parse_list_camera_sizes_output() {
+        let output = r#"
+[server] INFO: List of camera sizes:
+    --camera-id=0    (back, 4096x3072, fps={15, 24, 30})
+        - 4096x3072
+        - 1920x1080
+        - 1280x720
+        - 640x480
+    --camera-id=1    (front, 3264x2448, fps={15, 30})
+        - 1280x720
+        - 640x480
+"#;
+        let cameras = parse_list_camera_sizes_output(output);
+        assert_eq!(cameras.len(), 2);
+        assert_eq!(
+            cameras[0].sizes,
+            vec!["4096x3072", "1920x1080", "1280x720", "640x480"]
+        );
+        assert_eq!(cameras[0].fps, vec![15, 24, 30]);
+        assert_eq!(cameras[1].sizes, vec!["1280x720", "640x480"]);
+        assert_eq!(cameras[1].fps, vec![15, 30]);
+    }
+
+    #[test]
     fn test_build_scrcpy_camera_args() {
         let s = CameraSettings {
             facing: "back".into(),
@@ -3850,6 +3922,10 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             video_buffer: Some(50),
             virtual_camera: None,
             mirror_horizontal: false,
+            fit_mode: None,
+            zoom: None,
+            pan_x: None,
+            pan_y: None,
         };
         let args = build_scrcpy_camera_args("SER123", &s);
         assert!(args.contains(&"--video-source=camera".to_string()));
@@ -3880,6 +3956,10 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             video_buffer: None,
             virtual_camera: None,
             mirror_horizontal: false,
+            fit_mode: None,
+            zoom: None,
+            pan_x: None,
+            pan_y: None,
         };
         let args_default = build_scrcpy_camera_args("SER123", &s_default);
         assert!(args_default.contains(&"--camera-size=1280x720".to_string()));
@@ -4051,6 +4131,10 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
                 video_buffer: None,
                 virtual_camera: None,
                 mirror_horizontal: false,
+                fit_mode: None,
+                zoom: None,
+                pan_x: None,
+                pan_y: None,
             },
         );
         assert!(cam.contains(&"--shortcut-mod=rctrl".to_string()));

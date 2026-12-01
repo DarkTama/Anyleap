@@ -193,6 +193,7 @@ export interface CameraDeviceOption {
   resolution: string;
   fps: number[];
   zoomRange?: [number, number];
+  sizes?: string[];
 }
 
 export interface CameraSettings {
@@ -209,15 +210,22 @@ export interface CameraSettings {
   videoBuffer?: number;
   virtualCamera?: boolean;
   mirrorHorizontal?: boolean;
+  fitMode?: "fill" | "fit";
+  zoom?: number;
+  panX?: number;
+  panY?: number;
 }
 
 export interface VcamStatus {
   supported: boolean;
   registered: boolean;
   active: boolean;
+  enumerable: boolean;
   inUse: boolean;
+  paused: boolean;
   consumerCount: number;
   state: string;
+  lastError: string | null;
   dllPath: string | null;
 }
 
