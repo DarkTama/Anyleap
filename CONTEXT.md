@@ -136,3 +136,13 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 - **Adaptive Audio Buffer (`audioBuffer`, Phase 1 implemented)**: Per-mode setting (`auto | 50 | 100 | 200` ms) in `modeDefaults` passed as `--audio-buffer=<ms>` when audio is on (`src-tauri/src/commands.rs`, `src-tauri/src/phone_hub/audio_only.rs`). `auto` resolves via `is_wifi_serial` to `50` ms on USB and `150` ms on wireless `IP:port`, leaving `--audio-output-buffer` at `scrcpy`'s `10` ms default. Changing `Audio buffer` in Settings applies to a running session via `restart_with_audio_buffer` using the `#93` / `#108` / `#110` in-place restart flow (`mark_restarting`, `session-restarting`, `session-replaced`, `destroy_mirror_window = false`).
 - **Bluetooth Audio Mode (`AudioPlaybackConnection`)**: Optional Windows 10 2004+ (`10.0.19041.0`) mode (`Windows.Media.Audio.AudioPlaybackConnection`) routing audio from a Windows-paired phone directly through Windows' Bluetooth A2DP sink (no PCM sample access by AnyLeap; ±150–250 ms latency behind mirrored video). Single persistent settings home in **Settings → Audio, media & power** (`SPEC-28` §9.1).
 - **Double Audio Prevention**: Invariant requiring `scrcpy --no-audio` (and stopping any active `phone_hub::audio_only` session) whenever `AudioPlaybackConnection` is open, using the `#93` in-place restart (`mark_restarting` + `session-restarting` / `session-replaced`) if mirroring is already running. Automatic Wi-Fi ↔ Bluetooth failover is explicitly deferred (`SPEC-34` §9).
+
+### Secure Content and Screen-Wake (`SPEC-29`)
+| Term | Meaning |
+|---|---|
+| **Secure window** | A window carrying the secure flag (`FLAG_SECURE`; token `SECURE` in the `fl=` line of `dumpsys window windows`). Android blanks it in any capture. AnyLeap detects it, never bypasses it. |
+| **Secure probe** | One `adb shell` round (about 0.2 s) returning `{ secureFocused, keyguardShowing, focusedDisplayId }`. |
+| **Secure watch** | Backend poller (`secure_watch`) running the probe per active display session while its window is visible. Emits `secure-state` on change. |
+| **Keyguard** | The phone lock screen. Shown on display 0 only, never on the Flex virtual display. |
+| **Wake on secure** | Per-mode setting "Turn the phone screen on for secure screens" (`wakeOnSecure`, default on). Turns the phone panel on via the scrcpy screen-power toggle when a secure window or keyguard needs the user. |
+| **Woke by us** | Session state recording that AnyLeap, not the user, turned the screen on. Screen-off is restored only when it is set. |

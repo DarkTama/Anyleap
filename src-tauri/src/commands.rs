@@ -15,6 +15,7 @@ pub use crate::device_identity::{
     parse_mdns_services, DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult,
     ReconnectTarget, HW_SERIAL_PROP_SEP,
 };
+use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::state::{poison_error, AppState, Session};
 
 /// Filename of the bundled adb sidecar (target-triple suffixed by Tauri).
@@ -1013,6 +1014,7 @@ async fn spawn_session(
     mut args: Vec<String>,
     retried: bool,
     mode: &str,
+    opts: WakeOpts,
 ) -> Result<SessionInfo, String> {
     if stop_stale_sessions_for_serial(app, &serial).await {
         args = toggle_record_args(&args, None);
@@ -1025,7 +1027,7 @@ async fn spawn_session(
         crate::phone_hub::audio_only::stop_for_serial(app, &serial);
     }
     // --- end SPEC-27a ---
-    spawn_session_inner(app, serial, args, retried, mode, true).await
+    spawn_session_inner(app, serial, args, retried, mode, true, opts).await
 }
 
 fn recording_path_from_args(args: &[String]) -> Option<String> {
@@ -1040,6 +1042,7 @@ pub(crate) fn spawn_session_inner<'a>(
     retried: bool,
     mode: &'a str,
     destroy_mirror_window: bool,
+    opts: WakeOpts,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
         if destroy_mirror_window {
@@ -1085,8 +1088,23 @@ pub(crate) fn spawn_session_inner<'a>(
                     mode: mode.to_string(),
                     display_lookup_done: false,
                     input_block_notified: false,
+                    wake: SessionWake::new(
+                        crate::secure_watch::args_screen_off(&args),
+                        opts.wake_on_secure,
+                        opts.secure_detection,
+                    ),
+                    watch: None,
                 },
             );
+
+        // SPEC-29: detector task, owned by the session (dropped with it).
+        if let Some(h) = crate::secure_watch::start_watch(app, &id, &serial, &args, mode, opts) {
+            if let Ok(mut map) = app.state::<AppState>().sessions.lock() {
+                if let Some(s) = map.get_mut(&id) {
+                    s.watch = Some(h);
+                }
+            }
+        }
 
         let flex_watch_tx = if args.iter().any(|a| a == "--flex-display") {
             let turn_screen_off = args.iter().any(|a| a == "--turn-screen-off");
@@ -1261,6 +1279,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                 true,
                                 &mode2,
                                 true,
+                                opts,
                             )
                             .await;
                             break;
@@ -1289,6 +1308,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                 true,
                                 &mode2,
                                 true,
+                                opts,
                             )
                             .await;
                             break;
@@ -1331,11 +1351,17 @@ pub async fn start_mirror(
     app: AppHandle,
     serial: String,
     settings: CoreSettings,
+    wake_on_secure: Option<bool>,
+    secure_detection: Option<bool>,
 ) -> Result<SessionInfo, String> {
     let upload_dir = crate::transfer_paths::phone_upload_dir();
     ensure_phone_upload_dir_on_device(&app, &serial, &upload_dir).await;
     let args = build_scrcpy_args(&serial, &settings);
-    spawn_session(&app, serial, args, false, "display").await
+    let opts = WakeOpts {
+        wake_on_secure: wake_on_secure.unwrap_or(true),
+        secure_detection: secure_detection.unwrap_or(true),
+    };
+    spawn_session(&app, serial, args, false, "display", opts).await
 }
 
 /// Query cameras available on a device via scrcpy --list-cameras.
@@ -1368,7 +1394,7 @@ pub async fn start_camera_mirror(
     settings: CameraSettings,
 ) -> Result<SessionInfo, String> {
     let args = build_scrcpy_camera_args(&serial, &settings);
-    spawn_session(&app, serial, args, false, "camera").await
+    spawn_session(&app, serial, args, false, "camera", WakeOpts::default()).await
 }
 
 #[cfg(windows)]
@@ -1704,6 +1730,8 @@ pub async fn restart_with_screen_off(
                 let mut map = state.sessions.lock().map_err(poison_error)?;
                 if let Some(s) = map.values_mut().find(|s| s.serial == serial) {
                     s.args = toggle_screen_off_args(&s.args, off);
+                    // SPEC-29 §6.2: the user's choice wins over any wake by AnyLeap.
+                    s.wake.user_toggled(off);
                     return Ok(SessionInfo {
                         id: s.id.clone(),
                         serial: s.serial.clone(),
@@ -1737,7 +1765,11 @@ pub async fn restart_with_screen_off(
     } else {
         let _ = old.child.kill();
     }
-    spawn_session(&app, serial, args, false, &old.mode).await
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
+    spawn_session(&app, serial, args, false, &old.mode, opts).await
 }
 
 /// Stop a scrcpy child gracefully on Windows (WM_CLOSE -> wait -> fallback kill)
@@ -4349,7 +4381,16 @@ pub(crate) async fn spawn_app_window(
     {
         crate::phone_hub::audio_only::stop_for_serial(app, &serial);
     }
-    spawn_session_inner(app, serial, args, false, "display", false).await
+    spawn_session_inner(
+        app,
+        serial,
+        args,
+        false,
+        "display",
+        false,
+        WakeOpts::default(),
+    )
+    .await
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -4564,10 +4605,14 @@ pub async fn start_recording(
     let path_str = path.to_string_lossy().to_string();
     let new_args = toggle_record_args(&old.args, Some(&path_str));
     let old_mode = old.mode.clone();
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
 
     stop_child_gracefully(old.child, old.pid, &serial).await?;
     crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old.pid);
-    spawn_session_inner(&app, serial, new_args, false, &old_mode, false).await
+    spawn_session_inner(&app, serial, new_args, false, &old_mode, false, opts).await
 }
 
 #[tauri::command]
@@ -4603,10 +4648,14 @@ pub async fn stop_recording(
 
     let new_args = toggle_record_args(&old.args, None);
     let old_mode = old.mode.clone();
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
 
     stop_child_gracefully(old.child, old.pid, &serial).await?;
     crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old.pid);
-    spawn_session_inner(&app, serial, new_args, false, &old_mode, false).await
+    spawn_session_inner(&app, serial, new_args, false, &old_mode, false, opts).await
 }
 
 pub(crate) fn update_audio_buffer_args(args: &[String], buffer_ms: u32) -> Vec<String> {
@@ -4670,6 +4719,10 @@ pub async fn restart_with_audio_buffer(
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
     let new_args = toggle_record_args(&update_audio_buffer_args(&old.args, target_ms), None);
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
 
     let _ = app.emit(
         "session-restarting",
@@ -4683,7 +4736,17 @@ pub async fn restart_with_audio_buffer(
     let _ = stop_child_gracefully(old.child, old_pid, &serial).await;
     crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old_pid);
 
-    match spawn_session_inner(&app, serial.clone(), new_args, false, &old_mode, false).await {
+    match spawn_session_inner(
+        &app,
+        serial.clone(),
+        new_args,
+        false,
+        &old_mode,
+        false,
+        opts,
+    )
+    .await
+    {
         Ok(info) => Ok(Some(info)),
         Err(err) => {
             let _ = app.emit(
@@ -4726,6 +4789,10 @@ pub(crate) async fn restart_flex_session_in_place(
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
     let new_args = toggle_record_args(&old.args, None);
+    let opts = WakeOpts {
+        wake_on_secure: old.wake.wake_on_secure,
+        secure_detection: old.wake.secure_detection,
+    };
 
     let _ = app.emit(
         "session-restarting",
@@ -4739,7 +4806,7 @@ pub(crate) async fn restart_flex_session_in_place(
     let _ = stop_child_gracefully(old.child, old_pid, &serial).await;
     crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, old_pid);
 
-    match spawn_session_inner(app, serial.clone(), new_args, false, &old_mode, false).await {
+    match spawn_session_inner(app, serial.clone(), new_args, false, &old_mode, false, opts).await {
         Ok(info) => Ok(info),
         Err(err) => {
             let _ = app.emit(

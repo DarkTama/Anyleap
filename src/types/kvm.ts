@@ -181,12 +181,25 @@ export interface KvmAudioStatePayload {
   linkedMute?: LinkedMuteState;
 }
 
+export type SecureNoticeKind = "secure" | "keyguard" | "flex-secure";
+
+export interface ContinuityNoticeCondition {
+  serial: string;
+  kind: SecureNoticeKind;
+}
+
 export interface KvmContinuityNoticePayload {
   text: string;
+  minDurationMs?: number;
+  condition?: ContinuityNoticeCondition | null;
 }
 
 export interface ContinuityNotice {
   id: string;
   text: string;
   timestamp: number;
+  minDurationMs?: number;
+  expiresAt?: number;
+  condition?: ContinuityNoticeCondition | null;
+  conditionCleared?: boolean;
 }
