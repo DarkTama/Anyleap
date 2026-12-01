@@ -194,6 +194,7 @@ pub fn on_disconnect(app: &AppHandle, serial: &str) {
         disconnect_cleanup_state(&state, serial);
     }
     crate::phone_hub::audio_only::stop_for_serial(app, serial);
+    crate::commands::end_sessions_for_unexpected_disconnect(app, serial);
 }
 
 pub(crate) fn reconcile_connected_serials(app: &AppHandle, live_serials: &[String]) {

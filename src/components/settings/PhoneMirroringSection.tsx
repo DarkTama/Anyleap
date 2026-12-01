@@ -557,6 +557,12 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         checked={s.hideVirtualTaskbar ?? false}
         onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
       />
+      <SwitchRow
+        label="Restore phone home screen after Flex"
+        hint="Resets the phone's home screen layout when Flex ends so icons return to normal size."
+        checked={s.restoreLauncherAfterFlex ?? true}
+        onChange={(v) => editMode("flex", { restoreLauncherAfterFlex: v })}
+      />
     </Group>
   );
 }

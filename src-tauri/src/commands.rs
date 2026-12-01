@@ -208,6 +208,10 @@ pub fn resolve_audio_buffer_ms(serial: &str, setting: AudioBufferSetting) -> u32
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Core (Tier-1) settings, mirrored from the TypeScript `CoreSettings` type.
 /// Field names arrive camelCase over the IPC boundary.
 #[derive(Deserialize)]
@@ -234,6 +238,8 @@ pub struct CoreSettings {
     pub hide_virtual_taskbar: bool,
     #[serde(default)]
     pub audio_buffer: AudioBufferSetting,
+    #[serde(default = "default_true")]
+    pub restore_launcher_after_flex: bool,
 }
 
 fn now_ms() -> i64 {
@@ -446,6 +452,11 @@ fn resolve_server_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Scrcpy client shortcut modifier. Using right-side Ctrl keeps left Alt
+/// (Alt+Tab / Alt+arrow habits) and Super from accidentally triggering
+/// client-side rotation or other scrcpy shortcuts while reading in Flex.
+pub(crate) const SCRCPY_SHORTCUT_MOD_ARG: &str = "--shortcut-mod=rctrl";
+
 /// Build the scrcpy argument vector from typed settings (single source of truth
 /// for version-sensitive flag names; the frontend never injects raw flags).
 fn build_scrcpy_args(serial: &str, s: &CoreSettings) -> Vec<String> {
@@ -511,6 +522,7 @@ fn build_scrcpy_args(serial: &str, s: &CoreSettings) -> Vec<String> {
     if !s.render_fit.is_empty() {
         a.push(format!("--render-fit={}", s.render_fit));
     }
+    a.push(SCRCPY_SHORTCUT_MOD_ARG.into());
     a.push(format!(
         "--push-target={}",
         crate::transfer_paths::phone_upload_dir()
@@ -574,6 +586,7 @@ pub fn build_scrcpy_camera_args(serial: &str, s: &CameraSettings) -> Vec<String>
         a.push("--window-borderless".into());
         a.push("--no-window-aspect-ratio-lock".into());
     }
+    a.push(SCRCPY_SHORTCUT_MOD_ARG.into());
     // handled above
     a.push(format!("--window-title=AnyLeap Camera — {}", serial));
     a
@@ -979,30 +992,67 @@ async fn scrcpy_cmd(app: &AppHandle) -> Result<tauri_plugin_shell::process::Comm
     scrcpy_cmd_raw(app)
 }
 
-async fn stop_stale_sessions_for_serial(app: &AppHandle, serial: &str) -> bool {
-    let mut stale = Vec::new();
-    if let Some(st) = app.try_state::<AppState>() {
-        if let Ok(mut map) = st.sessions.lock() {
-            let stale_ids: Vec<String> = map
-                .iter()
-                .filter(|(_, s)| s.serial == serial)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for sid in stale_ids {
-                if let Some(old) = map.remove(&sid) {
-                    st.mark_user_stopped(&sid);
-                    stale.push(old);
+pub(crate) fn args_is_flex(args: &[String]) -> bool {
+    crate::state::args_is_flex_display(args)
+}
+
+/// Update `--new-display` args with the live window viewport `(w, h)` so in-place
+/// Flex restarts never resurrect a stale launch-time size or orientation.
+pub(crate) fn update_new_display_args(
+    args: &[String],
+    live_size: Option<(u32, u32)>,
+) -> Vec<String> {
+    let Some((w, h)) = live_size.filter(|&(w, h)| w > 0 && h > 0) else {
+        return args.to_vec();
+    };
+    args.iter()
+        .map(|a| {
+            if a == "--new-display" {
+                format!("--new-display={}x{}", w, h)
+            } else if let Some(rest) = a.strip_prefix("--new-display=") {
+                if let Some((_, dpi)) = rest.split_once('/') {
+                    format!("--new-display={}x{}/{}", w, h, dpi)
+                } else {
+                    format!("--new-display={}x{}", w, h)
                 }
+            } else {
+                a.clone()
             }
-        }
+        })
+        .collect()
+}
+
+fn resolve_flex_restart_args(app: &AppHandle, serial: &str, args: &[String]) -> Vec<String> {
+    if !args_is_flex(args) {
+        return args.to_vec();
     }
+    let live_size = crate::flex_orientation::get_flex_window_viewport_size(app, serial);
+    update_new_display_args(args, live_size)
+}
+
+async fn stop_stale_sessions_for_serial(app: &AppHandle, serial: &str, new_is_flex: bool) -> bool {
+    let stale = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.end_sessions_matching(
+                |s| s.serial == serial,
+                crate::state::FlexEndPath::Replaced,
+                new_is_flex,
+                true,
+            )
+            .ok()
+        })
+        .unwrap_or_default();
     let mut had_recording = false;
-    for old in stale {
+    for (old, flex_req) in stale {
         if recording_path_from_args(&old.args).is_some() {
             had_recording = true;
             let _ = stop_child_gracefully(old.child, old.pid, serial).await;
         } else {
             let _ = old.child.kill();
+        }
+        if let Some(req) = flex_req {
+            run_flex_end_cleanup(app, req).await;
         }
     }
     had_recording
@@ -1016,7 +1066,8 @@ async fn spawn_session(
     mode: &str,
     opts: WakeOpts,
 ) -> Result<SessionInfo, String> {
-    if stop_stale_sessions_for_serial(app, &serial).await {
+    let new_is_flex = args_is_flex(&args);
+    if stop_stale_sessions_for_serial(app, &serial, new_is_flex).await {
         args = toggle_record_args(&args, None);
     }
     // --- SPEC-27a ---
@@ -1070,32 +1121,37 @@ pub(crate) fn spawn_session_inner<'a>(
             recording_path: recording_path_from_args(&args),
         };
 
-        app.state::<AppState>()
-            .sessions
-            .lock()
-            .map_err(poison_error)?
-            .insert(
-                id.clone(),
-                Session {
-                    id: id.clone(),
-                    serial: serial.clone(),
-                    pid,
-                    started_at,
-                    child,
-                    args: args.clone(),
-                    display_id: None,
-                    virtual_size: None,
-                    mode: mode.to_string(),
-                    display_lookup_done: false,
-                    input_block_notified: false,
-                    wake: SessionWake::new(
-                        crate::secure_watch::args_screen_off(&args),
-                        opts.wake_on_secure,
-                        opts.secure_detection,
-                    ),
-                    watch: None,
-                },
-            );
+        let is_flex_session = args_is_flex(&args);
+        let app_state = app.state::<AppState>();
+        let restore_launcher_after_flex = app_state.restore_launcher_for_serial(&serial);
+        if is_flex_session {
+            app_state.clear_pending_launcher_restore(&serial);
+            app_state.register_flex_cleanup(&id);
+        }
+
+        app_state.sessions.lock().map_err(poison_error)?.insert(
+            id.clone(),
+            Session {
+                id: id.clone(),
+                serial: serial.clone(),
+                pid,
+                started_at,
+                child,
+                args: args.clone(),
+                display_id: None,
+                virtual_size: None,
+                mode: mode.to_string(),
+                display_lookup_done: false,
+                input_block_notified: false,
+                wake: SessionWake::new(
+                    crate::secure_watch::args_screen_off(&args),
+                    opts.wake_on_secure,
+                    opts.secure_detection,
+                ),
+                watch: None,
+                restore_launcher_after_flex,
+            },
+        );
 
         // SPEC-29: detector task, owned by the session (dropped with it).
         if let Some(h) = crate::secure_watch::start_watch(app, &id, &serial, &args, mode, opts) {
@@ -1177,8 +1233,10 @@ pub(crate) fn spawn_session_inner<'a>(
                             .unwrap_or(false);
                         if restarting {
                             if let Some(st) = app2.try_state::<AppState>() {
-                                if let Ok(mut s) = st.sessions.lock() {
-                                    s.remove(&id2);
+                                if let Ok(Some((_, Some(req)))) =
+                                    st.end_session(&id2, crate::state::FlexEndPath::Replaced, true)
+                                {
+                                    run_flex_end_cleanup(&app2, req).await;
                                 }
                             }
                             let _ = app2.emit("session-replaced", &id2);
@@ -1191,16 +1249,31 @@ pub(crate) fn spawn_session_inner<'a>(
                         if user_stopped {
                             crate::flex_watch::reset_backoff_for_serial(&serial2);
                         }
-                        if let Some(st) = app2.try_state::<AppState>() {
-                            match st.sessions.lock() {
-                                Ok(mut s) => {
-                                    s.remove(&id2);
-                                }
+                        let failed = payload.code.map(|c| c != 0).unwrap_or(true);
+                        let early = now_ms() - started_at < 3000;
+                        let auto_retry_size =
+                            !retried && failed && stderr_is_size_constrain_failure(&stderr_buf);
+                        let auto_retry_encoder = !retried
+                            && failed
+                            && early
+                            && stderr_suggests_encoder_failure(&stderr_buf);
+                        let auto_retry = auto_retry_size || auto_retry_encoder;
+                        let flex_req = if let Some(st) = app2.try_state::<AppState>() {
+                            match st.end_session(
+                                &id2,
+                                crate::state::FlexEndPath::ProcessExit,
+                                auto_retry,
+                            ) {
+                                Ok(Some((_, req))) => req,
+                                Ok(None) => None,
                                 Err(e) => {
-                                    eprintln!("Sessions mutex poisoned on session exit: {}", e)
+                                    eprintln!("Sessions mutex poisoned on session exit: {}", e);
+                                    None
                                 }
                             }
-                        }
+                        } else {
+                            None
+                        };
                         crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial2, pid);
                         if !has_active_session_for_serial(&app2, &serial2) {
                             let mirror_label = mirror_label_for_serial(&serial2);
@@ -1225,42 +1298,17 @@ pub(crate) fn spawn_session_inner<'a>(
                                 }
                             });
                         }
-                        let is_flex = args2.iter().any(|a| {
-                            a == "--flex-display"
-                                || a == "--new-display"
-                                || a.starts_with("--new-display=")
-                        });
-                        if is_flex {
-                            let has_other_vd = if let Some(st) = app2.try_state::<AppState>() {
-                                st.sessions
-                                    .lock()
-                                    .ok()
-                                    .map(|map| {
-                                        map.values().any(|s| {
-                                            s.serial == serial2
-                                                && (s.display_id.is_some()
-                                                    || s.args.iter().any(|a| {
-                                                        a == "--flex-display"
-                                                            || a == "--new-display"
-                                                            || a.starts_with("--new-display=")
-                                                    }))
-                                        })
-                                    })
-                                    .unwrap_or(false)
+                        if let Some(req) = flex_req {
+                            if req.skip_for_restart {
+                                run_flex_end_cleanup(&app2, req).await;
                             } else {
-                                false
-                            };
-                            if !has_other_vd {
                                 let app_flex = app2.clone();
-                                let serial_flex = serial2.clone();
                                 tauri::async_runtime::spawn(async move {
-                                    cleanup_flex_display(&app_flex, &serial_flex).await;
+                                    run_flex_end_cleanup(&app_flex, req).await;
                                 });
                             }
                         }
-                        let failed = payload.code.map(|c| c != 0).unwrap_or(true);
-                        let early = now_ms() - started_at < 3000;
-                        if !retried && failed && stderr_is_size_constrain_failure(&stderr_buf) {
+                        if auto_retry_size {
                             let _ = app2.emit(
                                 "session-exited",
                                 SessionExited {
@@ -1284,11 +1332,7 @@ pub(crate) fn spawn_session_inner<'a>(
                             .await;
                             break;
                         }
-                        if !retried
-                            && failed
-                            && early
-                            && stderr_suggests_encoder_failure(&stderr_buf)
-                        {
+                        if auto_retry_encoder {
                             // Clear the old session in the UI (no error), then retry on safe flags.
                             let _ = app2.emit(
                                 "session-exited",
@@ -1354,6 +1398,8 @@ pub async fn start_mirror(
     wake_on_secure: Option<bool>,
     secure_detection: Option<bool>,
 ) -> Result<SessionInfo, String> {
+    app.state::<AppState>()
+        .set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
     let upload_dir = crate::transfer_paths::phone_upload_dir();
     ensure_phone_upload_dir_on_device(&app, &serial, &upload_dir).await;
     let args = build_scrcpy_args(&serial, &settings);
@@ -1457,6 +1503,35 @@ unsafe fn focus_scrcpy_for_shortcut(
     )
 }
 
+/// Synthesize a scrcpy client shortcut chord (`RCtrl [+ Shift] + key`)
+/// matching `--shortcut-mod=rctrl`.
+#[cfg(windows)]
+unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool) {
+    extern "system" {
+        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+    }
+    const VK_RCONTROL: u8 = 0xA3;
+    const VK_SHIFT: u8 = 0x10;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+    keybd_event(VK_RCONTROL, 0x1D, KEYEVENTF_EXTENDEDKEY, 0);
+    if shift {
+        keybd_event(VK_SHIFT, 0x2A, 0, 0);
+    }
+    keybd_event(vk, scan, key_flags, 0);
+    keybd_event(vk, scan, key_flags | KEYEVENTF_KEYUP, 0);
+    if shift {
+        keybd_event(VK_SHIFT, 0x2A, KEYEVENTF_KEYUP, 0);
+    }
+    keybd_event(
+        VK_RCONTROL,
+        0x1D,
+        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+        0,
+    );
+}
+
 #[tauri::command]
 pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -1466,10 +1541,6 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
         };
-
-        extern "system" {
-            fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-        }
 
         struct EnumData {
             target_pid: u32,
@@ -1520,59 +1591,25 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
         unsafe {
             let _focus_guard = focus_scrcpy_for_shortcut(hwnd);
 
-            const VK_MENU: u8 = 0x12;
-            const VK_SHIFT: u8 = 0x10;
             const VK_T: u8 = 0x54;
             const VK_LEFT: u8 = 0x25;
             const VK_UP: u8 = 0x26;
             const VK_RIGHT: u8 = 0x27;
             const VK_DOWN: u8 = 0x28;
             const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
-            const KEYEVENTF_KEYUP: u32 = 0x0002;
 
-            match action.as_str() {
-                "torch_on" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_T, 0, 0, 0);
-                    keybd_event(VK_T, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
-                "torch_off" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_SHIFT, 0, 0, 0);
-                    keybd_event(VK_T, 0, 0, 0);
-                    keybd_event(VK_T, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
-                "zoom_in" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_UP, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    keybd_event(VK_UP, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
-                "zoom_out" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_DOWN, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    keybd_event(VK_DOWN, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
-                "rotate" | "rotate_cw" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_RIGHT, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    keybd_event(VK_RIGHT, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
-                "rotate_ccw" => {
-                    keybd_event(VK_MENU, 0, 0, 0);
-                    keybd_event(VK_LEFT, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    keybd_event(VK_LEFT, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-                }
+            let (vk, key_flags, shift) = match action.as_str() {
+                "torch_on" => (VK_T, 0, false),
+                "torch_off" => (VK_T, 0, true),
+                "zoom_in" => (VK_UP, KEYEVENTF_EXTENDEDKEY, false),
+                "zoom_out" => (VK_DOWN, KEYEVENTF_EXTENDEDKEY, false),
+                "rotate" | "rotate_cw" => (VK_RIGHT, KEYEVENTF_EXTENDEDKEY, false),
+                "rotate_ccw" => (VK_LEFT, KEYEVENTF_EXTENDEDKEY, false),
                 _ => {
                     return Err(format!("unknown camera shortcut action: {}", action));
                 }
-            }
+            };
+            inject_scrcpy_mod_chord(vk, 0, key_flags, shift);
         }
     }
     #[cfg(not(windows))]
@@ -1600,6 +1637,54 @@ pub(crate) fn restart_screen_off_args(args: &[String], off: bool) -> Vec<String>
     toggle_record_args(&toggled, None)
 }
 
+/// True when `dumpsys power` reports the device is asleep or dozing (physical screen off
+/// at the OS power layer, which scrcpy's display-power shortcut alone cannot wake).
+pub(crate) fn is_phone_asleep(dumpsys_power: &str) -> bool {
+    dumpsys_power.lines().any(|line| {
+        let t = line.trim();
+        t.contains("mWakefulness=Asleep") || t.contains("mWakefulness=Dozing")
+    })
+}
+
+/// Choose the adb keyevent args for the control bar's Power button: when asleep/dozing,
+/// wake the default display (`-d 0`) via `KEYCODE_WAKEUP` (224); otherwise `KEYCODE_POWER` (26).
+pub(crate) fn resolve_power_key_args(serial: &str, dumpsys_power: &str) -> Vec<String> {
+    if is_phone_asleep(dumpsys_power) {
+        keyevent_args(serial, 224, Some(0))
+    } else {
+        keyevent_args(serial, 26, None)
+    }
+}
+
+async fn query_phone_wakefulness_asleep(app: &AppHandle, serial: &str) -> bool {
+    let Ok(cmd) = adb_cmd(app).await else {
+        return false;
+    };
+    let Ok(out) = cmd
+        .args(["-s", serial, "shell", "dumpsys", "power"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    is_phone_asleep(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn wake_phone_default_display(app: &AppHandle, serial: &str) -> Result<(), String> {
+    let args = keyevent_args(serial, 224, Some(0));
+    let out = adb_cmd(app)
+        .await?
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 /// Toggle scrcpy screen power mode dynamically via shortcut (MOD+o / MOD+Shift+o)
 /// without killing the mirror or dropping the connection.
 #[tauri::command]
@@ -1608,17 +1693,18 @@ pub async fn restart_with_screen_off(
     serial: String,
     off: bool,
 ) -> Result<SessionInfo, String> {
+    if !off && query_phone_wakefulness_asleep(&app, &serial).await {
+        let _ = wake_phone_default_display(&app, &serial).await;
+    }
+
     #[cfg(windows)]
     {
         use windows::core::BOOL;
         use windows::Win32::Foundation::{HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_KEYDOWN,
-            WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WM_KEYUP,
         };
-        extern "system" {
-            fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-        }
 
         struct EnumData {
             target_pid: u32,
@@ -1661,58 +1747,41 @@ pub async fn restart_with_screen_off(
                 unsafe {
                     let (_focus_guard, fg_ok) = focus_scrcpy_for_shortcut(hwnd);
 
-                    const VK_MENU: u8 = 0x12;
+                    const VK_RCONTROL: u8 = 0xA3;
                     const VK_SHIFT: u8 = 0x10;
                     const VK_O: u8 = 0x4F;
-                    const KEYEVENTF_KEYUP: u32 = 0x0002;
 
                     if fg_ok {
-                        keybd_event(VK_MENU, 0x38, 0, 0);
-                        if !off {
-                            keybd_event(VK_SHIFT, 0x2A, 0, 0);
-                        }
-                        keybd_event(VK_O, 0x18, 0, 0);
-                        keybd_event(VK_O, 0x18, KEYEVENTF_KEYUP, 0);
-                        if !off {
-                            keybd_event(VK_SHIFT, 0x2A, KEYEVENTF_KEYUP, 0);
-                        }
-                        keybd_event(VK_MENU, 0x38, KEYEVENTF_KEYUP, 0);
+                        inject_scrcpy_mod_chord(VK_O, 0x18, 0, !off);
                     } else {
                         // Fallback when foreground could not be acquired (e.g. non-active desktop):
-                        // post the full modifier + key sequence directly to the SDL window.
+                        // post the full RCtrl[+Shift]+O sequence directly to the SDL window.
                         use windows::Win32::Foundation::WPARAM;
-                        let lp_alt_down = LPARAM(1 | (0x38isize << 16));
-                        let lp_alt_up = LPARAM(1 | (0x38isize << 16) | (0xC000_0000u32 as isize));
-                        let lp_shift_down = LPARAM(1 | (0x2Aisize << 16) | (1isize << 29));
-                        let lp_shift_up = LPARAM(
-                            1 | (0x2Aisize << 16) | (1isize << 29) | (0xC000_0000u32 as isize),
+                        let lp_rctrl_down = LPARAM(1 | (0x1Disize << 16) | (1isize << 24));
+                        let lp_rctrl_up = LPARAM(
+                            1 | (0x1Disize << 16) | (1isize << 24) | (0xC000_0000u32 as isize),
                         );
-                        let lp_o_down = LPARAM(1 | (0x18isize << 16) | (1isize << 29));
-                        let lp_o_up = LPARAM(
-                            1 | (0x18isize << 16) | (1isize << 29) | (0xC000_0000u32 as isize),
-                        );
+                        let lp_shift_down = LPARAM(1 | (0x2Aisize << 16));
+                        let lp_shift_up = LPARAM(1 | (0x2Aisize << 16) | (0xC000_0000u32 as isize));
+                        let lp_o_down = LPARAM(1 | (0x18isize << 16));
+                        let lp_o_up = LPARAM(1 | (0x18isize << 16) | (0xC000_0000u32 as isize));
                         let _ = PostMessageW(
                             Some(hwnd),
-                            WM_SYSKEYDOWN,
-                            WPARAM(VK_MENU as usize),
-                            lp_alt_down,
+                            WM_KEYDOWN,
+                            WPARAM(VK_RCONTROL as usize),
+                            lp_rctrl_down,
                         );
                         if !off {
                             let _ = PostMessageW(
                                 Some(hwnd),
-                                WM_SYSKEYDOWN,
+                                WM_KEYDOWN,
                                 WPARAM(VK_SHIFT as usize),
                                 lp_shift_down,
                             );
                         }
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_SYSKEYDOWN,
-                            WPARAM(VK_O as usize),
-                            lp_o_down,
-                        );
                         let _ =
-                            PostMessageW(Some(hwnd), WM_SYSKEYUP, WPARAM(VK_O as usize), lp_o_up);
+                            PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_O as usize), lp_o_down);
+                        let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_O as usize), lp_o_up);
                         if !off {
                             let _ = PostMessageW(
                                 Some(hwnd),
@@ -1721,9 +1790,12 @@ pub async fn restart_with_screen_off(
                                 lp_shift_up,
                             );
                         }
-                        let _ =
-                            PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_MENU as usize), lp_alt_up);
-                        let _ = WM_KEYDOWN;
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_KEYUP,
+                            WPARAM(VK_RCONTROL as usize),
+                            lp_rctrl_up,
+                        );
                     }
                 }
 
@@ -1746,24 +1818,34 @@ pub async fn restart_with_screen_off(
     }
 
     // Fallback if window not found or non-windows: restart scrcpy
-    let old = {
+    let ended = {
         let state = app.state::<AppState>();
-        let mut map = state.sessions.lock().map_err(poison_error)?;
-        let key = map
-            .iter()
-            .find(|(_, s)| s.serial == serial)
-            .map(|(k, _)| k.clone());
-        key.and_then(|k| {
-            state.mark_user_stopped(&k);
-            map.remove(&k)
-        })
+        let key = {
+            let map = state.sessions.lock().map_err(poison_error)?;
+            map.iter()
+                .find(|(_, s)| s.serial == serial)
+                .map(|(k, _)| k.clone())
+        };
+        match key {
+            Some(k) => {
+                let res = state.end_session(&k, crate::state::FlexEndPath::Replaced, true)?;
+                if let Some((ref old_s, _)) = res {
+                    state.mark_restarting(&old_s.id);
+                }
+                res
+            }
+            None => None,
+        }
     };
-    let old = old.ok_or_else(|| "no active mirror for this device".to_string())?;
-    let args = restart_screen_off_args(&old.args, off);
+    let (old, flex_req) = ended.ok_or_else(|| "no active mirror for this device".to_string())?;
+    let args = resolve_flex_restart_args(&app, &serial, &restart_screen_off_args(&old.args, off));
     if recording_path_from_args(&old.args).is_some() {
         let _ = stop_child_gracefully(old.child, old.pid, &serial).await;
     } else {
         let _ = old.child.kill();
+    }
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(&app, req).await;
     }
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
@@ -1847,6 +1929,32 @@ async fn stop_child_gracefully(
     child.kill().map_err(|e| e.to_string())
 }
 
+fn cleanup_mirror_window_after_end(app: &AppHandle, serial: &str, pid: u32) {
+    crate::flex_watch::reset_backoff_for_serial(serial);
+    crate::embed::remove_embedded_scrcpy_hwnd_for_pid(serial, pid);
+    if !has_active_session_for_serial(app, serial) {
+        let mirror_label = mirror_label_for_serial(serial);
+        if let Some(w) = app.get_webview_window(&mirror_label) {
+            let _ = w.destroy();
+        }
+        let app_clean = app.clone();
+        let mirror_label_clean = mirror_label.clone();
+        let serial_clean = serial.to_string();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if has_active_session_for_serial(&app_clean, &serial_clean) {
+                    break;
+                }
+                if let Some(w) = app_clean.get_webview_window(&mirror_label_clean) {
+                    let _ = w.destroy();
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// Stop a running session by gracefully closing its scrcpy child.
 #[tauri::command]
 pub async fn stop_mirror(
@@ -1854,85 +1962,92 @@ pub async fn stop_mirror(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    // Take ownership out of the map, then stop outside the lock.
-    let session = state
-        .sessions
-        .lock()
-        .map_err(poison_error)?
-        .remove(&session_id);
-    if let Some(s) = session {
+    // Take ownership out of the map through the single choke point, then stop outside the lock.
+    let ended = state.end_session(&session_id, crate::state::FlexEndPath::UserStop, false)?;
+    if let Some((s, flex_req)) = ended {
         state.mark_user_stopped(&session_id);
         let serial = s.serial.clone();
         let pid = s.pid;
-        let is_flex = s.display_id.is_some()
-            || s.args.iter().any(|a| {
-                a == "--flex-display" || a == "--new-display" || a.starts_with("--new-display=")
-            });
-        if is_flex {
-            let has_other_vd = state
-                .sessions
-                .lock()
-                .map_err(poison_error)?
-                .values()
-                .any(|other| {
-                    other.serial == serial
-                        && (other.display_id.is_some()
-                            || other.args.iter().any(|a| {
-                                a == "--flex-display"
-                                    || a == "--new-display"
-                                    || a.starts_with("--new-display=")
-                            }))
-                });
-            if !has_other_vd {
-                cleanup_flex_display(&app, &serial).await;
-            }
+        cleanup_mirror_window_after_end(&app, &serial, pid);
+        let stop_res = stop_child_gracefully(s.child, pid, &serial).await;
+        if let Some(req) = flex_req {
+            run_flex_end_cleanup(&app, req).await;
         }
-        crate::flex_watch::reset_backoff_for_serial(&serial);
-        crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, pid);
-        if !has_active_session_for_serial(&app, &serial) {
-            let mirror_label = mirror_label_for_serial(&serial);
-            if let Some(w) = app.get_webview_window(&mirror_label) {
-                let _ = w.destroy();
-            }
-            let app_clean = app.clone();
-            let mirror_label_clean = mirror_label.clone();
-            let serial_clean = serial.clone();
-            tauri::async_runtime::spawn(async move {
-                for _ in 0..12 {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                    if has_active_session_for_serial(&app_clean, &serial_clean) {
-                        break;
-                    }
-                    if let Some(w) = app_clean.get_webview_window(&mirror_label_clean) {
-                        let _ = w.destroy();
-                        break;
-                    }
-                }
-            });
-        }
-        stop_child_gracefully(s.child, pid, &serial).await
+        stop_res
     } else {
         Err("no such session".into())
     }
 }
-/// Clean up virtual display remnants on Android: reset density & size, and restart the home launcher
-/// so physical phone display icons and grid layout are restored to native metrics.
-pub async fn cleanup_flex_display(app: &AppHandle, serial: &str) {
-    if let Ok(cmd) = adb_cmd(app).await {
-        let _ = cmd
-            .args(["-s", serial, "shell", "wm", "density", "reset"])
-            .output()
-            .await;
+/// Parse `cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME`:
+/// reads the last non-empty line containing `/` and returns the package name before `/`.
+pub(crate) fn parse_resolved_home_package(stdout: &str) -> Option<String> {
+    let last_line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && l.contains('/'))?;
+    let (pkg, _) = last_line.split_once('/')?;
+    let pkg = pkg.trim();
+    if pkg.is_empty() || pkg.contains(' ') || !pkg.contains('.') {
+        return None;
     }
-    if let Ok(cmd) = adb_cmd(app).await {
-        let _ = cmd
-            .args(["-s", serial, "shell", "wm", "size", "reset"])
-            .output()
-            .await;
+    Some(pkg.to_string())
+}
+
+/// True when the phone screen is awake/on and not locked (keyguard dismissed).
+pub(crate) fn is_screen_on_and_unlocked(power_out: &str, window_out: &str) -> bool {
+    crate::flex_watch::parse_phone_power_state(power_out, window_out, false)
+        == crate::flex_watch::PhonePowerState::Active
+}
+
+async fn query_phone_screen_ready(app: &AppHandle, serial: &str) -> Option<bool> {
+    let cmd = adb_cmd(app).await.ok()?;
+    let out = tokio::time::timeout(
+        crate::flex_watch::power_probe_timeout(),
+        cmd.args(["-s", serial, "shell", crate::flex_watch::POWER_PROBE_SCRIPT])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return None;
     }
-    let mut launcher_pkg: Option<String> = None;
-    if let Ok(cmd) = adb_cmd(app).await {
-        if let Ok(out) = cmd
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (power, window) = stdout.split_once("__FL_WIN__").unwrap_or((&stdout, ""));
+    if power.trim().is_empty() && window.trim().is_empty() {
+        return None;
+    }
+    Some(is_screen_on_and_unlocked(power, window))
+}
+
+async fn is_adb_device_connected(app: &AppHandle, serial: &str) -> bool {
+    let Ok(cmd) = adb_cmd(app).await else {
+        return false;
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cmd.args(["-s", serial, "get-state"]).output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "device"
+        }
+        _ => false,
+    }
+}
+
+async fn restore_home_launcher(
+    app: &AppHandle,
+    serial: &str,
+) -> crate::state::LauncherRestoreResult {
+    use crate::state::LauncherRestoreResult;
+
+    let res = async {
+        let cmd = adb_cmd(app)
+            .await
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        let out = cmd
             .args([
                 "-s",
                 serial,
@@ -1948,33 +2063,231 @@ pub async fn cleanup_flex_display(app: &AppHandle, serial: &str) {
             ])
             .output()
             .await
-        {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                if let Some(pos) = line.find('/') {
-                    let candidate = line[..pos].trim();
-                    if candidate.contains('.') && !candidate.contains(' ') {
-                        launcher_pkg = Some(candidate.to_string());
-                        break;
-                    }
-                }
-            }
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        if !out.status.success() {
+            return Err(LauncherRestoreResult::AdbErr);
         }
-    }
-    if let Some(pkg) = launcher_pkg {
-        if let Ok(cmd) = adb_cmd(app).await {
-            let _ = cmd
-                .args(["-s", serial, "shell", "am", "force-stop", &pkg])
-                .output()
-                .await;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(pkg) = parse_resolved_home_package(&stdout) else {
+            return Err(LauncherRestoreResult::NoHomePkg);
+        };
+        let cmd = adb_cmd(app)
+            .await
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        let stop_out = cmd
+            .args(["-s", serial, "shell", "am", "force-stop", &pkg])
+            .output()
+            .await
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        if !stop_out.status.success() {
+            return Err(LauncherRestoreResult::AdbErr);
         }
+        let cmd = adb_cmd(app)
+            .await
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        let home_out = cmd
+            .args(["-s", serial, "shell", "input", "-d", "0", "keyevent", "3"])
+            .output()
+            .await
+            .map_err(|_| LauncherRestoreResult::AdbErr)?;
+        if !home_out.status.success() {
+            return Err(LauncherRestoreResult::AdbErr);
+        }
+        Ok(LauncherRestoreResult::Ok)
     }
+    .await;
+
+    let result = match res {
+        Ok(r) | Err(r) => r,
+    };
+    crate::kvm::debug_log::note(|| format!("LAUNCHER_RESTORE result={}", result.as_str()));
+    result
+}
+
+/// Core testable executor for the Flex session end choke point.
+pub(crate) async fn execute_flex_end_cleanup_with<
+    FReset,
+    FutReset,
+    FQuery,
+    FutQuery,
+    FRestore,
+    FutRestore,
+    FDefer,
+>(
+    req: &crate::state::FlexCleanupRequest,
+    reset_display: FReset,
+    query_ready: FQuery,
+    run_restore: FRestore,
+    defer_restore: FDefer,
+) -> crate::state::FlexRestoreOutcome
+where
+    FReset: FnOnce() -> FutReset,
+    FutReset: std::future::Future<Output = ()>,
+    FQuery: FnOnce() -> FutQuery,
+    FutQuery: std::future::Future<Output = Option<bool>>,
+    FRestore: FnOnce() -> FutRestore,
+    FutRestore: std::future::Future<Output = crate::state::LauncherRestoreResult>,
+    FDefer: FnOnce(),
+{
+    use crate::state::{decide_flex_restore_outcome, FlexRestoreOutcome};
+
+    if req.skip_for_restart {
+        let outcome = FlexRestoreOutcome::SkippedRestart;
+        crate::kvm::debug_log::note(|| {
+            format!(
+                "FLEX_END path={} restore={}",
+                req.path.as_str(),
+                outcome.as_str()
+            )
+        });
+        return outcome;
+    }
+
+    reset_display().await;
+
+    if !req.restore_launcher {
+        let outcome = FlexRestoreOutcome::SkippedSetting;
+        crate::kvm::debug_log::note(|| {
+            format!(
+                "FLEX_END path={} restore={}",
+                req.path.as_str(),
+                outcome.as_str()
+            )
+        });
+        return outcome;
+    }
+
+    let screen_ready = query_ready().await;
+    let outcome = decide_flex_restore_outcome(false, true, screen_ready);
+    crate::kvm::debug_log::note(|| {
+        format!(
+            "FLEX_END path={} restore={}",
+            req.path.as_str(),
+            outcome.as_str()
+        )
+    });
+
+    match outcome {
+        FlexRestoreOutcome::Run => {
+            let _ = run_restore().await;
+        }
+        FlexRestoreOutcome::Deferred => {
+            defer_restore();
+        }
+        FlexRestoreOutcome::SkippedSetting | FlexRestoreOutcome::SkippedRestart => {}
+    }
+    outcome
+}
+
+async fn reset_flex_display_metrics(app: &AppHandle, serial: &str) {
     if let Ok(cmd) = adb_cmd(app).await {
         let _ = cmd
-            .args(["-s", serial, "shell", "input", "keyevent", "3"])
+            .args(["-s", serial, "shell", "wm", "density", "reset"])
             .output()
             .await;
     }
+    if let Ok(cmd) = adb_cmd(app).await {
+        let _ = cmd
+            .args(["-s", serial, "shell", "wm", "size", "reset"])
+            .output()
+            .await;
+    }
+}
+
+fn spawn_deferred_launcher_restore(app: &AppHandle, serial: &str) {
+    // Screen is off or phone is locked: defer launcher force-stop until the screen wakes
+    // & unlocks during the connection so we never yank a sleeping/busy user to home.
+    let already_pending = app
+        .try_state::<AppState>()
+        .map(|st| {
+            let had = st.has_pending_launcher_restore(serial);
+            st.mark_pending_launcher_restore(serial);
+            had
+        })
+        .unwrap_or(true);
+    if already_pending {
+        return;
+    }
+
+    let app_w = app.clone();
+    let serial_w = serial.to_string();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let still_pending = app_w
+                .try_state::<AppState>()
+                .map(|st| st.has_pending_launcher_restore(&serial_w))
+                .unwrap_or(false);
+            if !still_pending {
+                break;
+            }
+            if !is_adb_device_connected(&app_w, &serial_w).await {
+                if let Some(st) = app_w.try_state::<AppState>() {
+                    st.clear_pending_launcher_restore(&serial_w);
+                }
+                break;
+            }
+            if query_phone_screen_ready(&app_w, &serial_w).await == Some(true) {
+                if let Some(st) = app_w.try_state::<AppState>() {
+                    st.clear_pending_launcher_restore(&serial_w);
+                }
+                let _ = restore_home_launcher(&app_w, &serial_w).await;
+                break;
+            }
+        }
+    });
+}
+
+/// Single choke point for Flex virtual display cleanup and home launcher restore.
+pub async fn run_flex_end_cleanup(app: &AppHandle, req: crate::state::FlexCleanupRequest) {
+    let serial = req.serial.clone();
+    execute_flex_end_cleanup_with(
+        &req,
+        || reset_flex_display_metrics(app, &serial),
+        || async {
+            let ready = query_phone_screen_ready(app, &serial).await;
+            if ready.is_none() && !is_adb_device_connected(app, &serial).await {
+                // Device is already unreachable over ADB: run restore path immediately so
+                // `LAUNCHER_RESTORE result=adb_err` is logged without leaking a 3s poll loop.
+                return Some(true);
+            }
+            ready
+        },
+        || async {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.clear_pending_launcher_restore(&serial);
+            }
+            restore_home_launcher(app, &serial).await
+        },
+        || spawn_deferred_launcher_restore(app, &serial),
+    )
+    .await;
+}
+
+/// Clean up virtual display remnants on Android: reset density & size, and restore the
+/// default home launcher when `restore_launcher` is enabled and the phone is awake and unlocked
+/// (or defer until the next time the screen turns on while connected).
+pub async fn cleanup_flex_display_with_restore(
+    app: &AppHandle,
+    serial: &str,
+    restore_launcher: bool,
+) {
+    run_flex_end_cleanup(
+        app,
+        crate::state::FlexCleanupRequest {
+            serial: serial.to_string(),
+            restore_launcher,
+            path: crate::state::FlexEndPath::UserStop,
+            skip_for_restart: false,
+        },
+    )
+    .await;
+}
+
+/// Clean up virtual display remnants on Android: reset density & size, and restart the home launcher
+/// so physical phone display icons and grid layout are restored to native metrics.
+pub async fn cleanup_flex_display(app: &AppHandle, serial: &str) {
+    cleanup_flex_display_with_restore(app, serial, true).await;
 }
 
 /// Reset any display overrides on the physical device (wm density/size reset + launcher restart).
@@ -2248,10 +2561,58 @@ async fn is_endpoint_unauthorized(app: &AppHandle, endpoint: &str) -> bool {
         .any(|d| d.serial == endpoint && d.state == "unauthorized")
 }
 
+pub(crate) fn end_sessions_for_unexpected_disconnect(app: &AppHandle, serial: &str) {
+    let ended = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.end_sessions_matching(
+                |s| s.serial == serial,
+                crate::state::FlexEndPath::Disconnect,
+                false,
+                false,
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    for (s, flex_req) in ended {
+        cleanup_mirror_window_after_end(app, &s.serial, s.pid);
+        let _ = s.child.kill();
+        if let Some(req) = flex_req {
+            let app_flex = app.clone();
+            tauri::async_runtime::spawn(async move {
+                run_flex_end_cleanup(&app_flex, req).await;
+            });
+        }
+    }
+}
+
 /// Disconnect a wireless device (idempotent).
 #[tauri::command]
 pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Result<(), String> {
     let target = format!("{host}:{port}");
+    let ended = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.end_sessions_matching(
+                |s| s.serial == target,
+                crate::state::FlexEndPath::Disconnect,
+                false,
+                true,
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    for (s, flex_req) in ended {
+        cleanup_mirror_window_after_end(&app, &s.serial, s.pid);
+        if recording_path_from_args(&s.args).is_some() {
+            let _ = stop_child_gracefully(s.child, s.pid, &s.serial).await;
+        } else {
+            let _ = s.child.kill();
+        }
+        if let Some(req) = flex_req {
+            run_flex_end_cleanup(&app, req).await;
+        }
+    }
     let output = adb_cmd(&app)
         .await?
         .args(["disconnect", &target])
@@ -2332,54 +2693,60 @@ pub(crate) fn keyevent_args(serial: &str, keycode: u32, display_id: Option<u32>)
 
 /// Send an Android key event to a device (`adb shell input keyevent`).
 /// Only Flex (virtual display) sessions get `input -d <id>`; Mirror sessions
-/// send the key to the default display.
+/// send the key to the default display. Power (26) while asleep/dozing wakes
+/// the default display via `KEYCODE_WAKEUP` (224).
 #[tauri::command]
 pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Result<(), String> {
-    let targeted = DISPLAY_TARGETED_KEYCODES.contains(&keycode);
-    let target = if targeted {
-        let state = app.state::<AppState>();
-        let sessions = state.sessions.lock().map_err(poison_error)?;
-        match sessions.values().find(|s| s.serial == serial) {
-            Some(s) => nav_target(
-                true,
-                s.display_id,
-                s.args.iter().any(|a| {
-                    a == "--flex-display" || a == "--new-display" || a.starts_with("--new-display=")
-                }),
-                s.display_lookup_done,
-            ),
-            None => NavTarget::Default,
-        }
+    let args = if keycode == 26 && query_phone_wakefulness_asleep(&app, &serial).await {
+        resolve_power_key_args(&serial, "mWakefulness=Asleep")
+    } else if keycode == 224 {
+        keyevent_args(&serial, 224, Some(0))
     } else {
-        NavTarget::Default
-    };
-    let display_id = match target {
-        NavTarget::Default => None,
-        NavTarget::Display(id) => Some(id),
-        NavTarget::Lookup => {
-            let found = match adb_path() {
-                Some(adb) => {
-                    let serial_c = serial.clone();
-                    tokio::task::spawn_blocking(move || query_virtual_display(&adb, &serial_c))
-                        .await
-                        .map_err(|e| e.to_string())?
-                }
-                None => None,
-            };
-            if let Ok(mut sessions) = app.state::<AppState>().sessions.lock() {
-                if let Some(s) = sessions.values_mut().find(|s| s.serial == serial) {
-                    s.display_lookup_done = true;
-                    if let Some((id, size)) = found {
-                        s.display_id = Some(id);
-                        s.virtual_size = Some(size);
+        let targeted = DISPLAY_TARGETED_KEYCODES.contains(&keycode);
+        let target = if targeted {
+            let state = app.state::<AppState>();
+            let sessions = state.sessions.lock().map_err(poison_error)?;
+            match sessions.values().find(|s| s.serial == serial) {
+                Some(s) => nav_target(
+                    true,
+                    s.display_id,
+                    args_is_flex(&s.args),
+                    s.display_lookup_done,
+                ),
+                None => NavTarget::Default,
+            }
+        } else {
+            NavTarget::Default
+        };
+        let display_id = match target {
+            NavTarget::Default => None,
+            NavTarget::Display(id) => Some(id),
+            NavTarget::Lookup => {
+                let found = match adb_path() {
+                    Some(adb) => {
+                        let serial_c = serial.clone();
+                        tokio::task::spawn_blocking(move || query_virtual_display(&adb, &serial_c))
+                            .await
+                            .map_err(|e| e.to_string())?
+                    }
+                    None => None,
+                };
+                if let Ok(mut sessions) = app.state::<AppState>().sessions.lock() {
+                    if let Some(s) = sessions.values_mut().find(|s| s.serial == serial) {
+                        s.display_lookup_done = true;
+                        if let Some((id, size)) = found {
+                            s.display_id = Some(id);
+                            s.virtual_size = Some(size);
+                        }
                     }
                 }
+                found.map(|(d, _)| d)
             }
-            found.map(|(d, _)| d)
-        }
+        };
+        keyevent_args(&serial, keycode, display_id)
     };
 
-    let args = keyevent_args(&serial, keycode, display_id);
+    let woke_from_power = keycode == 26 && args.contains(&"224".to_string());
     eprintln!("send_keyevent: adb {}", args.join(" "));
     let output = adb_cmd(&app)
         .await?
@@ -2388,6 +2755,25 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         .await
         .map_err(|e| e.to_string())?;
     if output.status.success() {
+        if woke_from_power {
+            let had_screen_off = app
+                .try_state::<AppState>()
+                .and_then(|st| {
+                    st.sessions.lock().ok().map(|map| {
+                        map.values().any(|s| {
+                            s.serial == serial && s.args.iter().any(|a| a == "--turn-screen-off")
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            if had_screen_off {
+                let _ = restart_with_screen_off(app.clone(), serial.clone(), false).await;
+            }
+            let _ = app.emit(
+                "screen-power",
+                serde_json::json!({ "serial": serial, "off": false }),
+            );
+        }
         return Ok(());
     }
     let text = format!(
@@ -2994,6 +3380,7 @@ other _weird._tcp 10.0.0.6:1234\n";
             embedded: false,
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
+            restore_launcher_after_flex: true,
         }
     }
 
@@ -3256,6 +3643,49 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         let args = build_scrcpy_args("SER", &s);
         assert!(args.contains(&"--window-borderless".to_string()));
         assert!(args.contains(&"--no-window-aspect-ratio-lock".to_string()));
+    }
+
+    #[test]
+    fn all_scrcpy_sessions_pass_rctrl_shortcut_mod() {
+        let mirror = build_scrcpy_args("SER", &base_settings());
+        assert!(mirror.contains(&"--shortcut-mod=rctrl".to_string()));
+
+        let mut flex_s = base_settings();
+        flex_s.flex_display = true;
+        let flex = build_scrcpy_args("SER", &flex_s);
+        assert!(flex.contains(&"--shortcut-mod=rctrl".to_string()));
+
+        let app_win = build_app_window_args("SER", &flex_s, "com.example.app", "Pixel");
+        assert!(app_win.contains(&"--shortcut-mod=rctrl".to_string()));
+
+        let cam = build_scrcpy_camera_args(
+            "SER",
+            &CameraSettings {
+                facing: "back".into(),
+                camera_id: None,
+                size: None,
+                fps: None,
+                high_speed: false,
+                torch: false,
+                no_audio: false,
+                embedded: false,
+                orientation: None,
+                video_bit_rate: None,
+                video_buffer: None,
+            },
+        );
+        assert!(cam.contains(&"--shortcut-mod=rctrl".to_string()));
+    }
+
+    #[test]
+    fn scrcpy_shortcut_mod_has_no_plus_combination() {
+        let value = SCRCPY_SHORTCUT_MOD_ARG
+            .strip_prefix("--shortcut-mod=")
+            .expect("SCRCPY_SHORTCUT_MOD_ARG must start with --shortcut-mod=");
+        assert!(
+            !value.contains('+'),
+            "scrcpy 5.x rejects '+' combinations in --shortcut-mod: {value}"
+        );
     }
     #[test]
     fn parses_installed_packages_output() {
@@ -4577,13 +5007,16 @@ pub async fn start_recording(
                 });
             }
         }
-        map.remove(&id)
+        state.end_session_in_map(&mut map, &id, crate::state::FlexEndPath::Replaced, true)
     };
 
-    let Some(old) = existing else {
+    let Some((old, flex_req)) = existing else {
         return Err("No active mirror session to record".into());
     };
     state.mark_restarting(&old.id);
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(&app, req).await;
+    }
     let _ = app.emit(
         "session-restarting",
         SessionRestarting {
@@ -4603,7 +5036,11 @@ pub async fn start_recording(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let path_str = path.to_string_lossy().to_string();
-    let new_args = toggle_record_args(&old.args, Some(&path_str));
+    let new_args = resolve_flex_restart_args(
+        &app,
+        &serial,
+        &toggle_record_args(&old.args, Some(&path_str)),
+    );
     let old_mode = old.mode.clone();
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
@@ -4630,13 +5067,16 @@ pub async fn stop_recording(
         let Some(id) = target_id else {
             return Err("No active recording session".into());
         };
-        map.remove(&id)
+        state.end_session_in_map(&mut map, &id, crate::state::FlexEndPath::Replaced, true)
     };
 
-    let Some(old) = existing else {
+    let Some((old, flex_req)) = existing else {
         return Err("No active recording session".into());
     };
     state.mark_restarting(&old.id);
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(&app, req).await;
+    }
     let _ = app.emit(
         "session-restarting",
         SessionRestarting {
@@ -4646,7 +5086,7 @@ pub async fn stop_recording(
         },
     );
 
-    let new_args = toggle_record_args(&old.args, None);
+    let new_args = resolve_flex_restart_args(&app, &serial, &toggle_record_args(&old.args, None));
     let old_mode = old.mode.clone();
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
@@ -4701,24 +5141,36 @@ pub async fn restart_with_audio_buffer(
             .map(|(id, _)| id.clone());
         match target_id {
             Some(id) => {
-                let removed = map.remove(&id);
-                if let Some(ref s) = removed {
+                let res = state.end_session_in_map(
+                    &mut map,
+                    &id,
+                    crate::state::FlexEndPath::Replaced,
+                    true,
+                );
+                if let Some((ref s, _)) = res {
                     state.mark_restarting(&s.id);
                 }
-                removed
+                res
             }
             None => return Ok(None),
         }
     };
 
-    let Some(old) = existing else {
+    let Some((old, flex_req)) = existing else {
         return Ok(None);
     };
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(&app, req).await;
+    }
 
     let old_id = old.id.clone();
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
-    let new_args = toggle_record_args(&update_audio_buffer_args(&old.args, target_ms), None);
+    let new_args = resolve_flex_restart_args(
+        &app,
+        &serial,
+        &toggle_record_args(&update_audio_buffer_args(&old.args, target_ms), None),
+    );
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
         secure_detection: old.wake.secure_detection,
@@ -4765,30 +5217,32 @@ pub async fn restart_with_audio_buffer(
     }
 }
 
-/// Restart a stalled Flex session in place without closing its embedded host window.
+/// Restart a stalled or orientation-mismatched Flex session in place without closing its embedded host window.
 pub(crate) async fn restart_flex_session_in_place(
     app: &AppHandle,
     session_id: &str,
 ) -> Result<SessionInfo, String> {
-    let old = {
+    let existing = {
         let state = app.state::<AppState>();
-        let mut map = state.sessions.lock().map_err(poison_error)?;
-        let removed = map.remove(session_id);
-        if let Some(ref s) = removed {
+        let removed = state.end_session(session_id, crate::state::FlexEndPath::Replaced, true)?;
+        if let Some((ref s, _)) = removed {
             state.mark_restarting(&s.id);
         }
         removed
     };
 
-    let Some(old) = old else {
+    let Some((old, flex_req)) = existing else {
         return Err("Flex session already ended".into());
     };
+    if let Some(req) = flex_req {
+        run_flex_end_cleanup(app, req).await;
+    }
 
     let serial = old.serial.clone();
     let old_id = old.id.clone();
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
-    let new_args = toggle_record_args(&old.args, None);
+    let new_args = resolve_flex_restart_args(app, &serial, &toggle_record_args(&old.args, None));
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
         secure_detection: old.wake.secure_detection,
@@ -5074,6 +5528,7 @@ mod spec20_tests {
             embedded: false,
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
+            restore_launcher_after_flex: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -5105,6 +5560,7 @@ mod spec20_tests {
             embedded: false,
             hide_virtual_taskbar: false,
             audio_buffer: AudioBufferSetting::Auto,
+            restore_launcher_after_flex: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));
@@ -5383,5 +5839,214 @@ mod spec20_tests {
         let degraded = degrade_args(&args);
         assert!(degraded.contains(&"--no-audio".to_string()));
         assert!(!degraded.iter().any(|a| a.starts_with("--audio-buffer=")));
+    }
+
+    #[test]
+    fn parses_resolved_home_package_from_last_line() {
+        let out = "\
+priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+com.android.settings/com.android.settings.FallbackHome
+com.example.launcher/com.example.launcher.HomeActivity
+";
+        assert_eq!(
+            parse_resolved_home_package(out).as_deref(),
+            Some("com.example.launcher")
+        );
+        assert_eq!(parse_resolved_home_package("No activity found\n"), None);
+        assert_eq!(parse_resolved_home_package(""), None);
+    }
+
+    #[test]
+    fn screen_on_and_unlocked_requires_awake_on_and_no_keyguard() {
+        let awake_on = "  mWakefulness=Awake\n  Display Power: state=ON\n";
+        let asleep = "  mWakefulness=Asleep\n  Display Power: state=OFF\n";
+        let unlocked = "  mShowingLockscreen=false\n  mKeyguardShowing=false\n";
+        let locked = "  mShowingLockscreen=true\n  mKeyguardShowing=true\n";
+        assert!(is_screen_on_and_unlocked(awake_on, unlocked));
+        assert!(!is_screen_on_and_unlocked(awake_on, locked));
+        assert!(!is_screen_on_and_unlocked(asleep, unlocked));
+    }
+
+    #[test]
+    fn power_key_wakes_asleep_or_dozing_on_default_display_only() {
+        assert!(is_phone_asleep("  mWakefulness=Asleep\n"));
+        assert!(is_phone_asleep("  mWakefulness=Dozing\n"));
+        assert!(!is_phone_asleep("  mWakefulness=Awake\n"));
+
+        assert_eq!(
+            resolve_power_key_args("SER1", "  mWakefulness=Asleep\n"),
+            vec!["-s", "SER1", "shell", "input", "-d", "0", "keyevent", "224"]
+        );
+        assert_eq!(
+            resolve_power_key_args("SER1", "  mWakefulness=Dozing\n"),
+            vec!["-s", "SER1", "shell", "input", "-d", "0", "keyevent", "224"]
+        );
+        assert_eq!(
+            resolve_power_key_args("SER1", "  mWakefulness=Awake\n"),
+            vec!["-s", "SER1", "shell", "input", "keyevent", "26"]
+        );
+    }
+
+    #[test]
+    fn update_new_display_args_preserves_dpi_and_replaces_stale_size() {
+        let base = vec![
+            "--serial".to_string(),
+            "S1".to_string(),
+            "--new-display".to_string(),
+            "--flex-display".to_string(),
+        ];
+        assert_eq!(
+            update_new_display_args(&base, Some((524, 1030))),
+            vec!["--serial", "S1", "--new-display=524x1030", "--flex-display"]
+        );
+
+        let with_dpi = vec![
+            "--serial".to_string(),
+            "S1".to_string(),
+            "--new-display=1920x1080/240".to_string(),
+            "--flex-display".to_string(),
+        ];
+        assert_eq!(
+            update_new_display_args(&with_dpi, Some((720, 1280))),
+            vec![
+                "--serial",
+                "S1",
+                "--new-display=720x1280/240",
+                "--flex-display"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn flex_end_cleanup_runs_restore_once_per_end_path_and_skips_restart_setting_or_locked() {
+        use crate::state::{
+            FlexCleanupRequest, FlexEndPath, FlexRestoreOutcome, LauncherRestoreResult,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let paths = [
+            FlexEndPath::UserStop,
+            FlexEndPath::WindowClose,
+            FlexEndPath::ProcessExit,
+            FlexEndPath::Replaced,
+            FlexEndPath::Disconnect,
+        ];
+
+        for path in paths {
+            let resets = AtomicUsize::new(0);
+            let restores = AtomicUsize::new(0);
+            let defers = AtomicUsize::new(0);
+            let req = FlexCleanupRequest {
+                serial: "SER1".to_string(),
+                restore_launcher: true,
+                path,
+                skip_for_restart: false,
+            };
+            let outcome = execute_flex_end_cleanup_with(
+                &req,
+                || async {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                },
+                || async { Some(true) },
+                || async {
+                    restores.fetch_add(1, Ordering::SeqCst);
+                    LauncherRestoreResult::Ok
+                },
+                || {
+                    defers.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+            assert_eq!(outcome, FlexRestoreOutcome::Run);
+            assert_eq!(resets.load(Ordering::SeqCst), 1);
+            assert_eq!(restores.load(Ordering::SeqCst), 1);
+            assert_eq!(defers.load(Ordering::SeqCst), 0);
+        }
+
+        // In-place restart skips both display reset and launcher restore.
+        let resets = AtomicUsize::new(0);
+        let restores = AtomicUsize::new(0);
+        let defers = AtomicUsize::new(0);
+        let restart_req = FlexCleanupRequest {
+            serial: "SER1".to_string(),
+            restore_launcher: true,
+            path: FlexEndPath::Replaced,
+            skip_for_restart: true,
+        };
+        let outcome = execute_flex_end_cleanup_with(
+            &restart_req,
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+            },
+            || async { Some(true) },
+            || async {
+                restores.fetch_add(1, Ordering::SeqCst);
+                LauncherRestoreResult::Ok
+            },
+            || {
+                defers.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(outcome, FlexRestoreOutcome::SkippedRestart);
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+        assert_eq!(defers.load(Ordering::SeqCst), 0);
+
+        // Setting disabled: resets display, skips launcher restore.
+        let resets = AtomicUsize::new(0);
+        let restores = AtomicUsize::new(0);
+        let setting_off = FlexCleanupRequest {
+            serial: "SER1".to_string(),
+            restore_launcher: false,
+            path: FlexEndPath::UserStop,
+            skip_for_restart: false,
+        };
+        let outcome = execute_flex_end_cleanup_with(
+            &setting_off,
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+            },
+            || async { Some(true) },
+            || async {
+                restores.fetch_add(1, Ordering::SeqCst);
+                LauncherRestoreResult::Ok
+            },
+            || {},
+        )
+        .await;
+        assert_eq!(outcome, FlexRestoreOutcome::SkippedSetting);
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+
+        // Screen asleep/locked: resets display, defers launcher restore.
+        let resets = AtomicUsize::new(0);
+        let restores = AtomicUsize::new(0);
+        let defers = AtomicUsize::new(0);
+        let locked = FlexCleanupRequest {
+            serial: "SER1".to_string(),
+            restore_launcher: true,
+            path: FlexEndPath::WindowClose,
+            skip_for_restart: false,
+        };
+        let outcome = execute_flex_end_cleanup_with(
+            &locked,
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+            },
+            || async { Some(false) },
+            || async {
+                restores.fetch_add(1, Ordering::SeqCst);
+                LauncherRestoreResult::Ok
+            },
+            || {
+                defers.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(outcome, FlexRestoreOutcome::Deferred);
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+        assert_eq!(defers.load(Ordering::SeqCst), 1);
     }
 }
