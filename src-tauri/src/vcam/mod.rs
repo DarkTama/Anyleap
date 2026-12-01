@@ -1,10 +1,19 @@
 //! Native Windows 11 Media Foundation virtual camera lifecycle & registration (`SPEC-32`).
 
 #[cfg(windows)]
+pub mod mf_decoder;
+#[cfg(windows)]
+pub mod pipeline;
+pub mod scrcpy_stream;
+#[cfg(windows)]
 mod win11;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
+
+use crate::commands::CameraSettings;
+#[cfg(not(windows))]
+use crate::commands::SessionInfo;
 
 pub const WIN11_MIN_BUILD: u32 = 22000;
 
@@ -76,6 +85,31 @@ pub use win11::VcamState;
 #[derive(Default)]
 pub struct VcamState;
 
+/// Pure decision helper: native virtual camera is used only on Win11+ when registered and enabled.
+pub fn decide_native_vcam(
+    supported: bool,
+    registered: bool,
+    virtual_camera_pref: Option<bool>,
+) -> bool {
+    supported && registered && virtual_camera_pref.unwrap_or(true)
+}
+
+pub fn should_use_native_vcam(settings: &CameraSettings) -> bool {
+    #[cfg(windows)]
+    {
+        decide_native_vcam(
+            win11::is_mf_vcam_supported(),
+            win11::is_vcam_registered(),
+            settings.virtual_camera,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = settings;
+        false
+    }
+}
+
 #[cfg(not(windows))]
 impl VcamState {
     pub fn status(&self) -> VcamStatus {
@@ -89,6 +123,20 @@ impl VcamState {
             dll_path: None,
         }
     }
+
+    pub fn active_session_info(&self) -> Option<SessionInfo> {
+        None
+    }
+
+    pub fn stop_if_session(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    pub fn handle_shortcut(&self, _serial: &str, _action: &str) -> Option<Result<(), String>> {
+        None
+    }
+
+    pub fn set_mirror_horizontal(&self, _enabled: bool) {}
 
     pub fn stop(&self) {}
 }
@@ -147,6 +195,12 @@ pub fn stop_vcam(app: AppHandle) -> VcamStatus {
     state.status()
 }
 
+#[tauri::command]
+pub fn set_vcam_mirror(app: AppHandle, enabled: bool) -> Result<(), String> {
+    app.state::<VcamState>().set_mirror_horizontal(enabled);
+    Ok(())
+}
+
 pub fn on_app_exit(app: &AppHandle) {
     if let Some(state) = app.try_state::<VcamState>() {
         state.stop();
@@ -200,5 +254,14 @@ mod tests {
         );
         assert!(unreg.contains("HKEY_LOCAL_MACHINE"));
         assert!(unreg.contains("Remove-Item"));
+    }
+
+    #[test]
+    fn native_vcam_selection_respects_win11_registration_and_pref() {
+        assert!(!decide_native_vcam(false, true, Some(true)));
+        assert!(!decide_native_vcam(true, false, Some(true)));
+        assert!(!decide_native_vcam(true, true, Some(false)));
+        assert!(decide_native_vcam(true, true, None));
+        assert!(decide_native_vcam(true, true, Some(true)));
     }
 }
