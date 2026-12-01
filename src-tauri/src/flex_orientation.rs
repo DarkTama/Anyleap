@@ -1,0 +1,886 @@
+//! Flex virtual-display orientation follow, self-heal, and manual switch.
+//!
+//! Apps running on the Flex `--new-display` virtual display keep full freedom to
+//! request portrait or landscape (`wm set-ignore-orientation-request` and
+//! `user-rotation lock` are never used). Instead:
+//! 1. **Follow**: when the virtual display rotates (`rotation % 2 == 1`) or swaps
+//!    aspect relative to the window for 2 consecutive reads, AnyLeap adapts the
+//!    desktop window between landscape and portrait so the picture stays upright,
+//!    saving the pre-follow size and restoring it once rotation returns to 0.
+//! 2. **Self-heal**: if window and display aspects still disagree after 2 reads,
+//!    AnyLeap re-pushes the current window viewport size to scrcpy; if the
+//!    mismatch persists, it performs at most one in-place Flex restart per 30 s
+//!    using the live window size.
+//! 3. **Manual switch**: the control-bar button swaps the Flex window between
+//!    portrait and landscape (clamped to the monitor work area) and suppresses
+//!    automatic follow reversals during a cooldown/override window so manual
+//!    choices never fight an app's orientation request in a loop.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tauri::AppHandle;
+
+/// Half-open orientation aspect classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aspect {
+    Portrait,
+    Landscape,
+}
+
+impl Aspect {
+    pub fn from_size(w: u32, h: u32) -> Self {
+        if h > w {
+            Self::Portrait
+        } else {
+            Self::Landscape
+        }
+    }
+}
+
+/// Live virtual display state parsed from `adb shell dumpsys display`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplayInfo {
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Android surface rotation quadrant: 0 = 0°, 1 = 90°, 2 = 180°, 3 = 270°.
+    pub rotation: u8,
+}
+
+fn extract_rotation_token(line: &str) -> Option<u8> {
+    if let Some(rest) = line.split("rotation ").nth(1) {
+        let tok = rest.split([',', ' ', ')']).next().unwrap_or("").trim();
+        if let Ok(r) = tok.parse::<u8>() {
+            return Some(r % 4);
+        }
+    }
+    if let Some(rest) = line.split("mRotation=").nth(1) {
+        let tok = rest.split([',', ' ', ')']).next().unwrap_or("").trim();
+        if let Ok(r) = tok.parse::<u8>() {
+            return Some(r % 4);
+        }
+    }
+    if line.contains("ROTATION_90") {
+        return Some(1);
+    }
+    if line.contains("ROTATION_180") {
+        return Some(2);
+    }
+    if line.contains("ROTATION_270") {
+        return Some(3);
+    }
+    if line.contains("ROTATION_0") {
+        return Some(0);
+    }
+    None
+}
+
+fn parse_display_info_line(line: &str) -> Option<(VirtualDisplayInfo, bool)> {
+    if !line.contains("DisplayInfo{\"scrcpy\"") {
+        return None;
+    }
+    let rest = line.split("displayId ").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let display_id = digits.parse::<u32>().ok()?;
+    let real = line.split(" real ").nth(1)?;
+    let (w_str, h_rest) = real.split_once(" x ")?;
+    let h_digits: String = h_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let width = w_str.trim().parse::<u32>().ok()?;
+    let height = h_digits.parse::<u32>().ok()?;
+    let rotation = extract_rotation_token(line).unwrap_or(0);
+    let is_override = line.contains("mOverrideDisplayInfo");
+    Some((
+        VirtualDisplayInfo {
+            display_id,
+            width,
+            height,
+            rotation,
+        },
+        is_override,
+    ))
+}
+
+/// Parse the scrcpy virtual display's live id, size, and rotation from `dumpsys display`.
+///
+/// Prefers `mOverrideDisplayInfo` (live rotated dimensions and rotation) over
+/// `mBaseDisplayInfo` when both exist for the target display.
+pub fn parse_virtual_display_info(
+    dumpsys: &str,
+    preferred_id: Option<u32>,
+) -> Option<VirtualDisplayInfo> {
+    let mut best_override: Option<VirtualDisplayInfo> = None;
+    let mut best_base: Option<VirtualDisplayInfo> = None;
+    let mut fallback_override: Option<VirtualDisplayInfo> = None;
+    let mut fallback_base: Option<VirtualDisplayInfo> = None;
+
+    // Track LogicalDisplay block-level `mRotation=` in case rotation appears on a
+    // sibling line after `DisplayInfo{"scrcpy", ...}` rather than inline.
+    let mut active_id: Option<u32> = None;
+    let mut block_rotation: HashMap<u32, u8> = HashMap::new();
+
+    for line in dumpsys.lines() {
+        if let Some((info, is_override)) = parse_display_info_line(line) {
+            active_id = Some(info.display_id);
+            if preferred_id == Some(info.display_id) {
+                if is_override {
+                    best_override = Some(info);
+                } else if best_base.is_none() {
+                    best_base = Some(info);
+                }
+            } else if is_override && fallback_override.is_none() {
+                fallback_override = Some(info);
+            } else if !is_override && fallback_base.is_none() {
+                fallback_base = Some(info);
+            }
+            continue;
+        }
+        if let Some(id) = active_id {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("DisplayInfo{") {
+                active_id = None;
+            } else if line.contains("mRotation=") {
+                if let Some(rot) = extract_rotation_token(line) {
+                    block_rotation.insert(id, rot);
+                }
+            }
+        }
+    }
+
+    let mut chosen = best_override
+        .or(best_base)
+        .or(fallback_override)
+        .or(fallback_base)?;
+    if chosen.rotation == 0 {
+        if let Some(&rot) = block_rotation.get(&chosen.display_id) {
+            chosen.rotation = rot;
+        }
+    }
+    Some(chosen)
+}
+
+/// Consecutive matching reads required before acting on follow/mismatch.
+pub const REQUIRED_ORIENTATION_READS: u32 = 2;
+/// Cooldown after an automatic follow window swap (ms).
+pub const FOLLOW_COOLDOWN_MS: u64 = 3_000;
+/// Cooldown after a manual orientation switch (ms).
+pub const MANUAL_COOLDOWN_MS: u64 = 10_000;
+/// Minimum interval between automatic in-place Flex restarts (ms).
+pub const RESTART_COOLDOWN_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientationObs {
+    pub display_w: u32,
+    pub display_h: u32,
+    pub rotation: u8,
+    pub window_w: u32,
+    pub window_h: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrientationAction {
+    None,
+    AdaptWindow { target_w: u32, target_h: u32 },
+    ResyncSize { width: u32, height: u32 },
+    RestartInPlace,
+}
+
+/// Pure per-session state machine for Flex orientation follow, self-heal, and manual override.
+#[derive(Debug, Default)]
+pub struct OrientationTracker {
+    pre_follow_size: Option<(u32, u32)>,
+    consecutive_follow: u32,
+    consecutive_return: u32,
+    consecutive_mismatch: u32,
+    resynced_for_mismatch: bool,
+    follow_cooldown_until_ms: u64,
+    manual_cooldown_until_ms: u64,
+    manual_override_rotation: Option<u8>,
+    last_restart_ms: Option<u64>,
+    last_seen_rotation: Option<u8>,
+}
+
+impl OrientationTracker {
+    /// Record a user-initiated manual portrait/landscape switch so follow mode cooperates
+    /// with app orientation requests instead of fighting in a loop.
+    pub fn notify_manual_switch(&mut self, current_rotation: u8, now_ms: u64) {
+        self.pre_follow_size = None;
+        self.consecutive_follow = 0;
+        self.consecutive_return = 0;
+        self.consecutive_mismatch = 0;
+        self.resynced_for_mismatch = false;
+        self.manual_cooldown_until_ms = now_ms.saturating_add(MANUAL_COOLDOWN_MS);
+        self.manual_override_rotation = Some(current_rotation % 4);
+    }
+
+    pub fn step(&mut self, obs: OrientationObs, now_ms: u64) -> OrientationAction {
+        if obs.display_w == 0 || obs.display_h == 0 || obs.window_w == 0 || obs.window_h == 0 {
+            return OrientationAction::None;
+        }
+
+        let rot = obs.rotation % 4;
+        let rotated_quarter = rot == 1 || rot == 3;
+        let display_aspect = Aspect::from_size(obs.display_w, obs.display_h);
+        let window_aspect = Aspect::from_size(obs.window_w, obs.window_h);
+
+        // If a manual switch suppressed follow for a non-zero rotation, lift the override
+        // once the app's rotation actually changes (e.g. app closed and rotation returned to 0).
+        if let Some(ov_rot) = self.manual_override_rotation {
+            if ov_rot != rot && self.last_seen_rotation == Some(ov_rot) {
+                self.manual_override_rotation = None;
+            }
+        }
+        self.last_seen_rotation = Some(rot);
+
+        if now_ms < self.manual_cooldown_until_ms {
+            self.consecutive_follow = 0;
+            self.consecutive_return = 0;
+            self.consecutive_mismatch = 0;
+            return OrientationAction::None;
+        }
+
+        let manual_locks_nonzero_follow =
+            rotated_quarter && self.manual_override_rotation == Some(rot);
+
+        // Layer 1 (FOLLOW): adapt window when virtual display rotates 90°/270°,
+        // and restore previous window size when rotation returns to 0.
+        if now_ms >= self.follow_cooldown_until_ms && !manual_locks_nonzero_follow {
+            if self.pre_follow_size.is_none() && rotated_quarter && display_aspect != window_aspect
+            {
+                self.consecutive_follow += 1;
+                self.consecutive_return = 0;
+                if self.consecutive_follow >= REQUIRED_ORIENTATION_READS {
+                    self.consecutive_follow = 0;
+                    self.consecutive_mismatch = 0;
+                    self.resynced_for_mismatch = false;
+                    self.pre_follow_size = Some((obs.window_w, obs.window_h));
+                    self.follow_cooldown_until_ms = now_ms.saturating_add(FOLLOW_COOLDOWN_MS);
+                    return OrientationAction::AdaptWindow {
+                        target_w: obs.window_h,
+                        target_h: obs.window_w,
+                    };
+                }
+                return OrientationAction::None;
+            } else {
+                self.consecutive_follow = 0;
+            }
+
+            if let Some((prev_w, prev_h)) = self.pre_follow_size {
+                if rot == 0 {
+                    self.consecutive_return += 1;
+                    if self.consecutive_return >= REQUIRED_ORIENTATION_READS {
+                        self.consecutive_return = 0;
+                        self.consecutive_mismatch = 0;
+                        self.resynced_for_mismatch = false;
+                        self.pre_follow_size = None;
+                        self.follow_cooldown_until_ms = now_ms.saturating_add(FOLLOW_COOLDOWN_MS);
+                        return OrientationAction::AdaptWindow {
+                            target_w: prev_w,
+                            target_h: prev_h,
+                        };
+                    }
+                    return OrientationAction::None;
+                } else {
+                    self.consecutive_return = 0;
+                }
+            }
+        } else {
+            self.consecutive_follow = 0;
+            self.consecutive_return = 0;
+        }
+
+        // Layer 2 (Self-heal): window and display aspects must agree (and picture not sideways).
+        if display_aspect != window_aspect && !manual_locks_nonzero_follow {
+            self.consecutive_mismatch += 1;
+            if self.consecutive_mismatch < REQUIRED_ORIENTATION_READS {
+                return OrientationAction::None;
+            }
+            if !self.resynced_for_mismatch {
+                self.resynced_for_mismatch = true;
+                return OrientationAction::ResyncSize {
+                    width: obs.window_w,
+                    height: obs.window_h,
+                };
+            }
+            let can_restart = self
+                .last_restart_ms
+                .map(|last| now_ms.saturating_sub(last) >= RESTART_COOLDOWN_MS)
+                .unwrap_or(true);
+            if can_restart {
+                self.last_restart_ms = Some(now_ms);
+                self.consecutive_mismatch = 0;
+                self.resynced_for_mismatch = false;
+                return OrientationAction::RestartInPlace;
+            }
+            return OrientationAction::None;
+        }
+
+        self.consecutive_mismatch = 0;
+        self.resynced_for_mismatch = false;
+        OrientationAction::None
+    }
+}
+
+/// Monitor work area rectangle in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Fit a resized window `(target_w, target_h)` near `(cur_x, cur_y)` inside `work`,
+/// preserving the target aspect ratio if scaled down to fit the monitor.
+pub fn fit_swapped_window_rect(
+    cur_x: i32,
+    cur_y: i32,
+    target_w: i32,
+    target_h: i32,
+    work: WorkRect,
+) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(320);
+    let mut w = target_w.max(320);
+    let mut h = target_h.max(320);
+
+    if w > work_w || h > work_h {
+        let sx = work_w as f64 / w as f64;
+        let sy = work_h as f64 / h as f64;
+        let scale = sx.min(sy).min(1.0);
+        w = ((w as f64) * scale).floor().max(320.0) as i32;
+        h = ((h as f64) * scale).floor().max(320.0) as i32;
+    }
+
+    let max_x = work.right - w;
+    let max_y = work.bottom - h;
+    let x = cur_x.clamp(work.left, max_x.max(work.left));
+    let y = cur_y.clamp(work.top, max_y.max(work.top));
+    (x, y, w, h)
+}
+
+static TRACKERS: OnceLock<Mutex<HashMap<String, OrientationTracker>>> = OnceLock::new();
+
+fn trackers() -> &'static Mutex<HashMap<String, OrientationTracker>> {
+    TRACKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn retain_trackers(active_serials: &[String]) {
+    if let Ok(mut map) = trackers().lock() {
+        map.retain(|s, _| active_serials.iter().any(|a| a == s));
+    }
+}
+
+#[cfg(windows)]
+mod win_flex {
+    use super::{fit_swapped_window_rect, WorkRect};
+    use tauri::{AppHandle, Manager};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetClientRect, GetWindowRect, IsIconic, SetWindowPos, HWND_TOP,
+        SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    unsafe fn monitor_work_rect(hwnd: HWND) -> WorkRect {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            WorkRect {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            }
+        } else {
+            WorkRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    }
+
+    fn find_standalone_hwnd(serial: &str) -> Option<HWND> {
+        let title = format!("AnyLeap — {}", serial);
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }.ok()?;
+        (!hwnd.0.is_null()).then_some(hwnd)
+    }
+
+    pub fn get_flex_window_viewport_size_impl(app: &AppHandle, serial: &str) -> Option<(u32, u32)> {
+        let label = crate::commands::mirror_label_for_serial(serial);
+        if let Some(win) = app.get_webview_window(&label) {
+            let hwnd = HWND(win.hwnd().ok()?.0);
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                return None;
+            }
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+                return None;
+            }
+            let title_h = (36.0 * scale).round() as i32;
+            let sidebar_w = (60.0 * scale).round() as i32;
+            let vp_w = client.right - client.left - sidebar_w;
+            let vp_h = client.bottom - client.top - title_h;
+            let (w, h) = crate::embed::safe_embed_size(vp_w, vp_h, false)?;
+            return Some((w as u32, h as u32));
+        }
+        let hwnd = find_standalone_hwnd(serial)?;
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return None;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+            return None;
+        }
+        let w = (client.right - client.left).max(0) as u32;
+        let h = (client.bottom - client.top).max(0) as u32;
+        if w == 0 || h == 0 {
+            None
+        } else {
+            Some((w, h))
+        }
+    }
+
+    pub fn resize_flex_window_impl(
+        app: &AppHandle,
+        serial: &str,
+        target_vp_w: u32,
+        target_vp_h: u32,
+    ) -> Result<(u32, u32), String> {
+        let label = crate::commands::mirror_label_for_serial(serial);
+        if let Some(win) = app.get_webview_window(&label) {
+            let hwnd_raw = win.hwnd().map_err(|e| e.to_string())?.0 as isize;
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let title_h = (36.0 * scale).round() as i32;
+            let sidebar_w = (60.0 * scale).round() as i32;
+            let (vp_w, vp_h) = crate::embed::safe_embed_size(
+                i32::try_from(target_vp_w).unwrap_or(i32::MAX),
+                i32::try_from(target_vp_h).unwrap_or(i32::MAX),
+                false,
+            )
+            .ok_or_else(|| "Invalid Flex viewport size".to_string())?;
+
+            let (tx, rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
+            let app_clone = app.clone();
+            let label_clone = label.clone();
+            let serial_clone = serial.to_string();
+            win.run_on_main_thread(move || {
+                let hwnd = HWND(hwnd_raw as *mut _);
+                let mut wr = RECT::default();
+                let mut cr = RECT::default();
+                unsafe {
+                    if GetWindowRect(hwnd, &mut wr).is_err()
+                        || GetClientRect(hwnd, &mut cr).is_err()
+                    {
+                        let _ = tx.send(Err("Failed to read mirror window bounds".into()));
+                        return;
+                    }
+                    let frame_w = (wr.right - wr.left) - (cr.right - cr.left);
+                    let frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+                    let desired_outer_w = vp_w + sidebar_w + frame_w;
+                    let desired_outer_h = vp_h + title_h + frame_h;
+                    let work = monitor_work_rect(hwnd);
+                    let (nx, ny, nw, nh) = fit_swapped_window_rect(
+                        wr.left,
+                        wr.top,
+                        desired_outer_w,
+                        desired_outer_h,
+                        work,
+                    );
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let new_vp_w =
+                        (nw - frame_w - sidebar_w).max(crate::embed::MIN_EMBED_SIDE) as u32;
+                    let new_vp_h =
+                        (nh - frame_h - title_h).max(crate::embed::MIN_EMBED_SIDE) as u32;
+                    let _ = crate::embed::resize_embedded_mirror(
+                        app_clone,
+                        label_clone,
+                        serial_clone,
+                        new_vp_w,
+                        new_vp_h,
+                        Some(0),
+                        Some(title_h),
+                    );
+                    let _ = tx.send(Ok((new_vp_w, new_vp_h)));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            return rx.recv().map_err(|e| e.to_string())?;
+        }
+
+        let hwnd = find_standalone_hwnd(serial)
+            .ok_or_else(|| "No active Flex mirror window found".to_string())?;
+        unsafe {
+            let mut wr = RECT::default();
+            let mut cr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+                return Err("Failed to read scrcpy window bounds".into());
+            }
+            let frame_w = (wr.right - wr.left) - (cr.right - cr.left);
+            let frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+            let desired_outer_w = target_vp_w as i32 + frame_w;
+            let desired_outer_h = target_vp_h as i32 + frame_h;
+            let work = monitor_work_rect(hwnd);
+            let (nx, ny, nw, nh) =
+                fit_swapped_window_rect(wr.left, wr.top, desired_outer_w, desired_outer_h, work);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                nx,
+                ny,
+                nw,
+                nh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let new_vp_w = (nw - frame_w).max(1) as u32;
+            let new_vp_h = (nh - frame_h).max(1) as u32;
+            Ok((new_vp_w, new_vp_h))
+        }
+    }
+}
+
+/// Live viewport `(width, height)` of the Flex mirror window, never from cached session fields.
+pub fn get_flex_window_viewport_size(app: &AppHandle, serial: &str) -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        win_flex::get_flex_window_viewport_size_impl(app, serial)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, serial);
+        None
+    }
+}
+
+/// Resize the Flex window so its viewport matches `(target_vp_w, target_vp_h)` and sync scrcpy.
+pub fn resize_flex_window(
+    app: &AppHandle,
+    serial: &str,
+    target_vp_w: u32,
+    target_vp_h: u32,
+) -> Result<(u32, u32), String> {
+    #[cfg(windows)]
+    {
+        win_flex::resize_flex_window_impl(app, serial, target_vp_w, target_vp_h)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, serial, target_vp_w, target_vp_h);
+        Err("Flex window resize is only supported on Windows".to_string())
+    }
+}
+
+/// Feed a fresh `dumpsys display` Flex observation into the per-serial orientation tracker
+/// and execute any follow / self-heal action outside locks.
+pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: VirtualDisplayInfo) {
+    let Some((win_w, win_h)) = get_flex_window_viewport_size(app, serial) else {
+        return;
+    };
+    let action = {
+        let Ok(mut map) = trackers().lock() else {
+            return;
+        };
+        let tracker = map.entry(serial.to_string()).or_default();
+        tracker.step(
+            OrientationObs {
+                display_w: info.width,
+                display_h: info.height,
+                rotation: info.rotation,
+                window_w: win_w,
+                window_h: win_h,
+            },
+            now_ms(),
+        )
+    };
+
+    match action {
+        OrientationAction::None => {}
+        OrientationAction::AdaptWindow { target_w, target_h } => {
+            let _ = resize_flex_window(app, serial, target_w, target_h);
+        }
+        OrientationAction::ResyncSize { width, height } => {
+            let _ = resize_flex_window(app, serial, width, height);
+        }
+        OrientationAction::RestartInPlace => {
+            let app_c = app.clone();
+            let sid = session_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::commands::restart_flex_session_in_place(&app_c, &sid).await;
+            });
+        }
+    }
+}
+
+/// Manual Flex portrait/landscape switch: swaps client viewport width/height, keeps the
+/// window on screen, re-syncs the virtual display size, and sets manual cooldown/hysteresis.
+#[tauri::command]
+pub async fn toggle_flex_orientation(app: AppHandle, serial: String) -> Result<String, String> {
+    let (cur_w, cur_h) = get_flex_window_viewport_size(&app, &serial)
+        .ok_or_else(|| "No visible Flex window found".to_string())?;
+    let current_rotation = {
+        let mut rot = 0u8;
+        if let Ok(cmd) = crate::commands::adb_cmd(&app).await {
+            if let Ok(out) = cmd
+                .args(["-s", &serial, "shell", "dumpsys", "display"])
+                .output()
+                .await
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(info) = parse_virtual_display_info(&text, None) {
+                    rot = info.rotation;
+                }
+            }
+        }
+        rot
+    };
+
+    let (new_w, new_h) = resize_flex_window(&app, &serial, cur_h, cur_w)?;
+    if let Ok(mut map) = trackers().lock() {
+        map.entry(serial)
+            .or_default()
+            .notify_manual_switch(current_rotation, now_ms());
+    }
+    Ok(if new_h > new_w {
+        "portrait".to_string()
+    } else {
+        "landscape".to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rotation_and_size_from_fictional_dumpsys_fixtures() {
+        let dump_rot1 = r#"
+    mBaseDisplayInfo=DisplayInfo{"Built-in Screen", displayId 0, real 1080 x 2400, rotation 0, density 440}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 42, displayGroupId 1, real 1280 x 720, rotation 0 (ROTATION_0), density 200}
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 42, displayGroupId 1, real 720 x 1280, rotation 1 (ROTATION_90), density 200}
+"#;
+        assert_eq!(
+            parse_virtual_display_info(dump_rot1, Some(42)),
+            Some(VirtualDisplayInfo {
+                display_id: 42,
+                width: 720,
+                height: 1280,
+                rotation: 1,
+            })
+        );
+
+        let dump_rot3_sibling = r#"
+  LogicalDisplay 19:
+    mDisplayInfo=DisplayInfo{"scrcpy", displayId 19, real 600 x 1024, density 160}
+    mRotation=3
+"#;
+        assert_eq!(
+            parse_virtual_display_info(dump_rot3_sibling, Some(19)),
+            Some(VirtualDisplayInfo {
+                display_id: 19,
+                width: 600,
+                height: 1024,
+                rotation: 3,
+            })
+        );
+
+        let dump_rot2 = r#"
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 7, real 1600 x 900, rotation 2 (ROTATION_180), density 200}
+"#;
+        assert_eq!(
+            parse_virtual_display_info(dump_rot2, None),
+            Some(VirtualDisplayInfo {
+                display_id: 7,
+                width: 1600,
+                height: 900,
+                rotation: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn follow_mode_adapts_window_and_restores_when_rotation_returns() {
+        let mut tr = OrientationTracker::default();
+        let landscape_obs = |rot: u8, dw: u32, dh: u32| OrientationObs {
+            display_w: dw,
+            display_h: dh,
+            rotation: rot,
+            window_w: 1280,
+            window_h: 720,
+        };
+
+        // Read 1 of rotation=1 -> wait for 2 consecutive reads.
+        assert_eq!(
+            tr.step(landscape_obs(1, 720, 1280), 1_000),
+            OrientationAction::None
+        );
+        // Read 2 -> swap window to portrait (720 x 1280).
+        assert_eq!(
+            tr.step(landscape_obs(1, 720, 1280), 2_500),
+            OrientationAction::AdaptWindow {
+                target_w: 720,
+                target_h: 1280,
+            }
+        );
+
+        // Now window is portrait (720 x 1280) while app keeps rotation=1.
+        let portrait_obs = |rot: u8, dw: u32, dh: u32| OrientationObs {
+            display_w: dw,
+            display_h: dh,
+            rotation: rot,
+            window_w: 720,
+            window_h: 1280,
+        };
+        assert_eq!(
+            tr.step(portrait_obs(1, 720, 1280), 6_000),
+            OrientationAction::None
+        );
+
+        // App closes and rotation returns to 0 -> wait 2 reads, then restore (1280 x 720).
+        assert_eq!(
+            tr.step(portrait_obs(0, 720, 1280), 7_500),
+            OrientationAction::None
+        );
+        assert_eq!(
+            tr.step(portrait_obs(0, 720, 1280), 9_000),
+            OrientationAction::AdaptWindow {
+                target_w: 1280,
+                target_h: 720,
+            }
+        );
+    }
+
+    #[test]
+    fn mismatch_detector_waits_two_reads_resyncs_restarts_once_then_cools_down() {
+        let mut tr = OrientationTracker::default();
+        // Window is portrait (524 x 1030), display stuck in landscape (1782 x 1070) at rot=0.
+        let mismatch = OrientationObs {
+            display_w: 1782,
+            display_h: 1070,
+            rotation: 0,
+            window_w: 524,
+            window_h: 1030,
+        };
+
+        // Read 1: wait.
+        assert_eq!(tr.step(mismatch, 1_000), OrientationAction::None);
+        // Read 2: first re-push window/display size.
+        assert_eq!(
+            tr.step(mismatch, 2_500),
+            OrientationAction::ResyncSize {
+                width: 524,
+                height: 1030,
+            }
+        );
+        // Read 3 (mismatch persists): one in-place restart.
+        assert_eq!(tr.step(mismatch, 4_000), OrientationAction::RestartInPlace);
+
+        // Within 30 s cooldown: further mismatch reads re-sync at most once and NEVER restart again.
+        assert_eq!(tr.step(mismatch, 5_500), OrientationAction::None);
+        assert_eq!(
+            tr.step(mismatch, 7_000),
+            OrientationAction::ResyncSize {
+                width: 524,
+                height: 1030,
+            }
+        );
+        assert_eq!(tr.step(mismatch, 20_000), OrientationAction::None);
+
+        // After 30 s cooldown elapses (4_000 + 30_000 = 34_000): allowed again.
+        assert_eq!(tr.step(mismatch, 34_000), OrientationAction::RestartInPlace);
+    }
+
+    #[test]
+    fn manual_switch_cooperates_with_app_rotation_and_never_fights_in_loop() {
+        let mut tr = OrientationTracker::default();
+        // App requests portrait (rot=1); user manually switches back to landscape.
+        tr.notify_manual_switch(1, 10_000);
+
+        let app_rot1_landscape_win = OrientationObs {
+            display_w: 720,
+            display_h: 1280,
+            rotation: 1,
+            window_w: 1280,
+            window_h: 720,
+        };
+
+        // Both during cooldown and long after cooldown while rotation remains 1,
+        // tracker must NOT flip the window back to portrait in a fight loop.
+        for t in [11_500u64, 13_000, 15_000, 21_000, 25_000, 40_000] {
+            assert_eq!(
+                tr.step(app_rot1_landscape_win, t),
+                OrientationAction::None,
+                "must not fight manual switch at t={t}"
+            );
+        }
+
+        // Once the app exits and rotation changes (1 -> 0), manual override clears
+        // so future app rotation requests work again.
+        assert_eq!(
+            tr.step(
+                OrientationObs {
+                    display_w: 1280,
+                    display_h: 720,
+                    rotation: 0,
+                    window_w: 1280,
+                    window_h: 720,
+                },
+                42_000,
+            ),
+            OrientationAction::None
+        );
+
+        assert_eq!(
+            tr.step(app_rot1_landscape_win, 43_500),
+            OrientationAction::None
+        );
+        assert_eq!(
+            tr.step(app_rot1_landscape_win, 45_000),
+            OrientationAction::AdaptWindow {
+                target_w: 720,
+                target_h: 1280,
+            }
+        );
+    }
+
+    #[test]
+    fn fit_swapped_window_rect_keeps_window_on_monitor_work_area() {
+        let work = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Swapping 1600x900 to 900x1600 exceeds 1040 height -> scales down proportionally and clamps y.
+        let (x, y, w, h) = fit_swapped_window_rect(1200, 500, 900, 1600, work);
+        assert!(w <= 1920 && h <= 1040);
+        assert!(x >= work.left && x + w <= work.right);
+        assert!(y >= work.top && y + h <= work.bottom);
+        assert!(h > w);
+    }
+}

@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmbeddedMirrorWindow } from "./EmbeddedMirrorWindow";
 import { useAppStore } from "@/store/useAppStore";
-import { embedMirror } from "@/lib/tauri";
+import { embedMirror, toggleFlexOrientation } from "@/lib/tauri";
 import { defaultModeDefaults } from "@/lib/modeSettings";
 import type { SessionExited, SessionInfo } from "@/lib/types";
 
@@ -22,6 +22,7 @@ const mockWin = {
   destroy: vi.fn(() => Promise.resolve()),
   close: vi.fn(() => Promise.resolve()),
   minimize: vi.fn(() => Promise.resolve()),
+  isMinimized: vi.fn(() => Promise.resolve(false)),
   toggleMaximize: vi.fn(() => Promise.resolve()),
   startDragging: vi.fn(() => Promise.resolve()),
   onCloseRequested: vi.fn(() => Promise.resolve(() => {})),
@@ -37,6 +38,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     ...orig,
     embedMirror: vi.fn(() => Promise.resolve()),
     resizeEmbeddedMirror: vi.fn(() => Promise.resolve()),
+    toggleFlexOrientation: vi.fn(() => Promise.resolve("portrait")),
     pushClipboardImage: vi.fn(() => Promise.resolve()),
     stopMirror: vi.fn(() => Promise.resolve()),
     listSessions: () => mockListSessions(),
@@ -111,7 +113,7 @@ describe("EmbeddedMirrorWindow", () => {
     useAppStore.getState().setSessions([]);
   });
 
-  it("syncs active recording session into useAppStore and hides Rotate in flexDisplay", async () => {
+  it("syncs active recording session into useAppStore and switches Flex orientation", async () => {
     const baseSession: SessionInfo = {
       id: "sess-1",
       serial: "dev-1",
@@ -127,7 +129,12 @@ describe("EmbeddedMirrorWindow", () => {
     });
 
     expect(useAppStore.getState().sessions).toHaveLength(1);
-    expect(host.querySelector('button[aria-label="Rotate"]')).toBeNull();
+    const switchBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Switch to portrait"]');
+    expect(switchBtn).not.toBeNull();
+    await act(async () => {
+      switchBtn?.click();
+    });
+    expect(toggleFlexOrientation).toHaveBeenCalledWith("dev-1");
     expect(host.querySelector('button[aria-label="Record screen"]')).not.toBeNull();
 
     await act(async () => {

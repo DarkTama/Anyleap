@@ -30,12 +30,16 @@ pub const HEALTHY_FRAMES_TO_RESET_BACKOFF: u32 = 3;
 pub const SCREEN_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const POWER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-const POWER_PROBE_SCRIPT: &str = concat!(
+pub(crate) const POWER_PROBE_SCRIPT: &str = concat!(
     "dumpsys power | grep -E 'mWakefulness=|Display Power: state='; ",
     "echo __FL_WIN__; ",
     "dumpsys window policy 2>/dev/null | grep -E 'mDreamingLockscreen=|mShowingLockscreen=|isStatusBarKeyguard=|mKeyguardShowing=|KeyguardStateMonitor: mIsShowing=|KeyguardShowing='; ",
     "true",
 );
+
+pub(crate) fn power_probe_timeout() -> Duration {
+    POWER_PROBE_TIMEOUT
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhonePowerState {

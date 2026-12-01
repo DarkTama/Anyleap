@@ -517,7 +517,7 @@ mod imp {
             tick = tick.wrapping_add(1);
 
             // Snapshot display sessions (tiny lock scope — see state.rs).
-            type SessionSnapshot = (String, Option<u32>, Option<(u32, u32)>, bool);
+            type SessionSnapshot = (String, String, Option<u32>, Option<(u32, u32)>, bool);
             let sessions: Vec<SessionSnapshot> = {
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
@@ -528,6 +528,7 @@ mod imp {
                         .filter(|s| s.mode != "camera")
                         .map(|s| {
                             (
+                                s.id.clone(),
                                 s.serial.clone(),
                                 s.display_id,
                                 s.virtual_size,
@@ -553,6 +554,7 @@ mod imp {
                     ANY_ENABLED.store(false, Ordering::Relaxed);
                 }
                 size_cache.clear();
+                crate::flex_orientation::retain_trackers(&[]);
                 continue;
             }
 
@@ -564,9 +566,14 @@ mod imp {
 
             let mut updated_densities: HashMap<String, DensityCache> = HashMap::new();
             let mut updated_vd: HashMap<String, (u32, (u32, u32))> = HashMap::new();
+            let mut flex_orient_obs: Vec<(
+                String,
+                String,
+                crate::flex_orientation::VirtualDisplayInfo,
+            )> = Vec::new();
 
             if let Some(adb) = &adb {
-                for (serial, display_id, _virtual_size, is_flex) in &sessions {
+                for (session_id, serial, display_id, _virtual_size, is_flex) in &sessions {
                     let prev = known_densities.get(serial).copied();
                     let is_new = prev.is_none();
                     let mut cache = prev.unwrap_or_default();
@@ -585,10 +592,26 @@ mod imp {
                     }
 
                     // Flex sessions: query `dumpsys display` at start and every VD_REFRESH_TICKS
-                    // for live virtual display id, size, and density.
+                    // for live virtual display id, size, rotation, and density.
                     if *is_flex && (is_new || tick.is_multiple_of(VD_REFRESH_TICKS)) {
                         if let Some(dump) = adb_shell_output(adb, serial, &["dumpsys", "display"]) {
-                            if let Some((did, size)) = parse_virtual_display(&dump) {
+                            if let Some(info) = crate::flex_orientation::parse_virtual_display_info(
+                                &dump,
+                                *display_id,
+                            ) {
+                                updated_vd.insert(
+                                    serial.clone(),
+                                    (info.display_id, (info.width, info.height)),
+                                );
+                                if let Some(dpi) = parse_virtual_display_density_for_id(
+                                    &dump,
+                                    Some(info.display_id),
+                                ) {
+                                    cache.flex = Some(dpi);
+                                }
+                                flex_orient_obs.push((serial.clone(), session_id.clone(), info));
+                                changed = true;
+                            } else if let Some((did, size)) = parse_virtual_display(&dump) {
                                 updated_vd.insert(serial.clone(), (did, size));
                                 if let Some(dpi) =
                                     parse_virtual_display_density_for_id(&dump, Some(did))
@@ -652,10 +675,22 @@ mod imp {
                 }
             }
 
+            for (serial, session_id, info) in flex_orient_obs {
+                crate::flex_orientation::handle_flex_poll(&app, &serial, &session_id, info);
+            }
+            let active_flex_serials: Vec<String> = sessions
+                .iter()
+                .filter(|(_, _, _, _, is_flex)| *is_flex)
+                .map(|(_, s, ..)| s.clone())
+                .collect();
+            crate::flex_orientation::retain_trackers(&active_flex_serials);
+
             // Resolve HWNDs outside the registry lock as well.
             let resolved_hwnds: HashMap<String, isize> = sessions
                 .iter()
-                .filter_map(|(serial, ..)| resolve_mirror_hwnd(serial).map(|h| (serial.clone(), h)))
+                .filter_map(|(_, serial, ..)| {
+                    resolve_mirror_hwnd(serial).map(|h| (serial.clone(), h))
+                })
                 .collect();
 
             let Ok(mut reg) = lock_registry() else {
@@ -667,7 +702,7 @@ mod imp {
             }
 
             let mut targets: HashMap<isize, SwipeTarget> = HashMap::new();
-            for (serial, display_id, virtual_size, is_flex) in &sessions {
+            for (_, serial, display_id, virtual_size, is_flex) in &sessions {
                 let cfg = effective_config_for(&reg, serial);
                 let mult = compute_multiplier_for(&reg, serial, *is_flex, &cfg);
                 let touchpad_speed = effective_touchpad_speed(&cfg);
@@ -701,14 +736,14 @@ mod imp {
 
             reg.targets = targets;
             reg.configs
-                .retain(|serial, _| sessions.iter().any(|(s, ..)| s == serial));
+                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             reg.paged_override
-                .retain(|serial, _| sessions.iter().any(|(s, ..)| s == serial));
+                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             reg.densities
-                .retain(|serial, _| sessions.iter().any(|(s, ..)| s == serial));
+                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             reg.multipliers
-                .retain(|serial, _| sessions.iter().any(|(s, ..)| s == serial));
-            size_cache.retain(|serial, _| sessions.iter().any(|(s, ..)| s == serial));
+                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
+            size_cache.retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             sync_any_enabled(&reg);
         }
     }
