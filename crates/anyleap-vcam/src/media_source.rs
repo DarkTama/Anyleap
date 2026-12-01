@@ -220,9 +220,9 @@ impl IMFMediaSource_Impl for AnyLeapMediaSource_Impl {
         }
         let pd = ppresentationdescriptor.ok()?;
         let mut selected = BOOL(0);
-        let mut _sd = None;
+        let mut sd = None;
         unsafe {
-            pd.GetStreamDescriptorByIndex(0, &mut selected, &mut _sd)?;
+            pd.GetStreamDescriptorByIndex(0, &mut selected, &mut sd)?;
         }
 
         if selected.as_bool() {
@@ -237,7 +237,7 @@ impl IMFMediaSource_Impl for AnyLeapMediaSource_Impl {
                 self.events
                     .QueueEventParamUnk(met, &GUID::zeroed(), S_OK, &stream_unk)?;
             }
-            self.stream.start_stream(!first)?;
+            self.stream.start_stream(!first, sd.as_ref())?;
         }
 
         unsafe {

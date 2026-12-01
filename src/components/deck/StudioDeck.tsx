@@ -1,9 +1,8 @@
-import { useEffect, useId, useState, useMemo, type ReactNode } from "react";
+import { useId, useState, useMemo, type ReactNode } from "react";
 import {
   Play,
   Square,
   Sparkles,
-  CheckCircle2,
   EyeOff,
   Sun,
   MousePointer2,
@@ -18,9 +17,7 @@ import {
   stopMirror,
   getSystemResolution,
   resetDeviceDisplay,
-  getVcamStatus,
 } from "@/lib/tauri";
-import type { VcamStatus } from "@/lib/types";
 import {
   findSessionForDevice,
   isWifiSerial,
@@ -41,7 +38,7 @@ import { DpiVisualizer } from "./DpiVisualizer";
 import { ActivityTabPanel, isFailedActivity } from "./TimelinePanel";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { usePhoneOverviewListener } from "./phoneOverviewStore";
-import { CameraLaunchDialog } from "@/components/CameraLaunchDialog";
+import { CameraStudioPanel } from "@/components/CameraStudioPanel";
 import type { DeviceInfo, SavedDevice } from "@/lib/types";
 
 type DeckSectionTab = "presets" | "activity";
@@ -120,31 +117,9 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   usePhoneOverviewListener();
 
   const [refreshing, setRefreshing] = useState(false);
-  const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
-
-  useEffect(() => {
-    if (currentMode !== "camera" || typeof getVcamStatus !== "function") {
-      setVcamStatus(null);
-      return;
-    }
-    let active = true;
-    const poll = () => {
-      getVcamStatus()
-        .then((s) => {
-          if (active) setVcamStatus(s);
-        })
-        .catch(() => {});
-    };
-    poll();
-    const id = window.setInterval(poll, 3000);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
-  }, [currentMode]);
   const [reconnecting, setReconnecting] = useState(false);
   const [launching, setLaunching] = useState(false);
-  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraAutoStartTick, setCameraAutoStartTick] = useState(0);
   const [sectionTab, setSectionTab] = useState<DeckSectionTab>("presets");
 
   const failedActivityCount = useMemo(
@@ -232,11 +207,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   };
 
   const handlePrimaryLaunch = async () => {
-    if (!activeSerial) return;
-    if (currentMode === "camera") {
-      setCameraOpen(true);
-      return;
-    }
+    if (!activeSerial || currentMode === "camera") return;
 
     setLaunching(true);
     setError(null);
@@ -357,6 +328,11 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
         selectedSerial={activeSerial}
         onSelectDevice={(serial) => setSelectedSerial(serial)}
         onOpenPair={onOpenPair}
+        onLaunchCamera={(serial) => {
+          setSelectedSerial(serial);
+          setCurrentMode("camera");
+          setCameraAutoStartTick((t) => t + 1);
+        }}
       />
 
       {/* Right Column: Connect & Mirror Workbench */}
@@ -524,28 +500,11 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
         )}
 
         {currentMode === "camera" && (
-          <div className="rounded-xl border border-ink-700 bg-ink-900 p-4 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-status-success" />
-                <span className="text-xs font-semibold text-text-strong">
-                  Camera Studio Ready
-                </span>
-              </div>
-              {vcamStatus?.inUse && (
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className="inline-flex items-center gap-1 rounded-full border border-status-success/40 bg-ink-950 px-2 py-0.5 text-[11px] font-medium text-status-success"
-                >
-                  <span>Camera in use</span>
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-text leading-relaxed">
-              Streams raw Android camera sensor feed directly to your PC with custom resolution and framerate controls.
-            </p>
-          </div>
+          <CameraStudioPanel
+            serial={activeSerial}
+            deviceName={targetDisplayName}
+            autoStartSignal={cameraAutoStartTick}
+          />
         )}
 
         {currentMode === "hifi" && (
@@ -563,45 +522,45 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
         )}
 
         {/* Primary Launch Action Bar */}
-        <div className="rounded-xl border border-ink-700 bg-ink-900 p-3.5 space-y-3">
-          <div className="flex items-center justify-between text-[11px] font-mono text-text-muted">
-            <div className="flex items-center gap-2">
-              <span className="text-text-muted">TARGET:</span>
-              <span className="text-text-strong font-semibold">{activeSerial || "None"}</span>
-              <span>·</span>
-              <span className="text-text">
-                {currentMode === "flex" ? `FLEX (${currentDpi} DPI)` : currentMode.toUpperCase()}
-              </span>
+        {currentMode !== "camera" && (
+          <div className="rounded-xl border border-ink-700 bg-ink-900 p-3.5 space-y-3">
+            <div className="flex items-center justify-between text-[11px] font-mono text-text-muted">
+              <div className="flex items-center gap-2">
+                <span className="text-text-muted">TARGET:</span>
+                <span className="text-text-strong font-semibold">{activeSerial || "None"}</span>
+                <span>·</span>
+                <span className="text-text">
+                  {currentMode === "flex" ? `FLEX (${currentDpi} DPI)` : currentMode.toUpperCase()}
+                </span>
+              </div>
+              <div className="text-text-muted">CONTAINER: EMBEDDED WINDOW</div>
             </div>
-            <div className="text-text-muted">CONTAINER: EMBEDDED WINDOW</div>
-          </div>
 
-          {activeSession ? (
-            <button
-              type="button"
-              disabled={launching}
-              onClick={handlePrimaryLaunch}
-              className="btn-tactile w-full flex items-center justify-center gap-2 rounded-lg bg-status-danger-solid py-3 text-xs font-semibold text-text-strong hover:opacity-90 cursor-pointer"
-            >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              <span>Stop Active Stream</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={launching || !activeSerial}
-              onClick={handlePrimaryLaunch}
-              className="btn-tactile w-full flex items-center justify-center gap-2 rounded-lg bg-gold-400 py-3 text-xs font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              <span>
-                {currentMode === "camera"
-                  ? "Configure & Launch Camera Studio"
-                  : `Launch ${currentMode === "flex" ? "Desktop Flex" : currentMode === "mirror" ? "Phone Mirror" : "High Fidelity"}`}
-              </span>
-            </button>
-          )}
-                </div>
+            {activeSession ? (
+              <button
+                type="button"
+                disabled={launching}
+                onClick={handlePrimaryLaunch}
+                className="btn-tactile w-full flex items-center justify-center gap-2 rounded-lg bg-status-danger-solid py-3 text-xs font-semibold text-text-strong hover:opacity-90 cursor-pointer"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                <span>Stop Active Stream</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={launching || !activeSerial}
+                onClick={handlePrimaryLaunch}
+                className="btn-tactile w-full flex items-center justify-center gap-2 rounded-lg bg-gold-400 py-3 text-xs font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>
+                  {`Launch ${currentMode === "flex" ? "Desktop Flex" : currentMode === "mirror" ? "Phone Mirror" : "High Fidelity"}`}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
               </>
             ) : (
               <ActivityTabPanel />
@@ -609,16 +568,6 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
           </div>
         </div>
       </div>
-
-      {/* Camera Launch Dialog */}
-      {activeSerial && (
-        <CameraLaunchDialog
-          isOpen={cameraOpen}
-          onClose={() => setCameraOpen(false)}
-          serial={activeSerial}
-          deviceName={targetDisplayName}
-        />
-      )}
     </div>
   );
 }

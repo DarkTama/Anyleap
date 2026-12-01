@@ -7,18 +7,19 @@ use std::thread::JoinHandle;
 
 use anyleap_vcam_ipc::win_ipc::{SharedFrameReader, TelemetryWriter};
 use anyleap_vcam_ipc::{
-    nv12_frame_size, render_placeholder_nv12, render_test_card_nv12, SharedFrameState, DEFAULT_FPS,
-    DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    nv12_frame_size, nv12_transform, render_placeholder_nv12, render_test_card_nv12,
+    Nv12TransformParams, SharedFrameState, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
 use windows::core::{implement, IUnknown, Interface, Result, GUID, HRESULT};
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaEvent, IMFMediaEventGenerator, IMFMediaEventGenerator_Impl, IMFMediaEventQueue,
-    IMFMediaSource, IMFMediaStream, IMFMediaStream2, IMFMediaStream2_Impl, IMFMediaStream_Impl,
-    IMFStreamDescriptor, MEMediaSample, MEStreamStarted, MEStreamStopped, MFCreateEventQueue,
-    MFCreateMemoryBuffer, MFCreateSample, MFGetSystemTime, MFSampleExtension_Token,
-    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_STREAM_STATE,
-    MF_STREAM_STATE_RUNNING, MF_STREAM_STATE_STOPPED,
+    IMF2DBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaEventGenerator_Impl,
+    IMFMediaEventQueue, IMFMediaSource, IMFMediaStream, IMFMediaStream2, IMFMediaStream2_Impl,
+    IMFMediaStream_Impl, IMFStreamDescriptor, MEMediaSample, MEStreamStarted, MEStreamStopped,
+    MFCreate2DMediaBuffer, MFCreateEventQueue, MFCreateMemoryBuffer, MFCreateSample,
+    MFGetSystemTime, MFSampleExtension_CleanPoint, MFSampleExtension_Token, MFVideoFormat_NV12,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_STREAM_STATE, MF_STREAM_STATE_RUNNING, MF_STREAM_STATE_STOPPED,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 
@@ -30,6 +31,7 @@ struct StreamShared {
     running: AtomicBool,
     shutdown: AtomicBool,
     state: Mutex<MF_STREAM_STATE>,
+    negotiated: Mutex<(u32, u32, u32)>,
 }
 
 #[implement(IMFMediaStream2, IMFMediaStream, IMFMediaEventGenerator)]
@@ -57,6 +59,7 @@ impl AnyLeapMediaStream {
                 running: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 state: Mutex::new(MF_STREAM_STATE_STOPPED),
+                negotiated: Mutex::new((DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_FPS)),
             }),
             worker: Mutex::new(None),
             telemetry: Mutex::new(None),
@@ -88,6 +91,31 @@ impl AnyLeapMediaStream {
         }
     }
 
+    fn read_negotiated_format(&self, active_sd: Option<&IMFStreamDescriptor>) -> (u32, u32, u32) {
+        unsafe {
+            let sd = active_sd.unwrap_or(&self.descriptor);
+            let Ok(handler) = sd.GetMediaTypeHandler() else {
+                return (DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_FPS);
+            };
+            let Ok(mt) = handler.GetCurrentMediaType() else {
+                return (DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_FPS);
+            };
+            let (w, h) = mt
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map(|v| (((v >> 32) as u32).max(2), ((v & 0xFFFF_FFFF) as u32).max(2)))
+                .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+            let fps = mt
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .map(|v| {
+                    let num = (v >> 32) as u32;
+                    let den = (v & 0xFFFF_FFFF) as u32;
+                    (num / den.max(1)).clamp(1, 120)
+                })
+                .unwrap_or(DEFAULT_FPS);
+            (w, h, fps)
+        }
+    }
+
     fn ensure_worker(&self) {
         let mut guard = self.worker.lock().unwrap();
         if guard.is_some() {
@@ -99,7 +127,10 @@ impl AnyLeapMediaStream {
             let events = events;
             let mut shm_reader: Option<SharedFrameReader> = None;
             let mut fallback_idx = 0u64;
-            let mut staging = vec![0u8; nv12_frame_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)];
+            let mut last_seq = 0u64;
+            let mut last_pts = 0i64;
+            let mut src_buf = vec![0u8; nv12_frame_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)];
+            let mut out_buf = vec![0u8; nv12_frame_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)];
 
             loop {
                 let token_opt = {
@@ -120,76 +151,113 @@ impl AnyLeapMediaStream {
                     continue;
                 }
 
+                let (target_w, target_h, target_fps) = *shared.negotiated.lock().unwrap();
+
                 if shm_reader.is_none() {
                     if let Ok(r) = SharedFrameReader::open() {
                         shm_reader = Some(r);
                     }
                 }
 
-                let wait_ms = 1000 / DEFAULT_FPS;
-                if let Some(ref r) = shm_reader {
-                    r.wait_frame_event(wait_ms);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
-                }
-
-                if shared.shutdown.load(Ordering::Acquire)
-                    || !shared.running.load(Ordering::Acquire)
-                {
-                    continue;
-                }
-
+                let wait_ms = (1000 / target_fps.max(1)).min(33);
                 let mut used_ipc = false;
-                let mut frame_w = DEFAULT_WIDTH;
-                let mut frame_h = DEFAULT_HEIGHT;
+                let mut src_w = target_w;
+                let mut src_h = target_h;
 
                 if let Some(ref mut r) = shm_reader {
-                    if let Ok(snap) = r.read_latest(&mut staging) {
+                    let mut snap = r.read_latest(&mut src_buf).ok();
+                    if snap.as_ref().is_none_or(|s| s.seq == last_seq) {
+                        r.wait_frame_event(wait_ms);
+                        if shared.shutdown.load(Ordering::Acquire)
+                            || !shared.running.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        snap = r.read_latest(&mut src_buf).ok();
+                    }
+                    if let Some(snap) = snap {
                         if snap.state != SharedFrameState::Stopped {
                             used_ipc = true;
-                            frame_w = snap.width;
-                            frame_h = snap.height;
+                            last_seq = snap.seq;
+                            src_w = snap.width;
+                            src_h = snap.height;
                         }
                     }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+                    if shared.shutdown.load(Ordering::Acquire)
+                        || !shared.running.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
                 }
 
-                if !used_ipc {
-                    fallback_idx = fallback_idx.wrapping_add(1);
-                    let needed = nv12_frame_size(DEFAULT_WIDTH, DEFAULT_HEIGHT);
-                    staging.resize(needed, 0);
-                    if shm_reader.is_some() {
-                        render_placeholder_nv12(
-                            &mut staging,
-                            DEFAULT_WIDTH,
-                            DEFAULT_HEIGHT,
-                            fallback_idx,
-                        );
-                    } else {
-                        render_test_card_nv12(
-                            &mut staging,
-                            DEFAULT_WIDTH,
-                            DEFAULT_HEIGHT,
-                            fallback_idx,
+                let out_len = nv12_frame_size(target_w, target_h);
+                out_buf.resize(out_len, 0);
+
+                if used_ipc {
+                    if src_w == target_w && src_h == target_h && src_buf.len() >= out_len {
+                        out_buf.copy_from_slice(&src_buf[..out_len]);
+                    } else if src_buf.len() >= nv12_frame_size(src_w, src_h) {
+                        nv12_transform(
+                            &src_buf,
+                            src_w,
+                            src_h,
+                            &mut out_buf,
+                            target_w,
+                            target_h,
+                            Nv12TransformParams::default(),
                         );
                     }
-                    frame_w = DEFAULT_WIDTH;
-                    frame_h = DEFAULT_HEIGHT;
+                } else {
+                    fallback_idx = fallback_idx.wrapping_add(1);
+                    if shm_reader.is_some() {
+                        render_placeholder_nv12(&mut out_buf, target_w, target_h, fallback_idx);
+                    } else {
+                        render_test_card_nv12(&mut out_buf, target_w, target_h, fallback_idx);
+                    }
                 }
 
-                let byte_len = nv12_frame_size(frame_w, frame_h).min(staging.len());
+                let byte_len = out_len.min(out_buf.len());
                 unsafe {
-                    if let (Ok(sample), Ok(buf)) =
-                        (MFCreateSample(), MFCreateMemoryBuffer(byte_len as u32))
-                    {
-                        let mut ptr = std::ptr::null_mut();
-                        if buf.Lock(&mut ptr, None, None).is_ok() {
-                            std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, byte_len);
-                            let _ = buf.Unlock();
-                            let _ = buf.SetCurrentLength(byte_len as u32);
-                            let _ = sample.AddBuffer(&buf);
-                            let pts = MFGetSystemTime();
+                    if let Ok(sample) = MFCreateSample() {
+                        let mut attached = false;
+                        if let Ok(buf2d_raw) = MFCreate2DMediaBuffer(
+                            target_w,
+                            target_h,
+                            MFVideoFormat_NV12.data1,
+                            false,
+                        ) {
+                            if let Ok(buf2d) = buf2d_raw.cast::<IMF2DBuffer>() {
+                                let mut scanline0 = std::ptr::null_mut();
+                                let mut pitch = 0i32;
+                                if buf2d.Lock2D(&mut scanline0, &mut pitch).is_ok() {
+                                    let _ = buf2d.ContiguousCopyFrom(&out_buf[..byte_len]);
+                                    let _ = buf2d.Unlock2D();
+                                    let _ = buf2d_raw.SetCurrentLength(byte_len as u32);
+                                    let _ = sample.AddBuffer(&buf2d_raw);
+                                    attached = true;
+                                }
+                            }
+                        }
+                        if !attached {
+                            if let Ok(buf) = MFCreateMemoryBuffer(byte_len as u32) {
+                                let mut ptr = std::ptr::null_mut();
+                                if buf.Lock(&mut ptr, None, None).is_ok() {
+                                    std::ptr::copy_nonoverlapping(out_buf.as_ptr(), ptr, byte_len);
+                                    let _ = buf.Unlock();
+                                    let _ = buf.SetCurrentLength(byte_len as u32);
+                                    let _ = sample.AddBuffer(&buf);
+                                    attached = true;
+                                }
+                            }
+                        }
+                        if attached {
+                            let pts = MFGetSystemTime().max(last_pts + 1);
+                            last_pts = pts;
                             let _ = sample.SetSampleTime(pts);
-                            let _ = sample.SetSampleDuration(10_000_000 / DEFAULT_FPS as i64);
+                            let _ = sample.SetSampleDuration(10_000_000 / target_fps.max(1) as i64);
+                            let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
                             if let Some(tok) = token {
                                 let _ = sample.SetUnknown(&MFSampleExtension_Token, &tok.0);
                             }
@@ -209,10 +277,15 @@ impl AnyLeapMediaStream {
         *guard = Some(handle);
     }
 
-    pub fn start_stream(&self, _selected_before: bool) -> Result<()> {
+    pub fn start_stream(
+        &self,
+        _selected_before: bool,
+        active_sd: Option<&IMFStreamDescriptor>,
+    ) -> Result<()> {
         if self.shared.shutdown.load(Ordering::Acquire) {
             return Err(MF_E_SHUTDOWN.into());
         }
+        *self.shared.negotiated.lock().unwrap() = self.read_negotiated_format(active_sd);
         *self.shared.state.lock().unwrap() = MF_STREAM_STATE_RUNNING;
         self.shared.running.store(true, Ordering::Release);
         self.mark_consumer_active(true);
@@ -359,7 +432,7 @@ impl IMFMediaStream2_Impl for AnyLeapMediaStream_Impl {
             return Err(MF_E_SHUTDOWN.into());
         }
         if value == MF_STREAM_STATE_RUNNING {
-            self.start_stream(true)
+            self.start_stream(true, None)
         } else {
             self.stop_stream()
         }

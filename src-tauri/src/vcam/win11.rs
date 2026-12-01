@@ -8,18 +8,20 @@ use std::time::{Duration, Instant};
 
 use anyleap_vcam_ipc::win_ipc::{now_100ns, to_wide_null, SharedFrameWriter, TelemetryHost};
 use anyleap_vcam_ipc::{
-    nv12_frame_size, render_test_card_nv12, SharedFrameState, DEFAULT_FPS, DEFAULT_HEIGHT,
+    nv12_frame_size, render_test_card_nv12, FitMode, SharedFrameState, DEFAULT_FPS, DEFAULT_HEIGHT,
     DEFAULT_WIDTH, VCAM_CLSID_STR, VCAM_DIR, VCAM_FRIENDLY_NAME,
 };
-use tauri::{AppHandle, Manager};
-use windows::core::PCWSTR;
-use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
+use tauri::{AppHandle, Emitter, Manager};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
-    IMFVirtualCamera, MFCreateVirtualCamera, MFShutdown, MFStartup,
-    MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session,
-    MFVirtualCameraType_SoftwareCameraSource, MFSTARTUP_NOSOCKET, MF_VERSION,
+    IMFActivate, IMFVirtualCamera, MFCreateAttributes, MFCreateVirtualCamera, MFEnumDeviceSources,
+    MFShutdown, MFStartup, MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session,
+    MFVirtualCameraType_SoftwareCameraSource, MFSTARTUP_FULL, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::ShellExecuteExW;
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -122,6 +124,69 @@ pub fn is_vcam_registered() -> bool {
     registered_dll_path()
         .map(|p| Path::new(&p).exists())
         .unwrap_or(false)
+}
+
+/// Probes Windows Media Foundation (`MFEnumDeviceSources`) to check whether
+/// `"AnyLeap Camera"` is currently visible to Windows video-call / browser apps.
+pub fn probe_vcam_enumerable() -> bool {
+    unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+            if co_ok {
+                CoUninitialize();
+            }
+            return false;
+        }
+        let mut found = false;
+        let mut attrs = None;
+        if MFCreateAttributes(&mut attrs, 1).is_ok() {
+            if let Some(attrs) = attrs {
+                if attrs
+                    .SetGUID(
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                    )
+                    .is_ok()
+                {
+                    let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+                    let mut count = 0u32;
+                    if MFEnumDeviceSources(&attrs, &mut raw_ptr, &mut count).is_ok()
+                        && !raw_ptr.is_null()
+                    {
+                        let slice = std::slice::from_raw_parts(raw_ptr, count as usize);
+                        for act in slice.iter().flatten() {
+                            let mut pwstr = PWSTR::null();
+                            let mut len = 0u32;
+                            if act
+                                .GetAllocatedString(
+                                    &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                                    &mut pwstr,
+                                    &mut len,
+                                )
+                                .is_ok()
+                                && !pwstr.0.is_null()
+                            {
+                                let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                                    pwstr.0,
+                                    len as usize,
+                                ));
+                                CoTaskMemFree(Some(pwstr.0 as *const _));
+                                if name.trim_end_matches('\0') == VCAM_FRIENDLY_NAME {
+                                    found = true;
+                                }
+                            }
+                        }
+                        CoTaskMemFree(Some(raw_ptr as *const _));
+                    }
+                }
+            }
+        }
+        let _ = MFShutdown();
+        if co_ok {
+            CoUninitialize();
+        }
+        found
+    }
 }
 
 fn resolve_bundled_vcam_dll(app: &AppHandle) -> Result<PathBuf, String> {
@@ -261,9 +326,12 @@ impl VcamState {
                     supported,
                     registered,
                     active: true,
+                    enumerable: probe_vcam_enumerable(),
                     in_use: consumer_count > 0,
+                    paused: false,
                     consumer_count,
-                    state: "streaming".to_string(),
+                    state: "test".to_string(),
+                    last_error: None,
                     dll_path,
                 }
             }
@@ -273,9 +341,12 @@ impl VcamState {
                     supported,
                     registered,
                     active: true,
+                    enumerable: probe_vcam_enumerable(),
                     in_use: consumer_count > 0,
+                    paused: live.is_paused(),
                     consumer_count,
-                    state: "streaming".to_string(),
+                    state: live.state_str(),
+                    last_error: live.last_error(),
                     dll_path,
                 }
             }
@@ -283,9 +354,12 @@ impl VcamState {
                 supported,
                 registered,
                 active: false,
+                enumerable: false,
                 in_use: false,
+                paused: false,
                 consumer_count: 0,
                 state: if supported { "stopped" } else { "unsupported" }.to_string(),
+                last_error: None,
                 dll_path,
             },
         }
@@ -313,7 +387,7 @@ impl VcamState {
         let live = LiveVcamSession::start(app, serial, settings, session_id.clone())?;
         *self.session.lock().unwrap() = Some(ActiveVcamKind::Live(live));
 
-        Ok(SessionInfo {
+        let info = SessionInfo {
             id: session_id,
             serial: serial.to_string(),
             pid: std::process::id(),
@@ -321,7 +395,9 @@ impl VcamState {
             mode: "camera".to_string(),
             recording_path: None,
             turn_screen_off: false,
-        })
+        };
+        let _ = app.emit("session-started", &info);
+        Ok(info)
     }
 
     pub fn active_session_info(&self) -> Option<SessionInfo> {
@@ -341,7 +417,7 @@ impl VcamState {
         }
     }
 
-    pub fn stop_if_session(&self, session_id: &str) -> bool {
+    pub fn stop_if_session(&self, app: &AppHandle, session_id: &str) -> bool {
         let mut guard = self.session.lock().unwrap();
         let matches = matches!(
             *guard,
@@ -351,8 +427,19 @@ impl VcamState {
             return false;
         }
         if let Some(ActiveVcamKind::Live(mut live)) = guard.take() {
+            let sid = live.session_id.clone();
+            let serial = live.serial.clone();
             drop(guard);
             live.stop();
+            let _ = app.emit(
+                "session-exited",
+                serde_json::json!({
+                    "id": sid,
+                    "serial": serial,
+                    "code": 0,
+                    "signal": null
+                }),
+            );
         }
         true
     }
@@ -402,6 +489,76 @@ impl VcamState {
         }
     }
 
+    pub fn set_framing(
+        &self,
+        rotation_deg: u16,
+        mirror_horizontal: bool,
+        fit_mode: FitMode,
+        zoom_x: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            live.set_framing(
+                rotation_deg,
+                mirror_horizontal,
+                fit_mode,
+                zoom_x,
+                pan_x,
+                pan_y,
+            );
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            live.set_paused(paused);
+        }
+    }
+
+    pub fn preview_jpeg_base64(&self) -> Option<String> {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            live.snapshot_preview_jpeg_base64()
+        } else {
+            None
+        }
+    }
+
+    pub fn update_stream_settings(&self, settings: CameraSettings) -> Result<(), String> {
+        let guard = self.session.lock().unwrap();
+        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
+            live.update_stream_settings(settings);
+            Ok(())
+        } else {
+            Err("No live virtual camera session active".to_string())
+        }
+    }
+
+    pub fn capture_photo(&self) -> Result<String, String> {
+        let bytes = {
+            let guard = self.session.lock().unwrap();
+            let Some(ActiveVcamKind::Live(ref live)) = *guard else {
+                return Err("Start Camera Studio before capturing a photo".to_string());
+            };
+            live.snapshot_preview_jpeg_bytes(95)?
+        };
+        let dir = crate::transfer_paths::resolve_configured_receive_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create AnyLeap folder {}: {e}", dir.display()))?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dest =
+            crate::transfer_paths::unique_dest_path(&dir, &format!("AnyLeap_Camera_{secs}.jpg"));
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("Failed to write photo {}: {e}", dest.display()))?;
+        Ok(dest.to_string_lossy().to_string())
+    }
+
     pub fn start_test_camera(&self) -> Result<VcamStatus, String> {
         if !is_mf_vcam_supported() {
             return Err("Windows 11 (build 22000+) is required".to_string());
@@ -419,18 +576,17 @@ impl VcamState {
 
         let vcam = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)
                 .map_err(|e| format!("MFStartup failed: {e:?}"))?;
             let friendly_w = to_wide_null(VCAM_FRIENDLY_NAME);
             let clsid_w = to_wide_null(VCAM_CLSID_STR);
-            let cats = [KSCATEGORY_VIDEO_CAMERA];
             let cam = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
                 MFVirtualCameraAccess_CurrentUser,
                 PCWSTR(friendly_w.as_ptr()),
                 PCWSTR(clsid_w.as_ptr()),
-                Some(&cats),
+                None,
             )
             .map_err(|e| format!("MFCreateVirtualCamera failed: {e:?}"))?;
             cam.Start(None)

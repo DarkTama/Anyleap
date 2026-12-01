@@ -113,7 +113,8 @@ export function CameraLaunchDialog({
         torch,
         noAudio: !micAudio,
       });
-      await startCameraMirror(serial, settings);
+      const session = await startCameraMirror(serial, settings);
+      useAppStore.getState().upsertSession(session);
       onClose();
       onStarted?.();
     } catch (e) {
