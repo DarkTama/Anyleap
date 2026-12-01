@@ -14,6 +14,7 @@ import {
   TOUCHPAD_SPEED_OPTIONS,
   applyQuality,
   deriveQuality,
+  formatScrollMultiplier,
   segmentForBitrate,
   segmentForFps,
   segmentForResolution,
@@ -75,10 +76,6 @@ const AUDIO_BUFFER_SEGMENTS: { value: AudioBufferSetting; label: string }[] = [
   { value: 100, label: "100 ms" },
   { value: 200, label: "200 ms" },
 ];
-
-export function formatScrollMultiplier(m: number): string {
-  return Number(m.toFixed(2)).toString();
-}
 
 const mbps = (bps: number) => `${Math.round(bps / 1_000_000)} Mbps`;
 
@@ -580,11 +577,19 @@ function CameraPanel() {
   );
 }
 
-export function PhoneMirroringSection() {
+export function PhoneMirroringSection({
+  targetMode,
+}: {
+  targetMode?: { mode: MirrorMode; tick: number } | null;
+} = {}) {
   // Selecting a tab only changes the visible panel; it writes no settings (SPEC-28 §5.1).
-  const [tab, setTab] = useState<MirrorMode>("mirror");
+  const [tab, setTab] = useState<MirrorMode>(targetMode?.mode ?? "mirror");
   const notice = useAppStore((s) => s.modeDefaultsNotice);
   const headingId = useId();
+
+  useEffect(() => {
+    if (targetMode) setTab(targetMode.mode);
+  }, [targetMode?.tick, targetMode]);
   return (
     <Card aria-labelledby={headingId}>
       <CardHeader>

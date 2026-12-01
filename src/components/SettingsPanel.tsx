@@ -8,8 +8,16 @@ import { AudioMediaPowerSection } from "@/components/settings/AudioMediaPowerSec
 import { AdvancedSection } from "@/components/settings/AdvancedSection";
 import { AboutSection } from "@/components/settings/AboutSection";
 import { SettingsShell, type SettingsFocusTarget } from "@/components/settings/SettingsShell";
+import type { SectionId } from "@/components/settings/registry";
+import type { MirrorMode } from "@/lib/modeSettings";
 import { useKvmStore } from "@/stores/kvmStore";
 import { kvmSetSyncSettings } from "@/services/kvmService";
+
+export interface SettingsTarget {
+  section: SectionId;
+  mode?: MirrorMode;
+  tick: number;
+}
 
 /**
  * Settings (SPEC-28 §7): seven sections behind a left rail and a filter box.
@@ -19,9 +27,11 @@ import { kvmSetSyncSettings } from "@/services/kvmService";
 export function SettingsPanel({
   onOpenComputers,
   focusTarget,
+  target,
 }: {
   onOpenComputers?: () => void;
   focusTarget?: SettingsFocusTarget | null;
+  target?: SettingsTarget | null;
 }) {
   const text = useKvmStore((s) => s.settings.syncClipboardText);
   const image = useKvmStore((s) => s.settings.syncClipboardImage);
@@ -34,9 +44,18 @@ export function SettingsPanel({
   return (
     <SettingsShell
       focusTarget={focusTarget}
+      targetSection={target ? { section: target.section, tick: target.tick } : undefined}
       sections={{
         general: ({ show }) => <GeneralSection show={show} />,
-        phone: () => <PhoneMirroringSection />,
+        phone: () => (
+          <PhoneMirroringSection
+            targetMode={
+              target?.section === "phone" && target.mode
+                ? { mode: target.mode, tick: target.tick }
+                : undefined
+            }
+          />
+        ),
         controlbar: ({ show }) => <ControlBarSection show={show} />,
         mousekb: ({ show }) => (
           <MouseKeyboardSection show={show} onOpenComputers={onOpenComputers} />
