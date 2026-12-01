@@ -20,6 +20,16 @@ vi.mock("@/lib/tauri", () => ({
   getPhoneToggles: vi.fn(async () => ({ wifi: false, bluetooth: false, dnd: false })),
   getCallActive: vi.fn(async () => false),
   listSessions: vi.fn(async () => []),
+  getVcamStatus: vi.fn(async () => ({
+    supported: true,
+    registered: true,
+    active: false,
+    inUse: false,
+    consumerCount: 0,
+    state: "stopped",
+    dllPath: null,
+  })),
+  setVcamMirror: vi.fn(async () => {}),
 }));
 
 import { ScrollPopover } from "./ScrollPopover";

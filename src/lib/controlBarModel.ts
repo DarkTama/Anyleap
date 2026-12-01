@@ -12,6 +12,7 @@ export type ControlItemId =
   | "torch"
   | "zoomIn"
   | "zoomOut"
+  | "flipHorizontal"
   | "cameraHelp"
   | "stopCamera";
 
@@ -41,6 +42,7 @@ export interface ControlBarState {
   isRecording: boolean;
   screenOff: boolean;
   torchOn: boolean;
+  mirrorHorizontal?: boolean;
   wifi: boolean;
   bluetooth: boolean;
   dnd: boolean;
@@ -138,6 +140,7 @@ export function controlBarGroups(
       { id: "torch", label: "Torch", kind: "toggle", pressed: state.torchOn },
       { id: "zoomIn", label: "Zoom in", kind: "action" },
       { id: "zoomOut", label: "Zoom out", kind: "action" },
+      { id: "flipHorizontal", label: "Flip horizontal", kind: "toggle", pressed: !!state.mirrorHorizontal },
       { id: "cameraHelp", label: "Camera help", kind: "action", hint: CAMERA_HELP_HINT },
       { id: "stopCamera", label: "Stop camera", kind: "action", danger: true },
     ]);

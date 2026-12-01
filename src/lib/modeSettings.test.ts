@@ -43,7 +43,13 @@ describe("defaults and resolver", () => {
       maxFps: 60,
       videoCodec: "h265",
     });
-    expect(d.camera).toEqual({ playAudio: true, bitrate: "balanced", embedded: true });
+    expect(d.camera).toEqual({
+      playAudio: true,
+      bitrate: "balanced",
+      embedded: true,
+      virtualCameraEnabled: true,
+      mirrorHorizontal: false,
+    });
     for (const m of DISPLAY) {
       expect(d[m].embedded).toBe(true);
       expect(d[m].noAudio).toBe(false);
@@ -100,13 +106,32 @@ describe("defaults and resolver", () => {
 
   it("toCameraSettings maps defaults and lets per-launch choices win", () => {
     const c = toCameraSettings(
-      { playAudio: false, bitrate: "high", embedded: true },
+      {
+        playAudio: false,
+        bitrate: "high",
+        embedded: true,
+        virtualCameraEnabled: true,
+        mirrorHorizontal: true,
+      },
       { facing: "back" },
     );
-    expect(c).toEqual({ facing: "back", noAudio: true, embedded: true, videoBitRate: 16_000_000 });
+    expect(c).toEqual({
+      facing: "back",
+      noAudio: true,
+      embedded: true,
+      videoBitRate: 16_000_000,
+      virtualCamera: true,
+      mirrorHorizontal: true,
+    });
     expect(
       toCameraSettings(
-        { playAudio: true, bitrate: "low", embedded: false },
+        {
+          playAudio: true,
+          bitrate: "low",
+          embedded: false,
+          virtualCameraEnabled: false,
+          mirrorHorizontal: false,
+        },
         { facing: "front", videoBitRate: 4_000_000 },
       ).videoBitRate,
     ).toBe(4_000_000);
@@ -120,7 +145,13 @@ describe("defaults and resolver", () => {
     expect(n.mirror.maxFps).toBe(30);
     expect("flexDisplay" in n.mirror).toBe(false);
     expect(n.flex).toEqual(defaultModeDefaults().flex);
-    expect(n.camera).toEqual({ playAudio: false, bitrate: "balanced", embedded: true });
+    expect(n.camera).toEqual({
+      playAudio: false,
+      bitrate: "balanced",
+      embedded: true,
+      virtualCameraEnabled: true,
+      mirrorHorizontal: false,
+    });
     expect(normalizeModeDefaults(null)).toEqual(defaultModeDefaults());
   });
 });
