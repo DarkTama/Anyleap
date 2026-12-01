@@ -74,12 +74,19 @@ describe("controlBarGroups", () => {
     expect(hiddenScroll.groups.flatMap((g) => g.items).some((i) => i.id === "scroll")).toBe(false);
   });
 
-  it("camera mode has a camera group (torch, zoom, stop), no Scroll, and no More", () => {
-    const m = controlBarGroups(DEFAULT_CONTROL_CONFIG, "camera", st({ torchOn: true }));
+  it("camera mode has a camera group (torch, zoom, flipHorizontal, stop), no Scroll, and no More", () => {
+    const m = controlBarGroups(
+      DEFAULT_CONTROL_CONFIG,
+      "camera",
+      st({ torchOn: true, mirrorHorizontal: true }),
+    );
     expect(m.groups[0].id).toBe("camera");
     const cam = m.groups[0].items.map((i) => i.id);
-    expect(cam).toEqual(expect.arrayContaining(["torch", "zoomIn", "zoomOut", "stopCamera"]));
+    expect(cam).toEqual(
+      expect.arrayContaining(["torch", "zoomIn", "zoomOut", "flipHorizontal", "stopCamera"]),
+    );
     expect(m.groups[0].items.find((i) => i.id === "torch")?.pressed).toBe(true);
+    expect(m.groups[0].items.find((i) => i.id === "flipHorizontal")?.pressed).toBe(true);
     expect(m.more).toEqual([]);
     expect(m.groups.flatMap((g) => g.items).some((i) => i.id === "back")).toBe(false);
     expect(m.groups.flatMap((g) => g.items).some((i) => i.id === "scroll")).toBe(false);

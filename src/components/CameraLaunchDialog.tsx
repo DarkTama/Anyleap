@@ -3,8 +3,8 @@ import { Camera, Loader2, Video, Volume2, VolumeX, X, Zap, Compass } from "lucid
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { selectClass } from "@/lib/styles";
-import { listDeviceCameras, startCameraMirror } from "@/lib/tauri";
-import type { CameraDeviceOption, CameraSettings } from "@/lib/types";
+import { listDeviceCameras, getVcamStatus, registerVcam, startCameraMirror } from "@/lib/tauri";
+import type { CameraDeviceOption, CameraSettings, VcamStatus } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
 import { CAMERA_BITRATE_BPS, toCameraSettings } from "@/lib/modeSettings";
 import { logActivity } from "@/stores/activityStore";
@@ -17,6 +17,7 @@ interface CameraLaunchDialogProps {
   serial: string;
   deviceName: string | null;
   onStarted?: () => void;
+  onOpenSettings?: () => void;
 }
 
 export function CameraLaunchDialog({
@@ -25,10 +26,13 @@ export function CameraLaunchDialog({
   serial,
   deviceName,
   onStarted,
+  onOpenSettings,
 }: CameraLaunchDialogProps) {
   const [loading, setLoading] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
+  const [settingUpVcam, setSettingUpVcam] = useState(false);
 
   const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
   const [facing, setFacing] = useState<"back" | "front" | "external">("back");
@@ -50,6 +54,14 @@ export function CameraLaunchDialog({
     let active = true;
     setLoading(true);
     setError(null);
+
+    if (typeof getVcamStatus === "function") {
+      getVcamStatus()
+        .then((s) => {
+          if (active) setVcamStatus(s);
+        })
+        .catch(() => {});
+    }
 
     listDeviceCameras(serial)
       .then((cams) => {
@@ -138,19 +150,103 @@ export function CameraLaunchDialog({
             as a PC camera source.
           </div>
 
-          {/* Virtual Webcam / Google Meet Guide Card */}
-          <div className="rounded-lg border border-mist-300/30 bg-ink-800 p-3 text-xs space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-mist-300">
-              <Video className="h-3.5 w-3.5" />
-              <span>Using with Google Meet, Zoom, or Discord:</span>
+          {/* Virtual Camera Readiness / Fallback Card */}
+          {vcamStatus?.supported && cameraDefaults.virtualCameraEnabled ? (
+            vcamStatus.registered ? (
+              <div className="rounded-lg border border-status-success/40 bg-ink-950 p-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-status-success">
+                    <Video className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>AnyLeap Camera ready</span>
+                  </div>
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenSettings();
+                      }}
+                      className="btn-tactile cursor-pointer text-[11px] font-medium text-gold-400 underline hover:text-gold-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-400"
+                    >
+                      Virtual camera settings
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-text-muted leading-relaxed">
+                  AnyLeap Camera will appear directly in your video-call and browser apps.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-gold-400/40 bg-ink-950 p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-gold-400">
+                    <Video className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Set up AnyLeap Camera</span>
+                  </div>
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenSettings();
+                      }}
+                      className="btn-tactile cursor-pointer text-[11px] font-medium text-gold-400 underline hover:text-gold-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-400"
+                    >
+                      Virtual camera settings
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-text-muted leading-relaxed">
+                  One-time setup registers &ldquo;AnyLeap Camera&rdquo; with Windows so video-call apps see it directly.
+                </p>
+                <button
+                  type="button"
+                  disabled={settingUpVcam}
+                  onClick={async () => {
+                    if (typeof registerVcam !== "function") return;
+                    setSettingUpVcam(true);
+                    setError(null);
+                    try {
+                      setVcamStatus(await registerVcam());
+                    } catch (e) {
+                      setError(String(e));
+                    } finally {
+                      setSettingUpVcam(false);
+                    }
+                  }}
+                  className="btn-tactile min-h-8 cursor-pointer rounded-md bg-gold-400 px-3 text-[11px] font-semibold text-ink-950 transition-colors duration-150 hover:bg-gold-600 disabled:opacity-60"
+                >
+                  {settingUpVcam ? "Setting up..." : "Set up virtual camera"}
+                </button>
+              </div>
+            )
+          ) : (
+            <div className="rounded-lg border border-mist-300/30 bg-ink-950 p-3 text-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-mist-300">
+                  <Video className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Using with video-call or streaming apps:</span>
+                </div>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings();
+                    }}
+                    className="btn-tactile cursor-pointer text-[11px] font-medium text-gold-400 underline hover:text-gold-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-400"
+                  >
+                    Virtual camera settings
+                  </button>
+                )}
+              </div>
+              <ol className="list-decimal list-inside space-y-1 text-[11px] text-text-muted leading-relaxed">
+                <li>Open your external virtual-camera app.</li>
+                <li>Add source: <strong className="text-text-strong">Window Capture → AnyLeap Camera</strong>.</li>
+                <li>Start the virtual camera and select it in your video-call or browser app.</li>
+              </ol>
             </div>
-            <ol className="list-decimal list-inside space-y-1 text-[11px] text-text-muted leading-relaxed">
-              <li>Open <strong className="text-text-strong">OBS Studio</strong>.</li>
-              <li>Add source: <strong className="text-text-strong">Window Capture → AnyLeap Camera Studio</strong>.</li>
-              <li>Click <strong className="text-status-success">Start Virtual Camera</strong> in OBS.</li>
-              <li>In Google Meet or Zoom, choose <strong className="text-mist-300">OBS Virtual Camera</strong>.</li>
-            </ol>
-          </div>
+          )}
           {error && (
             <div className="rounded-md border border-status-danger/40 bg-status-danger-bg p-2.5 text-xs text-status-danger">
               {error}

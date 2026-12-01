@@ -27,6 +27,15 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
+  getVcamStatus: vi.fn(async () => ({
+    supported: true,
+    registered: true,
+    active: false,
+    inUse: false,
+    consumerCount: 0,
+    state: "stopped",
+    dllPath: null,
+  })),
   disconnectDevice: vi.fn(async () => {}),
   startMirror: vi.fn(async () => ({})),
   stopMirror: vi.fn(async () => {}),

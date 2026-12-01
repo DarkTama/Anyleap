@@ -1,4 +1,4 @@
-import { useId, useState, useMemo, type ReactNode } from "react";
+import { useEffect, useId, useState, useMemo, type ReactNode } from "react";
 import {
   Play,
   Square,
@@ -18,7 +18,9 @@ import {
   stopMirror,
   getSystemResolution,
   resetDeviceDisplay,
+  getVcamStatus,
 } from "@/lib/tauri";
+import type { VcamStatus } from "@/lib/types";
 import {
   findSessionForDevice,
   isWifiSerial,
@@ -118,6 +120,28 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   usePhoneOverviewListener();
 
   const [refreshing, setRefreshing] = useState(false);
+  const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
+
+  useEffect(() => {
+    if (currentMode !== "camera" || typeof getVcamStatus !== "function") {
+      setVcamStatus(null);
+      return;
+    }
+    let active = true;
+    const poll = () => {
+      getVcamStatus()
+        .then((s) => {
+          if (active) setVcamStatus(s);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [currentMode]);
   const [reconnecting, setReconnecting] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -501,11 +525,22 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
         {currentMode === "camera" && (
           <div className="rounded-xl border border-ink-700 bg-ink-900 p-4 space-y-2">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 text-status-success" />
-              <span className="text-xs font-semibold text-text-strong">
-                Camera Studio Ready
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-status-success" />
+                <span className="text-xs font-semibold text-text-strong">
+                  Camera Studio Ready
+                </span>
+              </div>
+              {vcamStatus?.inUse && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex items-center gap-1 rounded-full border border-status-success/40 bg-ink-950 px-2 py-0.5 text-[11px] font-medium text-status-success"
+                >
+                  <span>Camera in use</span>
+                </span>
+              )}
             </div>
             <p className="text-xs text-text leading-relaxed">
               Streams raw Android camera sensor feed directly to your PC with custom resolution and framerate controls.

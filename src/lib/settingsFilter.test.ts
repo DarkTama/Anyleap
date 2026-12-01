@@ -83,4 +83,10 @@ describe("filterSettings", () => {
     expect(filterSettings("threshold").matches.has("N-07")).toBe(true);
     expect(filterSettings("wipe").matches.has("N-08")).toBe(true);
   });
+
+  it("matches M-C1 and M-C2 virtual camera settings by virtual camera, mirror, and flip", () => {
+    expect(filterSettings("virtual camera").matches.has("M-C1")).toBe(true);
+    expect(filterSettings("mirror").matches.has("M-C2")).toBe(true);
+    expect(filterSettings("flip").matches.has("M-C2")).toBe(true);
+  });
 });
