@@ -118,6 +118,14 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 
 - [ ] Rail lists seven sections in order; Tab enters it once, Up/Down/Home/End move, Enter opens a section and focus lands on its heading.
 - [ ] "Skip to settings" appears on focus after the filter box and jumps into the pane.
+
+## H. Native Virtual Camera (SPEC-32)
+
+- [ ] Windows 11 (22000+): **Settings → Phone mirroring → Camera** → **Set up virtual camera** registers `"AnyLeap Camera"` cleanly via UAC.
+- [ ] Launch Camera Studio → open **Windows Camera** app and select `"AnyLeap Camera"` → live 720p30/1080p60 phone video streams directly with **Camera in use** indicator shown in AnyLeap.
+- [ ] Toggle **Mirror camera image horizontally** (in Settings or Control Bar) → video flips live without restarting the stream.
+- [ ] Disconnect USB / Wi-Fi mid-stream → Windows Camera immediately displays AnyLeap's branded placeholder frame (not frozen, not black), and resumes live video on reconnect.
+- [ ] Windows 10 (pre-22000): Camera Studio falls back cleanly to the preview window + external virtual-camera guide.
 - [ ] Filter: "mute" and "sound" find the audio switches; Escape clears; a nonsense query shows "No settings match" with Clear; the match count is announced; Advanced expands while it has a match; no value changes.
 - [ ] Shared mouse & keyboard: crossing delay and corner dead zone are read-only with "Edit in Computers", which opens the Computers tab. A stored value that is not a chip (for example 60 px) shows a "Custom: 60px" chip there.
 - [ ] Each relabelled switch still changes behaviour (clipboard text/images, file copy and drop, pointer style, audio bridge, lock/sleep together, Explorer menu, cursor badge).

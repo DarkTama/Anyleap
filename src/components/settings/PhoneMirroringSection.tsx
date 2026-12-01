@@ -1,8 +1,15 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { LayoutGrid, Monitor } from "lucide-react";
+import { LayoutGrid, Monitor, Video } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { selectClass, optionClass } from "@/lib/styles";
-import { getScrollMultiplier, getSystemResolution } from "@/lib/tauri";
+import {
+  getScrollMultiplier,
+  getSystemResolution,
+  getVcamStatus,
+  registerVcam,
+  setVcamMirror,
+} from "@/lib/tauri";
+import type { VcamStatus } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
 import { dismissModeNotice, editMode, launchMode } from "@/lib/modeActions";
 import {
@@ -577,8 +584,96 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
 
 function CameraPanel() {
   const camera = useAppStore((st) => st.modeDefaults.camera);
+  const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof getVcamStatus !== "function") return;
+    getVcamStatus()
+      .then((s) => {
+        if (active) setVcamStatus(s);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const unsupportedWin10 = vcamStatus !== null && !vcamStatus.supported;
+  const nativeActive =
+    camera.virtualCameraEnabled && !!vcamStatus?.supported && !!vcamStatus?.registered;
+
+  const handleSetupVcam = async () => {
+    if (typeof registerVcam !== "function") return;
+    setSettingUp(true);
+    setSetupError(null);
+    try {
+      const next = await registerVcam();
+      setVcamStatus(next);
+    } catch (e) {
+      setSetupError(String(e));
+    } finally {
+      setSettingUp(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      <Group title="Virtual camera">
+        <SwitchRow
+          label="Use as a Windows virtual camera"
+          hint={
+            unsupportedWin10
+              ? "Requires Windows 11 (build 22000+). On Windows 10, Camera Studio uses the preview window."
+              : 'Makes "AnyLeap Camera" available directly in video-call and browser apps (Windows 11).'
+          }
+          checked={camera.virtualCameraEnabled}
+          disabled={unsupportedWin10}
+          onChange={(v) => editMode("camera", { virtualCameraEnabled: v })}
+        />
+        {vcamStatus?.supported && camera.virtualCameraEnabled && !vcamStatus.registered && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gold-400/40 bg-ink-950 p-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-text-strong">Virtual camera setup needed</p>
+              <p className="text-[11px] text-text-muted">
+                Registers &ldquo;AnyLeap Camera&rdquo; with Windows once (asks for administrator permission).
+              </p>
+              {setupError && <p className="text-[11px] text-status-danger">{setupError}</p>}
+            </div>
+            <button
+              type="button"
+              disabled={settingUp}
+              onClick={() => void handleSetupVcam()}
+              className="btn-tactile min-h-8 cursor-pointer rounded-md bg-gold-400 px-3 text-xs font-semibold text-ink-950 transition-colors duration-150 hover:bg-gold-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-400 disabled:opacity-60"
+            >
+              {settingUp ? "Setting up..." : "Set up virtual camera"}
+            </button>
+          </div>
+        )}
+        {vcamStatus?.inUse && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="inline-flex items-center gap-1.5 rounded-full border border-status-success/40 bg-ink-950 px-2.5 py-1 text-[11px] font-medium text-status-success"
+          >
+            <Video className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Camera in use by an app</span>
+          </div>
+        )}
+        <SwitchRow
+          label="Mirror camera image horizontally"
+          hint="Flips the virtual camera video left-to-right."
+          checked={camera.mirrorHorizontal}
+          onChange={(v) => {
+            editMode("camera", { mirrorHorizontal: v });
+            if (typeof setVcamMirror === "function") {
+              void setVcamMirror(v).catch(() => {});
+            }
+          }}
+        />
+      </Group>
       <Group title="Audio">
         <SwitchRow
           label="Use the phone microphone on this PC"
@@ -600,8 +695,13 @@ function CameraPanel() {
       <Group title="Window options">
         <SwitchRow
           label="Show phone in one AnyLeap window"
-          hint="Keeps the phone view and its toolbar together."
+          hint={
+            nativeActive
+              ? "Used only when falling back to the legacy preview window on Windows 10 or when virtual camera is off."
+              : "Keeps the phone view and its toolbar together."
+          }
           checked={camera.embedded}
+          disabled={nativeActive}
           onChange={(v) => editMode("camera", { embedded: v })}
         />
       </Group>

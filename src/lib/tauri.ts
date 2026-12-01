@@ -214,6 +214,24 @@ export type CameraAction =
 export const sendCameraShortcut = (serial: string, action: CameraAction) =>
   invoke<void>("send_camera_shortcut", { serial, action });
 
+export const getVcamStatus = () =>
+  invoke<import("./types").VcamStatus>("get_vcam_status");
+
+export const registerVcam = () =>
+  invoke<import("./types").VcamStatus>("register_vcam");
+
+export const unregisterVcam = () =>
+  invoke<import("./types").VcamStatus>("unregister_vcam");
+
+export const startVcamTest = () =>
+  invoke<import("./types").VcamStatus>("start_vcam_test");
+
+export const stopVcam = () =>
+  invoke<import("./types").VcamStatus>("stop_vcam");
+
+export const setVcamMirror = (enabled: boolean) =>
+  invoke<void>("set_vcam_mirror", { enabled });
+
 // --- Embedded Mirror (SPEC-06) ---
 
 export const embedMirror = (windowLabel: string, serial: string) =>

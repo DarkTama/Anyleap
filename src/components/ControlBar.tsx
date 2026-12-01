@@ -7,6 +7,7 @@ import {
   Camera,
   Circle,
   Disc,
+  FlipHorizontal2,
   HelpCircle,
   Monitor,
   MonitorOff,
@@ -45,9 +46,12 @@ import {
   stopRecording,
   endCall,
   getCallActive,
+  getVcamStatus,
+  setVcamMirror,
 } from "@/lib/tauri";
 import type { PhoneToggleKey, PhoneToggles, SessionMode } from "@/lib/types";
 import type { DisplayMode } from "@/lib/modeSettings";
+import { editMode } from "@/lib/modeActions";
 import { launchMode } from "@/lib/modeActions";
 import { KEYCODE } from "@/lib/keycodes";
 import type { ControlConfig } from "@/lib/controlConfig";
@@ -87,6 +91,7 @@ function iconFor(id: ControlItemId, screenOff: boolean, cls: string): ReactNode 
     case "torch": return <Zap className={cls} />;
     case "zoomIn": return <ZoomIn className={cls} />;
     case "zoomOut": return <ZoomOut className={cls} />;
+    case "flipHorizontal": return <FlipHorizontal2 className={cls} />;
     case "cameraHelp": return <HelpCircle className={cls} />;
     case "stopCamera": return <Power className={cls} />;
     default: return null;
@@ -314,6 +319,38 @@ export function ControlBar({
     else if (flexDisplay) toggleFlexOrientation(serial).catch(err);
     else toggleDeviceOrientation(serial).catch(err);
   };
+  const mirrorHorizontal = useAppStore((s) => s.modeDefaults.camera.mirrorHorizontal);
+  const [vcamInUse, setVcamInUse] = useState(false);
+
+  useEffect(() => {
+    if (!camera || typeof getVcamStatus !== "function") {
+      setVcamInUse(false);
+      return;
+    }
+    let active = true;
+    const poll = () => {
+      getVcamStatus()
+        .then((s) => {
+          if (active) setVcamInUse(!!s.inUse);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [camera]);
+
+  const toggleFlipHorizontal = () => {
+    const next = !mirrorHorizontal;
+    editMode("camera", { mirrorHorizontal: next });
+    if (typeof setVcamMirror === "function") {
+      setVcamMirror(next).catch(err);
+    }
+  };
+
   const toggleTorch = () => {
     const next = !torchOn;
     sendCameraShortcut(serial, next ? "torch_on" : "torch_off")
@@ -349,6 +386,7 @@ export function ControlBar({
       case "torch": toggleTorch(); break;
       case "zoomIn": sendCameraShortcut(serial, "zoom_in").catch(err); break;
       case "zoomOut": sendCameraShortcut(serial, "zoom_out").catch(err); break;
+      case "flipHorizontal": toggleFlipHorizontal(); break;
       case "cameraHelp": setShowGuide((v) => !v); break;
       case "stopCamera": void stopCameraStream(); break;
     }
@@ -361,6 +399,7 @@ export function ControlBar({
         isRecording,
         screenOff,
         torchOn,
+        mirrorHorizontal,
         wifi: !!phoneToggles?.wifi,
         bluetooth: !!phoneToggles?.bluetooth,
         dnd: !!phoneToggles?.dnd,
@@ -369,7 +408,7 @@ export function ControlBar({
         isLandscape,
         showScroll,
       }, surface),
-    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, phoneToggles, showOrientToggle, flexDisplay, isLandscape, showScroll],
+    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, mirrorHorizontal, phoneToggles, showOrientToggle, flexDisplay, isLandscape, showScroll],
   );
 
   const vertical = orientation === "vertical";
@@ -448,6 +487,16 @@ export function ControlBar({
               onActivate={activate}
               side={vertical ? "left" : "right"}
             />
+          </div>
+        )}
+        {camera && vcamInUse && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="inline-flex items-center gap-1 rounded-full border border-status-success/40 bg-ink-950 px-2 py-0.5 text-[10px] font-medium text-status-success"
+          >
+            <Video className="h-3 w-3" aria-hidden="true" />
+            <span>In use</span>
           </div>
         )}
       </div>

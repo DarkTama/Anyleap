@@ -88,6 +88,8 @@ export interface CameraModeSettings {
   playAudio: boolean; // CameraSettings.noAudio = !playAudio
   bitrate: CameraBitrate; // 2 / 8 / 16 Mbps
   embedded: boolean;
+  virtualCameraEnabled: boolean;
+  mirrorHorizontal: boolean;
 }
 
 export interface ModeDefaultsV2 {
@@ -154,7 +156,13 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       keepMirrorOnPowerPress: false,
       scroll: { ...DEFAULT_SCROLL.hifi },
     },
-    camera: { playAudio: true, bitrate: "balanced", embedded: true },
+    camera: {
+      playAudio: true,
+      bitrate: "balanced",
+      embedded: true,
+      virtualCameraEnabled: true,
+      mirrorHorizontal: false,
+    },
   };
 }
 
@@ -182,6 +190,8 @@ export function toCameraSettings(
     noAudio: !camera.playAudio,
     embedded: camera.embedded,
     videoBitRate: CAMERA_BITRATE_BPS[camera.bitrate],
+    virtualCamera: camera.virtualCameraEnabled,
+    mirrorHorizontal: camera.mirrorHorizontal,
     ...choices,
   };
 }
@@ -246,6 +256,14 @@ export function normalizeModeDefaults(raw: unknown): ModeDefaultsV2 {
           ? cam.bitrate
           : d.camera.bitrate,
       embedded: typeof cam.embedded === "boolean" ? cam.embedded : d.camera.embedded,
+      virtualCameraEnabled:
+        typeof cam.virtualCameraEnabled === "boolean"
+          ? cam.virtualCameraEnabled
+          : d.camera.virtualCameraEnabled,
+      mirrorHorizontal:
+        typeof cam.mirrorHorizontal === "boolean"
+          ? cam.mirrorHorizontal
+          : d.camera.mirrorHorizontal,
     },
   };
 }
@@ -340,6 +358,8 @@ export function migrateLegacy(
     playAudio: true,
     bitrate: nearestCameraBitrate(S.videoBitRate),
     embedded: S.embedded ?? false,
+    virtualCameraEnabled: true,
+    mirrorHorizontal: false,
   };
 
   return {

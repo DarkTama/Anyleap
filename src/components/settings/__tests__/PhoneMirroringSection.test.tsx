@@ -12,6 +12,25 @@ vi.mock("@/lib/tauri", () => ({
   getScrollMultiplier: vi.fn(async () => null),
   setScrollFeel: vi.fn(async () => null),
   restartWithAudioBuffer: vi.fn(async () => null),
+  getVcamStatus: vi.fn(async () => ({
+    supported: true,
+    registered: true,
+    active: false,
+    inUse: false,
+    consumerCount: 0,
+    state: "stopped",
+    dllPath: null,
+  })),
+  registerVcam: vi.fn(async () => ({
+    supported: true,
+    registered: true,
+    active: false,
+    inUse: false,
+    consumerCount: 0,
+    state: "stopped",
+    dllPath: null,
+  })),
+  setVcamMirror: vi.fn(async () => {}),
 }));
 
 import { PhoneMirroringSection } from "../PhoneMirroringSection";
@@ -188,6 +207,24 @@ describe("PhoneMirroringSection", () => {
     useAppStore.getState().updateMode("mirror", { maxFps: 45 });
     await act(async () => {});
     expect(el.textContent).toContain("Custom");
+  });
+
+  it("renders M-C1 and M-C2 on the Camera tab and persists virtualCameraEnabled and mirrorHorizontal", async () => {
+    await mount();
+    await act(async () => tab("Camera").click());
+    expect(el.textContent).toContain("Use as a Windows virtual camera");
+    expect(el.textContent).toContain("Mirror camera image horizontally");
+
+    const vcamSwitch = sw("Use as a Windows virtual camera");
+    const flipSwitch = sw("Mirror camera image horizontally");
+    expect(vcamSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(flipSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => flipSwitch.click());
+    expect(useAppStore.getState().modeDefaults.camera.mirrorHorizontal).toBe(true);
+
+    await act(async () => vcamSwitch.click());
+    expect(useAppStore.getState().modeDefaults.camera.virtualCameraEnabled).toBe(false);
   });
 
   it("renders Scrolling group with style, speed, Touchpad speed, and Smooth scrolling switch, disables controls under Paged, and hides Phase 3", async () => {
