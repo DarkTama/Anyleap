@@ -207,6 +207,18 @@ export interface CameraSettings {
   orientation?: string;
   videoBitRate?: number;
   videoBuffer?: number;
+  virtualCamera?: boolean;
+  mirrorHorizontal?: boolean;
+}
+
+export interface VcamStatus {
+  supported: boolean;
+  registered: boolean;
+  active: boolean;
+  inUse: boolean;
+  consumerCount: number;
+  state: string;
+  dllPath: string | null;
 }
 
 export type SessionMode = "display" | "camera";

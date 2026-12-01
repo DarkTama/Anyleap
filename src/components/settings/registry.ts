@@ -88,6 +88,20 @@ export const REGISTRY: SettingEntry[] = [
   e("M-22", "phone", "Scroll speed", "Matches the phone's normal feel.", ["scroll", "speed", "multiplier", "auto", "density"]),
   e("M-23", "phone", "Smooth scrolling", "Glides between wheel notches. Adds a little delay, so turn it off for games.", ["scroll", "smooth", "glide", "ease", "wheel"]),
   e("M-24", "phone", "Touchpad speed", "Touchpads already scroll precisely, so this has its own speed.", ["scroll", "touchpad", "trackpad", "speed", "multiplier"]),
+  e(
+    "M-C1",
+    "phone",
+    "Use as a Windows virtual camera",
+    'Makes "AnyLeap Camera" available directly in video-call and browser apps (Windows 11).',
+    ["virtual camera", "webcam", "camera", "windows 11"],
+  ),
+  e(
+    "M-C2",
+    "phone",
+    "Mirror camera image horizontally",
+    "Flips the virtual camera video left-to-right.",
+    ["mirror", "flip", "horizontal", "camera"],
+  ),
 
   // Control bar
   e("C-01", "controlbar", "Dock side", undefined, ["position", "left", "right", "undocked"]),
