@@ -1,6 +1,6 @@
 # SPEC-32: Native Virtual Camera via Windows Media Foundation
 
-> **Status:** Proposed (2026-11-24). Supersedes the draft blueprint in [SPEC-15](SPEC-15-native-virtual-camera-mediasource.md).
+> **Status:** Implemented / Shipped in v1.3.0. Supersedes the draft blueprint in [SPEC-15](SPEC-15-native-virtual-camera-mediasource.md).
 > **Scope:** Windows 11 native virtual webcam (`MFCreateVirtualCamera` + out-of-process COM `IMFMediaSource` DLL), direct `scrcpy-server` video decode pipeline, Camera Studio UI/settings integration (`src-tauri/`, `src/components/`, `src/lib/modeSettings.ts`), and NSIS installer/updater hooks (`src-tauri/nsis/hooks.nsh`).
 > **Related:** ADR-0006 (Media Foundation virtual camera architecture), SPEC-28 (Settings redesign & single-home rule), SPEC-26 (Ink & Gold tokens), SPEC-15 (superseded draft).
 > **Plan:** `docs/superpowers/plans/2026-11-24-spec32-virtual-camera.md`
