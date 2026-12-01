@@ -30,7 +30,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: .
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -49,6 +49,13 @@ jobs:
       - name: Check Tauri Rust/NPM version alignment
         run: npm run check:tauri-versions
 
+      - name: Build and stage virtual camera COM DLL
+        shell: pwsh
+        run: |
+          cargo build -p anyleap-vcam --release --locked
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries/vcam | Out-Null
+          Copy-Item target/release/anyleap_vcam.dll src-tauri/binaries/vcam/anyleap_vcam.dll -Force
+
       - name: Frontend tests
         run: npm test
 
@@ -58,14 +65,14 @@ jobs:
       - name: Rust format check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
-      - name: Rust clippy (all targets)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Rust clippy (workspace all targets)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Rust check (all targets)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked
+      - name: Rust check (workspace all targets)
+        run: cargo check --workspace --all-targets --locked
 
-      - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Rust tests (workspace)
+        run: cargo test --workspace --locked
 
   linux-check:
     name: Linux Check (informational)
@@ -96,19 +103,20 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: .
 
       # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
       - name: Prepare frontendDist and sidecar placeholders
         run: |
-          mkdir -p dist src-tauri/binaries/dll
+          mkdir -p dist src-tauri/binaries/dll src-tauri/binaries/vcam
           touch dist/index.html
           touch \
             src-tauri/binaries/adb-x86_64-unknown-linux-gnu \
             src-tauri/binaries/scrcpy-x86_64-unknown-linux-gnu \
             src-tauri/binaries/scrcpy-server \
             src-tauri/binaries/dll/placeholder.dll \
+            src-tauri/binaries/vcam/anyleap_vcam.dll \
             src-tauri/binaries/placeholder.png
 
-      - name: Rust check (Linux)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --locked
+      - name: Rust check (Linux workspace)
+        run: cargo check --workspace --locked

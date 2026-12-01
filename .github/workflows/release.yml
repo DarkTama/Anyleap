@@ -108,7 +108,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: .
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -123,6 +123,13 @@ jobs:
 
       - name: Ensure bundled binaries present
         run: npm run fetch-binaries
+
+      - name: Build and stage virtual camera COM DLL
+        shell: pwsh
+        run: |
+          cargo build -p anyleap-vcam --release --locked
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries/vcam | Out-Null
+          Copy-Item target/release/anyleap_vcam.dll src-tauri/binaries/vcam/anyleap_vcam.dll -Force
 
       # Builds the frontend + Rust, produces the NSIS installer, creates the
       # GitHub Release and uploads the installer with updater artifacts.
@@ -150,18 +157,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $rel = 'src-tauri/target/release'
+          $rel = 'target/release'
           $bin = 'src-tauri/binaries'
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $stage = Join-Path $env:RUNNER_TEMP 'portable'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'scrcpy-res') | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'scrcpy-res'), (Join-Path $stage 'vcam') | Out-Null
 
           Copy-Item "$rel/anyleap.exe" $stage -Force
           # Sidecars resolve as <name>.exe next to the app at runtime (no target triple).
           Copy-Item "$bin/adb-x86_64-pc-windows-msvc.exe"    (Join-Path $stage 'adb.exe') -Force
           Copy-Item "$bin/scrcpy-x86_64-pc-windows-msvc.exe" (Join-Path $stage 'scrcpy.exe') -Force
           Copy-Item "$bin/dll/*.dll" $stage -Force
+          Copy-Item "$bin/vcam/anyleap_vcam.dll" (Join-Path $stage 'vcam/anyleap_vcam.dll') -Force
           Copy-Item "$bin/*.png"     $stage -Force
           Copy-Item "$bin/scrcpy-server" (Join-Path $stage 'scrcpy-res/scrcpy-server') -Force
           if (Test-Path "$rel/WebView2Loader.dll") { Copy-Item "$rel/WebView2Loader.dll" $stage -Force }
@@ -184,5 +192,5 @@ jobs:
           name: anyleap-test-${{ github.sha }}
           retention-days: 7
           path: |
-            src-tauri/target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.exe
             ${{ env.PORTABLE_ZIP }}

@@ -43,6 +43,7 @@
     "resources": {
       "binaries/scrcpy-server": "scrcpy-res/scrcpy-server",
       "binaries/dll/*.dll": "",
+      "binaries/vcam/*.dll": "vcam",
       "binaries/*.png": ""
     },
     "icon": [

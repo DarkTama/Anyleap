@@ -44,14 +44,18 @@ sha2 = "0.10"
 if-addrs = "0.13"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 kamadak-exif = "0.6"
+anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Devices_Properties",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
     "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_DataExchange",
@@ -59,7 +63,9 @@ windows = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     # --- SPEC-25c ---
     "Win32_System_RemoteDesktop",
     "Win32_System_Shutdown",
