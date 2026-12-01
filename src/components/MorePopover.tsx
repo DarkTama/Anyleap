@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Ellipsis } from "lucide-react";
+import { useMirrorOverlayHole } from "@/hooks/useMirrorOverlayHole";
 import type { ControlItem } from "@/lib/controlBarModel";
 import { Tooltip, type TooltipSide } from "./Tooltip";
 import { cn } from "@/lib/utils";
@@ -29,9 +30,21 @@ export function MorePopover({
   const [rect, setRect] = useState<DOMRect | null>(null);
   const panelId = useId();
 
+  useLayoutEffect(() => {
+    if (!open) {
+      setRect(null);
+      return;
+    }
+    const update = () => setRect(btnRef.current?.getBoundingClientRect() ?? null);
+    update();
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, [open]);
+
+  useMirrorOverlayHole(panelRef, open && rect !== null);
+
   useEffect(() => {
     if (!open) return;
-    setRect(btnRef.current?.getBoundingClientRect() ?? null);
     panelRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;

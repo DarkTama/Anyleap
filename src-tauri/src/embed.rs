@@ -35,6 +35,107 @@ pub fn is_point_in_rect(px: i32, py: i32, left: i32, top: i32, right: i32, botto
     px >= left && px < right && py >= top && py < bottom
 }
 
+/// Overlay hole rectangle in host window client physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayHoleRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Half-open rectangle in scrcpy child-window local coordinates `[left, right) x [top, bottom)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// True when `(client_x, client_y)` lies inside the active overlay hole.
+pub fn is_point_in_overlay_hole(
+    client_x: i32,
+    client_y: i32,
+    hole: Option<OverlayHoleRect>,
+) -> bool {
+    let Some(h) = hole else {
+        return false;
+    };
+    if h.width <= 0 || h.height <= 0 {
+        return false;
+    }
+    let right = h.x.saturating_add(h.width);
+    let bottom = h.y.saturating_add(h.height);
+    is_point_in_rect(client_x, client_y, h.x, h.y, right, bottom)
+}
+
+/// Compute the visible `scrcpy` window region strips (`[0, bounds_w) x [0, bounds_h)` minus `hole`).
+///
+/// Returns `None` when the hole does not intersect the scrcpy child bounds (restore full window
+/// region). Returns `Some(vec![])` when the hole covers the entire child bounds (empty region).
+/// Otherwise returns 1..=4 disjoint rectangles whose union equals `bounds \ hole`.
+pub fn subtract_hole_from_bounds(
+    bounds_w: i32,
+    bounds_h: i32,
+    scrcpy_origin_x: i32,
+    scrcpy_origin_y: i32,
+    hole: OverlayHoleRect,
+) -> Option<Vec<LocalRect>> {
+    if bounds_w <= 0 || bounds_h <= 0 || hole.width <= 0 || hole.height <= 0 {
+        return None;
+    }
+    let hole_left = hole.x.saturating_sub(scrcpy_origin_x);
+    let hole_top = hole.y.saturating_sub(scrcpy_origin_y);
+    let hole_right = hole_left.saturating_add(hole.width);
+    let hole_bottom = hole_top.saturating_add(hole.height);
+
+    let cl = hole_left.clamp(0, bounds_w);
+    let ct = hole_top.clamp(0, bounds_h);
+    let cr = hole_right.clamp(0, bounds_w);
+    let cb = hole_bottom.clamp(0, bounds_h);
+
+    if cl >= cr || ct >= cb {
+        return None;
+    }
+
+    let mut strips = Vec::with_capacity(4);
+    if ct > 0 {
+        strips.push(LocalRect {
+            left: 0,
+            top: 0,
+            right: bounds_w,
+            bottom: ct,
+        });
+    }
+    if cb < bounds_h {
+        strips.push(LocalRect {
+            left: 0,
+            top: cb,
+            right: bounds_w,
+            bottom: bounds_h,
+        });
+    }
+    if cl > 0 {
+        strips.push(LocalRect {
+            left: 0,
+            top: ct,
+            right: cl,
+            bottom: cb,
+        });
+    }
+    if cr < bounds_w {
+        strips.push(LocalRect {
+            left: cr,
+            top: ct,
+            right: bounds_w,
+            bottom: cb,
+        });
+    }
+    Some(strips)
+}
+
 /// Decide whether a mouse activation/click on the embedded mirror host should move Win32
 /// keyboard focus to the embedded scrcpy child or leave it with the WebView2 UI.
 pub fn decide_click_focus(
@@ -151,6 +252,26 @@ pub fn should_intercept_ctrl_v_image(
     scrcpy_focused && !has_text && has_image
 }
 
+/// Map `Ctrl+Alt+=` / `Ctrl+Alt+-` (with Left Alt, excluding Right Alt / AltGr)
+/// to a scroll speed step direction (`+1` or `-1`).
+pub fn decide_scroll_step_key(
+    vk: u32,
+    ctrl: bool,
+    left_alt: bool,
+    right_alt: bool,
+    win: bool,
+    shift: bool,
+) -> Option<i8> {
+    if !ctrl || !left_alt || right_alt || win || shift {
+        return None;
+    }
+    match vk {
+        0xBB | 0x6B => Some(1),  // VK_OEM_PLUS | VK_ADD
+        0xBD | 0x6D => Some(-1), // VK_OEM_MINUS | VK_SUBTRACT
+        _ => None,
+    }
+}
+
 /// Convert raw Windows `CF_DIB` clipboard bytes into an encoded PNG byte buffer.
 pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
     if dib.len() < 40 {
@@ -199,9 +320,11 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 mod win_embed {
     use super::{
-        decide_click_focus, decide_embed_cache, dib_to_png, is_cached_embed_valid_for_resize,
-        is_point_in_rect, should_focus_scrcpy_for_foreground, should_intercept_ctrl_v_image,
-        should_remove_embed_for_pid, EmbedCacheAction, EmbedFocusAction, EmbeddedEntry,
+        decide_click_focus, decide_embed_cache, decide_scroll_step_key, dib_to_png,
+        is_cached_embed_valid_for_resize, is_point_in_overlay_hole, is_point_in_rect,
+        should_focus_scrcpy_for_foreground, should_intercept_ctrl_v_image,
+        should_remove_embed_for_pid, subtract_hole_from_bounds, EmbedCacheAction, EmbedFocusAction,
+        EmbeddedEntry, OverlayHoleRect,
     };
     use crate::state::AppState;
     use serde::Serialize;
@@ -209,10 +332,13 @@ mod win_embed {
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
-    use tauri::{AppHandle, Emitter, Manager};
+    use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RedrawWindow, ScreenToClient,
+        SetWindowRgn, HRGN, RDW_ALLCHILDREN, RDW_INVALIDATE, RGN_OR,
+    };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
@@ -221,7 +347,8 @@ mod win_embed {
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_V,
+        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU,
+        VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::Shell::{
         DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
@@ -234,9 +361,10 @@ mod win_embed {
         GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
         SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOSIZE, SWP_SHOWWINDOW, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NULL, WM_PARENTNOTIFY,
-        WM_RBUTTONDOWN, WM_SETFOCUS, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WS_CAPTION, WS_CHILD,
-        WS_CLIPCHILDREN, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NULL,
+        WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_THICKFRAME,
+        WS_VISIBLE,
     };
 
     const WM_APP_FOCUS_SCRCPY: u32 = WM_APP + 0x4B;
@@ -247,12 +375,25 @@ mod win_embed {
     static HOST_STATES: OnceLock<Mutex<HashMap<isize, Arc<HostEmbedState>>>> = OnceLock::new();
     static HAS_EMBEDDED_MIRROR: AtomicBool = AtomicBool::new(false);
     static PASTE_TX: OnceLock<tokio::sync::mpsc::Sender<PasteRequest>> = OnceLock::new();
+    static SCROLL_STEP_TX: OnceLock<tokio::sync::mpsc::Sender<ScrollStepRequest>> = OnceLock::new();
     static PNG_CLIPBOARD_FORMAT: OnceLock<u32> = OnceLock::new();
     static KBD_HOOK_STARTED: OnceLock<()> = OnceLock::new();
 
     struct PasteRequest {
         serial: String,
         window_label: String,
+    }
+
+    struct ScrollStepRequest {
+        serial: String,
+        window_label: String,
+        delta: i8,
+    }
+
+    #[derive(Clone, Serialize)]
+    struct MirrorScrollStep {
+        serial: String,
+        delta: i8,
     }
 
     #[derive(Clone, Serialize)]
@@ -271,6 +412,111 @@ mod win_embed {
         attached_scrcpy_thread: AtomicU32,
         serial: Mutex<String>,
         window_label: Mutex<String>,
+        overlay_hole: Mutex<Option<OverlayHoleRect>>,
+    }
+
+    unsafe fn clear_overlay_hole(tauri_hwnd: HWND, scrcpy_hwnd: HWND, state: &HostEmbedState) {
+        let had_hole = state
+            .overlay_hole
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some();
+        if !had_hole {
+            return;
+        }
+        if !scrcpy_hwnd.0.is_null()
+            && IsWindow(Some(scrcpy_hwnd)).as_bool()
+            && !IsHungAppWindow(scrcpy_hwnd).as_bool()
+        {
+            let _ = SetWindowRgn(scrcpy_hwnd, None, true);
+        }
+        if !tauri_hwnd.0.is_null() && IsWindow(Some(tauri_hwnd)).as_bool() {
+            let _ = RedrawWindow(
+                Some(tauri_hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    unsafe fn apply_overlay_hole_on_hwnd(
+        tauri_hwnd: HWND,
+        scrcpy_hwnd: HWND,
+        state: &HostEmbedState,
+        hole: Option<OverlayHoleRect>,
+    ) {
+        let Some(h) = hole else {
+            clear_overlay_hole(tauri_hwnd, scrcpy_hwnd, state);
+            return;
+        };
+
+        if scrcpy_hwnd.0.is_null()
+            || !IsWindow(Some(scrcpy_hwnd)).as_bool()
+            || IsHungAppWindow(scrcpy_hwnd).as_bool()
+        {
+            return;
+        }
+
+        let mut scrcpy_rect = RECT::default();
+        if GetWindowRect(scrcpy_hwnd, &mut scrcpy_rect).is_err() {
+            return;
+        }
+        let mut host_origin = POINT { x: 0, y: 0 };
+        if !ClientToScreen(tauri_hwnd, &mut host_origin).as_bool() {
+            return;
+        }
+
+        let scrcpy_origin_x = scrcpy_rect.left - host_origin.x;
+        let scrcpy_origin_y = scrcpy_rect.top - host_origin.y;
+        let sw = scrcpy_rect.right - scrcpy_rect.left;
+        let sh = scrcpy_rect.bottom - scrcpy_rect.top;
+
+        let Some(strips) = subtract_hole_from_bounds(sw, sh, scrcpy_origin_x, scrcpy_origin_y, h)
+        else {
+            clear_overlay_hole(tauri_hwnd, scrcpy_hwnd, state);
+            return;
+        };
+
+        let acc: HRGN = if strips.is_empty() {
+            CreateRectRgn(0, 0, 0, 0)
+        } else {
+            let first = strips[0];
+            let acc = CreateRectRgn(first.left, first.top, first.right, first.bottom);
+            if acc.is_invalid() {
+                return;
+            }
+            for r in &strips[1..] {
+                let part = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+                if !part.is_invalid() {
+                    let _ = CombineRgn(Some(acc), Some(acc), Some(part), RGN_OR);
+                    let _ = DeleteObject(part.into());
+                }
+            }
+            acc
+        };
+
+        if acc.is_invalid() {
+            return;
+        }
+
+        // On success SetWindowRgn transfers ownership of `acc` to the OS; only delete on failure.
+        let res = SetWindowRgn(scrcpy_hwnd, Some(acc), true);
+        if res == 0 {
+            let _ = DeleteObject(acc.into());
+            return;
+        }
+
+        if let Ok(mut g) = state.overlay_hole.lock() {
+            *g = Some(h);
+        }
+        let _ = RedrawWindow(
+            Some(tauri_hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
     }
 
     fn get_embedded_map() -> &'static Arc<Mutex<HashMap<String, EmbeddedEntry>>> {
@@ -345,20 +591,26 @@ mod win_embed {
             hosts.retain(|&raw_hwnd, _| unsafe {
                 IsWindow(Some(HWND(raw_hwnd as *mut _))).as_bool()
             });
-            for st in hosts.values() {
+            for (&host_raw, st) in hosts.iter() {
                 let matches_serial = st
                     .serial
                     .lock()
                     .ok()
                     .map(|s| s.as_str() == serial)
                     .unwrap_or(false);
-                let matches_hwnd = removed
-                    .map(|h| st.scrcpy_hwnd.load(Ordering::Acquire) == h)
-                    .unwrap_or(false);
+                let prev_scrcpy = st.scrcpy_hwnd.load(Ordering::Acquire);
+                let matches_hwnd = removed.map(|h| prev_scrcpy == h).unwrap_or(false);
                 if (expected_pid.is_none() && matches_serial) || matches_hwnd {
+                    unsafe {
+                        clear_overlay_hole(
+                            HWND(host_raw as *mut _),
+                            HWND(prev_scrcpy as *mut _),
+                            st,
+                        );
+                        detach_thread_input(st);
+                    }
                     st.scrcpy_hwnd.store(0, Ordering::Release);
                     st.prefer_scrcpy_focus.store(false, Ordering::Release);
-                    unsafe { detach_thread_input(st) };
                 }
             }
         }
@@ -430,7 +682,19 @@ mod win_embed {
         if GetWindowRect(scrcpy_hwnd, &mut rect).is_err() {
             return EmbedFocusAction::None;
         }
-        let in_rect = is_point_in_rect(pt.x, pt.y, rect.left, rect.top, rect.right, rect.bottom);
+        // `SetWindowRgn` removes the popover's hole region from `scrcpy_hwnd` so clicks inside
+        // the hole land directly on the WebView2 window instead of scrcpy. However, `GetWindowRect`
+        // still returns scrcpy's unclipped bounding box; explicitly treat points inside the active
+        // overlay hole as webview clicks so `WM_MOUSEACTIVATE` never steals focus back to scrcpy.
+        let mut client_pt = pt;
+        let in_hole = if ScreenToClient(tauri_hwnd, &mut client_pt).as_bool() {
+            let hole = state.overlay_hole.lock().ok().and_then(|g| *g);
+            is_point_in_overlay_hole(client_pt.x, client_pt.y, hole)
+        } else {
+            false
+        };
+        let in_rect =
+            !in_hole && is_point_in_rect(pt.x, pt.y, rect.left, rect.top, rect.right, rect.bottom);
         decide_click_focus(
             in_rect,
             IsWindowVisible(scrcpy_hwnd).as_bool(),
@@ -588,7 +852,14 @@ mod win_embed {
                 }
                 LRESULT(0)
             }
+            WM_SIZE | WM_MOVE => {
+                // Restore full child region whenever the host window resizes or moves so no
+                // stale hole remains over a repositioned/resized scrcpy viewport.
+                clear_overlay_hole(hwnd, scrcpy_hwnd, state);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
             WM_NCDESTROY => {
+                clear_overlay_hole(hwnd, scrcpy_hwnd, state);
                 detach_thread_input(state);
                 state.scrcpy_hwnd.store(0, Ordering::Release);
                 state.prefer_scrcpy_focus.store(false, Ordering::Release);
@@ -625,6 +896,7 @@ mod win_embed {
             let existing = &*(existing_ref as *const HostEmbedState);
             let prev = existing.scrcpy_hwnd.swap(scrcpy_raw, Ordering::AcqRel);
             if prev != scrcpy_raw {
+                clear_overlay_hole(tauri_hwnd, HWND(prev as *mut _), existing);
                 detach_thread_input(existing);
             }
             if let Ok(mut s) = existing.serial.lock() {
@@ -644,6 +916,7 @@ mod win_embed {
             attached_scrcpy_thread: AtomicU32::new(0),
             serial: Mutex::new(serial.to_string()),
             window_label: Mutex::new(window_label.to_string()),
+            overlay_hole: Mutex::new(None),
         });
         let raw_ref = Arc::into_raw(state.clone()) as usize;
         if SetWindowSubclass(
@@ -758,12 +1031,12 @@ mod win_embed {
             let msg = wparam.0 as u32;
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                if kbd.vkCode == VK_V.0 as u32 && (kbd.flags.0 & LLKHF_INJECTED.0) == 0 {
+                if (kbd.flags.0 & LLKHF_INJECTED.0) == 0 {
                     let ctrl_down = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
                     let alt_down = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
                     let win_down = GetAsyncKeyState(VK_LWIN.0 as i32) < 0
                         || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
-                    if ctrl_down && !alt_down && !win_down {
+                    if kbd.vkCode == VK_V.0 as u32 && ctrl_down && !alt_down && !win_down {
                         let fg = GetForegroundWindow();
                         if !fg.0.is_null() {
                             if let Some((serial, window_label)) =
@@ -789,6 +1062,33 @@ mod win_embed {
                                 }
                             }
                         }
+                    } else if ctrl_down && alt_down && !win_down {
+                        let left_alt = GetAsyncKeyState(VK_LMENU.0 as i32) < 0;
+                        let right_alt = GetAsyncKeyState(VK_RMENU.0 as i32) < 0;
+                        let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                        if let Some(delta) = decide_scroll_step_key(
+                            kbd.vkCode, ctrl_down, left_alt, right_alt, win_down, shift_down,
+                        ) {
+                            let fg = GetForegroundWindow();
+                            if !fg.0.is_null() {
+                                if let Some((serial, window_label)) =
+                                    is_scrcpy_focused_in_foreground(fg)
+                                {
+                                    if let Some(tx) = SCROLL_STEP_TX.get() {
+                                        if tx
+                                            .try_send(ScrollStepRequest {
+                                                serial,
+                                                window_label,
+                                                delta,
+                                            })
+                                            .is_ok()
+                                        {
+                                            return LRESULT(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -801,6 +1101,22 @@ mod win_embed {
             let _ = png_clipboard_format();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<PasteRequest>(8);
             let _ = PASTE_TX.set(tx);
+            let (step_tx, mut step_rx) = tokio::sync::mpsc::channel::<ScrollStepRequest>(16);
+            let _ = SCROLL_STEP_TX.set(step_tx);
+
+            let step_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(req) = step_rx.recv().await {
+                    let _ = step_app.emit_to(
+                        &req.window_label,
+                        "mirror-scroll-step",
+                        MirrorScrollStep {
+                            serial: req.serial,
+                            delta: req.delta,
+                        },
+                    );
+                }
+            });
 
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -970,6 +1286,12 @@ mod win_embed {
                     &serial_owned,
                     &label_owned,
                 );
+                if let Ok(hosts) = get_host_states().lock() {
+                    if let Some(st) = hosts.get(&tauri_hwnd_raw).cloned() {
+                        drop(hosts);
+                        clear_overlay_hole(tauri_hwnd, scrcpy_hwnd, &st);
+                    }
+                }
 
                 // Initial bounds: full client area minus right sidebar (60px * scale)
                 let mut rect = RECT::default();
@@ -1108,6 +1430,30 @@ mod win_embed {
         };
 
         unsafe {
+            let tauri_hwnd = HWND(tauri_hwnd_raw as *mut _);
+            let mut cur_rect = RECT::default();
+            let mut host_origin = POINT { x: 0, y: 0 };
+            let bounds_changed = if GetWindowRect(scrcpy_hwnd, &mut cur_rect).is_ok()
+                && ClientToScreen(tauri_hwnd, &mut host_origin).as_bool()
+            {
+                let cur_x = cur_rect.left - host_origin.x;
+                let cur_y = cur_rect.top - host_origin.y;
+                let cur_w = cur_rect.right - cur_rect.left;
+                let cur_h = cur_rect.bottom - cur_rect.top;
+                (cur_x, cur_y, cur_w, cur_h) != (pos_x, pos_y, w, h)
+            } else {
+                false
+            };
+
+            if bounds_changed {
+                if let Ok(hosts) = get_host_states().lock() {
+                    if let Some(st) = hosts.get(&tauri_hwnd_raw).cloned() {
+                        drop(hosts);
+                        clear_overlay_hole(tauri_hwnd, scrcpy_hwnd, &st);
+                    }
+                }
+            }
+
             let _ = SetWindowPos(
                 scrcpy_hwnd,
                 Some(HWND_TOP),
@@ -1119,6 +1465,53 @@ mod win_embed {
             );
         }
 
+        Ok(())
+    }
+
+    pub fn set_mirror_overlay_hole_impl(
+        window: &WebviewWindow,
+        rect: Option<OverlayHoleRect>,
+    ) -> Result<(), String> {
+        let tauri_hwnd_raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let state = get_host_states()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tauri_hwnd_raw).cloned());
+        let Some(state) = state else {
+            // Outside an embedded mirror window (main window, floating bar) or before embed: no-op.
+            return Ok(());
+        };
+        let scrcpy_raw = state.scrcpy_hwnd.load(Ordering::Acquire);
+        if scrcpy_raw == 0 {
+            return Ok(());
+        }
+
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = win_clone;
+                let tauri_hwnd = HWND(tauri_hwnd_raw as *mut _);
+                let scrcpy_hwnd = HWND(state.scrcpy_hwnd.load(Ordering::Acquire) as *mut _);
+                unsafe {
+                    apply_overlay_hole_on_hwnd(tauri_hwnd, scrcpy_hwnd, &state, rect);
+                }
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn set_mirror_overlay_hole(
+    window: tauri::WebviewWindow,
+    rect: Option<OverlayHoleRect>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_embed::set_mirror_overlay_hole_impl(&window, rect)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, rect);
         Ok(())
     }
 }
@@ -1276,6 +1669,47 @@ mod tests {
     }
 
     #[test]
+    fn scroll_step_shortcut_matches_ctrl_left_alt_plus_minus_only() {
+        assert_eq!(
+            decide_scroll_step_key(0xBB, true, true, false, false, false),
+            Some(1)
+        );
+        assert_eq!(
+            decide_scroll_step_key(0x6B, true, true, false, false, false),
+            Some(1)
+        );
+        assert_eq!(
+            decide_scroll_step_key(0xBD, true, true, false, false, false),
+            Some(-1)
+        );
+        assert_eq!(
+            decide_scroll_step_key(0x6D, true, true, false, false, false),
+            Some(-1)
+        );
+        // Reject AltGr (Right Alt), Win, Shift, or missing Ctrl/Alt.
+        assert_eq!(
+            decide_scroll_step_key(0xBB, true, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            decide_scroll_step_key(0xBB, true, true, false, true, false),
+            None
+        );
+        assert_eq!(
+            decide_scroll_step_key(0xBB, true, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            decide_scroll_step_key(0xBB, false, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            decide_scroll_step_key(0x41, true, true, false, false, false),
+            None
+        );
+    }
+
+    #[test]
     fn dib_to_png_converts_2x2_bgr_dib_and_rejects_invalid() {
         assert!(dib_to_png(&[0u8; 10]).is_err());
 
@@ -1371,5 +1805,171 @@ mod tests {
         assert!(!should_remove_embed_for_pid(Some(entry), Some(43)));
         assert!(should_remove_embed_for_pid(Some(entry), None));
         assert!(!should_remove_embed_for_pid(None, Some(42)));
+    }
+
+    #[test]
+    fn overlay_hole_region_subtraction_splits_and_clamps_correctly() {
+        // Non-intersecting hole (e.g. in sidebar or above titlebar) -> None (keep full region).
+        assert_eq!(
+            subtract_hole_from_bounds(
+                800,
+                600,
+                0,
+                36,
+                OverlayHoleRect {
+                    x: 810,
+                    y: 100,
+                    width: 50,
+                    height: 200,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            subtract_hole_from_bounds(
+                800,
+                600,
+                0,
+                36,
+                OverlayHoleRect {
+                    x: 100,
+                    y: 0,
+                    width: 200,
+                    height: 36,
+                },
+            ),
+            None
+        );
+
+        // Interior hole in host client coords (scrcpy at (0, 36), size 800x600):
+        // Hole at (490, 386, 296, 240) -> local (490, 350)..(786, 590).
+        let strips = subtract_hole_from_bounds(
+            800,
+            600,
+            0,
+            36,
+            OverlayHoleRect {
+                x: 490,
+                y: 386,
+                width: 296,
+                height: 240,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            strips,
+            vec![
+                LocalRect {
+                    left: 0,
+                    top: 0,
+                    right: 800,
+                    bottom: 350
+                },
+                LocalRect {
+                    left: 0,
+                    top: 590,
+                    right: 800,
+                    bottom: 600
+                },
+                LocalRect {
+                    left: 0,
+                    top: 350,
+                    right: 490,
+                    bottom: 590
+                },
+                LocalRect {
+                    left: 786,
+                    top: 350,
+                    right: 800,
+                    bottom: 590
+                },
+            ]
+        );
+        let strip_area: i32 = strips
+            .iter()
+            .map(|r| (r.right - r.left) * (r.bottom - r.top))
+            .sum();
+        assert_eq!(strip_area + 296 * 240, 800 * 600);
+
+        // Partial overlap spanning right/bottom edges: hole (500, 400, 400, 300) -> local (500, 364)..(800, 600)
+        let edge_strips = subtract_hole_from_bounds(
+            800,
+            600,
+            0,
+            36,
+            OverlayHoleRect {
+                x: 500,
+                y: 400,
+                width: 400,
+                height: 300,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            edge_strips,
+            vec![
+                LocalRect {
+                    left: 0,
+                    top: 0,
+                    right: 800,
+                    bottom: 364
+                },
+                LocalRect {
+                    left: 0,
+                    top: 364,
+                    right: 500,
+                    bottom: 600
+                },
+            ]
+        );
+
+        // Full coverage -> empty strip list (empty region).
+        assert_eq!(
+            subtract_hole_from_bounds(
+                400,
+                300,
+                0,
+                36,
+                OverlayHoleRect {
+                    x: 0,
+                    y: 0,
+                    width: 500,
+                    height: 500,
+                },
+            ),
+            Some(vec![])
+        );
+
+        // Zero/invalid bounds -> None.
+        assert_eq!(
+            subtract_hole_from_bounds(
+                0,
+                300,
+                0,
+                36,
+                OverlayHoleRect {
+                    x: 10,
+                    y: 50,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn overlay_hole_hit_test_excludes_popover_area_from_scrcpy_focus() {
+        let hole = Some(OverlayHoleRect {
+            x: 490,
+            y: 386,
+            width: 296,
+            height: 240,
+        });
+        assert!(is_point_in_overlay_hole(490, 386, hole));
+        assert!(is_point_in_overlay_hole(785, 625, hole));
+        assert!(!is_point_in_overlay_hole(786, 625, hole));
+        assert!(!is_point_in_overlay_hole(489, 386, hole));
+        assert!(!is_point_in_overlay_hole(500, 400, None));
     }
 }
