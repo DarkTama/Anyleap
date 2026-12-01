@@ -41,6 +41,10 @@ import {
   listenKvmContinuityNotice,
 } from "@/services/kvmService";
 import { listen } from "@tauri-apps/api/event";
+import {
+  doesSecureStateClearNotice,
+  type SecureStateSnapshot,
+} from "@/components/desktop/transferBarReducer";
 import { logActivity } from "./activityStore";
 import {
   computePresetOrigin,
@@ -178,10 +182,48 @@ export function reduceContinuityNotice(
 ): ContinuityNotice | null {
   const text = payload.text.trim();
   if (!text) return null;
-  return {
+  const notice: ContinuityNotice = {
     id: `notice-${now}`,
     text,
     timestamp: now,
+  };
+  if (
+    typeof payload.minDurationMs === "number" &&
+    Number.isFinite(payload.minDurationMs) &&
+    payload.minDurationMs > 0
+  ) {
+    notice.minDurationMs = payload.minDurationMs;
+    notice.expiresAt = now + payload.minDurationMs;
+  }
+  if (payload.condition) {
+    notice.condition = payload.condition;
+    notice.conditionCleared = false;
+    if (notice.expiresAt === undefined) {
+      notice.minDurationMs = 6000;
+      notice.expiresAt = now + 6000;
+    }
+  }
+  return notice;
+}
+
+/**
+ * Mark a conditional continuity notice cleared, expiring it immediately if its
+ * minimum display duration has already elapsed.
+ */
+export function applyContinuityNoticeConditionClear(
+  current: ContinuityNotice | null,
+  matches: (condition: NonNullable<ContinuityNotice["condition"]>) => boolean,
+  now = Date.now()
+): ContinuityNotice | null {
+  if (!current?.condition) return current;
+  if (!matches(current.condition)) return current;
+  const expiresAt = current.expiresAt ?? current.timestamp + (current.minDurationMs ?? 4000);
+  if (now >= expiresAt) {
+    return null;
+  }
+  return {
+    ...current,
+    conditionCleared: true,
   };
 }
 
@@ -659,11 +701,35 @@ export const useKvmStore = create<KvmState>((set, get) => ({
           set({ continuityNotice: next });
           if (next) {
             const id = next.id;
+            const waitMs = next.minDurationMs ?? 4000;
             setTimeout(() => {
-              if (get().continuityNotice?.id === id) {
+              const cur = get().continuityNotice;
+              if (cur?.id === id && (!cur.condition || cur.conditionCleared)) {
                 set({ continuityNotice: null });
               }
-            }, 4000);
+            }, waitMs);
+          }
+        });
+        void listen<SecureStateSnapshot>("secure-state", (e) => {
+          set((state) => ({
+            continuityNotice: applyContinuityNoticeConditionClear(
+              state.continuityNotice,
+              (c) => doesSecureStateClearNotice(c, e.payload)
+            ),
+          }));
+        });
+        void listen<{ serial: string }>("session-exited", (e) => {
+          set((state) => ({
+            continuityNotice: applyContinuityNoticeConditionClear(
+              state.continuityNotice,
+              (c) => c.serial === e.payload.serial
+            ),
+          }));
+        });
+        void listen<{ id?: string }>("kvm-continuity-notice-dismissed", (e) => {
+          const cur = get().continuityNotice;
+          if (cur && (!e.payload?.id || cur.id === e.payload.id)) {
+            set({ continuityNotice: null });
           }
         });
         void kvmGetAudioState()

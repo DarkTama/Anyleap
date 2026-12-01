@@ -1,4 +1,5 @@
 import type {
+  ContinuityNoticeCondition,
   KvmContinuityNoticePayload,
   KvmTransferProgressPayload,
   TransferKind,
@@ -8,6 +9,7 @@ import type {
 export const TRANSFER_COMPLETED_LINGER_MS = 1500;
 export const TRANSFER_SAVED_LINGER_MS = 4500;
 export const TRANSFER_NOTICE_LINGER_MS = 4000;
+export const SECURE_NOTICE_MIN_MS = 6000;
 export const TRANSFER_AWAITING_FETCH_TTL_MS = 10 * 60 * 1000;
 export const TRANSFER_STALE_DRAG_MS = 15_000;
 export const TRANSFER_CANCEL_FALLBACK_MS = 3_000;
@@ -31,6 +33,38 @@ export interface TransferBarNotice {
   id: string;
   text: string;
   expiresAt: number;
+  condition?: ContinuityNoticeCondition | null;
+  conditionCleared?: boolean;
+}
+
+export interface SecureStateSnapshot {
+  serial: string;
+  secureFocused: boolean;
+  keyguardShowing: boolean;
+  focusedDisplayId: number | null;
+}
+
+/** True when a `secure-state` update means the notice's condition has cleared. */
+export function doesSecureStateClearNotice(
+  condition: ContinuityNoticeCondition,
+  state: SecureStateSnapshot,
+): boolean {
+  if (state.serial !== condition.serial) return false;
+  switch (condition.kind) {
+    case "secure":
+      return (
+        !state.secureFocused ||
+        (state.focusedDisplayId !== null && state.focusedDisplayId !== 0)
+      );
+    case "keyguard":
+      return !state.keyguardShowing;
+    case "flex-secure":
+      return (
+        !state.secureFocused ||
+        state.focusedDisplayId === null ||
+        state.focusedDisplayId === 0
+      );
+  }
 }
 
 export interface TransferBarState {
@@ -144,12 +178,35 @@ export function setTransferNotice(
 ): TransferBarState {
   const text = payload.text.trim();
   if (!text) return state;
+  const durationMs =
+    typeof payload.minDurationMs === "number" &&
+    Number.isFinite(payload.minDurationMs) &&
+    payload.minDurationMs > 0
+      ? payload.minDurationMs
+      : TRANSFER_NOTICE_LINGER_MS;
+  const condition = payload.condition ?? null;
   return {
     ...state,
     notice: {
       id: `notice-${now}`,
       text,
-      expiresAt: now + TRANSFER_NOTICE_LINGER_MS,
+      expiresAt: now + durationMs,
+      ...(condition ? { condition, conditionCleared: false } : {}),
+    },
+  };
+}
+
+export function clearTransferNoticeCondition(
+  state: TransferBarState,
+  matches: (condition: ContinuityNoticeCondition) => boolean,
+): TransferBarState {
+  if (!state.notice?.condition || state.notice.conditionCleared) return state;
+  if (!matches(state.notice.condition)) return state;
+  return {
+    ...state,
+    notice: {
+      ...state.notice,
+      conditionCleared: true,
     },
   };
 }
@@ -161,8 +218,11 @@ export function expireTransferBar(
   const transfers = state.transfers.filter(
     (t) => t.expiresAt === null || t.expiresAt > now,
   );
-  const notice =
-    state.notice !== null && state.notice.expiresAt > now ? state.notice : null;
+  const noticeActive =
+    state.notice !== null &&
+    (state.notice.expiresAt > now ||
+      (Boolean(state.notice.condition) && !state.notice.conditionCleared));
+  const notice = noticeActive ? state.notice : null;
 
   if (
     transfers.length === state.transfers.length &&
