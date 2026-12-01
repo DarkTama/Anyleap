@@ -81,6 +81,10 @@ export interface CoreSettings {
   embedded?: boolean; // Win32 embedded mirror container mode
   hideVirtualTaskbar?: boolean; // --no-vd-system-decorations
   audioBuffer?: AudioBufferSetting; // --audio-buffer (default "auto")
+  /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `secure_detection`. */
+  secureDetection?: boolean;
+  /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
+  wakeOnSecure?: boolean;
 }
 
 /** Named quality bundles. The UI shows them per mode as Smooth / Balanced / Sharp / Maximum. */
@@ -115,6 +119,8 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   embedded: false,
   hideVirtualTaskbar: false,
   audioBuffer: "auto",
+  secureDetection: true,
+  wakeOnSecure: true,
 };
 
 // --- Wireless (M2) ---

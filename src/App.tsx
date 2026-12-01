@@ -19,6 +19,7 @@ import {
   onSessionRestarting,
   onSessionStarted,
   setTransferFoldersConfig,
+  onScreenPower,
   startMirror,
   stopMirror,
   saveScreenshot,
@@ -308,6 +309,8 @@ function App() {
         }
       }),
       onSessionReplaced((e) => removeSession(e.payload)),
+      // SPEC-29: the detector turned the phone screen on/off; the toggle follows.
+      onScreenPower((e) => useAppStore.getState().setDeviceToggle(e.payload.serial, "screenOff", e.payload.off)),
       onSessionExited((e) => {
         const state = useAppStore.getState();
         const endedSession = state.sessions.find((x) => x.id === e.payload.id);
@@ -827,9 +830,20 @@ function App() {
     const y = Math.max(0, screenH - BAR_HEIGHT - MARGIN_BOTTOM);
 
     const state = useKvmStore.getState();
+    const n = state.continuityNotice;
     const initPayload = JSON.stringify({
       transfers: state.continuityTransfers,
-      notice: state.continuityNotice?.text ?? null,
+      notice: n
+        ? {
+            text: n.text,
+            remainingMs: Math.max(
+              0,
+              (n.expiresAt ?? n.timestamp + (n.minDurationMs ?? 4000)) - Date.now(),
+            ),
+            condition: n.condition ?? null,
+            conditionCleared: n.conditionCleared ?? false,
+          }
+        : null,
     });
 
     try {

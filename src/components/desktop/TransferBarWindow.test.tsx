@@ -263,4 +263,44 @@ describe("TransferBarWindow hit area & sizing (SPEC-25)", () => {
     });
     expect(mockRevealItemInDir).toHaveBeenCalledWith("C:\\Downloads\\AnyLeap\\bundle.zip");
   });
+
+  it("wraps secure notices without ellipsis and stays visible at least 6s or until dismissed", () => {
+    vi.useFakeTimers();
+    const init = JSON.stringify({
+      notice: {
+        text: "Secure content can't show in Flex — use your phone",
+        remainingMs: 6000,
+        condition: { serial: "DEV1", kind: "flex-secure" },
+        conditionCleared: false,
+      },
+    });
+    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
+
+    act(() => {
+      root.render(<TransferBarWindow />);
+    });
+
+    const noticeSpan = Array.from(container.querySelectorAll("span")).find((s) =>
+      s.textContent?.includes("Secure content can't show in Flex"),
+    );
+    expect(noticeSpan).toBeDefined();
+    expect(noticeSpan!.className).not.toContain("truncate");
+    expect(noticeSpan!.className).toContain("whitespace-normal");
+
+    // Still visible after 8s because condition has not cleared
+    act(() => {
+      vi.advanceTimersByTime(8000);
+    });
+    expect(container.textContent).toContain("Secure content can't show in Flex");
+
+    // Manual close button dismisses and closes the bar window
+    const dismissBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notice"]')!;
+    expect(dismissBtn).not.toBeNull();
+    act(() => {
+      dismissBtn.click();
+    });
+    expect(container.textContent).not.toContain("Secure content can't show in Flex");
+    expect(mockClose).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
 });

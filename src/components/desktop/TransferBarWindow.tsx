@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Download, FolderOpen, Laptop, X } from "lucide-react";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
@@ -9,11 +10,16 @@ import {
   listenKvmContinuityNotice,
   listenKvmTransferProgress,
 } from "@/services/kvmService";
-import type { KvmTransferProgressPayload } from "@/types/kvm";
+import type {
+  ContinuityNoticeCondition,
+  KvmTransferProgressPayload,
+} from "@/types/kvm";
 import {
   TRANSFER_CANCEL_FALLBACK_MS,
+  clearTransferNoticeCondition,
   dismissTransferItem,
   dismissTransferNotice,
+  doesSecureStateClearNotice,
   expireTransferBar,
   formatTransferBytes,
   getTransferKindLabel,
@@ -21,11 +27,21 @@ import {
   initialTransferBarState,
   setTransferNotice,
   upsertTransferProgress,
+  type SecureStateSnapshot,
   type TransferBarState,
 } from "./transferBarReducer";
 
 const MAX_BAR_WIDTH = 340;
 const MARGIN_BOTTOM = 24;
+
+type InitNoticePayload =
+  | string
+  | {
+      text: string;
+      remainingMs?: number;
+      condition?: ContinuityNoticeCondition | null;
+      conditionCleared?: boolean;
+    };
 
 function parseInitialState(): TransferBarState {
   try {
@@ -34,7 +50,7 @@ function parseInitialState(): TransferBarState {
     if (!raw) return initialTransferBarState;
     const parsed = JSON.parse(raw) as {
       transfers?: KvmTransferProgressPayload[];
-      notice?: string | null;
+      notice?: InitNoticePayload | null;
     };
     const now = Date.now();
     let state = initialTransferBarState;
@@ -47,6 +63,27 @@ function parseInitialState(): TransferBarState {
     }
     if (typeof parsed.notice === "string" && parsed.notice.trim()) {
       state = setTransferNotice(state, { text: parsed.notice }, now);
+    } else if (
+      parsed.notice &&
+      typeof parsed.notice === "object" &&
+      typeof parsed.notice.text === "string" &&
+      parsed.notice.text.trim()
+    ) {
+      state = setTransferNotice(
+        state,
+        {
+          text: parsed.notice.text,
+          minDurationMs: parsed.notice.remainingMs,
+          condition: parsed.notice.condition ?? null,
+        },
+        now,
+      );
+      if (parsed.notice.conditionCleared && state.notice) {
+        state = {
+          ...state,
+          notice: { ...state.notice, conditionCleared: true },
+        };
+      }
     }
     return state;
   } catch {
@@ -94,6 +131,26 @@ export function TransferBarWindow() {
       setState((cur) => setTransferNotice(cur, payload, Date.now()));
     });
 
+    const safeListen = <T,>(event: string, handler: (payload: T) => void) => {
+      try {
+        return listen<T>(event, (e) => handler(e.payload)).catch(() => () => {});
+      } catch {
+        return Promise.resolve(() => {});
+      }
+    };
+
+    const unlistenSecure = safeListen<SecureStateSnapshot>("secure-state", (payload) => {
+      setState((cur) =>
+        clearTransferNoticeCondition(cur, (c) => doesSecureStateClearNotice(c, payload)),
+      );
+    });
+
+    const unlistenExited = safeListen<{ serial: string }>("session-exited", (payload) => {
+      setState((cur) =>
+        clearTransferNoticeCondition(cur, (c) => c.serial === payload.serial),
+      );
+    });
+
     const timer = setInterval(() => {
       setState((cur) => expireTransferBar(cur, Date.now()));
     }, 250);
@@ -106,6 +163,8 @@ export function TransferBarWindow() {
       cancelTimersRef.current.clear();
       void unlistenTransfer.then((f) => f());
       void unlistenNotice.then((f) => f());
+      void unlistenSecure.then((f) => f());
+      void unlistenExited.then((f) => f());
     };
   }, []);
 
@@ -155,7 +214,7 @@ export function TransferBarWindow() {
     const observer = new ResizeObserver(syncWindowSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [visible.length, overflowCount, notice?.id]);
+  }, [visible.length, overflowCount, notice?.id, notice?.text]);
 
   if (visible.length === 0 && !notice) {
     return null;
@@ -167,15 +226,25 @@ export function TransferBarWindow() {
       className="inline-flex w-max max-w-[340px] flex-col items-stretch gap-1.5 select-none overflow-hidden bg-transparent"
     >
       {notice && (
-        <div className="hud-notice flex w-full items-center justify-between gap-2 rounded-full border border-status-warning/60 bg-ink-900 px-3 py-1.5 text-[11px] text-status-warning">
+        <div className="hud-notice flex w-full items-center justify-between gap-2 rounded-2xl border border-status-warning/60 bg-ink-900 px-3 py-1.5 text-[11px] text-status-warning">
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-status-warning" />
-            <span className="truncate font-medium">{notice.text}</span>
+            <span className="whitespace-normal break-words font-medium leading-snug">
+              {notice.text}
+            </span>
           </div>
           <button
             type="button"
             aria-label="Dismiss notice"
-            onClick={() => setState((cur) => dismissTransferNotice(cur))}
+            onClick={() => {
+              const dismissedId = notice.id;
+              setState((cur) => dismissTransferNotice(cur));
+              try {
+                void emit("kvm-continuity-notice-dismissed", { id: dismissedId }).catch(() => {});
+              } catch {
+                // Ignore outside Tauri runtime.
+              }
+            }}
             className="btn-tactile shrink-0 rounded-full p-0.5 text-status-warning/80 hover:bg-ink-800 hover:text-status-warning cursor-pointer"
           >
             <X className="h-3 w-3" />
