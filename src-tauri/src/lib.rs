@@ -1,6 +1,7 @@
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
 mod phone_files;
@@ -73,6 +74,7 @@ pub fn run() {
             commands::restart_with_audio_buffer,
             commands::mirror_rect,
             commands::toggle_device_orientation,
+            flex_orientation::toggle_flex_orientation,
             commands::list_device_cameras,
             commands::start_camera_mirror,
             commands::send_camera_shortcut,
@@ -244,28 +246,29 @@ pub fn run() {
                 let label = window.label();
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
-                    let mut removed_sessions: Vec<(String, u32)> = Vec::new();
-                    if let Some(state) = app.try_state::<AppState>() {
-                        if let Ok(mut sessions) = state.sessions.lock() {
-                            let to_remove: Vec<String> = sessions
-                                .iter()
-                                .filter(|(_, s)| {
-                                    commands::mirror_label_for_serial(&s.serial) == label
-                                })
-                                .map(|(id, _)| id.clone())
-                                .collect();
-                            for id in to_remove {
-                                state.mark_user_stopped(&id);
-                                if let Some(s) = sessions.remove(&id) {
-                                    removed_sessions.push((s.serial.clone(), s.pid));
-                                    let _ = s.child.kill();
-                                }
-                            }
+                    let removed_sessions = app
+                        .try_state::<AppState>()
+                        .and_then(|state| {
+                            state
+                                .end_sessions_matching(
+                                    |s| commands::mirror_label_for_serial(&s.serial) == label,
+                                    state::FlexEndPath::WindowClose,
+                                    false,
+                                    true,
+                                )
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    for (s, flex_req) in removed_sessions {
+                        let _ = s.child.kill();
+                        flex_watch::reset_backoff_for_serial(&s.serial);
+                        embed::remove_embedded_scrcpy_hwnd_for_pid(&s.serial, s.pid);
+                        if let Some(req) = flex_req {
+                            let app_flex = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                commands::run_flex_end_cleanup(&app_flex, req).await;
+                            });
                         }
-                    }
-                    for (serial, pid) in removed_sessions {
-                        flex_watch::reset_backoff_for_serial(&serial);
-                        embed::remove_embedded_scrcpy_hwnd_for_pid(&serial, pid);
                     }
                     return;
                 }
@@ -277,11 +280,21 @@ pub fn run() {
                 phone_hub::on_app_exit(app);
                 // --- end SPEC-27a ---
                 if let Some(state) = app.try_state::<AppState>() {
-                    match state.sessions.lock() {
-                        Ok(mut sessions) => {
-                            for (id, session) in sessions.drain() {
-                                state.mark_user_stopped(&id);
+                    match state.end_sessions_matching(
+                        |_| true,
+                        state::FlexEndPath::WindowClose,
+                        false,
+                        true,
+                    ) {
+                        Ok(removed_sessions) => {
+                            for (session, flex_req) in removed_sessions {
                                 let _ = session.child.kill();
+                                if let Some(req) = flex_req {
+                                    let app_flex = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        commands::run_flex_end_cleanup(&app_flex, req).await;
+                                    });
+                                }
                             }
                         }
                         Err(e) => {

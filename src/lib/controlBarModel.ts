@@ -44,10 +44,14 @@ export interface ControlBarState {
   wifi: boolean;
   bluetooth: boolean;
   dnd: boolean;
-  /** Rotate acts on the physical display only: false in Flex display mode. */
+  /** Show orientation switch button (physical rotate in Mirror, portrait/landscape swap in Flex). */
   showOrient: boolean;
   /** Scroll quick-settings popover applies to mirroring displays, not Camera. */
   showScroll: boolean;
+  /** True when the session is in Flex virtual display mode. */
+  flexDisplay?: boolean;
+  /** Current viewport orientation in Flex (used for Switch to portrait/landscape label). */
+  isLandscape?: boolean;
 }
 
 export const DEFAULT_CONTROL_BAR_STATE: ControlBarState = {
@@ -117,7 +121,16 @@ export function controlBarGroups(
       kind: "toggle",
       pressed: state.screenOff,
     },
-    b.orientToggle && state.showOrient && { id: "orientToggle", label: "Rotate", kind: "action" },
+    b.orientToggle &&
+      state.showOrient && {
+        id: "orientToggle",
+        label: state.flexDisplay
+          ? state.isLandscape !== false
+            ? "Switch to portrait"
+            : "Switch to landscape"
+          : "Rotate",
+        kind: "action",
+      },
   ];
 
   if (camera) {

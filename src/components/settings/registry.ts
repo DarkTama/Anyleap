@@ -75,6 +75,13 @@ export const REGISTRY: SettingEntry[] = [
   e("M-16", "phone", "Use this PC's resolution", "Detects this PC's main monitor.", ["flex", "monitor"]),
   e("M-18", "phone", "Size presets", undefined, ["flex", "compact", "hidpi"]),
   e("M-19", "phone", "Hide Android taskbar", "Hides the navigation bar on the virtual display.", ["flex", "navigation bar"]),
+  e(
+    "M-19b",
+    "phone",
+    "Restore phone home screen after Flex",
+    "Resets the phone's home screen layout when Flex ends so icons return to normal size.",
+    ["flex", "launcher", "home", "icon", "density", "restore"],
+  ),
   e("M-20", "phone", "Keep phone aspect ratio", "Off: the window can be resized to any shape.", ["resize", "lock"]),
   e("M-20b", "phone", "Picture fit", "Letterbox keeps proportions. Stretched fills the window.", ["letterbox", "unscaled", "stretched"]),
   e("M-21", "phone", "Scroll style", "Smooth scrolls like a normal page. Paged turns each wheel notch into a swipe, for short-video feeds.", ["scroll", "wheel", "smooth", "paged", "reading", "short videos"]),

@@ -241,6 +241,64 @@ pub fn should_remove_embed_for_pid(
     }
 }
 
+/// Decision for forwarding top-level `WM_ACTIVATE` transitions to a `WS_CHILD` scrcpy window.
+/// Reparented child windows never receive `WM_ACTIVATE` from Windows directly, so without
+/// forwarding it SDL misses focus-loss (`SDL_ResetKeyboard()`) and focus-gain modifier sync
+/// across `Alt+Tab` switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostActivateAction {
+    /// Deactivate host thread attachment and notify the child (`WA_INACTIVE`) if present.
+    Detach { notify_child: bool },
+    /// Restore focus to the child and notify it with the active `WM_ACTIVATE` state.
+    FocusAndActivateChild(u32),
+    /// Keep current focus state (e.g. WebView currently owns focus on re-activation).
+    None,
+}
+
+pub fn decide_host_activate_action(
+    active_state: u32,
+    prefer_scrcpy_focus: bool,
+    has_scrcpy_hwnd: bool,
+) -> HostActivateAction {
+    if active_state == 0 {
+        HostActivateAction::Detach {
+            notify_child: has_scrcpy_hwnd,
+        }
+    } else if prefer_scrcpy_focus && has_scrcpy_hwnd {
+        HostActivateAction::FocusAndActivateChild(active_state)
+    } else {
+        HostActivateAction::None
+    }
+}
+
+/// Poll cadence and ceiling when deferring `WM_ACTIVATE` child focus/activation until
+/// physical shortcut modifiers (e.g. Alt from `Alt+Tab`) are released.
+pub const ACTIVATE_POLL_INTERVAL_MS: u64 = 15;
+pub const ACTIVATE_MAX_WAIT_MS: u64 = 500;
+
+/// Pure decision for whether deferred child activation should wait, forward on release,
+/// or forward on timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivateForwardDecision {
+    Defer,
+    ForwardReleased,
+    ForwardTimeout,
+}
+
+pub fn decide_deferred_activate(
+    mods_down: bool,
+    elapsed_ms: u64,
+    max_wait_ms: u64,
+) -> ActivateForwardDecision {
+    if !mods_down {
+        ActivateForwardDecision::ForwardReleased
+    } else if elapsed_ms >= max_wait_ms {
+        ActivateForwardDecision::ForwardTimeout
+    } else {
+        ActivateForwardDecision::Defer
+    }
+}
+
 /// True when `Ctrl+V` keypress inside an embedded mirror should be intercepted to
 /// push a clipboard image to the phone instead of passing through to scrcpy.
 /// Text paste (`has_text`) always takes precedence and passes through to scrcpy.
@@ -320,18 +378,20 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 mod win_embed {
     use super::{
-        decide_click_focus, decide_embed_cache, decide_scroll_step_key, dib_to_png,
+        decide_click_focus, decide_deferred_activate, decide_embed_cache,
+        decide_host_activate_action, decide_scroll_step_key, dib_to_png,
         is_cached_embed_valid_for_resize, is_point_in_overlay_hole, is_point_in_rect,
         should_focus_scrcpy_for_foreground, should_intercept_ctrl_v_image,
-        should_remove_embed_for_pid, subtract_hole_from_bounds, EmbedCacheAction, EmbedFocusAction,
-        EmbeddedEntry, OverlayHoleRect,
+        should_remove_embed_for_pid, subtract_hole_from_bounds, ActivateForwardDecision,
+        EmbedCacheAction, EmbedFocusAction, EmbeddedEntry, HostActivateAction, OverlayHoleRect,
+        ACTIVATE_MAX_WAIT_MS, ACTIVATE_POLL_INTERVAL_MS,
     };
     use crate::state::AppState;
     use serde::Serialize;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -347,8 +407,8 @@ mod win_embed {
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU,
-        VK_RWIN, VK_SHIFT, VK_V,
+        GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+        VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::Shell::{
         DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
@@ -356,19 +416,20 @@ mod win_embed {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow,
         GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-        IsChild, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-        SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-        GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-        SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NULL,
-        WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
-        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_THICKFRAME,
-        WS_VISIBLE,
+        IsChild, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+        SendMessageTimeoutW, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, KBDLLHOOKSTRUCT,
+        LLKHF_INJECTED, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE,
+        WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVE,
+        WM_NCDESTROY, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE,
+        WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+        WS_EX_NOPARENTNOTIFY, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
     };
 
     const WM_APP_FOCUS_SCRCPY: u32 = WM_APP + 0x4B;
     const MIRROR_HOST_SUBCLASS_ID: usize = 0x414C_454D;
+    const ACTIVATE_POLL_TIMER_ID: usize = 0x414C_4154;
     const RESPONSIVE_TIMEOUT_MS: u32 = 50;
 
     static EMBEDDED_HWNDS: OnceLock<Arc<Mutex<HashMap<String, EmbeddedEntry>>>> = OnceLock::new();
@@ -405,11 +466,20 @@ mod win_embed {
         error: Option<String>,
     }
 
+    #[derive(Clone, Copy)]
+    struct PendingActivate {
+        seq: u64,
+        state_code: u32,
+        started_at: Instant,
+    }
+
     struct HostEmbedState {
         scrcpy_hwnd: AtomicIsize,
         prefer_scrcpy_focus: AtomicBool,
         attached_ui_thread: AtomicU32,
         attached_scrcpy_thread: AtomicU32,
+        activation_seq: AtomicU64,
+        pending_activate: Mutex<Option<PendingActivate>>,
         serial: Mutex<String>,
         window_label: Mutex<String>,
         overlay_hole: Mutex<Option<OverlayHoleRect>>,
@@ -519,6 +589,41 @@ mod win_embed {
         );
     }
 
+    unsafe fn are_activate_modifiers_down() -> bool {
+        let vks = [
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_SHIFT,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LWIN,
+            VK_RWIN,
+        ];
+        vks.iter().any(|vk| GetAsyncKeyState(vk.0 as i32) < 0)
+    }
+
+    unsafe fn cancel_pending_activate(hwnd: HWND, state: &HostEmbedState) {
+        state.activation_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut pending) = state.pending_activate.lock() {
+            *pending = None;
+        }
+        if !hwnd.0.is_null() {
+            let _ = KillTimer(Some(hwnd), ACTIVATE_POLL_TIMER_ID);
+        }
+    }
+
+    fn has_pending_activate(state: &HostEmbedState) -> bool {
+        state
+            .pending_activate
+            .lock()
+            .map(|p| p.is_some())
+            .unwrap_or(false)
+    }
+
     fn get_embedded_map() -> &'static Arc<Mutex<HashMap<String, EmbeddedEntry>>> {
         EMBEDDED_HWNDS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
     }
@@ -611,6 +716,10 @@ mod win_embed {
                     }
                     st.scrcpy_hwnd.store(0, Ordering::Release);
                     st.prefer_scrcpy_focus.store(false, Ordering::Release);
+                    st.activation_seq.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(mut pending) = st.pending_activate.lock() {
+                        *pending = None;
+                    }
                 }
             }
         }
@@ -762,6 +871,24 @@ mod win_embed {
         }
     }
 
+    unsafe fn forward_focus_and_activate_child(
+        hwnd: HWND,
+        scrcpy_hwnd: HWND,
+        state: &HostEmbedState,
+        from_direct_click: bool,
+        state_code: u32,
+    ) {
+        focus_scrcpy_child(hwnd, scrcpy_hwnd, state, from_direct_click);
+        if state_code != 0 {
+            let _ = PostMessageW(
+                Some(scrcpy_hwnd),
+                WM_ACTIVATE,
+                WPARAM(state_code as usize),
+                LPARAM(0),
+            );
+        }
+    }
+
     unsafe fn apply_click_focus_action(
         hwnd: HWND,
         state: &HostEmbedState,
@@ -771,15 +898,31 @@ mod win_embed {
     ) {
         match action {
             EmbedFocusAction::FocusScrcpy => {
-                state.prefer_scrcpy_focus.store(true, Ordering::Release);
+                cancel_pending_activate(hwnd, state);
+                let was_focused = state.prefer_scrcpy_focus.swap(true, Ordering::AcqRel);
                 if immediate {
                     focus_scrcpy_child(hwnd, scrcpy_hwnd, state, true);
                 }
-                let _ = PostMessageW(Some(hwnd), WM_APP_FOCUS_SCRCPY, WPARAM(1), LPARAM(0));
+                let activate_lparam = if !was_focused { 1isize } else { 0isize };
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_FOCUS_SCRCPY,
+                    WPARAM(1),
+                    LPARAM(activate_lparam),
+                );
             }
             EmbedFocusAction::KeepWebview => {
-                state.prefer_scrcpy_focus.store(false, Ordering::Release);
+                cancel_pending_activate(hwnd, state);
+                let was_focused = state.prefer_scrcpy_focus.swap(false, Ordering::AcqRel);
                 detach_thread_input(state);
+                if was_focused && !scrcpy_hwnd.0.is_null() {
+                    let _ = PostMessageW(
+                        Some(scrcpy_hwnd),
+                        WM_ACTIVATE,
+                        WPARAM(WA_INACTIVE as usize),
+                        LPARAM(0),
+                    );
+                }
             }
             EmbedFocusAction::None => {}
         }
@@ -829,7 +972,10 @@ mod win_embed {
             }
             WM_SETFOCUS => {
                 let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-                if state.prefer_scrcpy_focus.load(Ordering::Acquire) && !scrcpy_hwnd.0.is_null() {
+                if state.prefer_scrcpy_focus.load(Ordering::Acquire)
+                    && !scrcpy_hwnd.0.is_null()
+                    && !has_pending_activate(state)
+                {
                     let _ = PostMessageW(Some(hwnd), WM_APP_FOCUS_SCRCPY, WPARAM(0), LPARAM(0));
                 }
                 res
@@ -837,18 +983,130 @@ mod win_embed {
             WM_ACTIVATE => {
                 let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 let active_state = (wparam.0 & 0xFFFF) as u32;
-                if active_state == WA_INACTIVE {
-                    detach_thread_input(state);
-                } else if state.prefer_scrcpy_focus.load(Ordering::Acquire)
-                    && !scrcpy_hwnd.0.is_null()
-                {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_FOCUS_SCRCPY, WPARAM(0), LPARAM(0));
+                let prefer = state.prefer_scrcpy_focus.load(Ordering::Acquire);
+                match decide_host_activate_action(active_state, prefer, !scrcpy_hwnd.0.is_null()) {
+                    HostActivateAction::Detach { notify_child } => {
+                        cancel_pending_activate(hwnd, state);
+                        detach_thread_input(state);
+                        if notify_child {
+                            // Forward WA_INACTIVE so SDL resets any held modifiers (e.g. Alt from Alt+Tab)
+                            // that would otherwise stay latched because WS_CHILD windows never get WM_ACTIVATE.
+                            let _ = PostMessageW(
+                                Some(scrcpy_hwnd),
+                                WM_ACTIVATE,
+                                WPARAM(WA_INACTIVE as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    HostActivateAction::FocusAndActivateChild(state_code) => {
+                        cancel_pending_activate(hwnd, state);
+                        let seq = state.activation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let mods_down = are_activate_modifiers_down();
+                        match decide_deferred_activate(mods_down, 0, ACTIVATE_MAX_WAIT_MS) {
+                            ActivateForwardDecision::ForwardReleased
+                            | ActivateForwardDecision::ForwardTimeout => {
+                                crate::kvm::debug_log::note(|| {
+                                    format!(
+                                        "EMBED_ACTIVATE mods_down_at_activate={mods_down} forwarded_after_ms=0"
+                                    )
+                                });
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    WM_APP_FOCUS_SCRCPY,
+                                    WPARAM(0),
+                                    LPARAM(state_code as isize),
+                                );
+                            }
+                            ActivateForwardDecision::Defer => {
+                                if let Ok(mut pending) = state.pending_activate.lock() {
+                                    *pending = Some(PendingActivate {
+                                        seq,
+                                        state_code,
+                                        started_at: Instant::now(),
+                                    });
+                                }
+                                let timer_id = SetTimer(
+                                    Some(hwnd),
+                                    ACTIVATE_POLL_TIMER_ID,
+                                    ACTIVATE_POLL_INTERVAL_MS as u32,
+                                    None,
+                                );
+                                if timer_id == 0 {
+                                    cancel_pending_activate(hwnd, state);
+                                    crate::kvm::debug_log::note(|| {
+                                        "EMBED_ACTIVATE mods_down_at_activate=true forwarded_after_ms=0"
+                                            .to_string()
+                                    });
+                                    let _ = PostMessageW(
+                                        Some(hwnd),
+                                        WM_APP_FOCUS_SCRCPY,
+                                        WPARAM(0),
+                                        LPARAM(state_code as isize),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    HostActivateAction::None => {}
                 }
                 res
             }
+            WM_TIMER if wparam.0 == ACTIVATE_POLL_TIMER_ID => {
+                let pending = state.pending_activate.lock().ok().and_then(|p| *p);
+                let Some(pending) = pending else {
+                    cancel_pending_activate(hwnd, state);
+                    return LRESULT(0);
+                };
+                if pending.seq != state.activation_seq.load(Ordering::Acquire)
+                    || !state.prefer_scrcpy_focus.load(Ordering::Acquire)
+                    || scrcpy_hwnd.0.is_null()
+                    || !IsWindow(Some(scrcpy_hwnd)).as_bool()
+                {
+                    cancel_pending_activate(hwnd, state);
+                    return LRESULT(0);
+                }
+                let fg = GetForegroundWindow();
+                let fg_ok = fg == hwnd || (!fg.0.is_null() && IsChild(hwnd, fg).as_bool());
+                if !fg_ok {
+                    cancel_pending_activate(hwnd, state);
+                    return LRESULT(0);
+                }
+                let elapsed_ms = pending.started_at.elapsed().as_millis() as u64;
+                let mods_down = are_activate_modifiers_down();
+                match decide_deferred_activate(mods_down, elapsed_ms, ACTIVATE_MAX_WAIT_MS) {
+                    ActivateForwardDecision::Defer => LRESULT(0),
+                    ActivateForwardDecision::ForwardReleased
+                    | ActivateForwardDecision::ForwardTimeout => {
+                        cancel_pending_activate(hwnd, state);
+                        crate::kvm::debug_log::note(|| {
+                            format!(
+                                "EMBED_ACTIVATE mods_down_at_activate=true forwarded_after_ms={elapsed_ms}"
+                            )
+                        });
+                        forward_focus_and_activate_child(
+                            hwnd,
+                            scrcpy_hwnd,
+                            state,
+                            false,
+                            pending.state_code,
+                        );
+                        LRESULT(0)
+                    }
+                }
+            }
             WM_APP_FOCUS_SCRCPY => {
+                if wparam.0 == 0 && lparam.0 == 0 && has_pending_activate(state) {
+                    return LRESULT(0);
+                }
                 if state.prefer_scrcpy_focus.load(Ordering::Acquire) && !scrcpy_hwnd.0.is_null() {
-                    focus_scrcpy_child(hwnd, scrcpy_hwnd, state, wparam.0 != 0);
+                    forward_focus_and_activate_child(
+                        hwnd,
+                        scrcpy_hwnd,
+                        state,
+                        wparam.0 != 0,
+                        lparam.0 as u32,
+                    );
                 }
                 LRESULT(0)
             }
@@ -860,6 +1118,7 @@ mod win_embed {
             }
             WM_NCDESTROY => {
                 clear_overlay_hole(hwnd, scrcpy_hwnd, state);
+                cancel_pending_activate(hwnd, state);
                 detach_thread_input(state);
                 state.scrcpy_hwnd.store(0, Ordering::Release);
                 state.prefer_scrcpy_focus.store(false, Ordering::Release);
@@ -899,6 +1158,7 @@ mod win_embed {
                 clear_overlay_hole(tauri_hwnd, HWND(prev as *mut _), existing);
                 detach_thread_input(existing);
             }
+            cancel_pending_activate(tauri_hwnd, existing);
             if let Ok(mut s) = existing.serial.lock() {
                 *s = serial.to_string();
             }
@@ -914,6 +1174,8 @@ mod win_embed {
             prefer_scrcpy_focus: AtomicBool::new(true),
             attached_ui_thread: AtomicU32::new(0),
             attached_scrcpy_thread: AtomicU32::new(0),
+            activation_seq: AtomicU64::new(0),
+            pending_activate: Mutex::new(None),
             serial: Mutex::new(serial.to_string()),
             window_label: Mutex::new(window_label.to_string()),
             overlay_hole: Mutex::new(None),
@@ -1959,6 +2221,43 @@ mod tests {
     }
 
     #[test]
+    fn host_activate_action_forwards_activation_to_embedded_child() {
+        // WA_INACTIVE (0) detaches thread input and notifies child to reset latched modifiers.
+        assert_eq!(
+            decide_host_activate_action(0, true, true),
+            HostActivateAction::Detach { notify_child: true }
+        );
+        assert_eq!(
+            decide_host_activate_action(0, false, true),
+            HostActivateAction::Detach { notify_child: true }
+        );
+        assert_eq!(
+            decide_host_activate_action(0, true, false),
+            HostActivateAction::Detach {
+                notify_child: false
+            }
+        );
+
+        // WA_ACTIVE (1) / WA_CLICKACTIVE (2) focus and activate child only when scrcpy owns focus.
+        assert_eq!(
+            decide_host_activate_action(1, true, true),
+            HostActivateAction::FocusAndActivateChild(1)
+        );
+        assert_eq!(
+            decide_host_activate_action(2, true, true),
+            HostActivateAction::FocusAndActivateChild(2)
+        );
+        assert_eq!(
+            decide_host_activate_action(1, false, true),
+            HostActivateAction::None
+        );
+        assert_eq!(
+            decide_host_activate_action(1, true, false),
+            HostActivateAction::None
+        );
+    }
+
+    #[test]
     fn overlay_hole_hit_test_excludes_popover_area_from_scrcpy_focus() {
         let hole = Some(OverlayHoleRect {
             x: 490,
@@ -1971,5 +2270,33 @@ mod tests {
         assert!(!is_point_in_overlay_hole(786, 625, hole));
         assert!(!is_point_in_overlay_hole(489, 386, hole));
         assert!(!is_point_in_overlay_hole(500, 400, None));
+    }
+
+    #[test]
+    fn deferred_activate_waits_for_modifier_release_or_timeout() {
+        assert_eq!(
+            decide_deferred_activate(true, 0, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::Defer
+        );
+        assert_eq!(
+            decide_deferred_activate(true, 499, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::Defer
+        );
+        assert_eq!(
+            decide_deferred_activate(false, 0, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::ForwardReleased
+        );
+        assert_eq!(
+            decide_deferred_activate(false, 45, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::ForwardReleased
+        );
+        assert_eq!(
+            decide_deferred_activate(true, 500, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::ForwardTimeout
+        );
+        assert_eq!(
+            decide_deferred_activate(true, 750, ACTIVATE_MAX_WAIT_MS),
+            ActivateForwardDecision::ForwardTimeout
+        );
     }
 }

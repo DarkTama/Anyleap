@@ -31,6 +31,8 @@ import {
   openNotifications,
   sendKeyevent,
   toggleDeviceOrientation,
+  toggleFlexOrientation,
+  onScreenPower,
   sendCameraShortcut,
   restartWithScreenOff,
   listSessions,
@@ -97,6 +99,8 @@ export function ControlBar({
   config,
   orientation,
   showOrientToggle = false,
+  flexDisplay = false,
+  isLandscape = true,
   showScroll = true,
   sessionMode = "display",
   displayMode,
@@ -107,8 +111,12 @@ export function ControlBar({
   serial: string;
   config: ControlConfig;
   orientation: "horizontal" | "vertical";
-  /** Rotate acts on the physical display only — hidden in flex display mode. */
+  /** Show orientation button (physical rotate in Mirror, portrait/landscape swap in Flex). */
   showOrientToggle?: boolean;
+  /** True when running in Flex virtual display mode. */
+  flexDisplay?: boolean;
+  /** Current viewport orientation in Flex (used for Switch to portrait/landscape label). */
+  isLandscape?: boolean;
   /** Scroll quick-settings popover; hidden in Camera automatically. */
   showScroll?: boolean;
   sessionMode?: SessionMode;
@@ -158,8 +166,21 @@ export function ControlBar({
       .catch(() => {
         // best-effort when device is offline/unauthorized
       });
+    let unlistenPower: Promise<() => void> = Promise.resolve(() => {});
+    try {
+      if (typeof onScreenPower === "function") {
+        unlistenPower = onScreenPower((e) => {
+          if (e.payload.serial === serial) {
+            setDeviceToggle(serial, "screenOff", e.payload.off);
+          }
+        }).catch(() => () => {});
+      }
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
     return () => {
       cancelled = true;
+      void unlistenPower.then((fn) => fn()).catch(() => {});
     };
   }, [serial]);
 
@@ -250,6 +271,7 @@ export function ControlBar({
   };
   const rotate = () => {
     if (camera) sendCameraShortcut(serial, "rotate_cw").catch(err);
+    else if (flexDisplay) toggleFlexOrientation(serial).catch(err);
     else toggleDeviceOrientation(serial).catch(err);
   };
   const toggleTorch = () => {
@@ -303,9 +325,11 @@ export function ControlBar({
         bluetooth: !!phoneToggles?.bluetooth,
         dnd: !!phoneToggles?.dnd,
         showOrient: showOrientToggle,
+        flexDisplay,
+        isLandscape,
         showScroll,
       }, surface),
-    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, phoneToggles, showOrientToggle, showScroll],
+    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, phoneToggles, showOrientToggle, flexDisplay, isLandscape, showScroll],
   );
 
   const vertical = orientation === "vertical";
