@@ -232,6 +232,27 @@ export const stopVcam = () =>
 export const setVcamMirror = (enabled: boolean) =>
   invoke<void>("set_vcam_mirror", { enabled });
 
+export const setVcamFraming = (params: {
+  rotationDeg: number;
+  mirrorHorizontal: boolean;
+  fitMode: "fill" | "fit";
+  zoom: number;
+  panX: number;
+  panY: number;
+}) => invoke<void>("set_vcam_framing", params);
+
+export const setVcamPaused = (paused: boolean) =>
+  invoke<import("./types").VcamStatus>("set_vcam_paused", { paused });
+
+export const getVcamPreviewFrame = () =>
+  invoke<string | null>("get_vcam_preview_frame");
+
+export const captureVcamPhoto = () =>
+  invoke<string>("capture_vcam_photo");
+
+export const updateVcamSettings = (settings: import("./types").CameraSettings) =>
+  invoke<void>("update_vcam_settings", { settings });
+
 // --- Embedded Mirror (SPEC-06) ---
 
 export const embedMirror = (windowLabel: string, serial: string) =>

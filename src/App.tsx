@@ -58,6 +58,7 @@ import {
 import { resolveLaunchSettings, toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
 import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
 import {
+  isNativeVcamSession,
   isStaleSessionExit,
   mirrorLabelForSerial,
   shouldCloseMirrorWindowOnExit,
@@ -644,8 +645,9 @@ function App() {
       }
       if (cancelled) return;
 
-      if (sessions.length > 0) {
-        const lastSession = sessions[sessions.length - 1];
+      const windowSessions = sessions.filter((s) => !isNativeVcamSession(s));
+      if (windowSessions.length > 0) {
+        const lastSession = windowSessions[windowSessions.length - 1];
         const serial = lastSession.serial;
         const mode = lastSession.mode || "display";
         const mirrorLabel = mirrorLabelForSerial(serial);
@@ -662,7 +664,13 @@ function App() {
 
         const openMirrorWindow = (attempt = 0) => {
           if (cancelled) return;
-          if (!useAppStore.getState().sessions.some((s) => s.serial === serial)) return;
+          if (
+            !useAppStore
+              .getState()
+              .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
+          ) {
+            return;
+          }
           try {
             const w = new WebviewWindow(mirrorLabel, {
               url: `index.html?mirror=1&serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(mode)}&flex=${isFlex ? 1 : 0}&preset=${encodeURIComponent(preset)}`,
@@ -701,7 +709,9 @@ function App() {
                 if (
                   !cancelled &&
                   !restartingSerialsRef.current.has(serial) &&
-                  useAppStore.getState().sessions.some((s) => s.serial === serial)
+                  useAppStore
+                    .getState()
+                    .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
                 ) {
                   openMirrorWindow();
                 }

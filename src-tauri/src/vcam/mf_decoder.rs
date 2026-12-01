@@ -4,16 +4,17 @@ use anyleap_vcam_ipc::nv12_frame_size;
 use windows::core::{GUID, HRESULT};
 use windows::Win32::Media::MediaFoundation::{
     IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MF_MT_ALL_SAMPLES_INDEPENDENT,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 const CLSID_CMS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
-const MF_E_TRANSFORM_STREAM_CHANGE_HR: HRESULT = HRESULT(-1072861856); // 0xC00D6D60
-const MF_E_TRANSFORM_NEED_MORE_INPUT_HR: HRESULT = HRESULT(-1072861857); // 0xC00D6D61
+const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+const MF_E_TRANSFORM_STREAM_CHANGE_HR: HRESULT = HRESULT(0xC00D_6D61u32 as i32);
+const MF_E_TRANSFORM_NEED_MORE_INPUT_HR: HRESULT = HRESULT(0xC00D_6D72u32 as i32);
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -21,10 +22,6 @@ pub struct DecodedFrame {
     pub height: u32,
     pub nv12: Vec<u8>,
     pub pts_100ns: i64,
-}
-
-fn pack_u64(hi: u32, lo: u32) -> u64 {
-    ((hi as u64) << 32) | (lo as u64)
 }
 
 fn unpack_u64(v: u64) -> (u32, u32) {
@@ -45,6 +42,11 @@ impl MfH264Decoder {
             CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("CoCreateInstance(CMSH264DecoderMFT) failed: {e:?}"))?
         };
+        unsafe {
+            if let Ok(attrs) = mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+            }
+        }
 
         let mut dec = Self {
             mft,
@@ -73,13 +75,12 @@ impl MfH264Decoder {
                 .map_err(|e| format!("SetGUID(MAJOR) failed: {e:?}"))?;
             mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
                 .map_err(|e| format!("SetGUID(H264) failed: {e:?}"))?;
-            mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(self.width, self.height))
-                .map_err(|e| format!("SetUINT64(FRAME_SIZE) failed: {e:?}"))?;
-            mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .map_err(|e| format!("SetUINT32(INTERLACE) failed: {e:?}"))?;
-            self.mft
-                .SetInputType(0, &mt, 0)
-                .map_err(|e| format!("MFT SetInputType(H264) failed: {e:?}"))?;
+            self.mft.SetInputType(0, &mt, 0).map_err(|e| {
+                format!(
+                    "MFT SetInputType(H264, {}x{}) failed: {e:?}",
+                    self.width, self.height
+                )
+            })?;
         }
         Ok(())
     }
@@ -105,9 +106,9 @@ impl MfH264Decoder {
                                 self.height = h;
                             }
                         }
-                        self.stride = cur
-                            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                            .unwrap_or(self.width)
+                        self.stride = (cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(self.width)
+                            as i32)
+                            .unsigned_abs()
                             .max(self.width);
                     }
                     return Ok(());
@@ -280,6 +281,35 @@ impl Drop for MfH264Decoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::MediaFoundation::{
+        MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    #[test]
+    fn mf_h264_decoder_initializes_on_windows() {
+        assert_eq!(MF_E_TRANSFORM_STREAM_CHANGE_HR.0 as u32, 0xC00D_6D61);
+        assert_eq!(MF_E_TRANSFORM_NEED_MORE_INPUT_HR.0 as u32, 0xC00D_6D72);
+        unsafe {
+            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).expect("MFStartup should succeed");
+            let dec_720 = MfH264Decoder::new(1280, 720);
+            assert!(dec_720.is_ok(), "1280x720 init failed: {:?}", dec_720.err());
+            let dec_4k = MfH264Decoder::new(4080, 3072);
+            assert!(dec_4k.is_ok(), "4080x3072 init failed: {:?}", dec_4k.err());
+            drop(dec_720);
+            drop(dec_4k);
+            let _ = MFShutdown();
+            if co_ok {
+                CoUninitialize();
+            }
         }
     }
 }

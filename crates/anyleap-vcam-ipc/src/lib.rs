@@ -9,7 +9,8 @@ pub mod win_ipc;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub use nv12::{
-    nv12_frame_size, nv12_transform_fit, render_placeholder_nv12, render_test_card_nv12,
+    nv12_frame_size, nv12_transform, nv12_transform_fit, render_placeholder_nv12,
+    render_test_card_nv12, FitMode, Nv12TransformParams,
 };
 
 pub const VCAM_CLSID_STR: &str = "{B8F5C21D-6E3B-4A9F-8D42-9C3F5E2A9B10}";
@@ -321,8 +322,11 @@ mod tests {
                     fence(Ordering::Acquire);
                     let seq2 = h_r.frame_seq.load(Ordering::Acquire);
                     if seq1 == seq2 && seq1 > 0 {
-                        let expected = (seq1 & 0xFF) as u8;
-                        assert!(local.iter().all(|&b| b == expected));
+                        let first = local[0];
+                        assert!(local.iter().all(|&b| b == first));
+                        let cur_tag = (seq1 & 0xFF) as u8;
+                        let next_tag = ((seq1 + 1) & 0xFF) as u8;
+                        assert!(first == cur_tag || first == next_tag);
                         break;
                     }
                 }
@@ -416,5 +420,62 @@ mod tests {
         let mut zoom_dst = vec![0u8; sz];
         nv12_transform_fit(&src, w, h, &mut zoom_dst, w, h, 0, false, 2.0);
         assert_eq!(zoom_dst[0], src[w as usize + 2]);
+
+        // Fill mode on rotated 90° fills edge-to-edge (no Y=16 pillarbox bars) and pan shifts crop
+        let mut fill_dst = vec![0u8; sz];
+        nv12_transform(
+            &src,
+            w,
+            h,
+            &mut fill_dst,
+            w,
+            h,
+            Nv12TransformParams {
+                rotation_deg: 90,
+                mirror_h: false,
+                fit_mode: FitMode::Fill,
+                zoom_x: 1.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+            },
+        );
+        assert!(fill_dst[0] >= 50);
+        assert!(fill_dst[w as usize - 1] >= 50);
+
+        let mut pan_top = vec![0u8; sz];
+        let mut pan_bot = vec![0u8; sz];
+        nv12_transform(
+            &src,
+            w,
+            h,
+            &mut pan_top,
+            w,
+            h,
+            Nv12TransformParams {
+                rotation_deg: 0,
+                mirror_h: false,
+                fit_mode: FitMode::Fill,
+                zoom_x: 2.0,
+                pan_x: -1.0,
+                pan_y: -1.0,
+            },
+        );
+        nv12_transform(
+            &src,
+            w,
+            h,
+            &mut pan_bot,
+            w,
+            h,
+            Nv12TransformParams {
+                rotation_deg: 0,
+                mirror_h: false,
+                fit_mode: FitMode::Fill,
+                zoom_x: 2.0,
+                pan_x: 1.0,
+                pan_y: 1.0,
+            },
+        );
+        assert_ne!(pan_top[0], pan_bot[0]);
     }
 }

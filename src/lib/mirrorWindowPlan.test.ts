@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isNativeVcamSession,
   isStaleSessionExit,
   mirrorLabelForSerial,
   shouldCloseMirrorWindowOnExit,
@@ -85,5 +86,21 @@ describe("mirrorWindowPlan", () => {
         restartingSessionIdForSerial: "s-mid",
       }),
     ).toBe(false);
+  });
+
+  it("treats native vcam-* sessions as headless so no MirrorWindow is kept open", () => {
+    const vcamSession = { ...makeSession("vcam-1234", "SER1"), mode: "camera" as const };
+    expect(isNativeVcamSession(vcamSession)).toBe(true);
+    expect(isNativeVcamSession(makeSession("s-1", "SER1"))).toBe(false);
+    expect(
+      shouldKeepMirrorWindowOpen("mirror-SER1", [vcamSession], new Set()),
+    ).toBe(false);
+    expect(
+      shouldCloseMirrorWindowOnExit({
+        exitedSerial: "SER1",
+        activeSessions: [vcamSession],
+        restartingSerials: new Set(),
+      }),
+    ).toBe(true);
   });
 });

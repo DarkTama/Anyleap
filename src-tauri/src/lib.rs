@@ -189,6 +189,11 @@ pub fn run() {
             vcam::start_vcam_test,
             vcam::stop_vcam,
             vcam::set_vcam_mirror,
+            vcam::set_vcam_framing,
+            vcam::set_vcam_paused,
+            vcam::get_vcam_preview_frame,
+            vcam::capture_vcam_photo,
+            vcam::update_vcam_settings,
             // --- end SPEC-32 ---
             show_main_window,
         ])
