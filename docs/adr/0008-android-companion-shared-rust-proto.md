@@ -1,6 +1,6 @@
 # ADR-0008: Android Companion with Shared Rust Protocol Core (`anyleap-proto`) via UniFFI
 
-- **Status:** Proposed (2026-12-03)
+- **Status:** Accepted (2026-12-03)
 - **Deciders:** AnyLeap maintainers
 - **Related:** [ADR-0003](0003-quic-transport-for-computer-link.md), [ADR-0007](0007-dpapi-encrypted-notification-store.md), [SPEC-35](../specs/SPEC-35-android-companion.md)
 

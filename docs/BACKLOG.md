@@ -46,6 +46,12 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - ~~**Phase 2:** optional smooth scrolling (eased step interpolation, touchpad bypass).~~ (SPEC-30 phase 2, code done; manual device feel/CPU check pending).
 - ~~**Touchpad follow-up & Phase 3:**~~ separate touchpad classification (`LLMHF_INJECTED` or non-120 delta) with per-mode **Touchpad speed** (`0.5x–3x`, default `1x`) and 1:1 bypass done; Phase 3 synthetic inertia stays unbuilt because the driver already supplies flick momentum.
 
+## Android Companion (SPEC-35)
+
+- ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).
+- **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
+- **Phases 2–4:** offline Money sync; Gallery, Files and Share Sheet; camera and view-only mirror.
+
 ## Dependencies
 
 Planned manual major upgrades (require two-PC testing and/or release verification):

@@ -1,6 +1,6 @@
 # SPEC-35: Optional Android Companion App & Shared QUIC Protocol
 
-> **Status:** Proposed (2026-12-03)
+> **Status:** Accepted — Phase 0 implemented (2026-12-03)
 > **Scope:** `crates/anyleap-proto/`, `android-companion/`, `src-tauri/src/phone_hub/`, `src/components/phone/`, `.github/workflows/android-ci.yml`
 > **Related:** [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md), [ADR-0003](../adr/0003-quic-transport-for-computer-link.md), [ADR-0007](../adr/0007-dpapi-encrypted-notification-store.md), [SPEC-19](SPEC-19-computer-link-pairing.md), [SPEC-31](SPEC-31-default-transfer-folders.md), [SPEC-32](SPEC-32-native-virtual-camera.md), [SPEC-33](SPEC-33-notifications-and-money.md)
 
@@ -43,7 +43,7 @@ Anyleap/
    - Direct access to Android system APIs: `NotificationListenerService`, `RemoteInput`, `ForegroundService`, `MediaStore`, `NsdManager`, Android Keystore, and CameraX/ML Kit for QR pairing.
 3. **Isolated Android CI (`.github/workflows/android-ci.yml`) & Workspace Impact:**
    - Because `.github/workflows/ci.yml` runs `cargo clippy`, `cargo check`, and `cargo test` with `--workspace --locked`, adding `crates/anyleap-proto` as a root workspace member means the Rust crate and its UniFFI dependency **will** be compiled and checked on Desktop PRs.
-   - To keep Desktop PRs fast, **Gradle / Android SDK / `cargo-ndk`** cross-compilation is isolated into `.github/workflows/android-ci.yml`, path-filtered to `android-companion/**` and `crates/anyleap-proto/**`.
+   - To keep Desktop PRs fast, **Gradle / Android SDK / `cargo-ndk`** cross-compilation is isolated into `.github/workflows/android-ci.yml`, path-filtered to `crates/anyleap-proto/**`, `android-companion/**`, `.github/workflows/android-ci.yml` and `Cargo.lock`.
 
 ---
 
@@ -100,9 +100,9 @@ Anyleap/
 
 ## 6. Phased Delivery Plan
 
-> **Precondition:** Implementation of **Phase 0** begins after **SPEC-34 Phase 2** (Bluetooth audio mode) is completed, unless reprioritized by the maintainer.
+> **Reprioritized:** The maintainer reprioritized on 2026-12-03: Phase 0 started before **SPEC-34 Phase 2** (Bluetooth audio mode).
 
-- **Phase 0 (`anyleap-proto` & Build Pipeline):** Extract/define shared QUIC + SPEC-19 pairing/pinning in `crates/anyleap-proto`, verify UniFFI + `cargo-ndk` `.so` (`arm64-v8a`) generation, and add path-filtered `.github/workflows/android-ci.yml`. *(Defer Phase 1–3 message/payload types until their respective phases.)*
+- **Phase 0 (`anyleap-proto` & Build Pipeline) — Implemented:** Extract/define shared QUIC + SPEC-19 pairing/pinning in `crates/anyleap-proto`, verify UniFFI + `cargo-ndk` `.so` (`arm64-v8a`) generation, and add path-filtered `.github/workflows/android-ci.yml`. *(Defer Phase 1–3 message/payload types until their respective phases.)*
 - **Phase 1 (Companion Core, Pairing, Discovery & Notifications):** Design & implement the phone discovery subsystem (`NsdManager` / beacon), scaffold `android-companion/` (Kotlin + Compose Ink & Gold), QR/PIN pairing, multi-PC connection manager, Overview stats, and real-time Notifications + Reply + 2-way Dismiss.
 - **Phase 2 (Offline Money Sync):** Implement Android Keystore-encrypted transaction queue + `since_seq`/`ack_seq` sync integrated with Desktop SPEC-33 Money store.
 - **Phase 3 (Gallery, Files & Share Sheet):** High-speed LAN Gallery/Files + `"Send to PC"` Share Sheet + Desktop transport selector (prefer Companion when online, seamless fallback to ADB).

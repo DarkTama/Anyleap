@@ -76,6 +76,10 @@ Settled: each mirroring mode owns its settings (`modeDefaults`), launch settings
 
 Settled: `transferFolders` in `settings.json` + `src-tauri/src/transfer_paths.rs` provide one configurable PC receive folder (default `<Downloads>\AnyLeap`), an opt-in **Ask where to save each time** switch (default off), a configurable phone upload folder (default `/sdcard/Download`), automatic collision renaming (`name (1).ext`), fallback notices on missing/unwritable folders, and **Show in folder** actions across Phone Hub, screenshots, and multi-PC transfers.
 
+## Optional Android Companion (SPEC-35)
+
+Settled: zero-install ADB stays the default; an optional **AnyLeap Companion** app shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008). Phase 0 (crate and Android `arm64-v8a` build pipeline) is implemented; Phases 1–4 are open.
+
 ## Milestones
 
 1. **M0 — Docs & decisions** (this commit): plan, architecture, wireless flows, settings map.
