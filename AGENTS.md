@@ -29,6 +29,7 @@ All commit messages must strictly adhere to the Conventional Commits specificati
   - `(camera)` — Android Camera Studio & virtual webcam pipelines.
   - `(deck)` — Studio Deck workstation, presets, and launch matrix.
   - `(settings)` — User preferences, persistence, quality configs.
+  - `(companion)` — Optional Android Companion app and shared `anyleap-proto` crate.
 - **Example**: `feat(updater): implement in-app auto updater, minisign signing, and commit changelog (SPEC-16)`
 
 ### 1.3 Strict Confidentiality & Third-Party Anonymity
@@ -49,7 +50,7 @@ Whenever a new feature, specification, or architectural capability is completed,
 - **Every change lands through a pull request:**
   1. Branch from the latest `origin/main`, named `<type>/<short-topic>` (e.g. `fix/kvm-input-fidelity`, `docs/pr-workflow`).
   2. Keep one atomic, squashed commit per feature (§1.1); a spec may ship in the same PR as its implementation or in its own `docs` PR.
-  3. Push the branch and open the PR with `gh pr create`. The PR body states: summary, spec ID, results of the three quality gates (§2), and what still needs manual testing.
+  3. Push the branch and open the PR with `gh pr create`. The PR body states: summary, spec ID, results of the five quality gates (§2), and what still needs manual testing.
   4. Merge with **squash merge** only after the gates pass **and the user explicitly approves**; delete the branch afterwards.
 - **Agents never merge a PR on their own** — they open it and report the link.
 - **Parallel workers:** each worker gets its own branch/worktree based on `origin/main` (so specs a worker needs must already be on `origin/main` or be passed in its brief). The coordinator verifies each branch, rebases it onto the latest `origin/main`, and opens one PR per feature.
