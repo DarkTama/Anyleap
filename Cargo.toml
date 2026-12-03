@@ -1,3 +1,3 @@
 [workspace]
-members = ["src-tauri", "crates/anyleap-vcam-ipc", "crates/anyleap-vcam"]
+members = ["src-tauri", "crates/anyleap-vcam-ipc", "crates/anyleap-vcam", "crates/anyleap-proto"]
 resolver = "2"

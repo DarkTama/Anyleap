@@ -1,0 +1,77 @@
+name: android-ci
+
+on:
+  pull_request:
+    paths:
+      - 'crates/anyleap-proto/**'
+      - 'android-companion/**'
+      - '.github/workflows/android-ci.yml'
+      - 'Cargo.lock'
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/anyleap-proto/**'
+      - 'android-companion/**'
+      - '.github/workflows/android-ci.yml'
+      - 'Cargo.lock'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android arm64-v8a
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Host tests
+        run: cargo test -p anyleap-proto --locked
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Build arm64-v8a library
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a build -p anyleap-proto --release --locked
+
+      - name: Generate Kotlin bindings
+        run: |
+          cargo run -p anyleap-proto --features cli --bin uniffi-bindgen --locked -- \
+            generate --library target/aarch64-linux-android/release/libanyleap_proto.so \
+            --language kotlin --no-format --out-dir target/kotlin
+
+      - name: Check exported Kotlin functions
+        run: |
+          for name in generateIdentity certFingerprint phoneAlpn protoVersion; do
+            grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
+          done
+
+      - name: Library size
+        run: ls -l target/aarch64-linux-android/release/libanyleap_proto.so
+
+      - name: Upload library and bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyleap-proto-arm64-v8a
+          path: |
+            target/aarch64-linux-android/release/libanyleap_proto.so
+            target/kotlin/
+          if-no-files-found: error
