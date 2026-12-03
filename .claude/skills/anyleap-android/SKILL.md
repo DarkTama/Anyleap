@@ -10,8 +10,10 @@ Read this before the first edit. `AGENTS.md` still applies.
 ## Layout and branches
 
 - Spec `docs/specs/SPEC-35-android-companion.md`, ADR `docs/adr/0008-android-companion-shared-rust-proto.md`, tracker `docs/progress/SPEC-35-progress.md`.
-- Integration branch `feat/spec35-companion`. Cut phase branches from `origin/feat/spec35-companion` and target PRs at it, never at `main` (this overrides AGENTS.md §1.5). The tracker holds the full branch workflow.
-- Update the tracker in every phase PR.
+- Integration branch `feat/spec35-companion`: commit directly to it (this overrides AGENTS.md §1.5). The tracker holds the full branch workflow.
+- Open no PR for SPEC-35 work. The one exception is the final PR to `main`, which the coordinator opens.
+- Never push to `main`.
+- Update the tracker in the same commit.
 - Commit scope `(companion)`.
 - No third-party product names in code, comments or docs (AGENTS.md §1.3).
 - `android-companion/` Gradle project: TBD — set by the Phase 1 scaffold; update this skill then (layout, build and test commands, min/target SDK).

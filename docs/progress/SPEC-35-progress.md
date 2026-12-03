@@ -9,17 +9,19 @@
 
 ## Branch workflow
 
-- Cut phase branches from `origin/feat/spec35-companion`; phase PRs target that branch.
-- Squash merge a phase PR only after the maintainer approves.
-- When the integration branch falls behind, merge `origin/main` into it through a PR.
-- At the end, one PR `feat/spec35-companion` → `main`, squash merged after the maintainer approves.
-- Update this file in every phase PR.
+- Commits go directly to `feat/spec35-companion`: no phase PRs and no phase branches on origin.
+- One squashed commit per phase or task, pushed after the coordinator verifies the diff and gates.
+- When the branch falls behind, merge `origin/main` into it and push the merge commit directly.
+- CI runs on every push to the branch.
+- The only PR is the final one, `feat/spec35-companion` → `main`, squash merged after the maintainer approves.
+- Before the final PR: remove `feat/spec35-companion` from the push triggers in `.github/workflows/ci.yml` and `.github/workflows/android-ci.yml`.
+- Update this file in the same commit as each phase or task.
 
 ## Phases
 
 | Phase | Scope | Status | Branch / PR | Notes |
 |---|---|---|---|---|
-| 0 | `anyleap-proto` crate and Android build pipeline | review | `feat/spec35-proto-phase0` / #144 | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
+| 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
 | 1 | Companion core, pairing, discovery, notifications | queued | — | |
 | 2 | Offline Money sync | queued | — | |
 | 3 | Gallery, Files and Share Sheet | queued | — | |
@@ -27,7 +29,7 @@
 
 ## Checklists
 
-### Phase 0 (delivered by PR #144, in review)
+### Phase 0 (merged, 0bd42c8)
 - [x] `crates/anyleap-proto`: QUIC TLS config and certificate fingerprint pinning on ALPN `anyleap-phone/1`
 - [x] SPEC-19 PIN gate and length-prefixed framing
 - [x] UniFFI exports and Kotlin binding generation

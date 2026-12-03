@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - feat/spec35-companion
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
