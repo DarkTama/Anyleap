@@ -74,3 +74,4 @@ Every commit must satisfy five non-negotiable verification gates:
 1. **Specs**: All architectural changes or new capabilities must be documented in `docs/specs/SPEC-XX-<title>.md` and approved before implementation.
 2. **Plans**: Multi-step implementations must follow a written plan in `docs/superpowers/plans/YYYY-MM-DD-<title>.md`.
 3. **Domain Glossary**: Any newly introduced ubiquitous terminology must be recorded in `CONTEXT.md` and ADRs logged in `docs/adr/`.
+4. **Project skills**: before any Android Companion or `anyleap-proto` work, read `.claude/skills/anyleap-android/SKILL.md` (agents that do not load Claude skills read it as a plain file).
