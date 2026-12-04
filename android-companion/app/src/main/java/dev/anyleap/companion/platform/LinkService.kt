@@ -194,7 +194,8 @@ class LinkService : Service() {
 
     /** `adb shell dumpsys activity service` (shell and system only): lets a PC recognise this phone. */
     override fun dump(fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
-        writer.println(dumpLine(app.identityVault.loadOrCreate().fingerprint))
+        // Only what is already in memory: a dump must not touch the key or create an identity.
+        app.link.fingerprint?.let { writer.println(dumpLine(it)) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

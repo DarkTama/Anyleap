@@ -48,6 +48,8 @@ class DebugMonitor(
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
+            // Debugging was toggled: the port may be another one now.
+            portFinder.stop()
             settings.value = read()
         }
     }
@@ -73,7 +75,7 @@ class DebugMonitor(
             combine(settings, notice, port, links) { s, posted, port, online -> Reading(s, posted, port, online) }
                 .collectLatest { (enabled, posted, port, links) ->
                     val (usb, wifi) = enabled
-                    if (wifi) portFinder.start() else portFinder.stop()
+                    if (!wifi) portFinder.stop() else if (port == null) portFinder.start()
                     val active = noticeActive(posted, usb, wifi)
                     while (true) {
                         val now = SystemClock.elapsedRealtime()

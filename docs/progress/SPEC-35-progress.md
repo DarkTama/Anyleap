@@ -80,7 +80,7 @@ Link client contract for the Companion (UniFFI):
 - Desktop: sends `Watch` and `AdbPresence` after every connection and on change; while a phone is linked it lists adb every 10 s, so the foreign-debugger grace period must exceed that and the app's 15 s refresh. A phone the desktop has not linked yet is told `AdbPresence(None)`, even if this PC has it on adb.
 
 - [x] Companion side (unverified on device): Overview on connect, on battery or screen change and every 30 s while a PC watches; debug state with the wireless debugging port; foreign-device warning (banner and notification, 17 s grace = the desktop's 15 s adb refresh + 2 s); latency chips; "also over debugging" and "debugging is off" lines; `dumpsys activity service dev.anyleap.companion/.platform.LinkService` prints `anyleap-device-id=<id>`
-- [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row)
+- [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row); a PC that cannot report `adb` (older protocol) makes its own connection look foreign; a removal still pending keeps the link service and its notification up to 30 days with no way to cancel it
 - [x] Overview as the first live payload (desktop side; unverified on device until the Companion sends it)
 - [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device)
 - [x] `adb` awareness both sides + foreign-device warning (phone and PC); unverified on device
@@ -96,6 +96,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 
 - [ ] (unverified) A phone that is on `adb` and paired with the Companion shows as one device entry, with its earlier notification and money history
 - [ ] (unverified) Linking worked from the `dumpsys` id, or the desktop asked once whether both are the same phone (record which)
+- [ ] (unverified) Pair while `adb` is connected: no red warning in the first minute (a phone not yet linked to its `adb` entry is told "no adb", so the desktop's own connection may be flagged until linking finishes)
 - [ ] (unverified) Overview values appear on the desktop and refresh (battery, storage, RAM, Wi-Fi and cellular signal, screen state)
 - [ ] (unverified) Latency chip on the phone card and on the desktop
 - [ ] (unverified) While the PC uses `adb`: "Also connected over ... debugging" on the phone, the `adb` chip on the desktop, and the ongoing notification names it

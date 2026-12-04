@@ -9,7 +9,10 @@ import java.net.NetworkInterface
 private const val SERVICE_TYPE = "_adb-tls-connect._tcp"
 private const val TAG = "AnyLeapDebug"
 
-/** Finds this phone's own wireless debugging port among the announcements on the network. */
+/**
+ * Finds this phone's own wireless debugging port among the announcements on the network, then
+ * stops looking. [stop] forgets the port, so the caller starts again when debugging is toggled.
+ */
 class DebugPortFinder(context: Context, private val onPort: (Int?) -> Unit) {
     private val nsd = context.getSystemService(NsdManager::class.java)
     private var discovery: NsdManager.DiscoveryListener? = null
@@ -39,10 +42,14 @@ class DebugPortFinder(context: Context, private val onPort: (Int?) -> Unit) {
 
     @Synchronized
     fun stop() {
+        halt()
+        onPort(null)
+    }
+
+    private fun halt() {
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
         discovery = null
         waiting.clear()
-        onPort(null)
     }
 
     @Synchronized
@@ -68,7 +75,10 @@ class DebugPortFinder(context: Context, private val onPort: (Int?) -> Unit) {
         resolving = false
         // Other phones announce the same service: only our own address counts.
         @Suppress("DEPRECATION")
-        if (discovery != null && info != null && info.host in ownAddresses()) onPort(info.port)
+        if (discovery != null && info != null && info.host in ownAddresses()) {
+            halt()
+            onPort(info.port)
+        }
         resolveNext()
     }
 

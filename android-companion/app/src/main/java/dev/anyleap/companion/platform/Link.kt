@@ -42,8 +42,13 @@ class Link(
     private val store: PairedPcStore,
     private val unpairs: PairedPcStore,
 ) : LinkListener {
+    /** This phone's own certificate fingerprint, once the link has been built. */
+    @Volatile var fingerprint: String? = null
+        private set
+
     private val phone by lazy {
         val identity = vault.loadOrCreate()
+        fingerprint = identity.fingerprint
         PhoneLink(identity.cert, identity.key, deviceName(), this)
     }
     private val mutableStates = MutableStateFlow<Map<String, LinkState>>(emptyMap())
@@ -67,10 +72,11 @@ class Link(
     /** Called on a link thread: only hand over, never call back into the link from here. */
     override fun onState(pcId: String, state: LinkState) {
         scope.launch {
+            // Before the lock: a newer report must not be applied first and then voided.
+            mutableSignals.update { it.state(pcId, state) }
             pcSet.withLock {
                 val previous = states.value[pcId]
                 mutableStates.update { it + (pcId to state) }
-                mutableSignals.update { it.state(pcId, state) }
                 store.record(pcId, state, previous, System.currentTimeMillis(), unpairs)?.let { name ->
                     mutableRemovedBy.update { it + name }
                 }
