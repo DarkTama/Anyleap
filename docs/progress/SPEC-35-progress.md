@@ -23,9 +23,9 @@
 | Phase | Scope | Status | Branch / PR | Notes |
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
-| 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | this commit | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
+| 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
-| 1c | Overview payload, one-entry identity, `adb` indicator, desktop pairing UI | queued | — | |
+| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | queued | — | |
 | 2 | Notifications, Messages, reply, dismiss, DND | queued | — | |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
@@ -41,7 +41,7 @@
 - [x] `arm64-v8a` `.so` built with `cargo-ndk`
 - [x] Path-filtered `.github/workflows/android-ci.yml`
 
-### Phase 1a — Desktop phone link (merged, this commit)
+### Phase 1a — Desktop phone link (merged, 5be3fa7)
 - [x] `phone_link` QUIC server (UDP 4181, `anyleap-phone/1`), own identity and trust store
 - [x] QR token / PIN pairing, certificate pinning, refusal of unpaired phones
 - [x] Listens only while a phone is paired or a pairing window is open
@@ -49,6 +49,8 @@
 
 ### Phase 1b — Proofs and Companion link
 - [ ] First: on-phone platform proofs — notification text parity (compare by hash/length), notification access after a non-store install, overnight service survival, allowed foreground-service type for a 24/7 LAN link and its Play declaration, UniFFI 0.29 → 0.33 decision
+- [ ] Proof: the system adb-connected notification is visible to the listener, USB and wireless (record package/channel/text of that notification only, never other notification content)
+- [ ] Proof: can the app discover its own `_adb-tls-connect._tcp` service through `NsdManager` (record yes/no only)
 - [ ] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
 - [ ] PC announcement (discovery)
 - [ ] Link client, `ForegroundService`, multi-PC
@@ -59,7 +61,9 @@
 ### Phase 1c — Overview and desktop UI
 - [ ] Overview as the first live payload
 - [ ] One device entry: identity linking with the `adb` entry and `hw_serial` history
-- [ ] `adb` presence indicator, both directions
+- [ ] `adb` awareness both sides + foreign-device warning (phone and PC)
+- [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
+- [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
 - [ ] Desktop pairing UI (must show the current PIN: it changes after a lockout)
 - [ ] Paired-PC list with "may manage settings" switch and unpair
 
@@ -98,6 +102,10 @@
 - [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (`StreamKind::VideoH264`)
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
+
+## Later (not scheduled)
+
+- Companion re-enables wireless debugging itself after a one-time `WRITE_SECURE_SETTINGS` grant over `adb`. Rejected for now: the grant is not limited to debugging, widens the blast radius, and Play may object.
 
 ## Carry-over decisions for Phase 1b
 

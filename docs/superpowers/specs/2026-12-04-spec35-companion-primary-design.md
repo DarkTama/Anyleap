@@ -16,7 +16,8 @@ Success, in the maintainer's terms: the phone is always "there" on the PC withou
 1. **Persistent LAN link** phone ↔ PC(s) over QUIC (`anyleap-phone/1`), kept alive by a `ForegroundService`, surviving reboots and network changes, with several paired PCs online at once.
 2. **Pairing**: QR (shown on the PC, scanned by the phone) and 6-digit PIN fallback; mutual certificate-fingerprint pinning on both sides.
 3. **One device entry per phone**: the Companion owns the phone's identity; a phone that is also connected over `adb` is linked to the same entry; existing Notifications/Money history stored under the phone's `hw_serial` is kept *(how: proposal, §7.3/§7.5)*.
-4. **adb presence indicator**: the user can always see when a PC is also using the phone over `adb`, on the phone and on the PC *(direction: see §7.3 — needs maintainer confirmation)*.
+4. **adb presence indicator**: the user can always see when a PC is also using the phone over `adb`, on the phone and on the PC, including warning about a foreign device connected over adb, on the phone and on the PC *(see §7.3)*.
+4a. **Link latency** (maintainer, 2026-12-04): both sides show phone ↔ PC latency (PC device entry, Companion paired-PC list) from the QUIC connection RTT, with good/fair/poor colouring; when the phone is also on `adb`, its round-trip is measured too and used to suggest a mirror quality preset (§7.3).
 5. **Overview** via Companion: battery (level, charging, temperature, health), storage, RAM, Wi-Fi (connected + signal; network name only if the user grants location), cellular (operator + signal), model/brand/Android/security patch, screen on/off, uptime. **Wi-Fi and Bluetooth become status only** (toggles removed). **DND toggle** stays (notification-policy access).
 6. **Notifications** pushed in real time; **inline reply** (`RemoteInput`) and **two-way dismiss**; **Messages** built from chat notifications as today.
 7. **Money**: opt-in capture of configured financial apps on the phone 24/7. **The phone holds the full Money history and is its source of truth**; each PC syncs from it with per-PC `since_seq`/`ack_seq` catch-up into its DPAPI store. **The Money dashboard is also on the phone, same content as on the PC** (maintainer, 2026-12-04). The notification→transaction parser moves from `src-tauri/src/phone_hub/money.rs` into `anyleap-proto` so phone and PC parse identically.
@@ -83,12 +84,19 @@ Delivery order (one way): build every Companion feature on the integration branc
 ### 7.3 Identity and the adb indicator
 - Companion identity = its certificate fingerprint (device id = first 16 hex chars, same rule as `computer_id`).
 - When a Companion connects while the same phone is also on `adb`, the desktop links the two and, on first link, re-keys the existing `hw_serial` history to the Companion entry (or keeps a mapping) so nothing is lost or doubled.
-- adb indicator, both directions (approved 2026-12-04; the conversation agreed "the Companion tells the desktop", but per §5.2 the phone cannot see actual `adb` connections):
-  - Companion → desktop: "USB/wireless debugging is enabled on this phone" (it can read that); the desktop shows it on the device entry.
-  - Desktop → Companion: "this PC is connected to you over `adb` right now (USB/wireless)" (only the PC knows that); the Companion shows "Connected to <PC> · also over USB/wireless debugging" in its persistent notification.
+- adb awareness on both sides, including foreign devices (maintainer, 2026-12-04):
+  - Both AnyLeap Desktop and the Companion show (a) when a paired PC is connected to the phone over `adb` (USB/wireless) and which PC, and (b) when some **other** device is connected over `adb`.
+  - Signals: the PC knows its own `adb` connection and reports it to the Companion; the Companion reads whether USB/wireless debugging is enabled (`Settings.Global`) and sees the system "USB debugging connected" / "Wireless debugging connected" notification through its notification listener.
+  - Foreign rule: an `adb` connection the system reports that no paired PC claims within a short grace period (a few seconds, tuned on the test phone) is shown as "Another device is connected over debugging", on the phone (persistent notification and in-app, with a button to Developer options, opened from a user tap) and on every connected paired PC (device entry warning).
+  - Limits: the phone cannot tell **who** the foreign device is; notification text and channel differ per ROM, so detection is keyed on the system package/channel and proven on the test phone first.
+- adb assist over the phone link (maintainer, 2026-12-04; Phase 1c):
+  - The Companion reports the current wireless debugging port to its paired PCs, so they reconnect without waiting for Windows mDNS. Needs an on-phone proof first: whether the app can discover its own `_adb-tls-connect._tcp` service through `NsdManager`.
+  - The Companion reports when wireless or USB debugging turns off: the PC shows "Wireless debugging is off, turn it on on the phone", and the phone shows a notification that opens the setting on tap.
+  - Rejected: tunnelling `adb` inside the QUIC link (no benefit on a LAN).
+- Link latency (maintainer, 2026-12-04; Phase 1c): taken from the QUIC connection's RTT (`quinn::Connection::rtt`), with no extra ping traffic; good/fair/poor thresholds are decided in the 1c plan. When the phone is also on `adb`, the desktop measures the `adb` round-trip too and uses it to suggest the mirror quality preset.
 
 ### 7.4 Phases (replaces SPEC-35 §6 Phases 1–3; Phase 0 is done, v2 camera unchanged)
-1. **Link**: desktop `phone_link` server + PC announcement; Companion scaffold, ForegroundService, QR/PIN pairing, multi-PC, paired-PC list with the "may manage settings" switch and unpair, Keystore-wrapped key, backup disabled, identity linking, adb indicator, **Overview** as the first live payload.
+1. **Link**: desktop `phone_link` server + PC announcement; Companion scaffold, ForegroundService, QR/PIN pairing, multi-PC, paired-PC list with the "may manage settings" switch and unpair, Keystore-wrapped key, backup disabled, identity linking, two-sided adb awareness with foreign-device warning, adb assist, link latency on both sides, **Overview** as the first live payload.
 2. **Notifications**: push, Messages, inline reply, two-way dismiss, DND toggle, notification forwarding filter on the phone.
 3. **Money**: parser moved into `anyleap-proto`; encrypted full history on the phone; Money dashboard + Money sources on the phone; `since_seq`/`ack_seq` sync into each PC's DPAPI store; "may manage settings" switch enforced for source edits from a PC.
 4. **Media & sharing**: Gallery, Share to PC, PC → phone, clipboard, Apps list.
@@ -119,6 +127,7 @@ Each phase is one verified commit (or a few) on `feat/spec35-companion` and upda
 - minSdk (proposal: 29 / Android 10) and targetSdk (latest).
 - Battery target and how it is measured on the test phone.
 - QR scanning library that does not require Google Play services, if possible.
+- **Later, not scheduled:** the Companion re-enables wireless debugging itself after a one-time `WRITE_SECURE_SETTINGS` grant over `adb`. Rejected for now: the grant is not limited to debugging and widens the blast radius, and Play may object.
 
 Must be proven on the test phone before the Phase 5 cutover (the first three gate it):
 - **Notification text parity**: the listener receives the same text for the configured financial apps as `dumpsys notification --noredact` does today (Money parsing depends on it); check whether recent Android redacts sensitive content for ordinary listeners.

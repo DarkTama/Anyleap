@@ -44,7 +44,9 @@ Anyleap/
 - **Pairing:** QR shown on the PC and scanned by the phone, with a 6-digit PIN fallback; mutual certificate-fingerprint pinning.
 - **Transport isolation:** the dedicated ALPN structurally keeps a paired phone away from KVM input injection and PC-to-PC handlers. Phone discovery is separate from the KVM beacon (UDP `4179`).
 - **Identity:** the Companion's certificate fingerprint. When the same phone is also on `adb`, the desktop links both to one entry and keeps its existing `hw_serial` history (re-key or mapping).
-- **`adb` presence indicator, both directions:** the Companion reports that USB/wireless debugging is enabled; the PC reports that it is connected over `adb`, and the Companion shows it in its persistent notification.
+- **`adb` awareness on both sides:** AnyLeap Desktop and the Companion both show when a paired PC (and which one) is connected over `adb`, and warn when some other device is: an `adb` connection reported by the system notification that no paired PC claims within a few seconds shows as "Another device is connected over debugging" on the phone (with a user-tapped button to Developer options) and on every connected paired PC. The phone cannot tell who that device is, and detection is proven per ROM on the test phone first (design §7.3).
+- **`adb` assist:** the Companion reports the wireless debugging port to paired PCs for faster reconnect, and reports debugging being turned off, which the PC explains and the phone notifies about.
+- **Link latency:** both sides show it from the QUIC connection RTT (no extra pings), rated good/fair/poor; with `adb` also connected, its round-trip suggests a mirror quality preset.
 - **Multiple PCs:** all paired PCs work concurrently. In v2, hardware-bound streams get an `in_use_by` lock.
 
 ---
@@ -100,7 +102,7 @@ Anyleap/
 Everything is built on the integration branch; the `adb` Phone Hub paths are removed only in the last phase, right before the single PR to `main`.
 
 - **Phase 0 — Implemented:** `anyleap-proto`, `arm64-v8a` build, `android-ci`.
-- **Phase 1 — Link:** `phone_link` and PC announcement; Companion scaffold, service, pairing, multi-PC, paired-PC list with manage switch and unpair, Keystore-wrapped key, backup disabled, identity linking, `adb` indicator, Overview.
+- **Phase 1 — Link:** `phone_link` and PC announcement; Companion scaffold, service, pairing, multi-PC, paired-PC list with manage switch and unpair, Keystore-wrapped key, backup disabled, identity linking, two-sided `adb` awareness with foreign-device warning, `adb` assist, link latency, Overview.
 - **Phase 2 — Notifications:** push, Messages, reply, dismiss, DND, forwarding filter.
 - **Phase 3 — Money:** shared parser, encrypted history, dashboard and sources on the phone, per-PC sync, manage switch enforced for source edits.
 - **Phase 4 — Media & sharing:** Gallery, Share to PC, PC → phone, clipboard, Apps.
