@@ -23,7 +23,9 @@
 | Phase | Scope | Status | Branch / PR | Notes |
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
-| 1 | Link: `phone_link`, Companion scaffold, pairing, identity, Overview | queued | — | |
+| 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | this commit | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
+| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
+| 1c | Overview payload, one-entry identity, `adb` indicator, desktop pairing UI | queued | — | |
 | 2 | Notifications, Messages, reply, dismiss, DND | queued | — | |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
@@ -39,17 +41,27 @@
 - [x] `arm64-v8a` `.so` built with `cargo-ndk`
 - [x] Path-filtered `.github/workflows/android-ci.yml`
 
-### Phase 1 — Link
-- [ ] Desktop `phone_link` QUIC server (proposal UDP 4181), own trust store, PC announcement
+### Phase 1a — Desktop phone link (merged, this commit)
+- [x] `phone_link` QUIC server (UDP 4181, `anyleap-phone/1`), own identity and trust store
+- [x] QR token / PIN pairing, certificate pinning, refusal of unpaired phones
+- [x] Listens only while a phone is paired or a pairing window is open
+- [x] Commands `phone_link_start_pairing`, `_cancel_pairing`, `_list_phones`, `_unpair`; event `phone-link-status`
+
+### Phase 1b — Proofs and Companion link
+- [ ] First: on-phone platform proofs — notification text parity (compare by hash/length), notification access after a non-store install, overnight service survival, allowed foreground-service type for a 24/7 LAN link and its Play declaration, UniFFI 0.29 → 0.33 decision
 - [ ] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
-- [ ] `ForegroundService` links, multi-PC
-- [ ] QR / PIN pairing
-- [ ] Paired-PC list with "may manage settings" switch and unpair
+- [ ] PC announcement (discovery)
+- [ ] Link client, `ForegroundService`, multi-PC
+- [ ] Pairing screens (QR / PIN)
 - [ ] Keystore-wrapped private key
 - [ ] Android backup disabled
-- [ ] Identity linking with the `adb` entry and `hw_serial` history
-- [ ] `adb` presence indicator, both directions
+
+### Phase 1c — Overview and desktop UI
 - [ ] Overview as the first live payload
+- [ ] One device entry: identity linking with the `adb` entry and `hw_serial` history
+- [ ] `adb` presence indicator, both directions
+- [ ] Desktop pairing UI (must show the current PIN: it changes after a lockout)
+- [ ] Paired-PC list with "may manage settings" switch and unpair
 
 ### Phase 2 — Notifications
 - [ ] Real-time push and Messages
@@ -87,7 +99,7 @@
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
 
-## Carry-over decisions for Phase 1
+## Carry-over decisions for Phase 1b
 
 - Decide the UniFFI 0.29 → 0.33 bump before any Kotlin consumer exists.
 - Make `generate_identity` return a `Result` instead of panicking.

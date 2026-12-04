@@ -1,7 +1,258 @@
 //! Desktop side of the phone link (SPEC-35 Phase 1a). Separate from KVM: own identity,
-//! trust store, port and ALPN.
+//! trust store, port and ALPN. The endpoint listens only while at least one phone is
+//! paired or a pairing window is open.
 pub mod pairing;
 pub mod server;
 pub mod store;
 #[cfg(test)]
 mod tests;
+
+use anyleap_proto::phone::{QrPayload, PHONE_LINK_PORT};
+use pairing::PairingWindow;
+use serde::Serialize;
+use server::{pc_name, LinkServer, LinkStatus};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::{LinkIdentity, PairedPhone, PhoneTrustStore};
+use tauri::{AppHandle, Emitter, Manager};
+
+const STATUS_EVENT: &str = "phone-link-status";
+
+pub(crate) fn should_listen(store_empty: bool, window_open: bool) -> bool {
+    !store_empty || window_open
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneStatus {
+    #[serde(flatten)]
+    pub phone: PairedPhone,
+    pub connected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingInfo {
+    pub pin: String,
+    pub qr_uri: String,
+    pub expires_at_ms: i64,
+}
+
+type Notify = Arc<dyn Fn(LinkStatus) + Send + Sync>;
+
+/// Owns the server's lifecycle; independent of Tauri so it can be tested on loopback.
+pub struct PhoneLink {
+    bind: SocketAddr,
+    identity: Arc<LinkIdentity>,
+    store: Arc<PhoneTrustStore>,
+    window: Arc<PairingWindow>,
+    server: Mutex<Option<Arc<LinkServer>>>,
+    /// Serialises start/stop decisions.
+    lifecycle: tokio::sync::Mutex<()>,
+    notify: Notify,
+}
+
+impl PhoneLink {
+    pub fn new(
+        dir: &Path,
+        bind: SocketAddr,
+        notify: impl Fn(LinkStatus) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            bind,
+            identity: Arc::new(LinkIdentity::load_or_create(dir)?),
+            store: Arc::new(PhoneTrustStore::load(dir)),
+            window: Arc::default(),
+            server: Mutex::default(),
+            lifecycle: Default::default(),
+            notify: Arc::new(notify),
+        }))
+    }
+
+    fn server(&self) -> Option<Arc<LinkServer>> {
+        self.server.lock().unwrap().clone()
+    }
+
+    /// Start or stop the server so that it matches `should_listen`.
+    pub async fn sync(&self) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
+        let wanted = should_listen(self.store.is_empty(), self.window.is_open());
+        match self.server() {
+            None if wanted => {
+                let server = self.start_server().await?;
+                *self.server.lock().unwrap() = Some(server);
+            }
+            Some(server) if !wanted => {
+                server.stop();
+                *self.server.lock().unwrap() = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn start_server(&self) -> Result<Arc<LinkServer>, String> {
+        // A just-stopped endpoint releases its socket asynchronously, so retry briefly.
+        let mut attempts = 0;
+        let server = loop {
+            match LinkServer::start(
+                self.bind,
+                self.identity.clone(),
+                self.store.clone(),
+                self.window.clone(),
+            )
+            .await
+            {
+                Ok(server) => break server,
+                Err(e) if attempts == 10 => return Err(e),
+                Err(_) => attempts += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let (mut events, notify) = (server.subscribe(), self.notify.clone());
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(status) => notify(status),
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(server)
+    }
+
+    /// Open a pairing window and make sure the server is listening.
+    /// Returns `(pin, token, expires)`.
+    pub async fn start_pairing(self: &Arc<Self>) -> Result<(String, String, Instant), String> {
+        let (pin, token, expires) = self.window.open();
+        if let Err(e) = self.sync().await {
+            self.window.close();
+            return Err(e);
+        }
+        let link = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            // Harmless if a newer window is open by now: `sync` only looks at current state.
+            if let Err(e) = link.sync().await {
+                eprintln!("[phone-link] {e}");
+            }
+        });
+        Ok((pin, token, expires))
+    }
+
+    pub async fn cancel_pairing(&self) -> Result<(), String> {
+        self.window.close();
+        self.sync().await
+    }
+
+    pub fn phones(&self) -> Vec<PhoneStatus> {
+        let connected = self
+            .server()
+            .map(|s| s.connected_device_ids())
+            .unwrap_or_default();
+        self.store
+            .list()
+            .into_iter()
+            .map(|phone| PhoneStatus {
+                connected: connected.contains(&phone.device_id),
+                phone,
+            })
+            .collect()
+    }
+
+    pub async fn unpair(&self, device_id: &str) -> Result<(), String> {
+        // Store first: a handshake in flight re-checks it after registering.
+        self.store.remove(device_id);
+        if let Some(server) = self.server() {
+            server.disconnect(device_id);
+        }
+        self.sync().await
+    }
+}
+
+/// Non-loopback IPv4 addresses a phone on the LAN can try.
+fn lan_hosts() -> Vec<String> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Called from app setup. A failure only disables the phone link.
+pub fn init(app: &AppHandle) {
+    let dir = match app.path().app_data_dir() {
+        Ok(dir) => dir.join("phone_link"),
+        Err(e) => return eprintln!("[phone-link] no app data dir: {e}"),
+    };
+    let emitter = app.clone();
+    let bind = SocketAddr::from(([0, 0, 0, 0], PHONE_LINK_PORT));
+    let link = match PhoneLink::new(&dir, bind, move |status| {
+        let _ = emitter.emit(STATUS_EVENT, status);
+    }) {
+        Ok(link) => link,
+        Err(e) => return eprintln!("[phone-link] {e}"),
+    };
+    app.manage(link.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = link.sync().await {
+            eprintln!("[phone-link] {e}");
+        }
+    });
+}
+
+fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
+    app.try_state::<Arc<PhoneLink>>()
+        .map(|s| s.inner().clone())
+        .ok_or_else(|| "Phone link is unavailable".to_string())
+}
+
+#[tauri::command]
+pub async fn phone_link_start_pairing(app: AppHandle) -> Result<PairingInfo, String> {
+    let link = state(&app)?;
+    let hosts = lan_hosts();
+    if hosts.is_empty() {
+        return Err("No network connection".to_string());
+    }
+    let (pin, token, expires) = link.start_pairing().await?;
+    let qr_uri = QrPayload {
+        hosts,
+        port: PHONE_LINK_PORT,
+        pc_fingerprint: link.identity.fingerprint(),
+        token,
+        pc_name: pc_name(),
+    }
+    .to_uri();
+    let expires_at = SystemTime::now() + expires.saturating_duration_since(Instant::now());
+    let expires_at_ms = expires_at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    Ok(PairingInfo {
+        pin,
+        qr_uri,
+        expires_at_ms,
+    })
+}
+
+#[tauri::command]
+pub async fn phone_link_cancel_pairing(app: AppHandle) -> Result<(), String> {
+    state(&app)?.cancel_pairing().await
+}
+
+#[tauri::command]
+pub fn phone_link_list_phones(app: AppHandle) -> Vec<PhoneStatus> {
+    state(&app).map(|link| link.phones()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn phone_link_unpair(app: AppHandle, device_id: String) -> Result<(), String> {
+    state(&app)?.unpair(&device_id).await
+}

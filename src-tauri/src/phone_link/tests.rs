@@ -1,12 +1,14 @@
 //! Loopback tests: a Rust stand-in phone against the real link server.
 use super::pairing::PairingWindow;
-use super::server::LinkServer;
+use super::server::{LinkServer, LinkStatus};
 use super::store::{LinkIdentity, PhoneTrustStore};
+use super::{should_listen, PhoneLink};
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::phone::{PairingProof, PhoneMsg, RefuseReason};
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
@@ -320,4 +322,119 @@ async fn unpaired_phone_is_refused_after_remove() {
     assert!(pc.store.remove(&phone_id(&id)));
     let r = reply(&pc, &id, None).await;
     assert_eq!(r, refused(RefuseReason::NotPaired));
+}
+
+#[test]
+fn should_listen_truth_table() {
+    assert!(!should_listen(true, false));
+    assert!(should_listen(true, true));
+    assert!(should_listen(false, false));
+    assert!(should_listen(false, true));
+}
+
+struct Desk {
+    link: Arc<PhoneLink>,
+    addr: SocketAddr,
+    events: Arc<Mutex<Vec<(String, bool)>>>,
+    dir: PathBuf,
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A lifecycle on a loopback port that was free a moment ago.
+fn desk() -> Desk {
+    let dir = std::env::temp_dir().join(format!("anyleap-phone-link-{}", uuid::Uuid::new_v4()));
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let seen = events.clone();
+    let link = PhoneLink::new(&dir, addr, move |s: LinkStatus| {
+        seen.lock().unwrap().push((s.device_id, s.connected));
+    })
+    .unwrap();
+    Desk {
+        link,
+        addr,
+        events,
+        dir,
+    }
+}
+
+async fn assert_not_listening(addr: SocketAddr) {
+    let freed = async {
+        while UdpSocket::bind(addr).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(2), freed)
+        .await
+        .expect("port is still bound");
+}
+
+#[tokio::test]
+async fn server_listens_only_when_needed() {
+    let desk = desk();
+    desk.link.sync().await.unwrap();
+    assert_not_listening(desk.addr).await;
+    // Twice, so cancelling must really free the port for the next window.
+    for _ in 0..2 {
+        desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let (r, _phone) = dial(desk.addr.port(), &id, hello(&id, None)).await;
+        assert_eq!(r, refused(RefuseReason::NotPaired));
+        desk.link.cancel_pairing().await.unwrap();
+        assert_not_listening(desk.addr).await;
+    }
+}
+
+#[tokio::test]
+async fn expired_window_stops_the_server() {
+    let desk = desk();
+    desk.link.start_pairing().await.unwrap();
+    desk.link
+        .window
+        .set_expiry(Instant::now() - Duration::from_secs(1));
+    desk.link.sync().await.unwrap();
+    assert_not_listening(desk.addr).await;
+}
+
+#[tokio::test]
+async fn paired_phone_keeps_server_until_unpaired() {
+    let desk = desk();
+    let (_, t, _) = desk.link.start_pairing().await.unwrap();
+    let id = new_phone();
+    let (r, phone) = dial(desk.addr.port(), &id, hello(&id, token(&t))).await;
+    assert!(welcomed(r));
+    desk.link.cancel_pairing().await.unwrap();
+    let listed = desk.link.phones();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].connected);
+    assert!(UdpSocket::bind(desk.addr).is_err(), "must keep listening");
+
+    desk.link.unpair(&phone_id(&id)).await.unwrap();
+    timeout(WAIT, phone.conn.closed()).await.unwrap();
+    assert!(desk.link.phones().is_empty());
+    drop(phone);
+    assert_not_listening(desk.addr).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let id = phone_id(&id);
+    assert_eq!(
+        *desk.events.lock().unwrap(),
+        vec![(id.clone(), true), (id, false)]
+    );
+}
+
+#[tokio::test]
+async fn taken_port_is_a_readable_error() {
+    let desk = desk();
+    let _holder = UdpSocket::bind(desk.addr).unwrap();
+    let err = desk.link.start_pairing().await.unwrap_err();
+    assert_eq!(err, format!("Port {} is in use", desk.addr.port()));
+    assert!(!desk.link.window.is_open());
 }

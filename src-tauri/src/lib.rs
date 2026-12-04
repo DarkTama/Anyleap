@@ -196,6 +196,12 @@ pub fn run() {
             vcam::capture_vcam_photo,
             vcam::update_vcam_settings,
             // --- end SPEC-32 ---
+            // --- SPEC-35 ---
+            phone_link::phone_link_start_pairing,
+            phone_link::phone_link_cancel_pairing,
+            phone_link::phone_link_list_phones,
+            phone_link::phone_link_unpair,
+            // --- end SPEC-35 ---
             show_main_window,
         ])
         .setup(|app| {
@@ -209,6 +215,9 @@ pub fn run() {
             }
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
+            // --- SPEC-35 ---
+            phone_link::init(app.handle());
+            // --- end SPEC-35 ---
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---

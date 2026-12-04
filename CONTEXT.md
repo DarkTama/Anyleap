@@ -142,6 +142,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 |---|---|
 | **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio and installing it. Not built yet; the `adb` Phone Hub remains until cutover. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
+| **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a single-use QR token and a 6-digit PIN, both valid 120 s. |
 | **Manage switch** ("may manage settings") | Per-PC permission, set on the phone and off by default, letting that PC change Companion settings. |
 | **Settings ownership** | What leaves the phone is set on the Companion; how a PC stores or shows data is set on that PC. |
 | **`anyleap-proto`** | Shared Rust crate (`crates/anyleap-proto`) holding the phone link primitives: identity and fingerprint pinning, PIN gate, framing, UniFFI exports for Kotlin. Phase 0 duplicates the logic from the desktop KVM code; `src-tauri` does not depend on it yet. |
