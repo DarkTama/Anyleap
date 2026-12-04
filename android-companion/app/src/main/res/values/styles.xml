@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Window background before Compose draws; same value as the ink-950 token in src/index.css. -->
+    <style name="Theme.AnyLeap" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#12141F</item>
+    </style>
+</resources>

@@ -53,13 +53,13 @@
 - [ ] First: on-phone platform proofs — notification text parity (compare by hash/length), notification access after a non-store install, overnight service survival, allowed foreground-service type for a 24/7 LAN link and its Play declaration, UniFFI 0.29 → 0.33 decision
 - [ ] Proof: the system adb-connected notification is visible to the listener, USB and wireless (record package/channel/text of that notification only, never other notification content)
 - [ ] Proof: can the app discover its own `_adb-tls-connect._tcp` service through `NsdManager` (record yes/no only)
-- [ ] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
+- [x] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
 - [ ] PC announcement (discovery)
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [ ] `ForegroundService`, multi-PC in the app
 - [ ] Pairing screens (QR / PIN)
 - [ ] Keystore-wrapped private key
-- [ ] Android backup disabled
+- [x] Android backup disabled
 
 ### Phase 1c — Overview and desktop UI
 - [ ] Overview as the first live payload

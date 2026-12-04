@@ -32,3 +32,16 @@ distributed under its own license; copies/attributions are reproduced below.
 A copy of the Apache License 2.0 (the same license AnyLeap uses) applies to the
 components above and is available in [LICENSE](LICENSE) and at
 <https://www.apache.org/licenses/LICENSE-2.0>.
+
+---
+
+# AnyLeap Companion (Android)
+
+The Companion APK is built from this repository and packages these libraries,
+fetched by Gradle at build time. All are used under the Apache License 2.0.
+
+| Component | Project | License |
+|---|---|---|
+| AndroidX and Jetpack Compose | <https://developer.android.com/jetpack/androidx> | Apache License 2.0 |
+| Kotlin standard library and coroutines | <https://kotlinlang.org> | Apache License 2.0 |
+| Java Native Access (JNA) | <https://github.com/java-native-access/jna> | Apache License 2.0 (dual-licensed with LGPL 2.1+; used under Apache) |

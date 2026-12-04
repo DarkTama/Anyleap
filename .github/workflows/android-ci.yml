@@ -7,6 +7,7 @@ on:
       - 'android-companion/**'
       - '.github/workflows/android-ci.yml'
       - 'Cargo.lock'
+      - 'src/index.css'
   push:
     branches:
       - main
@@ -16,6 +17,7 @@ on:
       - 'android-companion/**'
       - '.github/workflows/android-ci.yml'
       - 'Cargo.lock'
+      - 'src/index.css'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -69,6 +71,25 @@ jobs:
 
       - name: Library size
         run: ls -l target/aarch64-linux-android/release/libanyleap_proto.so
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Companion unit tests and debug APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        working-directory: android-companion
+
+      - name: Upload Companion APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyleap-companion-debug-apk
+          path: android-companion/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
       - name: Upload library and bindings
         uses: actions/upload-artifact@v4

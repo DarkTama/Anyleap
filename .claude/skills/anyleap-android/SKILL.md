@@ -16,7 +16,11 @@ Read this before the first edit. `AGENTS.md` still applies.
 - Update the tracker in the same commit.
 - Commit scope `(companion)`.
 - No third-party product names in code, comments or docs (AGENTS.md §1.3).
-- `android-companion/` Gradle project: TBD — set by the Phase 1 scaffold; update this skill then (layout, build and test commands, min/target SDK).
+- `android-companion/` Gradle project (own wrapper), package `dev.anyleap.companion`, `minSdk` 29, `compileSdk`/`targetSdk` 37, `arm64-v8a` only. Versions in `gradle/libs.versions.toml`; the Compose BOM must still compile against SDK 37.0.
+  - Layout under `app/src/main/java/dev/anyleap/companion/`: `ui/` (Compose screens, `ui/theme/`), `data/` (identity, paired PCs; no `android.*` imports, so it is JVM-testable).
+  - Gradle task `buildRustLib` (runs before every build) puts the `.so` in `app/src/main/jniLibs` and the bindings in `app/build/generated/uniffi`; it needs `cargo-ndk` and `ANDROID_NDK_HOME`.
+  - Build and test, from the repo root: `android-companion/gradlew -p android-companion testDebugUnitTest assembleDebug`. APK: `android-companion/app/build/outputs/apk/debug/app-debug.apk`.
+  - JVM tests cannot load the `.so`: pass Rust calls in as constructor parameters.
 
 ## Rust core: `crates/anyleap-proto`
 
@@ -67,7 +71,7 @@ The phone is the maintainer's work phone (TECNO CM7), reached over wireless debu
 
 - Ink & Gold tokens have one source: the `:root` block of `src/index.css`. Spec `docs/specs/SPEC-26-ink-gold-theme.md` gives roles, contrast and flat-surface rules; `src/lib/themeTokens.test.ts` guards them.
 - Key names: surfaces `--ink-950/900/800/700`; text `--text-strong`, `--text`, `--text-muted`; accent `--gold-400`, `--gold-600` (sparingly), `--mist-300`; status `--status-success/warning/danger`.
-- Where the Compose theme file lives: TBD — set by the Phase 1 scaffold; update this skill then.
+- Compose theme: `android-companion/app/src/main/java/dev/anyleap/companion/ui/theme/` (`InkGold.kt` values, `Theme.kt`); `ThemeTokensTest` fails when it differs from `src/index.css`.
 - Ship only end-to-end working flows. Controls for later phases stay hidden: no "coming soon" switches, no phase names in user-facing copy.
 
 ## Skills by step
