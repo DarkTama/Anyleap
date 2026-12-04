@@ -1,6 +1,7 @@
 # ADR-0008: Android Companion with Shared Rust Protocol Core (`anyleap-proto`) via UniFFI
 
 - **Status:** Accepted (2026-12-03)
+- Partially superseded by [ADR-0009](0009-companion-primary-phone-hub.md) (Companion-primary; §5 'Optional Companion / Boost Mode' no longer holds)
 - **Deciders:** AnyLeap maintainers
 - **Related:** [ADR-0003](0003-quic-transport-for-computer-link.md), [ADR-0007](0007-dpapi-encrypted-notification-store.md), [SPEC-35](../specs/SPEC-35-android-companion.md)
 

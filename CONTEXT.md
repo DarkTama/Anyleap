@@ -137,10 +137,13 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 - **Bluetooth Audio Mode (`AudioPlaybackConnection`)**: Optional Windows 10 2004+ (`10.0.19041.0`) mode (`Windows.Media.Audio.AudioPlaybackConnection`) routing audio from a Windows-paired phone directly through Windows' Bluetooth A2DP sink (no PCM sample access by AnyLeap; ±150–250 ms latency behind mirrored video). Single persistent settings home in **Settings → Audio, media & power** (`SPEC-28` §9.1).
 - **Double Audio Prevention**: Invariant requiring `scrcpy --no-audio` (and stopping any active `phone_hub::audio_only` session) whenever `AudioPlaybackConnection` is open, using the `#93` in-place restart (`mark_restarting` + `session-restarting` / `session-replaced`) if mirroring is already running. Automatic Wi-Fi ↔ Bluetooth failover is explicitly deferred (`SPEC-34` §9).
 
-### Android Companion (`SPEC-35`, `ADR-0008`)
+### Android Companion (`SPEC-35`, `ADR-0008`, `ADR-0009`)
 | Term | Meaning |
 |---|---|
-| **AnyLeap Companion** | Optional native Android app ("Boost Mode") that upgrades non-mirroring Phone Hub features to a persistent encrypted LAN link. Zero-install `adb`/`scrcpy` stays the default. Not built yet (Phase 1+). |
+| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio and installing it. Not built yet; the `adb` Phone Hub remains until cutover. |
+| **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
+| **Manage switch** ("may manage settings") | Per-PC permission, set on the phone and off by default, letting that PC change Companion settings. |
+| **Settings ownership** | What leaves the phone is set on the Companion; how a PC stores or shows data is set on that PC. |
 | **`anyleap-proto`** | Shared Rust crate (`crates/anyleap-proto`) holding the phone link primitives: identity and fingerprint pinning, PIN gate, framing, UniFFI exports for Kotlin. Phase 0 duplicates the logic from the desktop KVM code; `src-tauri` does not depend on it yet. |
 | **Phone link ALPN `anyleap-phone/1`** | QUIC protocol identifier of the phone link, separate from `anyleap-kvm/1` so a paired phone can never reach KVM input injection or PC-to-PC handlers. |
 

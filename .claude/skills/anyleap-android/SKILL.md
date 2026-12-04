@@ -9,7 +9,7 @@ Read this before the first edit. `AGENTS.md` still applies.
 
 ## Layout and branches
 
-- Spec `docs/specs/SPEC-35-android-companion.md`, ADR `docs/adr/0008-android-companion-shared-rust-proto.md`, tracker `docs/progress/SPEC-35-progress.md`.
+- Spec `docs/specs/SPEC-35-android-companion.md`, ADR `docs/adr/0008-android-companion-shared-rust-proto.md`, tracker `docs/progress/SPEC-35-progress.md`, design `docs/superpowers/specs/2026-12-04-spec35-companion-primary-design.md`, ADR `docs/adr/0009-companion-primary-phone-hub.md`.
 - Integration branch `feat/spec35-companion`: commit directly to it (this overrides AGENTS.md §1.5). The tracker holds the full branch workflow.
 - Open no PR for SPEC-35 work. The one exception is the final PR to `main`, which the coordinator opens.
 - Never push to `main`.

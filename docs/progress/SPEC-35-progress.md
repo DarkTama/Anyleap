@@ -2,8 +2,9 @@
 
 - **Spec:** [SPEC-35](../specs/SPEC-35-android-companion.md)
 - **ADR:** [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md)
+- **Design:** [Companion-primary Phone Hub](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md), [ADR-0009](../adr/0009-companion-primary-phone-hub.md)
 - **Integration branch:** `feat/spec35-companion`
-- **Last updated:** 2026-12-03
+- **Last updated:** 2026-12-04
 
 **Status legend:** `queued` · `spec-draft` · `spec-approved` · `in-progress` · `review` · `merged` · `shipped` · `blocked`
 
@@ -22,10 +23,12 @@
 | Phase | Scope | Status | Branch / PR | Notes |
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
-| 1 | Companion core, pairing, discovery, notifications | queued | — | |
-| 2 | Offline Money sync | queued | — | |
-| 3 | Gallery, Files and Share Sheet | queued | — | |
-| 4 / v2 | ADB-free camera and view-only mirror | queued | — | |
+| 1 | Link: `phone_link`, Companion scaffold, pairing, identity, Overview | queued | — | |
+| 2 | Notifications, Messages, reply, dismiss, DND | queued | — | |
+| 3 | Money on the phone and per-PC sync | queued | — | |
+| 4 | Media and sharing | queued | — | |
+| 5 | Cutover and final PR | queued | — | |
+| v2 | ADB-free camera and view-only mirror | queued | — | |
 
 ## Checklists
 
@@ -36,37 +39,57 @@
 - [x] `arm64-v8a` `.so` built with `cargo-ndk`
 - [x] Path-filtered `.github/workflows/android-ci.yml`
 
-### Phase 1
-- [ ] Phone discovery subsystem (`NsdManager` / beacon), listed under Devices / Phone
+### Phase 1 — Link
+- [ ] Desktop `phone_link` QUIC server (proposal UDP 4181), own trust store, PC announcement
 - [ ] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
-- [ ] QR / PIN pairing and persistent LAN link (`ForegroundService`)
-- [ ] Multi-PC connection manager
-- [ ] Overview telemetry and DND toggle
-- [ ] Real-time notifications with inline reply and 2-way dismiss
-- [ ] Clipboard phone → PC (explicit Share / Quick Tile)
+- [ ] `ForegroundService` links, multi-PC
+- [ ] QR / PIN pairing
+- [ ] Paired-PC list with "may manage settings" switch and unpair
+- [ ] Keystore-wrapped private key
+- [ ] Android backup disabled
+- [ ] Identity linking with the `adb` entry and `hw_serial` history
+- [ ] `adb` presence indicator, both directions
+- [ ] Overview as the first live payload
 
-### Phase 2
-- [ ] Opt-in capture of configured financial apps only
-- [ ] Android Keystore-encrypted offline transaction queue
-- [ ] Monotonic `seq` and per-PC `ack_seq` sync (`MoneySyncRequest` / `MoneySyncBatch`)
-- [ ] Pruning: acknowledged by all PCs or older than TTL (default 30 days)
-- [ ] Deduplicated integration with the desktop SPEC-33 Money store
+### Phase 2 — Notifications
+- [ ] Real-time push and Messages
+- [ ] Inline reply and two-way dismiss
+- [ ] DND toggle
+- [ ] Notification forwarding filter on the phone
 
-### Phase 3
-- [ ] Gallery and Files over LAN QUIC (`MediaStore`)
-- [ ] "Send to PC" Share Sheet with PC target selection, landing in the SPEC-31 receive folder
-- [ ] Desktop transport selector: Companion when online, ADB fallback
+### Phase 3 — Money
+- [ ] Parser moved into `anyleap-proto`
+- [ ] Encrypted full history on the phone
+- [ ] Money dashboard (optional biometric lock) and Money sources on the phone
+- [ ] `since_seq` / `ack_seq` sync into each PC's DPAPI store
+- [ ] Manage switch enforced for source edits from a PC
 
-### Phase 4 / v2
+### Phase 4 — Media & sharing
+- [ ] Gallery with Photo Picker fallback
+- [ ] Share to PC
+- [ ] PC → phone into Download
+- [ ] Clipboard phone → PC
+- [ ] Apps list
+
+### Phase 5 — Cutover
+- [ ] Prove on the test phone (gates cutover): notification text parity with `dumpsys` for configured financial apps
+- [ ] Prove on the test phone (gates cutover): notification access after a non-store install
+- [ ] Prove on the test phone (gates cutover): the `ForegroundService` survives overnight
+- [ ] Prove on the test phone: identity edge cases (never on `adb`; Companion reinstall) give no second entry or split history
+- [ ] Companion install over `adb` from the desktop
+- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles
+- [ ] Remove the integration-branch CI push triggers
+- [ ] Docs sync (README, CONTEXT, PLAN/BACKLOG, QUEUE)
+- [ ] Final PR to `main`
+
+### v2
 - [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (`StreamKind::VideoH264`)
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
 
 ## Carry-over decisions for Phase 1
 
-- Rewire `src-tauri` onto `anyleap-proto` (dedup the `ponytail:` duplicated code), with a two-PC KVM regression test.
 - Decide the UniFFI 0.29 → 0.33 bump before any Kotlin consumer exists.
 - Make `generate_identity` return a `Result` instead of panicking.
-- Decide Android Keystore wrapping of the private key instead of raw bytes over FFI.
-- Design the phone discovery subsystem (PC discovery is UDP broadcast on port 4179, not mDNS).
+- Choose the PC announcement mechanism (new UDP beacon vs mDNS; design §8). KVM discovery on UDP 4179 stays separate.
 - `Cargo.lock` is in the `android-ci` path filter, so desktop dependency bumps also run `android-ci` (intentional).
