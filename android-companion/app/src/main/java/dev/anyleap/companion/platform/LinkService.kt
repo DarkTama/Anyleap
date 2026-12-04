@@ -15,6 +15,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -32,24 +33,35 @@ import kotlinx.coroutines.launch
 
 private const val CHANNEL = "link"
 private const val NOTIFICATION_ID = 1
+private const val TAG = "AnyLeapLink"
 
 /** Keeps the process, and so the links, alive while at least one PC is paired. */
 class LinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val app get() = application as CompanionApp
+    private lateinit var bleKeepAlive: BleKeepAlive
 
     private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = app.link.nudge()
+        override fun onAvailable(network: Network) {
+            Log.i(TAG, "networkAvailable -> nudge")
+            app.link.nudge()
+        }
     }
 
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_ON) app.link.nudge()
+            if (intent.action == Intent.ACTION_SCREEN_ON) {
+                Log.i(TAG, "screenOn -> nudge")
+                app.link.nudge()
+            }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        Log.i(TAG, "onCreate")
+        bleKeepAlive = BleKeepAlive(this)
+        bleKeepAlive.start()
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Connection", NotificationManager.IMPORTANCE_LOW),
         )
@@ -76,17 +88,27 @@ class LinkService : Service() {
             }
         }
         scope.launch {
-            combine(app.pcStore.changes, app.link.states, ::linkSummary).distinctUntilChanged().collect {
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(it))
+            combine(app.pcStore.changes, app.link.states) { pcs, states ->
+                val onlineCount = pcs.count { states[it.pcId] is uniffi.anyleap_proto.LinkState.Online }
+                Triple(pcs.size, onlineCount, linkSummary(pcs, states))
+            }.distinctUntilChanged().collect { (pcCount, onlineCount, summary) ->
+                Log.i(TAG, "linkState pcs=$pcCount online=$onlineCount")
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(summary))
             }
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.i(TAG, "onStartCommand startId=$startId")
+        bleKeepAlive.refresh()
+        return START_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        Log.i(TAG, "onDestroy")
+        bleKeepAlive.stop()
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         unregisterReceiver(screenOn)
         scope.cancel()

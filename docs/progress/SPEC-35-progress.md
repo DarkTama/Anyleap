@@ -61,8 +61,8 @@
 - [ ] On-phone check of 1b-2 (partly run 2026-12-04, Android 16 test phone, battery-exempt):
   - passed: pairing, PIN pairing with short code, Remove on the desktop (phone says it was removed and drops the PC), online again after Wi-Fi off/on with the app in front (server list)
   - not run: process death, unpair from the phone, reboot, overnight survival, non-exempt freeze case
-- [ ] Finding: the ROM freezes the app's whole UID in the background (`cgroup.freeze=1`) despite the foreground service, notification access and the battery exemption; the PC shows the phone as not connected until the app is brought forward
-- [ ] Finding: the "Run in background" row opens the global battery list, where the app is hidden under the default filter; open the app's own battery page, with a fallback
+- [x] Finding: the ROM freezes the app's whole UID in the background (`cgroup.freeze=1`) despite the foreground service, notification access and the battery exemption; mitigated by a hardware-offloaded, filtered low-power BLE keep-alive scan in `LinkService` (verified 8+ min in Deep Doze on the test phone with `cgroup.freeze=0`; overnight run still pending). Notifications posted while frozen were also verified to be delayed rather than lost once thawed.
+- [x] Finding: the "Run in background" row opened the global battery list, where the app is hidden under the default filter; now opens App info directly.
 - [ ] Check: after Wi-Fi off/on the maintainer saw "Offline" on the PC while the phone showed Connected; likely the `adb` device card (its connection dropped), not the phone link; confirm which screen
 - [x] Pairing screens (QR / PIN)
 - [x] Keystore-wrapped private key

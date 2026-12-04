@@ -1,6 +1,6 @@
 package dev.anyleap.companion.ui.onboarding
 
-enum class Access { LocalNetwork, Notifications, NotificationAccess, Background }
+enum class Access { LocalNetwork, Notifications, NotificationAccess, Background, NearbyDevices }
 
 data class PermissionRow(val access: Access, val granted: Boolean, val required: Boolean)
 
@@ -10,9 +10,10 @@ fun onboardingRows(sdk: Int, granted: Set<Access>): List<PermissionRow> = Access
         when (it) {
             Access.LocalNetwork -> sdk >= 37
             Access.Notifications -> sdk >= 33
+            Access.NearbyDevices -> sdk >= 31
             else -> true
         }
     }
-    .map { PermissionRow(it, it in granted, required = it != Access.Background) }
+    .map { PermissionRow(it, it in granted, required = it != Access.Background && it != Access.NearbyDevices) }
 
 fun requiredLeft(rows: List<PermissionRow>): Int = rows.count { it.required && !it.granted }

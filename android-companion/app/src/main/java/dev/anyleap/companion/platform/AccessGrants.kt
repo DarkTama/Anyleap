@@ -19,6 +19,7 @@ object AccessGrants {
     fun permission(access: Access): String? = when {
         access == Access.LocalNetwork && Build.VERSION.SDK_INT >= 37 -> Manifest.permission.ACCESS_LOCAL_NETWORK
         access == Access.Notifications && Build.VERSION.SDK_INT >= 33 -> Manifest.permission.POST_NOTIFICATIONS
+        access == Access.NearbyDevices && Build.VERSION.SDK_INT >= 31 -> Manifest.permission.BLUETOOTH_SCAN
         else -> null
     }
 
@@ -37,8 +38,8 @@ object AccessGrants {
     fun openSettings(context: Context, access: Access) {
         val action = when (access) {
             Access.NotificationAccess -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
-            // The list, not the direct request: that one needs a permission this app does not take.
-            Access.Background -> Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+            // Open App info directly: the global battery list hides the app under its default filter.
+            Access.Background -> return openAppInfo(context)
             else -> return openAppInfo(context)
         }
         try {

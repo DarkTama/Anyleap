@@ -57,6 +57,10 @@ private fun copy(access: Access) = when (access) {
         R.drawable.ic_battery, "Run in background", "Recommended",
         "Keeps the link to your PCs alive while the screen is off.",
     )
+    Access.NearbyDevices -> RowCopy(
+        R.drawable.ic_network, "Keep link awake", "Recommended · Android 12+",
+        "Runs a low-power Bluetooth keep-alive so strict battery savers do not freeze the link while the screen is off.",
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
