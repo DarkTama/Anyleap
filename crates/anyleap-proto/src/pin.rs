@@ -44,6 +44,12 @@ impl PinGate {
         self.0.lock().unwrap().pin.clone()
     }
 
+    /// True while attempts are rejected, so a caller can tell "locked" from "wrong".
+    pub fn is_locked(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.locked_until.is_some_and(|t| Instant::now() < t)
+    }
+
     pub fn check(&self, attempt: &str) -> bool {
         // Whole check runs under one lock so parallel attempts cannot exceed the limit.
         let mut s = self.0.lock().unwrap();
@@ -90,8 +96,10 @@ mod tests {
         }
         let rotated = gate.pin();
         assert_ne!(rotated, "000000");
+        assert!(gate.is_locked());
         assert!(!gate.check(&rotated), "locked out");
         std::thread::sleep(PAIR_LOCKOUT + Duration::from_millis(200));
+        assert!(!gate.is_locked());
         assert!(gate.check(&rotated), "lockout expired");
     }
 }

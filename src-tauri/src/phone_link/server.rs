@@ -1,0 +1,231 @@
+//! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
+//! or a valid pairing proof) or gets exactly one `Refused` and is closed.
+use super::pairing::PairingWindow;
+use super::store::{LinkIdentity, PairedPhone, PhoneTrustStore};
+use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use anyleap_proto::phone::{PhoneMsg, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION};
+use anyleap_proto::tls::{peer_fingerprint, server_config};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HELLO: usize = 16 * 1024;
+const MAX_NAME_CHARS: usize = 64;
+
+/// A phone connected or disconnected.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStatus {
+    pub device_id: String,
+    pub name: String,
+    pub connected: bool,
+}
+
+pub struct LinkServer {
+    endpoint: quinn::Endpoint,
+    port: u16,
+    identity: Arc<LinkIdentity>,
+    store: Arc<PhoneTrustStore>,
+    window: Arc<PairingWindow>,
+    connected: Mutex<HashMap<String, (quinn::Connection, String)>>,
+    events: broadcast::Sender<LinkStatus>,
+}
+
+impl LinkServer {
+    /// Must be called inside a tokio runtime.
+    pub async fn start(
+        bind: SocketAddr,
+        identity: Arc<LinkIdentity>,
+        store: Arc<PhoneTrustStore>,
+        window: Arc<PairingWindow>,
+    ) -> Result<Arc<Self>, String> {
+        let endpoint =
+            quinn::Endpoint::server(server_config(&identity.id)?, bind).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("Port {} is in use", bind.port())
+                } else {
+                    format!("Could not listen on UDP port {}: {e}", bind.port())
+                }
+            })?;
+        let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
+        let server = Arc::new(Self {
+            endpoint: endpoint.clone(),
+            port,
+            identity,
+            store,
+            window,
+            connected: Mutex::default(),
+            events: broadcast::channel(32).0,
+        });
+        let accepting = Arc::clone(&server);
+        tokio::spawn(async move {
+            // Ends when the endpoint is closed by `stop`.
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(Arc::clone(&accepting).handle(incoming));
+            }
+        });
+        Ok(server)
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<LinkStatus> {
+        self.events.subscribe()
+    }
+
+    pub fn connected_device_ids(&self) -> Vec<String> {
+        self.connected.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn disconnect(&self, device_id: &str) {
+        let mut connected = self.connected.lock().unwrap();
+        if let Some((conn, name)) = connected.remove(device_id) {
+            conn.close(0u32.into(), b"disconnected");
+            self.emit(device_id, name, false);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+
+    fn emit(&self, device_id: &str, name: String, connected: bool) {
+        // No subscriber is fine.
+        let _ = self.events.send(LinkStatus {
+            device_id: device_id.to_string(),
+            name,
+            connected,
+        });
+    }
+
+    /// Decide whether the `Hello` sender is let in; pairs it when its proof is valid.
+    fn admit(
+        &self,
+        first: Option<PhoneMsg>,
+        fp: &str,
+        remote_ip: String,
+    ) -> Result<(String, String), RefuseReason> {
+        let Some(PhoneMsg::Hello {
+            proto,
+            device_id,
+            name,
+            proof,
+        }) = first
+        else {
+            return Err(RefuseReason::NotPaired);
+        };
+        if proto < PHONE_PROTO_MIN {
+            return Err(RefuseReason::ProtocolTooOld);
+        }
+        // Before any proof check, so a mismatched id cannot burn the token.
+        if fp.get(..16) != Some(device_id.as_str()) {
+            return Err(RefuseReason::NotPaired);
+        }
+        let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+        if self.store.by_fingerprint(fp).is_none() {
+            let proof = proof.ok_or(RefuseReason::NotPaired)?;
+            self.window.check(&proof)?;
+            let paired_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            self.store.upsert(PairedPhone {
+                device_id: device_id.clone(),
+                name: name.clone(),
+                fingerprint: fp.to_string(),
+                last_address: Some(remote_ip),
+                paired_at_ms,
+            });
+            eprintln!("[phone-link] paired {device_id}");
+        }
+        Ok((device_id, name))
+    }
+
+    async fn handle(self: Arc<Self>, incoming: quinn::Incoming) {
+        let Ok(conn) = incoming.await else { return };
+        let Some(fp) = peer_fingerprint(&conn) else {
+            conn.close(1u32.into(), b"no certificate");
+            return;
+        };
+        let Ok(Ok((mut send, mut recv))) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
+        else {
+            conn.close(1u32.into(), b"no control stream");
+            return;
+        };
+        let first = match timeout(
+            HANDSHAKE_TIMEOUT,
+            read_frame_capped::<_, PhoneMsg>(&mut recv, MAX_HELLO),
+        )
+        .await
+        {
+            Ok(first) => first.ok().flatten(),
+            Err(_) => {
+                conn.close(1u32.into(), b"no hello");
+                return;
+            }
+        };
+
+        let remote_ip = conn.remote_address().ip().to_string();
+        let (device_id, name) = match self.admit(first, &fp, remote_ip) {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
+                let _ = send.finish();
+                // Let the reply be delivered before the close discards it.
+                let _ = timeout(Duration::from_secs(2), send.stopped()).await;
+                conn.close(2u32.into(), b"refused");
+                return;
+            }
+        };
+
+        // Registered before `Welcome`, so a welcomed phone is always listed.
+        {
+            let mut connected = self.connected.lock().unwrap();
+            if let Some((older, _)) =
+                connected.insert(device_id.clone(), (conn.clone(), name.clone()))
+            {
+                older.close(0u32.into(), b"replaced");
+            }
+            self.emit(&device_id, name, true);
+        }
+        // An unpair that ran during this handshake may have missed the entry above.
+        if self.store.by_fingerprint(&fp).is_none() {
+            self.disconnect(&device_id);
+            return;
+        }
+
+        let welcome = PhoneMsg::Welcome {
+            proto: PHONE_PROTO_VERSION,
+            pc_id: self.identity.pc_id(),
+            pc_name: pc_name(),
+        };
+        if write_frame(&mut send, &welcome).await.is_ok() {
+            // No message kinds are handled yet; read until the phone goes away.
+            while let Ok(Some(_)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {}
+        }
+        conn.close(0u32.into(), b"bye");
+
+        let mut connected = self.connected.lock().unwrap();
+        // A newer connection for this phone owns the entry now.
+        if connected
+            .get(&device_id)
+            .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
+        {
+            if let Some((_, name)) = connected.remove(&device_id) {
+                self.emit(&device_id, name, false);
+            }
+        }
+    }
+}
+
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "AnyLeap-PC".to_string())
+}
