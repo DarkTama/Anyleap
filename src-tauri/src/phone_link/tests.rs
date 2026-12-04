@@ -8,6 +8,7 @@ use anyleap_proto::phone::{PairingProof, PhoneMsg, RefuseReason};
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -345,13 +346,22 @@ impl Drop for Desk {
     }
 }
 
-/// A lifecycle on a loopback port that was free a moment ago.
+/// A free port below the OS ephemeral ranges, so no parallel test's `:0` socket can take it
+/// while the lifecycle under test has it released.
+fn free_port() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(21_000);
+    loop {
+        let addr = SocketAddr::from(([127, 0, 0, 1], NEXT.fetch_add(1, Ordering::Relaxed)));
+        if UdpSocket::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
+/// A lifecycle on its own loopback port.
 fn desk() -> Desk {
     let dir = std::env::temp_dir().join(format!("anyleap-phone-link-{}", uuid::Uuid::new_v4()));
-    let addr = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = free_port();
     let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let seen = events.clone();
     let link = PhoneLink::new(&dir, addr, move |s: LinkStatus| {
@@ -437,4 +447,70 @@ async fn taken_port_is_a_readable_error() {
     let err = desk.link.start_pairing().await.unwrap_err();
     assert_eq!(err, format!("Port {} is in use", desk.addr.port()));
     assert!(!desk.link.window.is_open());
+}
+
+#[tokio::test]
+async fn pin_cannot_pair_a_second_phone() {
+    let desk = desk();
+    let (p, _, _) = desk.link.start_pairing().await.unwrap();
+    let (a, b) = (new_phone(), new_phone());
+    let port = desk.addr.port();
+    let (r, _a) = dial(port, &a, hello(&a, pin(&p))).await;
+    assert!(welcomed(r));
+    assert!(!desk.link.window.is_open());
+    let (r, _b) = dial(port, &b, hello(&b, pin(&p))).await;
+    assert_eq!(r, refused(RefuseReason::BadProof));
+    // The store is not empty any more, so the server stays up.
+    desk.link.sync().await.unwrap();
+    assert!(UdpSocket::bind(desk.addr).is_err(), "must keep listening");
+}
+
+/// A connection that finishes TLS and then says nothing.
+async fn silent(port: u16) -> (quinn::Endpoint, quinn::Connection) {
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connecting = endpoint
+        .connect_with(
+            client_config(&new_phone()).unwrap(),
+            ([127, 0, 0, 1], port).into(),
+            "anyleap-phone",
+        )
+        .unwrap();
+    let conn = timeout(WAIT, connecting).await.unwrap().unwrap();
+    (endpoint, conn)
+}
+
+fn closed_with_code_1(why: &quinn::ConnectionError) -> bool {
+    matches!(why, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == 1u32.into())
+}
+
+#[tokio::test]
+async fn unauthenticated_handshakes_are_capped() {
+    let pc = pc().await;
+    let (_, t, _) = pc.window.open();
+    let paired = new_phone();
+    assert!(welcomed(reply(&pc, &paired, token(&t)).await));
+    // Let the pairing connection's handler finish before filling the slots.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let port = pc.server.local_port();
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(silent(port).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(waiting.iter().all(|(_, c)| c.close_reason().is_none()));
+
+    let (_endpoint, ninth) = silent(port).await;
+    let why = timeout(Duration::from_secs(2), ninth.closed())
+        .await
+        .expect("the 9th connection stayed open");
+    assert!(closed_with_code_1(&why), "{why:?}");
+    assert!(welcomed(reply(&pc, &paired, None).await));
+
+    // A freed slot is usable again.
+    waiting.pop().unwrap().1.close(0u32.into(), b"done");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_endpoint, next) = silent(port).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(next.close_reason().is_none());
 }

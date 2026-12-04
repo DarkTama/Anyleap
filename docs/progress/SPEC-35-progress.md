@@ -44,6 +44,8 @@
 ### Phase 1a — Desktop phone link (merged, 5be3fa7)
 - [x] `phone_link` QUIC server (UDP 4181, `anyleap-phone/1`), own identity and trust store
 - [x] QR token / PIN pairing, certificate pinning, refusal of unpaired phones
+- [x] Pairing window: one pairing per window
+- [x] At most 8 unpaired connections waiting in the handshake
 - [x] Listens only while a phone is paired or a pairing window is open
 - [x] Commands `phone_link_start_pairing`, `_cancel_pairing`, `_list_phones`, `_unpair`; event `phone-link-status`
 

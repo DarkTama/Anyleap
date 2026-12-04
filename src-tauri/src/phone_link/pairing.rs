@@ -1,4 +1,4 @@
-//! The pairing window: one PIN and one single-use QR token, both gone after the TTL.
+//! The pairing window: one PIN and one QR token for one pairing, gone after the TTL.
 use anyleap_proto::phone::{PairingProof, RefuseReason, QR_TOKEN_TTL_SECS};
 use anyleap_proto::pin::PinGate;
 use anyleap_proto::tls::ct_eq;
@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 pub struct PairingSession {
     pub gate: PinGate,
-    /// Empty once consumed.
     pub token: String,
     pub expires_at: Instant,
 }
@@ -51,7 +50,8 @@ impl PairingWindow {
             .is_some_and(PairingSession::is_live)
     }
 
-    /// The whole check runs under one lock, so a token cannot be used by two connections.
+    /// A valid proof closes the window: one pairing per window. The whole check runs under
+    /// one lock, so two connections cannot both pass.
     pub fn check(&self, proof: &PairingProof) -> Result<(), RefuseReason> {
         let mut guard = self.0.lock().unwrap();
         let Some(s) = guard.as_mut().filter(|s| s.is_live()) else {
@@ -61,20 +61,22 @@ impl PairingWindow {
             PairingProof::Pin { pin } => {
                 if s.gate.is_locked() {
                     Err(RefuseReason::LockedOut)
-                } else if s.gate.check(pin) {
+                } else if !s.gate.check(pin) {
+                    Err(RefuseReason::BadProof)
+                } else {
+                    Ok(())
+                }
+            }
+            PairingProof::QrToken { token } => {
+                if ct_eq(token.as_bytes(), s.token.as_bytes()) {
                     Ok(())
                 } else {
                     Err(RefuseReason::BadProof)
                 }
             }
-            PairingProof::QrToken { token } => {
-                if s.token.is_empty() || !ct_eq(token.as_bytes(), s.token.as_bytes()) {
-                    return Err(RefuseReason::BadProof);
-                }
-                s.token.clear();
-                Ok(())
-            }
-        }
+        }?;
+        *guard = None;
+        Ok(())
     }
 
     #[cfg(test)]

@@ -10,12 +10,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HELLO: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 64;
+/// Unpaired connections that may be waiting in the handshake at once.
+const MAX_PENDING: usize = 8;
 
 /// A phone connected or disconnected.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -34,6 +36,7 @@ pub struct LinkServer {
     window: Arc<PairingWindow>,
     connected: Mutex<HashMap<String, (quinn::Connection, String)>>,
     events: broadcast::Sender<LinkStatus>,
+    pending: Semaphore,
 }
 
 impl LinkServer {
@@ -61,6 +64,7 @@ impl LinkServer {
             window,
             connected: Mutex::default(),
             events: broadcast::channel(32).0,
+            pending: Semaphore::new(MAX_PENDING),
         });
         let accepting = Arc::clone(&server);
         tokio::spawn(async move {
@@ -153,6 +157,16 @@ impl LinkServer {
             conn.close(1u32.into(), b"no certificate");
             return;
         };
+        // Paired certificates skip the cap, so strangers cannot lock out a known phone.
+        let slot = if self.store.by_fingerprint(&fp).is_some() {
+            None
+        } else {
+            let Ok(slot) = self.pending.try_acquire() else {
+                conn.close(1u32.into(), b"busy");
+                return;
+            };
+            Some(slot)
+        };
         let Ok(Ok((mut send, mut recv))) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
         else {
             conn.close(1u32.into(), b"no control stream");
@@ -183,6 +197,8 @@ impl LinkServer {
                 return;
             }
         };
+
+        drop(slot);
 
         // Registered before `Welcome`, so a welcomed phone is always listed.
         {
