@@ -417,4 +417,6 @@ export const phoneLinkListPhones = () => invoke<PhoneLinkPhone[]>("phone_link_li
 export const phoneLinkCurrentPin = () => invoke<string | null>("phone_link_current_pin");
 export const phoneLinkUnpair = (deviceId: string) =>
   invoke<void>("phone_link_unpair", { deviceId });
+export const phoneLinkAnswer = (deviceId: string, hwSerial: string, same: boolean) =>
+  invoke<void>("phone_link_answer", { deviceId, hwSerial, same });
 // --- end SPEC-35 ---

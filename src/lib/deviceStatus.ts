@@ -17,6 +17,16 @@ export function isWifiSerial(serial: string): boolean {
   return parseHostPort(serial) !== null;
 }
 
+/** The stand-in serial of a phone only the Companion reaches (SPEC-35). Not an adb serial. */
+export function isCompanionSerial(serial: string): boolean {
+  return serial.startsWith("companion-");
+}
+
+/** True for a serial adb would treat as a USB device. */
+function isUsbSerial(serial: string): boolean {
+  return !isWifiSerial(serial) && !isCompanionSerial(serial);
+}
+
 export function isLoopbackHost(host: string): boolean {
   const h = host.trim().toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
@@ -112,7 +122,7 @@ export function dedupeDevices(devices: DeviceInfo[]): DeviceInfo[] {
     if (items.length === 1) {
       const only = items[0];
       const wifi = only.transports?.wifi ?? (isWifiSerial(only.serial) ? only.serial : null);
-      const usb = only.transports?.usb ?? (!isWifiSerial(only.serial) ? only.serial : null);
+      const usb = only.transports?.usb ?? (isUsbSerial(only.serial) ? only.serial : null);
       out.push({
         ...only,
         transports: { usb, wifi },
@@ -338,7 +348,7 @@ export function migrateSavedDevices(
 
     const liveWifi = live?.transports?.wifi ?? (live && isWifiSerial(live.serial) ? live.serial : null);
     const liveWifiHp = liveWifi ? parseHostPort(liveWifi) : null;
-    const liveUsb = live?.transports?.usb ?? (live && !isWifiSerial(live.serial) ? live.serial : null);
+    const liveUsb = live?.transports?.usb ?? (live && isUsbSerial(live.serial) ? live.serial : null);
 
     const mdnsConnect = hw
       ? mdns.find((s) => s.serviceType === "_adb-tls-connect._tcp" && s.hwSerial === hw)
@@ -511,7 +521,7 @@ export function resolveDeviceTarget(
     const activeSerial =
       firstDev?.serial ??
       (firstSaved ? firstSaved.lastSerial || `${firstSaved.host}:${firstSaved.port}` : null);
-    const hasUsb = Boolean(firstDev?.transports?.usb || (firstDev && !isWifiSerial(firstDev.serial)));
+    const hasUsb = Boolean(firstDev?.transports?.usb || (firstDev && isUsbSerial(firstDev.serial)));
     const hasWifi = Boolean(
       firstDev?.transports?.wifi ||
         (firstDev && isWifiSerial(firstDev.serial)) ||
@@ -572,7 +582,7 @@ export function resolveDeviceTarget(
   const activeSerial =
     device?.serial ?? (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : null);
   const hwSerial = device?.hw_serial ?? saved?.hw_serial ?? null;
-  const hasUsb = Boolean(device?.transports?.usb || (device && !isWifiSerial(device.serial)));
+  const hasUsb = Boolean(device?.transports?.usb || (device && isUsbSerial(device.serial)));
   const hasWifi = Boolean(
     device?.transports?.wifi ||
       (device && isWifiSerial(device.serial)) ||

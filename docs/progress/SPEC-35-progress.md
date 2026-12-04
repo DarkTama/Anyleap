@@ -80,7 +80,7 @@ Link client contract for the Companion (UniFFI):
 - `Link.kt` overrides `onRtt`, `onAdbPresence` and `onWatch` as no-ops until the phone side is built.
 
 - [ ] Overview as the first live payload
-- [ ] One device entry: identity linking with the `adb` entry and `hw_serial` history
+- [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device, and needs the Companion's `dump()` line)
 - [ ] `adb` awareness both sides + foreign-device warning (phone and PC)
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset

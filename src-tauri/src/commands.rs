@@ -833,7 +833,8 @@ async fn list_devices_with_mdns(
 #[tauri::command]
 pub async fn list_devices(app: AppHandle) -> Result<Vec<DeviceInfo>, String> {
     let (devices, _) = list_devices_with_mdns(&app).await?;
-    Ok(devices)
+    // --- SPEC-35 ---
+    Ok(crate::phone_link::with_companions(&app, devices))
 }
 
 /// scrcpy stderr patterns that suggest a (possibly transient) encoder/connection

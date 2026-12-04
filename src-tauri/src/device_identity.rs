@@ -25,6 +25,8 @@ pub struct DeviceInfo {
     pub model: Option<String>,
     pub product: Option<String>,
     pub transports: DeviceTransports,
+    /// Set when a paired Companion is this phone (SPEC-35).
+    pub companion: Option<crate::phone_link::linking::CompanionInfo>,
 }
 
 /// An adb mDNS service entry, as listed by `adb mdns services`.
@@ -218,6 +220,7 @@ pub fn parse_adb_devices(text: &str) -> Vec<DeviceInfo> {
             state,
             model,
             product,
+            companion: None,
         });
     }
     out
@@ -451,6 +454,7 @@ pub fn merge_devices(
                 usb: best_usb.map(|u| u.serial),
                 wifi: best_wifi.map(|w| w.serial),
             },
+            companion: None,
         });
     }
 

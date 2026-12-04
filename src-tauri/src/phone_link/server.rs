@@ -112,6 +112,18 @@ impl LinkServer {
         self.connected.lock().unwrap().keys().cloned().collect()
     }
 
+    pub fn remote_ip(&self, device_id: &str) -> Option<String> {
+        let connected = self.connected.lock().unwrap();
+        Some(
+            connected
+                .get(device_id)?
+                .conn
+                .remote_address()
+                .ip()
+                .to_string(),
+        )
+    }
+
     pub fn disconnect(&self, device_id: &str) {
         let mut connected = self.connected.lock().unwrap();
         if let Some(peer) = connected.remove(device_id) {
@@ -192,6 +204,8 @@ impl LinkServer {
                 fingerprint: fp.to_string(),
                 last_address: Some(remote_ip),
                 paired_at_ms,
+                hw_serial: None,
+                not_same: Vec::new(),
             });
             eprintln!("[phone-link] paired {device_id}");
         }

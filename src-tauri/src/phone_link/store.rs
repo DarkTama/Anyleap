@@ -44,6 +44,12 @@ pub struct PairedPhone {
     pub fingerprint: String,
     pub last_address: Option<String>,
     pub paired_at_ms: i64,
+    /// The adb hardware serial of this phone, once known.
+    #[serde(default)]
+    pub hw_serial: Option<String>,
+    /// adb hardware serials the user said are not this phone.
+    #[serde(default)]
+    pub not_same: Vec<String>,
 }
 
 pub struct PhoneTrustStore {
@@ -105,6 +111,17 @@ impl PhoneTrustStore {
         removed
     }
 
+    /// Change one paired phone in place. `false` when it is not paired.
+    pub fn update(&self, device_id: &str, change: impl FnOnce(&mut PairedPhone)) -> bool {
+        let mut g = self.phones.lock().unwrap();
+        let Some(phone) = g.iter_mut().find(|x| x.device_id == device_id) else {
+            return false;
+        };
+        change(phone);
+        self.save(&g);
+        true
+    }
+
     pub fn list(&self) -> Vec<PairedPhone> {
         self.phones.lock().unwrap().clone()
     }
@@ -129,6 +146,8 @@ mod tests {
             fingerprint: fp.into(),
             last_address: Some("127.0.0.1".into()),
             paired_at_ms: 1,
+            hw_serial: None,
+            not_same: Vec::new(),
         }
     }
 

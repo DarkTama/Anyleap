@@ -1,8 +1,9 @@
 //! Loopback tests: a Rust stand-in phone against the real link server.
 use super::pairing::PairingWindow;
-use super::server::{LinkServer, LinkStatus, ServerEvent};
+use super::server::{LinkServer, ServerEvent};
 use super::store::{LinkIdentity, PhoneTrustStore};
 use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
+use crate::device_identity::DeviceInfo;
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
@@ -371,8 +372,10 @@ fn desk() -> Desk {
     let addr = free_port();
     let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let seen = events.clone();
-    let link = PhoneLink::new(&dir, addr, move |s: LinkStatus| {
-        seen.lock().unwrap().push((s.device_id, s.connected));
+    let link = PhoneLink::new(&dir, addr, move |event| {
+        if let ServerEvent::Status(s) = event {
+            seen.lock().unwrap().push((s.device_id, s.connected));
+        }
     })
     .unwrap();
     Desk {
@@ -1024,4 +1027,44 @@ async fn v1_phone_is_still_welcomed_and_kept() {
     assert!(welcomed(r));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(phone.conn.close_reason().is_none());
+}
+
+/// The whole linking path with a stand-in for adb: dump, then the question, then memory.
+#[tokio::test]
+async fn linking_uses_the_dump_and_falls_back_to_asking_once() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let adb = |hw: &str| {
+        vec![DeviceInfo {
+            serial: hw.into(),
+            hw_serial: Some(hw.into()),
+            state: "device".into(),
+            model: Some("Model".into()),
+            ..Default::default()
+        }]
+    };
+    let question = || desk.link.companion_phones()[0].info.link_question.clone();
+
+    // No id in the answer: the user is asked, and "no" is remembered.
+    assert!(desk.link.run_linking(&adb("HW1"), |_| async { None }).await);
+    assert_eq!(question().unwrap().hw_serial, "HW1");
+    desk.link.answer_link(&id, "HW1", false).unwrap();
+    assert!(question().is_none());
+    assert!(!desk.link.run_linking(&adb("HW1"), |_| async { None }).await);
+    assert!(desk.link.phones()[0].phone.hw_serial.is_none());
+
+    // The dump names the phone: linked without asking.
+    let dump = format!("anyleap-device-id={id}");
+    let answer = move |_| {
+        let dump = dump.clone();
+        async move { Some(dump) }
+    };
+    assert!(desk.link.run_linking(&adb("HW2"), answer).await);
+    assert_eq!(
+        desk.link.phones()[0].phone.hw_serial.as_deref(),
+        Some("HW2")
+    );
+    let merged = desk.link.merge_devices(adb("HW2"));
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].companion.as_ref().unwrap().device_id, id);
 }

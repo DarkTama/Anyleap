@@ -9,6 +9,8 @@ export type DeviceState =
   | "bootloader"
   | "recovery"
   | "sideload"
+  /** Reached over the Companion link, not over adb. */
+  | "companion"
   | (string & {});
 
 export interface DeviceTransports {
@@ -23,6 +25,28 @@ export interface DeviceInfo {
   model: string | null;
   product: string | null;
   transports?: DeviceTransports;
+  /** Set when a paired Companion is this phone. */
+  companion?: CompanionInfo | null;
+}
+
+/** What the Companion reports about adb. Field names as on the wire. */
+export interface CompanionDebugState {
+  usb_enabled: boolean;
+  wifi_enabled: boolean;
+  adb_notice: boolean;
+  wifi_port: number | null;
+  foreign: boolean;
+}
+
+export interface CompanionInfo {
+  deviceId: string;
+  name: string;
+  connected: boolean;
+  rttMs: number | null;
+  debug: CompanionDebugState | null;
+  foreignAdb: boolean;
+  /** adb could not tell whether this adb device is the same phone: ask once. */
+  linkQuestion: { hwSerial: string; model: string } | null;
 }
 
 export interface SessionInfo {

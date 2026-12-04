@@ -62,7 +62,7 @@ pub fn run() {
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guard_companion_serials(tauri::generate_handler![
             commands::list_devices,
             commands::start_mirror,
             commands::stop_mirror,
@@ -202,9 +202,10 @@ pub fn run() {
             phone_link::phone_link_list_phones,
             phone_link::phone_link_current_pin,
             phone_link::phone_link_unpair,
+            phone_link::phone_link_answer,
             // --- end SPEC-35 ---
             show_main_window,
-        ])
+        ]))
         .setup(|app| {
             transfer_paths::init_defaults(app.path().download_dir().ok());
             if let Ok(log_dir) = app.path().app_log_dir() {
@@ -353,4 +354,26 @@ pub fn run() {
                 vcam::on_app_exit(app_handle);
             }
         });
+}
+
+/// SPEC-35: a phone reached only over the Companion has no adb serial, so its stand-in
+/// serial is refused here, before any command runs.
+fn guard_companion_serials(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let refused = match invoke.message.payload() {
+            tauri::ipc::InvokeBody::Json(args) => {
+                phone_link::linking::companion_guard(invoke.message.command(), args).err()
+            }
+            _ => None,
+        };
+        match refused {
+            Some(message) => {
+                invoke.resolver.reject(message);
+                true
+            }
+            None => handler(invoke),
+        }
+    }
 }
