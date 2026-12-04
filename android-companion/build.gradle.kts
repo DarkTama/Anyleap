@@ -1,3 +1,8 @@
+buildscript {
+    // Overrides the Kotlin version AGP's built-in Kotlin support would use.
+    dependencies { classpath(libs.kotlin.gradle.plugin) }
+}
+
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.compose.compiler) apply false

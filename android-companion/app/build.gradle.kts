@@ -54,6 +54,10 @@ dependencies {
     // UniFFI's Kotlin bindings call the library through JNA.
     implementation(variantOf(libs.jna) { artifactType("aar") })
     implementation(libs.coroutines.android)
+    implementation(libs.camera.camera2)
+    implementation(libs.camera.lifecycle)
+    implementation(libs.camera.view)
+    implementation(libs.zxing.cpp)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
 }

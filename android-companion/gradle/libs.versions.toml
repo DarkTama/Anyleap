@@ -1,7 +1,7 @@
 [versions]
 agp = "9.5.0"
-# Matches the Kotlin version bundled with AGP's built-in Kotlin support.
-kotlin = "2.2.10"
+# Newer than AGP's bundled 2.2: the QR library is built with Kotlin 2.4. Set in the root build script.
+kotlin = "2.4.20"
 composeBom = "2026.09.00"
 activity = "1.13.0"
 core = "1.19.1"
@@ -10,6 +10,8 @@ jna = "5.17.0"
 junit = "4.13.2"
 coroutines = "1.11.0"
 orgJson = "20250517"
+camera = "1.6.2"
+zxingCpp = "3.2.1"
 
 [libraries]
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
@@ -19,8 +21,13 @@ core-ktx = { module = "androidx.core:core-ktx", version.ref = "core" }
 lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camera" }
+camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camera" }
+camera-view = { module = "androidx.camera:camera-view", version.ref = "camera" }
+zxing-cpp = { module = "io.github.zxing-cpp:android", version.ref = "zxingCpp" }
 # Android ships org.json; JVM unit tests need the real one.
 org-json = { module = "org.json:json", version.ref = "orgJson" }
+kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

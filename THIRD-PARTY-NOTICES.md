@@ -44,4 +44,5 @@ fetched by Gradle at build time. All are used under the Apache License 2.0.
 |---|---|---|
 | AndroidX and Jetpack Compose | <https://developer.android.com/jetpack/androidx> | Apache License 2.0 |
 | Kotlin standard library and coroutines | <https://kotlinlang.org> | Apache License 2.0 |
+| zxing-cpp (Android wrapper, QR reading) | <https://github.com/zxing-cpp/zxing-cpp> | Apache License 2.0 |
 | Java Native Access (JNA) | <https://github.com/java-native-access/jna> | Apache License 2.0 (dual-licensed with LGPL 2.1+; used under Apache) |

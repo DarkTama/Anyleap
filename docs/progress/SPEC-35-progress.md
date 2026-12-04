@@ -58,7 +58,7 @@
 - [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [ ] `ForegroundService`, multi-PC in the app
-- [ ] Pairing screens (QR / PIN)
+- [x] Pairing screens (QR / PIN)
 - [x] Keystore-wrapped private key
 - [x] Permission onboarding
 - [x] Android backup disabled
