@@ -65,7 +65,9 @@ jobs:
         run: |
           for name in generateIdentity certFingerprint phoneAlpn protoVersion \
               PhoneLink LinkListener PcTarget PairProof LinkState LinkException PcBeaconInfo QrPairing \
-              parsePairingQr shortCode setPcs nudge unpair discover fetchFingerprint updateHosts shutdown; do
+              parsePairingQr shortCode setPcs nudge unpair discover fetchFingerprint updateHosts shutdown \
+              sendOverview sendDebugState setRttReporting onRtt onAdbPresence onWatch \
+              AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

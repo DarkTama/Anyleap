@@ -3,7 +3,8 @@
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use crate::phone::{
-    PairingProof, PhoneMsg, QrPayload, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
+    AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
+    RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
 use crate::tls::{client_config, fingerprint, peer_fingerprint, Identity};
 use std::collections::HashMap;
@@ -21,6 +22,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_REPLY: usize = 16 * 1024;
+/// How often `on_rtt` repeats while reporting is on.
+const RTT_INTERVAL: Duration = Duration::from_secs(5);
 const SERVER_NAME: &str = "anyleap-phone";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +93,15 @@ pub struct QrPairing {
 
 #[cfg_attr(feature = "ffi", uniffi::export(callback_interface))]
 pub trait LinkListener: Send + Sync {
+    /// Anything but `Online` voids what `on_adb_presence` and `on_watch` said about this PC.
     fn on_state(&self, pc_id: String, state: LinkState);
+    /// Only while `set_rtt_reporting(true)`: at once, then every 5 s.
+    fn on_rtt(&self, pc_id: String, rtt_ms: u32);
+    /// How this PC currently reaches the phone over adb.
+    fn on_adb_presence(&self, pc_id: String, transport: Option<AdbTransport>);
+    /// This PC started or stopped showing the Overview: repeat it periodically only while
+    /// at least one online PC is watching.
+    fn on_watch(&self, pc_id: String, overview: bool);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -133,6 +144,23 @@ struct Session {
     send: SharedSend,
 }
 
+/// What the app last handed over. Kept so that a new connection gets it at once.
+#[derive(Clone, Default)]
+struct Outbox {
+    overview: watch::Sender<Option<PhoneOverviewWire>>,
+    debug: watch::Sender<Option<DebugStateWire>>,
+    rtt_reporting: watch::Sender<bool>,
+}
+
+/// Aborts the task when dropped, so it cannot keep a connection open.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct PcLoop {
     /// Read by the loop before every attempt, so new hosts apply to the next one.
     target: Arc<Mutex<PcTarget>>,
@@ -154,6 +182,7 @@ struct Dialer {
     key: Vec<u8>,
     device_name: String,
     listener: Box<dyn LinkListener>,
+    outbox: Outbox,
     endpoint: Mutex<Option<quinn::Endpoint>>,
 }
 
@@ -300,6 +329,45 @@ impl Dialer {
         }
     }
 
+    /// Everything the phone sends on one live session, plus the RTT samples.
+    async fn feed(self: Arc<Self>, pc_id: String, session: Session) {
+        let mut overview = self.outbox.overview.subscribe();
+        let mut debug = self.outbox.debug.subscribe();
+        let mut reporting = self.outbox.rtt_reporting.subscribe();
+        overview.mark_changed();
+        debug.mark_changed();
+        reporting.mark_changed();
+        let mut ticks = tokio::time::interval(RTT_INTERVAL);
+        loop {
+            let msg = tokio::select! {
+                Ok(()) = overview.changed() => overview
+                    .borrow_and_update()
+                    .clone()
+                    .map(|ov| PhoneMsg::Overview { ov }),
+                Ok(()) = debug.changed() => (*debug.borrow_and_update()).map(PhoneMsg::DebugState),
+                Ok(()) = reporting.changed() => {
+                    reporting.borrow_and_update();
+                    ticks.reset_immediately();
+                    None
+                }
+                _ = ticks.tick(), if *reporting.borrow() => {
+                    let ms = session.conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                    self.listener.on_rtt(pc_id.clone(), ms);
+                    None
+                }
+                else => return,
+            };
+            if let Some(msg) = msg {
+                if write_frame(&mut *session.send.lock().await, &msg)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     /// One PC's reconnect loop. Returns only once the PC has removed this phone.
     async fn keep_linked(
         self: Arc<Self>,
@@ -322,6 +390,9 @@ impl Dialer {
                     *slot.lock().unwrap() = Some(session.clone());
                     backoff = FIRST_BACKOFF;
                     report(LinkState::Online);
+                    let feeder = AbortOnDrop(tokio::spawn(
+                        Arc::clone(&self).feed(pc_id.clone(), session.clone()),
+                    ));
                     loop {
                         match read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
                             Ok(Some(PhoneMsg::Unpair {})) => {
@@ -329,10 +400,17 @@ impl Dialer {
                                 session.conn.close(0u32.into(), b"unpaired");
                                 return report(LinkState::Removed);
                             }
+                            Ok(Some(PhoneMsg::AdbPresence { transport })) => {
+                                self.listener.on_adb_presence(pc_id.clone(), transport)
+                            }
+                            Ok(Some(PhoneMsg::Watch { overview })) => {
+                                self.listener.on_watch(pc_id.clone(), overview)
+                            }
                             Ok(Some(_)) => {}
                             _ => break,
                         }
                     }
+                    drop(feeder);
                     slot.lock().unwrap().take();
                     "connection lost".to_string()
                 }
@@ -446,6 +524,7 @@ impl PhoneLink {
                 key: key_der,
                 device_name,
                 listener,
+                outbox: Outbox::default(),
                 endpoint: Mutex::new(None),
             }),
             pcs: Mutex::default(),
@@ -511,6 +590,21 @@ impl PhoneLink {
             .await;
             session.conn.close(0u32.into(), b"unpaired");
         });
+    }
+
+    /// Send to every online PC, and to each PC again when it reconnects. Never blocks.
+    pub fn send_overview(&self, ov: PhoneOverviewWire) {
+        self.dialer.outbox.overview.send_replace(Some(ov));
+    }
+
+    /// Like `send_overview`.
+    pub fn send_debug_state(&self, state: DebugStateWire) {
+        self.dialer.outbox.debug.send_replace(Some(state));
+    }
+
+    /// Turn `on_rtt` on while the UI is visible. Sends no traffic of its own.
+    pub fn set_rtt_reporting(&self, on: bool) {
+        self.dialer.outbox.rtt_reporting.send_replace(on);
     }
 
     /// Blocking. Listens for PC beacons, one entry per PC.

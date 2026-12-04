@@ -25,7 +25,7 @@
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
-| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | queued | — | |
+| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
 | 2 | Notifications, Messages, reply, dismiss, DND | queued | — | |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
@@ -70,6 +70,15 @@
 - [x] Android backup disabled
 
 ### Phase 1c — Overview and desktop UI
+- [x] Phone link protocol v2 (`overview`, `watch`, `debug_state`, `adb_presence`; v1 peers skip them)
+
+Link client contract for the Companion (UniFFI):
+- `send_overview` / `send_debug_state` never block; the latest value is kept and re-sent on every new connection.
+- `set_rtt_reporting(on)` -> `on_rtt(pc, ms)` at once, then every 5 s.
+- `on_watch(pc, overview)`: repeat the Overview every 30 s only while at least one online PC is watching; still send it on connect and on battery or screen change.
+- Any `on_state` other than `Online` voids that PC's last `on_adb_presence` and `on_watch`.
+- `Link.kt` overrides `onRtt`, `onAdbPresence` and `onWatch` as no-ops until the phone side is built.
+
 - [ ] Overview as the first live payload
 - [ ] One device entry: identity linking with the `adb` entry and `hw_serial` history
 - [ ] `adb` awareness both sides + foreign-device warning (phone and PC)

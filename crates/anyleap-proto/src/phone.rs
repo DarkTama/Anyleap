@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 1;
+pub const PHONE_PROTO_VERSION: u32 = 2;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -42,6 +42,96 @@ pub enum PhoneMsg {
     },
     /// Either side forgets the other.
     Unpair {},
+    /// Phone -> PC (v2).
+    Overview {
+        ov: PhoneOverviewWire,
+    },
+    /// PC -> phone (v2): this PC is (not) showing the phone's Overview.
+    Watch {
+        overview: bool,
+    },
+    /// Phone -> PC (v2).
+    DebugState(DebugStateWire),
+    /// PC -> phone (v2): how this PC reaches the phone over adb, `None` if it does not.
+    AdbPresence {
+        transport: Option<AdbTransport>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum AdbTransport {
+    Usb,
+    Wifi,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DebugStateWire {
+    pub usb_enabled: bool,
+    pub wifi_enabled: bool,
+    pub adb_notice: bool,
+    pub wifi_port: Option<u16>,
+    pub foreign: bool,
+}
+
+// The shapes below mirror the desktop's `phone_hub::overview::PhoneOverview`, without the
+// timestamp: the receiver stamps it.
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct BatteryWire {
+    pub level: Option<u32>,
+    pub charging: Option<bool>,
+    pub temp_c: Option<f32>,
+    pub health: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct UsageWire {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct WifiWire {
+    pub ssid: Option<String>,
+    pub signal_level: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct CellWire {
+    pub operator: Option<String>,
+    pub signal_level: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ScreenWire {
+    On,
+    Off,
+    Locked,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct PhoneOverviewWire {
+    pub model: Option<String>,
+    pub brand: Option<String>,
+    pub android_version: Option<String>,
+    pub security_patch: Option<String>,
+    pub battery: Option<BatteryWire>,
+    pub storage: Option<UsageWire>,
+    pub ram: Option<UsageWire>,
+    pub wifi: Option<WifiWire>,
+    pub cellular: Option<CellWire>,
+    pub screen: Option<ScreenWire>,
+    pub uptime_secs: Option<u64>,
 }
 
 const URI_PREFIX: &str = "anyleap-phone://pair?";
@@ -129,6 +219,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::{read_frame_skip_unknown, write_frame};
 
     fn payload() -> QrPayload {
         QrPayload {
@@ -153,6 +244,74 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""kind":"hello""#));
         assert_eq!(serde_json::from_str::<PhoneMsg>(&json).unwrap(), msg);
+    }
+
+    fn new_kinds() -> Vec<(&'static str, PhoneMsg)> {
+        vec![
+            (
+                "overview",
+                PhoneMsg::Overview {
+                    ov: PhoneOverviewWire {
+                        model: Some("M".into()),
+                        battery: Some(BatteryWire {
+                            level: Some(50),
+                            temp_c: Some(31.5),
+                            ..Default::default()
+                        }),
+                        ram: Some(UsageWire {
+                            used_bytes: 1,
+                            total_bytes: 2,
+                        }),
+                        screen: Some(ScreenWire::Locked),
+                        ..Default::default()
+                    },
+                },
+            ),
+            ("watch", PhoneMsg::Watch { overview: true }),
+            (
+                "debug_state",
+                PhoneMsg::DebugState(DebugStateWire {
+                    usb_enabled: true,
+                    wifi_enabled: true,
+                    adb_notice: false,
+                    wifi_port: Some(37_000),
+                    foreign: false,
+                }),
+            ),
+            (
+                "adb_presence",
+                PhoneMsg::AdbPresence {
+                    transport: Some(AdbTransport::Wifi),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn new_kinds_round_trip_json() {
+        for (kind, msg) in new_kinds() {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            assert_eq!(serde_json::from_str::<PhoneMsg>(&json).unwrap(), msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_peer_ignores_new_kinds() {
+        /// What a version 1 build knows.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V1Msg {
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in new_kinds() {
+            write_frame(&mut buf, &msg).await.unwrap();
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let mut r = buf.as_slice();
+        let got = read_frame_skip_unknown::<_, V1Msg>(&mut r).await.unwrap();
+        assert_eq!(got, Some(V1Msg::Unpair {}));
     }
 
     #[test]

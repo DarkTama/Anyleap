@@ -1,6 +1,6 @@
 //! Loopback tests: a Rust stand-in phone against the real link server.
 use super::pairing::PairingWindow;
-use super::server::{LinkServer, LinkStatus};
+use super::server::{LinkServer, LinkStatus, ServerEvent};
 use super::store::{LinkIdentity, PhoneTrustStore};
 use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
 use anyleap_proto::beacon::PcBeacon;
@@ -8,13 +8,16 @@ use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
 };
 use anyleap_proto::framing::{read_frame, write_frame};
-use anyleap_proto::phone::{PairingProof, PhoneMsg, RefuseReason};
+use anyleap_proto::phone::{
+    AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
+};
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -123,7 +126,7 @@ fn refused(reason: RefuseReason) -> Option<PhoneMsg> {
 }
 
 fn welcomed(r: Option<PhoneMsg>) -> bool {
-    matches!(r, Some(PhoneMsg::Welcome { proto: 1, .. }))
+    matches!(r, Some(PhoneMsg::Welcome { proto: 2, .. }))
 }
 
 fn new_phone() -> Identity {
@@ -523,22 +526,40 @@ async fn unauthenticated_handshakes_are_capped() {
 
 type States = Arc<Mutex<Vec<(String, LinkState)>>>;
 
-struct Recorder(States);
+/// What the companion was told besides its link states.
+#[derive(Default)]
+struct Heard {
+    rtt: Mutex<Vec<u32>>,
+    presence: Mutex<Vec<Option<AdbTransport>>>,
+}
+
+struct Recorder(States, Arc<Heard>);
 
 impl LinkListener for Recorder {
     fn on_state(&self, pc_id: String, state: LinkState) {
         self.0.lock().unwrap().push((pc_id, state));
     }
+    fn on_rtt(&self, _pc_id: String, rtt_ms: u32) {
+        self.1.rtt.lock().unwrap().push(rtt_ms);
+    }
+    fn on_adb_presence(&self, _pc_id: String, transport: Option<AdbTransport>) {
+        self.1.presence.lock().unwrap().push(transport);
+    }
+    fn on_watch(&self, _pc_id: String, _overview: bool) {}
 }
 
 fn companion() -> (Arc<Companion>, States) {
+    companion_hearing(Arc::default())
+}
+
+fn companion_hearing(heard: Arc<Heard>) -> (Arc<Companion>, States) {
     let id = new_phone();
     let states = States::default();
     let link = Companion::new(
         id.cert.to_vec(),
         id.key,
         "Stand-in".into(),
-        Box::new(Recorder(states.clone())),
+        Box::new(Recorder(states.clone(), heard)),
     );
     (link, states)
 }
@@ -931,4 +952,76 @@ fn qr_hosts_skip_non_private_interfaces() {
         iface("office VPN", [192, 168, 50, 2]),
     ]);
     assert_eq!(hosts, ["192.168.1.10", "10.0.0.5"]);
+}
+
+async fn next_event(events: &mut broadcast::Receiver<ServerEvent>) -> ServerEvent {
+    loop {
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        if !matches!(event, ServerEvent::Status(_)) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_debug_state_and_rtt_cross_the_link() {
+    let pc = pc().await;
+    let mut events = pc.server.subscribe();
+    let heard: Arc<Heard> = Arc::default();
+    let (phone, states) = companion_hearing(heard.clone());
+    // Handed over before there is any connection: it must still arrive.
+    let ov = PhoneOverviewWire {
+        model: Some("Stand-in".into()),
+        ..Default::default()
+    };
+    phone.send_overview(ov.clone());
+    let (_, t, _) = pc.window.open();
+    let first = target(
+        &pc.server.fingerprint(),
+        pc.server.local_port(),
+        "127.0.0.1",
+    );
+    let p = phone.clone();
+    let paired = blocking(move || p.pair(first, PairProof::QrToken { token: t }))
+        .await
+        .unwrap();
+    phone.set_pcs(vec![paired.clone()]);
+    wait_state(&states, &paired.pc_id, online, 5).await;
+    let ServerEvent::Overview { ov: got, .. } = next_event(&mut events).await else {
+        panic!("expected the overview");
+    };
+    assert_eq!(*got, ov);
+
+    assert!(heard.rtt.lock().unwrap().is_empty());
+    phone.set_rtt_reporting(true);
+    let sampled = async {
+        while heard.rtt.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, sampled).await.unwrap();
+    assert!(heard.rtt.lock().unwrap()[0] < 1000);
+
+    let state = DebugStateWire {
+        wifi_enabled: true,
+        ..Default::default()
+    };
+    phone.send_debug_state(state);
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Debug { state: got, .. } if got == state
+    ));
+}
+
+/// A version 1 phone stays connected to this server and may ignore what is new.
+#[tokio::test]
+async fn v1_phone_is_still_welcomed_and_kept() {
+    let pc = pc().await;
+    let (_, t, _) = pc.window.open();
+    let id = new_phone();
+    // `hello` sends proto 1.
+    let (r, phone) = dial(pc.server.local_port(), &id, hello(&id, token(&t))).await;
+    assert!(welcomed(r));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(phone.conn.close_reason().is_none());
 }

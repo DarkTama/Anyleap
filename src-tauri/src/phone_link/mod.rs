@@ -13,7 +13,7 @@ use anyleap_proto::client::short_code;
 use anyleap_proto::phone::{QrPayload, PHONE_LINK_PORT, PHONE_PROTO_VERSION};
 use pairing::PairingWindow;
 use serde::Serialize;
-use server::{pc_name, LinkServer, LinkStatus};
+use server::{pc_name, LinkServer, LinkStatus, ServerEvent};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -246,13 +246,14 @@ impl PhoneLink {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 match events.recv().await {
-                    Ok(status) => {
+                    Ok(ServerEvent::Status(status)) => {
                         let gone = !status.connected;
                         notify(status);
                         if let Some(link) = link.upgrade().filter(|_| gone) {
                             link.stop_if_idle().await;
                         }
                     }
+                    Ok(_) => {}
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => break,
                 }

@@ -3,7 +3,9 @@
 use super::pairing::PairingWindow;
 use super::store::{LinkIdentity, PairedPhone, PhoneTrustStore};
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
-use anyleap_proto::phone::{PhoneMsg, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION};
+use anyleap_proto::phone::{
+    DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
+};
 use anyleap_proto::tls::{peer_fingerprint, server_config};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -29,6 +31,20 @@ pub struct LinkStatus {
     pub connected: bool,
 }
 
+/// What the server reports, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerEvent {
+    Status(LinkStatus),
+    Overview {
+        device_id: String,
+        ov: Box<PhoneOverviewWire>,
+    },
+    Debug {
+        device_id: String,
+        state: DebugStateWire,
+    },
+}
+
 struct Peer {
     conn: quinn::Connection,
     name: String,
@@ -43,7 +59,7 @@ pub struct LinkServer {
     store: Arc<PhoneTrustStore>,
     window: Arc<PairingWindow>,
     connected: Mutex<HashMap<String, Peer>>,
-    events: broadcast::Sender<LinkStatus>,
+    events: broadcast::Sender<ServerEvent>,
     pending: Semaphore,
 }
 
@@ -88,7 +104,7 @@ impl LinkServer {
         self.port
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LinkStatus> {
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.events.subscribe()
     }
 
@@ -133,11 +149,11 @@ impl LinkServer {
 
     fn emit(&self, device_id: &str, name: String, connected: bool) {
         // No subscriber is fine.
-        let _ = self.events.send(LinkStatus {
+        let _ = self.events.send(ServerEvent::Status(LinkStatus {
             device_id: device_id.to_string(),
             name,
             connected,
-        });
+        }));
     }
 
     /// Decide whether the `Hello` sender is let in; pairs it when its proof is valid.
@@ -261,12 +277,24 @@ impl LinkServer {
         drop(writer);
         if welcomed {
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
-                if msg == (PhoneMsg::Unpair {}) {
-                    eprintln!("[phone-link] {device_id} unpaired itself");
-                    self.store.remove(&device_id);
-                    self.disconnect(&device_id);
-                    return;
-                }
+                let event = match msg {
+                    PhoneMsg::Unpair {} => {
+                        eprintln!("[phone-link] {device_id} unpaired itself");
+                        self.store.remove(&device_id);
+                        self.disconnect(&device_id);
+                        return;
+                    }
+                    PhoneMsg::Overview { ov } => ServerEvent::Overview {
+                        device_id: device_id.clone(),
+                        ov: Box::new(ov),
+                    },
+                    PhoneMsg::DebugState(state) => ServerEvent::Debug {
+                        device_id: device_id.clone(),
+                        state,
+                    },
+                    _ => continue,
+                };
+                let _ = self.events.send(event);
             }
         }
         conn.close(0u32.into(), b"bye");

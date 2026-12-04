@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
 import uniffi.anyleap_proto.PairProof
@@ -70,6 +71,12 @@ class Link(
             if (state is LinkState.Offline) rediscover()
         }
     }
+
+    override fun onRtt(pcId: String, rttMs: UInt) = Unit
+
+    override fun onAdbPresence(pcId: String, transport: AdbTransport?) = Unit
+
+    override fun onWatch(pcId: String, overview: Boolean) = Unit
 
     fun acknowledgeRemoval() = mutableRemovedBy.update { it.drop(1) }
 
