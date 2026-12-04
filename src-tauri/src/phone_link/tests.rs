@@ -2,7 +2,7 @@
 use super::pairing::PairingWindow;
 use super::server::{LinkServer, LinkStatus};
 use super::store::{LinkIdentity, PhoneTrustStore};
-use super::{beacon_routes, should_listen, PhoneLink};
+use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
@@ -874,4 +874,61 @@ fn current_pin_follows_the_window() {
     assert_eq!(window.pin(), Some(pin));
     window.close();
     assert_eq!(window.pin(), None);
+}
+
+#[tokio::test]
+async fn empty_fingerprint_is_rejected_before_dialing() {
+    let id = new_phone();
+    let endpoint = quinn::Endpoint::server(
+        anyleap_proto::tls::server_config(&id).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let (phone, states) = companion();
+    let bad = [
+        String::new(),
+        "ab".repeat(31),
+        "AB".repeat(32),
+        "zz".repeat(32),
+    ];
+    for fp in bad {
+        let mut t = target(&"ab".repeat(32), port, "127.0.0.1");
+        t.fingerprint = fp.clone();
+        let p = phone.clone();
+        let pin = PairProof::Pin {
+            pin: "123456".into(),
+        };
+        let result = blocking(move || p.pair(t, pin)).await;
+        assert_eq!(result, Err(LinkError::FingerprintMismatch), "{fp:?}");
+    }
+    // The reconnect loop applies the same rule.
+    let mut unpinned = target(&"ab".repeat(32), port, "127.0.0.1");
+    unpinned.fingerprint = String::new();
+    let pc_id = unpinned.pc_id.clone();
+    phone.set_pcs(vec![unpinned]);
+    wait_state(&states, &pc_id, offline, 5).await;
+    let connected = timeout(Duration::from_secs(1), endpoint.accept()).await;
+    assert!(connected.is_err(), "the phone dialed an unpinned target");
+}
+
+#[test]
+fn qr_hosts_skip_non_private_interfaces() {
+    let iface = |name: &str, ip: [u8; 4]| {
+        (
+            name.to_string(),
+            Ipv4Addr::from(ip),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )
+    };
+    let hosts = qr_hosts(&[
+        iface("Wi-Fi", [192, 168, 1, 10]),
+        iface("Ethernet", [10, 0, 0, 5]),
+        iface("Public", [203, 0, 113, 9]),
+        iface("Link local", [169, 254, 1, 1]),
+        iface("Tailscale", [100, 64, 0, 28]),
+        iface("ZeroTier One [abc]", [10, 147, 19, 1]),
+        iface("office VPN", [192, 168, 50, 2]),
+    ]);
+    assert_eq!(hosts, ["192.168.1.10", "10.0.0.5"]);
 }

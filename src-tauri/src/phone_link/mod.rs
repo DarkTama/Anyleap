@@ -14,7 +14,7 @@ use anyleap_proto::phone::{QrPayload, PHONE_LINK_PORT, PHONE_PROTO_VERSION};
 use pairing::PairingWindow;
 use serde::Serialize;
 use server::{pc_name, LinkServer, LinkStatus};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,30 +41,46 @@ const VIRTUAL_ADAPTERS: [&str; 13] = [
     "wsl",
 ];
 
+/// A private IPv4 address on an adapter that can be the phone's LAN.
+fn is_phone_lan(name: &str, ip: Ipv4Addr) -> bool {
+    let name = name.to_lowercase();
+    ip.is_private() && !VIRTUAL_ADAPTERS.iter().any(|v| name.contains(v))
+}
+
+/// The addresses the pairing QR offers, from `(name, ip, netmask)`.
+pub(crate) fn qr_hosts(interfaces: &[(String, Ipv4Addr, Ipv4Addr)]) -> Vec<String> {
+    interfaces
+        .iter()
+        .filter(|(name, ip, _)| is_phone_lan(name, *ip))
+        .map(|(_, ip, _)| ip.to_string())
+        .collect()
+}
+
 /// `(local address, broadcast destination)` per private-LAN interface in `(name, ip, netmask)`.
 pub(crate) fn beacon_routes(
     interfaces: &[(String, Ipv4Addr, Ipv4Addr)],
 ) -> Vec<(Ipv4Addr, SocketAddr)> {
     interfaces
         .iter()
-        .filter(|(name, ip, _)| {
-            let name = name.to_lowercase();
-            ip.is_private() && !VIRTUAL_ADAPTERS.iter().any(|v| name.contains(v))
-        })
+        .filter(|(name, ip, _)| is_phone_lan(name, *ip))
         .map(|(_, ip, mask)| (*ip, (broadcast_addr(*ip, *mask), BEACON_PORT).into()))
         .collect()
 }
 
-fn lan_beacon_routes() -> Vec<(Ipv4Addr, SocketAddr)> {
-    let interfaces: Vec<_> = if_addrs::get_if_addrs()
+/// This PC's IPv4 interfaces as `(name, ip, netmask)`.
+fn ipv4_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match i.addr {
             if_addrs::IfAddr::V4(v4) => Some((i.name, v4.ip, v4.netmask)),
             _ => None,
         })
-        .collect();
-    beacon_routes(&interfaces)
+        .collect()
+}
+
+fn lan_beacon_routes() -> Vec<(Ipv4Addr, SocketAddr)> {
+    beacon_routes(&ipv4_interfaces())
 }
 
 async fn send_beacon(routes: &[(Ipv4Addr, SocketAddr)], datagram: &[u8]) {
@@ -294,19 +310,6 @@ impl PhoneLink {
     }
 }
 
-/// Non-loopback IPv4 addresses a phone on the LAN can try.
-fn lan_hosts() -> Vec<String> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| !i.is_loopback())
-        .filter_map(|i| match i.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Called from app setup. A failure only disables the phone link.
 pub fn init(app: &AppHandle) {
     let dir = match app.path().app_data_dir() {
@@ -339,7 +342,7 @@ fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
 #[tauri::command]
 pub async fn phone_link_start_pairing(app: AppHandle) -> Result<PairingInfo, String> {
     let link = state(&app)?;
-    let hosts = lan_hosts();
+    let hosts = qr_hosts(&ipv4_interfaces());
     if hosts.is_empty() {
         return Err("No network connection".to_string());
     }

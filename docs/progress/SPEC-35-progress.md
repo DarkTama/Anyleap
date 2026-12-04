@@ -71,6 +71,8 @@
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
 - [ ] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines (not built in 1b-2)
+- [ ] Known gap: desktop unpair of an offline phone: the phone keeps retrying until the PC listens again
+- [ ] Known gap: phone unpair while offline leaves the phone listed on the desktop
 
 ### Phase 2 — Notifications
 - [ ] Real-time push and Messages

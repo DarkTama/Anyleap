@@ -163,6 +163,11 @@ struct Welcomed {
     target: PcTarget,
 }
 
+/// 64 lowercase hex characters, the form `tls::fingerprint` produces.
+fn is_fingerprint(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn unreachable_err(e: impl std::fmt::Display) -> LinkError {
     LinkError::Unreachable {
         detail: e.to_string(),
@@ -212,12 +217,15 @@ impl Dialer {
 
     /// The first host whose certificate matches the pinned fingerprint.
     async fn reach(&self, target: &PcTarget) -> Result<quinn::Connection, LinkError> {
+        // Nothing to pin means nothing can be trusted: do not even dial.
+        if !is_fingerprint(&target.fingerprint) {
+            return Err(LinkError::FingerprintMismatch);
+        }
         let mut error = unreachable_err("no address");
         for host in &target.hosts {
             match self.handshake(host, target.port).await {
                 Ok(conn) => {
-                    let pinned = &target.fingerprint;
-                    if pinned.is_empty() || peer_fingerprint(&conn).as_ref() == Some(pinned) {
+                    if peer_fingerprint(&conn).as_ref() == Some(&target.fingerprint) {
                         return Ok(conn);
                     }
                     // Rejected before `Hello`: neither the proof nor the name leaves the phone.
