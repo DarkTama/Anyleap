@@ -3,9 +3,11 @@ package dev.anyleap.companion
 import android.app.Application
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.KeystoreKeyWrapper
 import dev.anyleap.companion.platform.Link
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
 import uniffi.anyleap_proto.certFingerprint
 import uniffi.anyleap_proto.generateIdentity
 
@@ -21,4 +23,10 @@ class CompanionApp : Application() {
     }
     val pcStore by lazy { PairedPcStore(File(filesDir, "pcs.json")) }
     val link by lazy { Link(this, identityVault, pcStore) }
+
+    /** Set by the notification listener: the system's debugging notice is up. */
+    val adbNotice = MutableStateFlow(false)
+
+    /** Set by the link service's monitor; the UI reads it. */
+    val debug = MutableStateFlow(DebugView())
 }

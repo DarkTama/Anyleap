@@ -17,6 +17,8 @@ data class PairedPc(
     val pairedAtMs: Long,
     /** When the link to this PC was last up. */
     val lastSeenMs: Long? = null,
+    /** This PC has reached the phone over wireless debugging, so it matters to it when that is off. */
+    val usedWifiDebugging: Boolean = false,
 )
 
 /** The paired PCs in `pcs.json`. One instance per file; an unreadable file counts as no PCs. */
@@ -47,6 +49,7 @@ class PairedPcStore(private val file: File) {
                 .put("lastAddress", pc.lastAddress)
                 .put("pairedAtMs", pc.pairedAtMs)
                 .put("lastSeenMs", pc.lastSeenMs)
+                .put("usedWifiDebugging", pc.usedWifiDebugging)
         })
         file.writeAtomically(json.toString().toByteArray())
         state.value = pcs
@@ -68,6 +71,7 @@ class PairedPcStore(private val file: File) {
                     lastAddress = if (o.has("lastAddress")) o.getString("lastAddress") else null,
                     pairedAtMs = o.getLong("pairedAtMs"),
                     lastSeenMs = if (o.has("lastSeenMs")) o.getLong("lastSeenMs") else null,
+                    usedWifiDebugging = o.optBoolean("usedWifiDebugging"),
                 )
             }
         } catch (e: JSONException) {

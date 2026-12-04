@@ -39,6 +39,17 @@ class MainActivity : ComponentActivity() {
         setContent { AnyLeapTheme { App(application as CompanionApp) } }
     }
 
+    // Latency is sampled only while the app is visible.
+    override fun onStart() {
+        super.onStart()
+        (application as CompanionApp).link.setRttReporting(true)
+    }
+
+    override fun onStop() {
+        (application as CompanionApp).link.setRttReporting(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         val app = application as CompanionApp
@@ -64,7 +75,7 @@ class MainActivity : ComponentActivity() {
                 LinkService.start(app)
                 screen = Screen.Home
             })
-            Screen.Home -> HomeScreen(app.pcStore, app.link, onPairAnother = { screen = Screen.Pair })
+            Screen.Home -> HomeScreen(app.pcStore, app.link, app.debug, onPairAnother = { screen = Screen.Pair })
             Screen.Pair -> {
                 val back = if (pcs.isEmpty()) null else ({ screen = Screen.Home })
                 if (back != null) BackHandler(onBack = back)

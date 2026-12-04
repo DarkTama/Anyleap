@@ -14,7 +14,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.BatteryManager
 import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -22,17 +24,29 @@ import androidx.core.content.ContextCompat
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.MainActivity
 import dev.anyleap.companion.R
+import dev.anyleap.companion.data.DebugVerdict
+import dev.anyleap.companion.data.dumpLine
 import dev.anyleap.companion.data.linkSummary
+import dev.anyleap.companion.data.linkText
+import dev.anyleap.companion.data.overviewWire
+import java.io.FileDescriptor
+import java.io.PrintWriter
+import uniffi.anyleap_proto.LinkState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private const val CHANNEL = "link"
 private const val NOTIFICATION_ID = 1
+private const val SECURITY_CHANNEL = "security"
+private const val WARNING_ID = 2
 private const val TAG = "AnyLeapLink"
 
 /** Keeps the process, and so the links, alive while at least one PC is paired. */
@@ -40,6 +54,7 @@ class LinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val app get() = application as CompanionApp
     private lateinit var bleKeepAlive: BleKeepAlive
+    private val collector by lazy { OverviewCollector(this) }
 
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -77,6 +92,23 @@ class LinkService : Service() {
                 .build(),
             network,
         )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(SECURITY_CHANNEL, "Security", NotificationManager.IMPORTANCE_HIGH),
+        )
+        ContextCompat.registerReceiver(
+            this, changes,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED).apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        scope.launch { repeatOverview() }
+        scope.launch { DebugMonitor(this@LinkService, app.link, app.adbNotice, app.debug).run() }
+        scope.launch {
+            app.debug.map { it.verdict == DebugVerdict.Foreign }.distinctUntilChanged().collect(::warn)
+        }
         ContextCompat.registerReceiver(
             this, screenOn, IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED,
         )
@@ -88,14 +120,79 @@ class LinkService : Service() {
             }
         }
         scope.launch {
-            combine(app.pcStore.changes, app.link.states) { pcs, states ->
-                val onlineCount = pcs.count { states[it.pcId] is uniffi.anyleap_proto.LinkState.Online }
-                Triple(pcs.size, onlineCount, linkSummary(pcs, states))
+            combine(app.pcStore.changes, app.link.states, app.link.signals) { pcs, states, signals ->
+                val onlineCount = pcs.count { states[it.pcId] is LinkState.Online }
+                Triple(pcs.size, onlineCount, linkText(pcs, states, signals.presence))
             }.distinctUntilChanged().collect { (pcCount, onlineCount, summary) ->
                 Log.i(TAG, "linkState pcs=$pcCount online=$onlineCount")
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(summary))
             }
         }
+    }
+
+    /**
+     * On connect and whenever a PC joins; every 30 s only while one is showing the Overview.
+     * Battery and screen changes are sent by their receiver.
+     */
+    private suspend fun repeatOverview() {
+        val online = app.link.states.map { states -> states.filterValues { it is LinkState.Online }.keys }
+        combine(online, app.link.signals.map { it.anyWatching }, ::Pair).distinctUntilChanged()
+            .collectLatest { (pcs, watched) ->
+                if (pcs.isEmpty()) return@collectLatest
+                sendOverview()
+                while (watched) {
+                    delay(30_000)
+                    sendOverview()
+                }
+            }
+    }
+
+    private fun sendOverview() = app.link.sendOverview(overviewWire(collector.read()))
+
+    private val changes = object : BroadcastReceiver() {
+        private var battery: Pair<Int, Int>? = null
+
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_BATTERY_CHANGED) {
+                // Fires for every small voltage change: only level and status are worth sending.
+                val now = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) to
+                    intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                if (now == battery) return
+                battery = now
+            }
+            if (app.link.states.value.values.any { it is LinkState.Online }) sendOverview()
+        }
+    }
+
+    /** The warning that somebody else is using debugging: its own channel, because it alerts. */
+    private fun warn(foreign: Boolean) {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (!foreign) return manager.cancel(WARNING_ID)
+        val settings = PendingIntent.getActivity(
+            this, 1, Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val open = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        manager.notify(
+            WARNING_ID,
+            NotificationCompat.Builder(this, SECURITY_CHANNEL)
+                .setSmallIcon(R.drawable.ic_alert)
+                .setContentTitle("Another device is connected over debugging")
+                .setContentText("It is not one of your PCs.")
+                .setContentIntent(open)
+                .addAction(0, "Open Developer options", settings)
+                .setOnlyAlertOnce(true)
+                .build(),
+        )
+    }
+
+    /** `adb shell dumpsys activity service` (shell and system only): lets a PC recognise this phone. */
+    override fun dump(fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
+        writer.println(dumpLine(app.identityVault.loadOrCreate().fingerprint))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -111,6 +208,8 @@ class LinkService : Service() {
         bleKeepAlive.stop()
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         unregisterReceiver(screenOn)
+        unregisterReceiver(changes)
+        warn(false)
         scope.cancel()
         super.onDestroy()
     }

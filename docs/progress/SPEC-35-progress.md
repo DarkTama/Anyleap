@@ -79,6 +79,8 @@ Link client contract for the Companion (UniFFI):
 - Any `on_state` other than `Online` voids that PC's last `on_adb_presence` and `on_watch`.
 - `Link.kt` overrides `onRtt`, `onAdbPresence` and `onWatch` as no-ops until the phone side is built.
 
+- [x] Companion side (unverified on device): Overview on connect, on battery or screen change and every 30 s while a PC watches; debug state with the wireless debugging port; foreign-device warning (banner and notification, 17 s grace = the desktop's 15 s adb refresh + 2 s); latency chips; "also over debugging" and "debugging is off" lines; `dumpsys activity service dev.anyleap.companion/.platform.LinkService` prints `anyleap-device-id=<id>`
+- [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row)
 - [ ] Overview as the first live payload
 - [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device, and needs the Companion's `dump()` line)
 - [ ] `adb` awareness both sides + foreign-device warning (phone and PC)

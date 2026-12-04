@@ -49,6 +49,15 @@ object AccessGrants {
         }
     }
 
+    /** AnyLeap changes nothing itself: the user turns debugging off or on there. */
+    fun openDeveloperOptions(context: Context) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        } catch (e: ActivityNotFoundException) {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
     fun openAppInfo(context: Context) = context.startActivity(
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
     )

@@ -44,12 +44,16 @@ fun LineIcon(@DrawableRes id: Int, modifier: Modifier = Modifier) =
 fun Muted(text: String, modifier: Modifier = Modifier) =
     Text(text, modifier, MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
 
+/** A small status chip; [ink] and [fill] carry its meaning together with the text. */
 @Composable
-fun SuccessChip(text: String) {
-    Surface(color = rgb(InkGold.SUCCESS_BG), contentColor = rgb(InkGold.SUCCESS), shape = RoundedCornerShape(8.dp)) {
+fun Chip(text: String, ink: Long, fill: Long, @DrawableRes icon: Int? = null) {
+    Surface(color = rgb(fill), contentColor = rgb(ink), shape = RoundedCornerShape(8.dp)) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-            LineIcon(R.drawable.ic_check, Modifier.size(13.dp))
+            if (icon != null) LineIcon(icon, Modifier.size(13.dp))
             Text(text, style = MaterialTheme.typography.labelMedium)
         }
     }
 }
+
+@Composable
+fun SuccessChip(text: String) = Chip(text, InkGold.SUCCESS, InkGold.SUCCESS_BG, R.drawable.ic_check)

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.orderedHosts
@@ -23,6 +24,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.anyleap_proto.AdbTransport
+import uniffi.anyleap_proto.DebugStateWire
+import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
 import uniffi.anyleap_proto.PairProof
@@ -64,6 +67,7 @@ class Link(
             pcSet.withLock {
                 val previous = states.value[pcId]
                 mutableStates.update { it + (pcId to state) }
+                mutableSignals.update { it.state(pcId, state) }
                 store.record(pcId, state, previous, System.currentTimeMillis())?.let { name ->
                     mutableRemovedBy.update { it + name }
                 }
@@ -72,11 +76,42 @@ class Link(
         }
     }
 
-    override fun onRtt(pcId: String, rttMs: UInt) = Unit
+    private val mutableSignals = MutableStateFlow(LinkSignals())
+    val signals: StateFlow<LinkSignals> = mutableSignals
 
-    override fun onAdbPresence(pcId: String, transport: AdbTransport?) = Unit
+    // Through the same queue as the states, so an older "offline" cannot void a newer report.
+    private fun signal(change: (LinkSignals) -> LinkSignals) {
+        scope.launch { mutableSignals.update(change) }
+    }
 
-    override fun onWatch(pcId: String, overview: Boolean) = Unit
+    override fun onRtt(pcId: String, rttMs: UInt) = signal { it.rtt(pcId, rttMs.toInt()) }
+
+    override fun onAdbPresence(pcId: String, transport: AdbTransport?) {
+        signal { it.presence(pcId, transport) }
+        if (transport == AdbTransport.WIFI) {
+            scope.launch {
+                pcSet.withLock {
+                    store.list().find { it.pcId == pcId && !it.usedWifiDebugging }
+                        ?.let { store.upsert(it.copy(usedWifiDebugging = true)) }
+                }
+            }
+        }
+    }
+
+    override fun onWatch(pcId: String, overview: Boolean) = signal { it.watch(pcId, overview) }
+
+    fun sendOverview(overview: PhoneOverviewWire) {
+        scope.launch { phone.sendOverview(overview) }
+    }
+
+    fun sendDebugState(state: DebugStateWire) {
+        scope.launch { phone.sendDebugState(state) }
+    }
+
+    /** Latency is only sampled while somebody looks at it. */
+    fun setRttReporting(on: Boolean) {
+        scope.launch { phone.setRttReporting(on) }
+    }
 
     fun acknowledgeRemoval() = mutableRemovedBy.update { it.drop(1) }
 
@@ -120,6 +155,7 @@ class Link(
             phone.unpair(pcId)
             store.remove(pcId)
             mutableStates.update { it - pcId }
+            mutableSignals.update { it.state(pcId, LinkState.Removed) }
         }
     }
 
