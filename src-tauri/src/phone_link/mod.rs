@@ -377,11 +377,16 @@ impl PhoneLink {
         let mut live = self.live.lock().unwrap();
         match event {
             ServerEvent::Status(s) if !s.connected => {
+                live.tried
+                    .retain(|(device_id, _)| *device_id != s.device_id);
                 live.phones.remove(&s.device_id);
                 live.questions.remove(&s.device_id);
             }
             // A new connection knows nothing yet.
             ServerEvent::Status(s) => {
+                // Worth asking adb again: this phone's question went with the old link.
+                live.tried
+                    .retain(|(device_id, _)| *device_id != s.device_id);
                 live.phones
                     .insert(s.device_id.clone(), PhoneLive::default());
             }
@@ -445,7 +450,10 @@ impl PhoneLink {
             let targets = linking::dump_targets(&phones, adb, &live.tried);
             // Marked before asking, so a second refresh does not ask in parallel.
             for (_, hw, _) in &targets {
-                for p in &phones {
+                for p in phones
+                    .iter()
+                    .filter(|p| p.info.connected && p.record.hw_serial.is_none())
+                {
                     live.tried.insert((p.info.device_id.clone(), hw.clone()));
                 }
             }
@@ -481,6 +489,10 @@ impl PhoneLink {
                     }
                 }
             }
+        }
+        if changed {
+            // A new link means this PC's adb connection can be claimed now.
+            self.publish_presence().await;
         }
         changed
     }
@@ -780,13 +792,15 @@ pub fn phone_link_list_phones(app: AppHandle) -> Vec<PhoneStatus> {
 }
 
 #[tauri::command]
-pub fn phone_link_answer(
+pub async fn phone_link_answer(
     app: AppHandle,
     device_id: String,
     hw_serial: String,
     same: bool,
 ) -> Result<(), String> {
-    state(&app)?.answer_link(&device_id, &hw_serial, same)?;
+    let link = state(&app)?;
+    link.answer_link(&device_id, &hw_serial, same)?;
+    link.publish_presence().await;
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(())
 }

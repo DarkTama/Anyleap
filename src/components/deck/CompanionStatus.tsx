@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { phoneLinkAnswer, phoneLinkUnpair } from "@/lib/tauri";
+import { useCompanionLatency } from "@/lib/companionLatency";
 import { syncDevicesAndMigrate } from "@/lib/deviceSync";
 import type { CompanionInfo, DeviceInfo } from "@/lib/types";
 
@@ -30,10 +31,12 @@ function Chip({ tone = "plain", children }: { tone?: Tone; children: string }) {
 }
 
 function LatencyChip({ companion }: { companion: CompanionInfo }) {
-  if (!companion.connected || companion.rttMs === null) return null;
-  const band = latencyBand(companion.rttMs);
+  const sample = useCompanionLatency((s) => s.byDevice[companion.deviceId]);
+  const rttMs = sample ?? companion.rttMs;
+  if (!companion.connected || rttMs === null) return null;
+  const band = latencyBand(rttMs);
   const tone: Tone = band === "Good" ? "ok" : band === "Fair" ? "warn" : "bad";
-  return <Chip tone={tone}>{`${companion.rttMs} ms · ${band}`}</Chip>;
+  return <Chip tone={tone}>{`${rttMs} ms · ${band}`}</Chip>;
 }
 
 /** How adb on this PC reaches the phone right now, if it does. */

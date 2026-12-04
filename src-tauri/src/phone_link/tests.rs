@@ -1236,3 +1236,42 @@ async fn pairing_again_cancels_the_pending_unpair() {
     assert_eq!(desk.link.phones().len(), 1);
     assert!(!states.lock().unwrap().iter().any(|(_, s)| removed(s)));
 }
+
+#[tokio::test]
+async fn linking_is_retried_after_a_reconnect_and_claims_adb_at_once() {
+    let heard: Arc<Heard> = Arc::default();
+    let (desk, phone, states, paired) = paired_desk_hearing(heard.clone()).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let adb = vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        transports: crate::device_identity::DeviceTransports {
+            usb: Some("USB1".into()),
+            wifi: None,
+        },
+        ..Default::default()
+    }];
+    assert!(desk.link.run_linking(&adb, |_| async { None }).await);
+
+    // The link drops before the user answers, which closes the question.
+    phone.set_pcs(Vec::new());
+    eventually("offline", || !desk.link.phones()[0].connected).await;
+    states.lock().unwrap().clear();
+    phone.set_pcs(vec![paired.clone()]);
+    wait_state(&states, &paired.pc_id, online, 5).await;
+    eventually("online", || desk.link.phones()[0].connected).await;
+
+    desk.link.merge_devices(adb.clone());
+    let dump = format!("anyleap-device-id={id}");
+    let answer = move |_| {
+        let dump = dump.clone();
+        async move { Some(dump) }
+    };
+    assert!(desk.link.run_linking(&adb, answer).await, "asked again");
+    // The phone learns of this PC's adb without waiting for another listing.
+    eventually("presence", || {
+        heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Usb))
+    })
+    .await;
+}

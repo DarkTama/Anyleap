@@ -15,6 +15,8 @@ vi.mock("@/lib/deviceSync", () => ({
 }));
 
 import { CompanionChips, CompanionPanel, latencyBand } from "../CompanionStatus";
+import { applyLinkStatus } from "@/lib/companionLatency";
+import { useAppStore } from "@/store/useAppStore";
 
 const info: CompanionInfo = {
   deviceId: "abc",
@@ -97,6 +99,22 @@ describe("companion status", () => {
     expect(render(<CompanionChips device={device(noAdb, { connected: false })} />)).toBe(
       "Companion offline",
     );
+  });
+
+  it("applies a latency sample without replacing the device list", () => {
+    const devices = [device()];
+    useAppStore.getState().setDevices(devices);
+    const before = useAppStore.getState().devices;
+    const relist = vi.fn();
+    render(<CompanionChips device={devices[0]} />);
+    act(() => applyLinkStatus({ deviceId: "abc", connected: true, rttMs: 200 }, relist));
+    expect(container.textContent).toContain("200 ms · Poor");
+    expect(useAppStore.getState().devices).toBe(before);
+    expect(relist).not.toHaveBeenCalled();
+    // A connect or disconnect relists and drops the old sample.
+    act(() => applyLinkStatus({ deviceId: "abc", connected: false, rttMs: null }, relist));
+    expect(relist).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("12 ms · Good");
   });
 
   it("warns while a foreign debugger is reported", () => {
