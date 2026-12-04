@@ -28,7 +28,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use store::{LinkIdentity, PairedPhone, PhoneTrustStore};
+use store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use tauri::{AppHandle, Emitter, Manager};
 
 const STATUS_EVENT: &str = "phone-link-status";
@@ -117,8 +117,9 @@ async fn send_beacon(routes: &[(Ipv4Addr, SocketAddr)], datagram: &[u8]) {
 
 type BeaconRoutes = Arc<dyn Fn() -> Vec<(Ipv4Addr, SocketAddr)> + Send + Sync>;
 
-pub(crate) fn should_listen(store_empty: bool, window_open: bool) -> bool {
-    !store_empty || window_open
+/// A removal still to be delivered keeps the server up, so the phone can learn of it.
+pub(crate) fn should_listen(store_empty: bool, window_open: bool, tombstones: bool) -> bool {
+    !store_empty || window_open || tombstones
 }
 
 #[derive(Serialize)]
@@ -161,12 +162,6 @@ struct Live {
     adb: Vec<DeviceInfo>,
     /// The Overview or Devices view is open.
     watching: bool,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Owns the server's lifecycle; independent of Tauri so it can be tested on loopback.
@@ -231,10 +226,25 @@ impl PhoneLink {
                 std::ptr::eq(Arc::as_ptr(&running), server.as_ptr()).then_some(())
             };
             while current().is_some() {
-                send_beacon(&routes(), &datagram).await;
+                if link.upgrade().is_some_and(|l| l.announces()) {
+                    send_beacon(&routes(), &datagram).await;
+                }
                 tokio::time::sleep(BEACON_INTERVAL).await;
             }
         });
+    }
+
+    /// Beacons are for phones that may connect or pair, not for removals still to deliver.
+    pub(crate) fn announces(&self) -> bool {
+        !self.store.is_empty() || self.window.is_open()
+    }
+
+    fn wants_server(&self) -> bool {
+        should_listen(
+            self.store.is_empty(),
+            self.window.is_open(),
+            self.store.has_tombstones(),
+        )
     }
 
     fn server(&self) -> Option<Arc<LinkServer>> {
@@ -244,7 +254,7 @@ impl PhoneLink {
     /// Start or stop the server so that it matches `should_listen`.
     pub async fn sync(self: &Arc<Self>) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
-        let wanted = should_listen(self.store.is_empty(), self.window.is_open());
+        let wanted = self.wants_server();
         match self.server() {
             None if wanted => {
                 let server = self.start_server().await?;
@@ -266,7 +276,7 @@ impl PhoneLink {
     async fn stop_if_idle(&self) {
         let _guard = self.lifecycle.lock().await;
         if let Some(server) = self.server() {
-            if !should_listen(self.store.is_empty(), self.window.is_open()) {
+            if !self.wants_server() {
                 self.stop_server(server);
             }
         }
@@ -301,7 +311,8 @@ impl PhoneLink {
                         if let Some(link) = &link {
                             link.record(&event);
                         }
-                        let gone = matches!(&event, ServerEvent::Status(s) if !s.connected);
+                        let gone = matches!(&event, ServerEvent::Status(s) if !s.connected)
+                            || event == ServerEvent::Forgotten;
                         let arrived = match &event {
                             ServerEvent::Status(s) if s.connected => Some(s.device_id.clone()),
                             _ => None,
@@ -384,6 +395,7 @@ impl PhoneLink {
             ServerEvent::Debug { device_id, state } => {
                 live.phones.entry(device_id.clone()).or_default().debug = Some(*state);
             }
+            ServerEvent::Forgotten => {}
         }
     }
 
@@ -587,9 +599,19 @@ impl PhoneLink {
 
     pub async fn unpair(self: &Arc<Self>, device_id: &str) -> Result<(), String> {
         // Store first: a handshake in flight re-checks it after registering.
-        self.store.remove(device_id);
+        let fingerprint = self
+            .store
+            .list()
+            .into_iter()
+            .find(|p| p.device_id == device_id)
+            .map(|p| p.fingerprint);
+        self.store.bury(device_id, now_ms());
         if let Some(server) = self.server() {
-            server.unpair(device_id).await;
+            if server.unpair(device_id).await {
+                if let Some(fingerprint) = fingerprint {
+                    self.store.unbury(&fingerprint);
+                }
+            }
         }
         self.sync().await
     }
@@ -606,6 +628,7 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
                 let _ = app.emit("phone-overview", PhoneOverviewEvent { serial, overview });
             }
         }
+        ServerEvent::Forgotten => {}
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             assist_adb(app, &device_id);

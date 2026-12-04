@@ -186,6 +186,20 @@ struct Dialer {
     endpoint: Mutex<Option<quinn::Endpoint>>,
 }
 
+/// `true` once the PC has read the `Unpair`: it closes then, and closing first would
+/// discard the frame.
+async fn send_unpair(session: &Session) -> bool {
+    let told = timeout(CLOSE_TIMEOUT, async {
+        let mut send = session.send.lock().await;
+        write_frame(&mut *send, &PhoneMsg::Unpair {}).await?;
+        let _ = send.finish();
+        std::io::Result::Ok(session.conn.closed().await)
+    })
+    .await;
+    session.conn.close(0u32.into(), b"unpaired");
+    matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))))
+}
+
 struct Welcomed {
     session: Session,
     recv: quinn::RecvStream,
@@ -368,6 +382,34 @@ impl Dialer {
         }
     }
 
+    /// Tell a PC the user removed while it was unreachable. Reports only `Removed`, once
+    /// the PC has forgotten this phone.
+    async fn deliver_unpair(self: Arc<Self>, target: PcTarget, mut nudge: watch::Receiver<u64>) {
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            nudge.borrow_and_update();
+            match self.hello(&target, None).await {
+                Ok(Welcomed { session, .. }) => {
+                    if send_unpair(&session).await {
+                        break;
+                    }
+                }
+                Err(LinkError::Refused { reason }) if reason == "not_paired" => break,
+                Err(_) => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => backoff = (backoff * 2).min(MAX_BACKOFF),
+                changed = nudge.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    backoff = FIRST_BACKOFF;
+                }
+            }
+        }
+        self.listener.on_state(target.pc_id, LinkState::Removed);
+    }
+
     /// One PC's reconnect loop. Returns only once the PC has removed this phone.
     async fn keep_linked(
         self: Arc<Self>,
@@ -442,6 +484,8 @@ pub struct PhoneLink {
     runtime: Mutex<Option<Runtime>>,
     dialer: Arc<Dialer>,
     pcs: Mutex<HashMap<String, PcLoop>>,
+    /// PCs removed while unreachable; each is dialled only to be told.
+    pending: Mutex<HashMap<String, AbortOnDrop>>,
     nudge: watch::Sender<u64>,
 }
 
@@ -528,6 +572,7 @@ impl PhoneLink {
                 endpoint: Mutex::new(None),
             }),
             pcs: Mutex::default(),
+            pending: Mutex::default(),
             nudge: watch::channel(0).0,
         })
     }
@@ -535,6 +580,8 @@ impl PhoneLink {
     /// Blocking. Returns the target with the id and name the PC reported; add it with `set_pcs`.
     pub fn pair(&self, target: PcTarget, proof: PairProof) -> Result<PcTarget, LinkError> {
         let handle = self.handle().ok_or_else(|| unreachable_err("shut down"))?;
+        // A leftover removal must not undo the pairing being made.
+        self.pending.lock().unwrap().remove(&target.pc_id);
         let proof = match proof {
             PairProof::Pin { pin } => PairingProof::Pin { pin },
             PairProof::QrToken { token } => PairingProof::QrToken { token },
@@ -549,6 +596,11 @@ impl PhoneLink {
     /// Replace the set of PCs; each gets its own reconnect loop.
     pub fn set_pcs(&self, pcs: Vec<PcTarget>) {
         let Some(handle) = self.handle() else { return };
+        let mut pending = self.pending.lock().unwrap();
+        for target in &pcs {
+            pending.remove(&target.pc_id);
+        }
+        drop(pending);
         let mut current = self.pcs.lock().unwrap();
         let mut next = HashMap::new();
         for target in pcs {
@@ -568,28 +620,43 @@ impl PhoneLink {
     }
 
     /// Blocking (up to 2 s). Tells an online PC to forget this phone, then drops it.
-    pub fn unpair(&self, pc_id: String) {
+    /// `false` when the PC could not be told: keep it and pass it to `set_pending_unpairs`.
+    pub fn unpair(&self, pc_id: String) -> bool {
         let Some(pc_loop) = self.pcs.lock().unwrap().remove(&pc_id) else {
-            return;
+            return false;
         };
         let session = pc_loop.session.lock().unwrap().clone();
         let (Some(handle), Some(session)) = (self.handle(), session) else {
-            return;
+            return false;
         };
         // Stop the loop first so the PC's close is not reported or retried.
         pc_loop.task.abort();
-        handle.block_on(async {
-            let _ = timeout(CLOSE_TIMEOUT, async {
-                let mut send = session.send.lock().await;
-                write_frame(&mut *send, &PhoneMsg::Unpair {}).await?;
-                let _ = send.finish();
-                // The PC closes once it has read it; closing first would discard the frame.
-                session.conn.closed().await;
-                std::io::Result::Ok(())
-            })
-            .await;
-            session.conn.close(0u32.into(), b"unpaired");
-        });
+        handle.block_on(send_unpair(&session))
+    }
+
+    /// Replace the PCs still to be told about their removal. Each is dialled until it has
+    /// been told, then reported as `Removed`; a PC that is paired (`set_pcs`) is skipped.
+    /// The caller stores the list and drops entries after 30 days.
+    pub fn set_pending_unpairs(&self, pcs: Vec<PcTarget>) {
+        let Some(handle) = self.handle() else { return };
+        let paired = self.pcs.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let mut next = HashMap::new();
+        for target in pcs {
+            if paired.contains_key(&target.pc_id) {
+                continue;
+            }
+            let id = target.pc_id.clone();
+            let kept = pending.remove(&id).filter(|t| !t.0.is_finished());
+            let task =
+                kept.unwrap_or_else(|| {
+                    AbortOnDrop(handle.spawn(
+                        Arc::clone(&self.dialer).deliver_unpair(target, self.nudge.subscribe()),
+                    ))
+                });
+            next.insert(id, task);
+        }
+        *pending = next;
     }
 
     /// Send to every online PC, and to each PC again when it reconnects. Never blocks.
@@ -633,6 +700,7 @@ impl PhoneLink {
 
     pub fn shutdown(&self) {
         self.pcs.lock().unwrap().clear();
+        self.pending.lock().unwrap().clear();
         let runtime = self.runtime.lock().unwrap().take();
         let endpoint = self.dialer.endpoint.lock().unwrap().take();
         let Some(runtime) = runtime else { return };

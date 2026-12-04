@@ -4,6 +4,7 @@ use anyleap_proto::tls::{fingerprint, Identity};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct LinkIdentity {
     pub id: Identity,
@@ -52,40 +53,124 @@ pub struct PairedPhone {
     pub not_same: Vec<String>,
 }
 
+/// How long a removal waits for a phone that was offline.
+pub const TOMBSTONE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// A removed phone that has not been told yet. It grants nothing: such a phone is unpaired.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tombstone {
+    pub device_id: String,
+    pub fingerprint: String,
+    pub removed_at_ms: i64,
+}
+
+impl Tombstone {
+    fn is_live(&self, now_ms: i64) -> bool {
+        now_ms < self.removed_at_ms.saturating_add(TOMBSTONE_MS)
+    }
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+// Temp file + rename so a crash mid-write cannot drop every entry.
+fn write_list<T: Serialize>(path: &Path, list: &[T]) {
+    let tmp = path.with_extension("json.tmp");
+    let result = serde_json::to_vec_pretty(list)
+        .map_err(std::io::Error::other)
+        .and_then(|json| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&tmp, json)?;
+            std::fs::rename(&tmp, path)
+        });
+    if let Err(e) = result {
+        eprintln!("[phone-link] could not save the trust store: {e}");
+    }
+}
+
 pub struct PhoneTrustStore {
     phones: Mutex<Vec<PairedPhone>>,
     path: PathBuf,
+    tombstones: Mutex<Vec<Tombstone>>,
+    tombstone_path: PathBuf,
 }
 
 impl PhoneTrustStore {
     /// A missing or unreadable `phones.json` loads as an empty store (nothing is trusted).
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("phones.json");
-        let phones = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let tombstone_path = dir.join("tombstones.json");
         Self {
-            phones: Mutex::new(phones),
+            phones: Mutex::new(read_list(&path)),
             path,
+            tombstones: Mutex::new(read_list(&tombstone_path)),
+            tombstone_path,
         }
     }
 
-    // Temp file + rename so a crash mid-write cannot drop every pairing.
     fn save(&self, phones: &[PairedPhone]) {
-        let tmp = self.path.with_extension("json.tmp");
-        let result = serde_json::to_vec_pretty(phones)
-            .map_err(std::io::Error::other)
-            .and_then(|json| {
-                if let Some(dir) = self.path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(&tmp, json)?;
-                std::fs::rename(&tmp, &self.path)
+        write_list(&self.path, phones);
+    }
+
+    /// Remove a phone that still has to learn about it.
+    pub fn bury(&self, device_id: &str, now_ms: i64) {
+        let Some(phone) = self.list().into_iter().find(|p| p.device_id == device_id) else {
+            return;
+        };
+        {
+            let mut t = self.tombstones.lock().unwrap();
+            t.retain(|x| x.fingerprint != phone.fingerprint && x.is_live(now_ms));
+            t.push(Tombstone {
+                device_id: phone.device_id,
+                fingerprint: phone.fingerprint,
+                removed_at_ms: now_ms,
             });
-        if let Err(e) = result {
-            eprintln!("[phone-link] could not save the trust store: {e}");
+            write_list(&self.tombstone_path, &t);
         }
+        self.remove(device_id);
+    }
+
+    /// The phone was told, or is paired again.
+    pub fn unbury(&self, fingerprint: &str) {
+        let mut t = self.tombstones.lock().unwrap();
+        let before = t.len();
+        t.retain(|x| x.fingerprint != fingerprint);
+        if t.len() != before {
+            write_list(&self.tombstone_path, &t);
+        }
+    }
+
+    pub fn is_buried(&self, fingerprint: &str, now_ms: i64) -> bool {
+        self.tombstones
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.fingerprint == fingerprint && t.is_live(now_ms))
+    }
+
+    pub fn has_tombstones_at(&self, now_ms: i64) -> bool {
+        self.tombstones
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.is_live(now_ms))
+    }
+
+    pub fn has_tombstones(&self) -> bool {
+        self.has_tombstones_at(now_ms())
     }
 
     pub fn by_fingerprint(&self, fp: &str) -> Option<PairedPhone> {
@@ -94,6 +179,7 @@ impl PhoneTrustStore {
 
     /// Insert or replace (by `device_id`).
     pub fn upsert(&self, p: PairedPhone) {
+        self.unbury(&p.fingerprint);
         let mut g = self.phones.lock().unwrap();
         g.retain(|x| x.device_id != p.device_id);
         g.push(p);
@@ -175,6 +261,27 @@ mod tests {
         assert!(s.remove("b"));
         assert!(!s.remove("b"));
         assert_eq!(PhoneTrustStore::load(&dir).by_fingerprint("fb"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tombstones_persist_expire_and_clear_on_pairing() {
+        let dir = temp_dir();
+        let s = PhoneTrustStore::load(&dir);
+        s.upsert(phone("a", "fa"));
+        s.bury("a", 1_000);
+        assert!(s.is_empty());
+        let s = PhoneTrustStore::load(&dir);
+        assert!(s.is_buried("fa", 1_000 + TOMBSTONE_MS - 1));
+        assert!(!s.is_buried("fa", 1_000 + TOMBSTONE_MS));
+        assert!(!s.has_tombstones_at(1_000 + TOMBSTONE_MS));
+        assert!(s.has_tombstones_at(1_000));
+        // Paired again: the old removal must not reach the new pairing.
+        s.upsert(phone("a", "fa"));
+        assert!(!s.has_tombstones_at(1_000));
+        s.bury("a", 1_000);
+        s.unbury("fa");
+        assert!(!PhoneTrustStore::load(&dir).has_tombstones_at(1_000));
         let _ = std::fs::remove_dir_all(dir);
     }
 

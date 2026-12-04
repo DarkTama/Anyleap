@@ -1,7 +1,7 @@
 //! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
 use super::pairing::PairingWindow;
-use super::store::{LinkIdentity, PairedPhone, PhoneTrustStore};
+use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::phone::{
     DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{broadcast, Semaphore};
 use tokio::time::timeout;
 
@@ -48,6 +48,8 @@ pub enum ServerEvent {
         device_id: String,
         state: DebugStateWire,
     },
+    /// A removed phone has now been told, so nothing waits for it any more.
+    Forgotten,
 }
 
 struct Peer {
@@ -172,23 +174,24 @@ impl LinkServer {
         }
     }
 
-    /// Tell a connected phone it has been removed, then close.
-    pub async fn unpair(&self, device_id: &str) {
+    /// Tell a connected phone it has been removed, then close. `true` when it read that.
+    pub async fn unpair(&self, device_id: &str) -> bool {
         let removed = self.connected.lock().unwrap().remove(device_id);
-        let Some(peer) = removed else { return };
+        let Some(peer) = removed else { return false };
         // Delivered before returning, because the caller may stop the server next. The phone
         // closes once it has read it: closing from here first would discard the frame.
-        let _ = timeout(CLOSE_TIMEOUT, async {
+        let told = timeout(CLOSE_TIMEOUT, async {
             let mut send = peer.send.lock().await;
             write_frame(&mut *send, &PhoneMsg::Unpair {}).await?;
             let _ = send.finish();
-            peer.conn.closed().await;
-            std::io::Result::Ok(())
+            std::io::Result::Ok(peer.conn.closed().await)
         })
         .await;
+        let delivered = matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))));
         peer.conn.close(0u32.into(), b"unpaired");
         // Emitted last: the listener stops an idle server, which would cut the delivery.
         self.emit(device_id, peer.name, false);
+        delivered
     }
 
     pub fn fingerprint(&self) -> String {
@@ -236,9 +239,7 @@ impl LinkServer {
         if self.store.by_fingerprint(fp).is_none() {
             let proof = proof.ok_or(RefuseReason::NotPaired)?;
             self.window.check(&proof)?;
-            let paired_at_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64);
+            let paired_at_ms = now_ms();
             self.store.upsert(PairedPhone {
                 device_id: device_id.clone(),
                 name: name.clone(),
@@ -294,8 +295,15 @@ impl LinkServer {
                 let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
                 let _ = send.finish();
                 // The phone closes once it has read the reply; closing first would discard it.
-                let _ = timeout(CLOSE_TIMEOUT, conn.closed()).await;
+                let read = timeout(CLOSE_TIMEOUT, conn.closed()).await;
                 conn.close(2u32.into(), b"refused");
+                if reason == RefuseReason::NotPaired
+                    && matches!(read, Ok(quinn::ConnectionError::ApplicationClosed(_)))
+                    && self.store.is_buried(&fp, now_ms())
+                {
+                    self.store.unbury(&fp);
+                    let _ = self.events.send(ServerEvent::Forgotten);
+                }
                 return;
             }
         };
@@ -353,7 +361,11 @@ impl LinkServer {
                 let _ = self.events.send(event);
             }
         }
-        conn.close(0u32.into(), b"bye");
+        // Closing a closed connection would hide that the phone closed it, which is how
+        // `unpair` knows it was read.
+        if conn.close_reason().is_none() {
+            conn.close(0u32.into(), b"bye");
+        }
 
         let mut connected = self.connected.lock().unwrap();
         // A newer connection for this phone owns the entry now.

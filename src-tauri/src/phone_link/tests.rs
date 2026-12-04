@@ -335,10 +335,12 @@ async fn unpaired_phone_is_refused_after_remove() {
 
 #[test]
 fn should_listen_truth_table() {
-    assert!(!should_listen(true, false));
-    assert!(should_listen(true, true));
-    assert!(should_listen(false, false));
-    assert!(should_listen(false, true));
+    // (store empty, window open, tombstones)
+    assert!(!should_listen(true, false, false));
+    assert!(should_listen(true, true, false));
+    assert!(should_listen(true, false, true));
+    assert!(should_listen(false, false, false));
+    assert!(should_listen(false, true, true));
 }
 
 struct Desk {
@@ -437,8 +439,19 @@ async fn paired_phone_keeps_server_until_unpaired() {
     assert!(listed[0].connected);
     assert!(UdpSocket::bind(desk.addr).is_err(), "must keep listening");
 
-    desk.link.unpair(&phone_id(&id)).await.unwrap();
-    timeout(WAIT, phone.conn.closed()).await.unwrap();
+    // Like the real client: read the `Unpair`, then close.
+    let mut phone = phone;
+    let device_id = phone_id(&id);
+    let (unpaired, ()) = tokio::join!(desk.link.unpair(&device_id), async {
+        while !matches!(
+            timeout(WAIT, read_frame::<_, PhoneMsg>(&mut phone.recv))
+                .await
+                .unwrap(),
+            Ok(Some(PhoneMsg::Unpair {}))
+        ) {}
+        phone.conn.close(0u32.into(), b"unpaired");
+    });
+    unpaired.unwrap();
     assert!(desk.link.phones().is_empty());
     drop(phone);
     assert_not_listening(desk.addr).await;
@@ -1161,4 +1174,65 @@ async fn server_samples_link_latency() {
             .is_some_and(|ms| ms < 1000)
     })
     .await;
+}
+
+#[tokio::test]
+async fn offline_desktop_unpair_reaches_phone_later() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    // The phone goes away, then the desktop removes it.
+    phone.set_pcs(Vec::new());
+    eventually("offline", || !desk.link.phones()[0].connected).await;
+    desk.link.unpair(&id).await.unwrap();
+    assert!(desk.link.phones().is_empty());
+    assert!(UdpSocket::bind(desk.addr).is_err(), "must keep listening");
+    // A removal still to be delivered is not announced.
+    assert!(!desk.link.announces());
+
+    states.lock().unwrap().clear();
+    phone.set_pcs(vec![paired.clone()]);
+    wait_state(&states, &paired.pc_id, removed, 5).await;
+    // Delivered: nothing is left to serve.
+    assert_not_listening(desk.addr).await;
+    assert!(!desk.link.store.has_tombstones());
+}
+
+#[tokio::test]
+async fn pending_phone_unpair_delivered_on_reconnect() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    phone.set_pcs(Vec::new());
+    eventually("offline", || !desk.link.phones()[0].connected).await;
+    // Not connected: nothing could be told, so the caller must keep it pending.
+    let p = phone.clone();
+    let pc_id = paired.pc_id.clone();
+    assert!(!blocking(move || p.unpair(pc_id)).await);
+
+    states.lock().unwrap().clear();
+    phone.set_pending_unpairs(vec![paired.clone()]);
+    wait_state(&states, &paired.pc_id, removed, 5).await;
+    eventually("forgotten", || desk.link.phones().is_empty()).await;
+    // Only the outcome is reported, never a link state of a PC the user removed.
+    assert_eq!(states.lock().unwrap().len(), 1);
+    // The phone asked for it, so the desktop has nothing to deliver back.
+    assert!(!desk.link.store.has_tombstones());
+}
+
+#[tokio::test]
+async fn online_unpair_leaves_nothing_pending() {
+    let (desk, phone, _states, paired) = paired_desk().await;
+    let p = phone.clone();
+    assert!(blocking(move || p.unpair(paired.pc_id)).await);
+    eventually("forgotten", || desk.link.phones().is_empty()).await;
+    assert!(!desk.link.store.has_tombstones());
+}
+
+#[tokio::test]
+async fn pairing_again_cancels_the_pending_unpair() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    phone.set_pcs(vec![paired.clone()]);
+    phone.set_pending_unpairs(vec![paired.clone()]);
+    // A PC that is paired is never unpaired by a leftover entry.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(desk.link.phones().len(), 1);
+    assert!(!states.lock().unwrap().iter().any(|(_, s)| removed(s)));
 }

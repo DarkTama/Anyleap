@@ -87,8 +87,8 @@ Link client contract for the Companion (UniFFI):
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
 - [x] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines; unverified on device
-- [ ] Known gap: desktop unpair of an offline phone: the phone keeps retrying until the PC listens again
-- [ ] Known gap: phone unpair while offline leaves the phone listed on the desktop
+- [x] Desktop unpair of an offline phone is delivered on its next connection (kept 30 days, no beacons for it alone); unverified on device
+- [ ] Known gap: phone unpair while offline leaves the phone listed on the desktop. The link client side exists (`unpair` returns `false` when the PC was not told; `set_pending_unpairs` dials only to tell it, then reports `Removed`); the Companion still has to store the pending entries, pass them in on start, delete them on `Removed` and drop them after 30 days
 
 ### Phase 2 — Notifications
 - [ ] Real-time push and Messages
