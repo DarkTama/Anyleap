@@ -35,10 +35,19 @@ val AdbTransport.debuggingName: String
     get() = if (this == AdbTransport.USB) "USB" else "Wireless"
 
 /** The ongoing notification: who is connected, and which of them also uses debugging. */
-fun linkText(pcs: List<PairedPc>, states: Map<String, LinkState>, presence: Map<String, AdbTransport>): String =
-    linkSummary(pcs, states) + pcs.mapNotNull { pc ->
+fun linkText(
+    pcs: List<PairedPc>,
+    states: Map<String, LinkState>,
+    presence: Map<String, AdbTransport>,
+    unpairs: List<PairedPc> = emptyList(),
+): String {
+    if (pcs.isEmpty() && unpairs.isNotEmpty()) {
+        return "Telling ${unpairs.joinToString { it.name }} it was removed"
+    }
+    return linkSummary(pcs, states) + pcs.mapNotNull { pc ->
         presence[pc.pcId]?.let { " · ${pc.name} also over ${it.debuggingName} debugging" }
     }.joinToString("")
+}
 
 fun debuggingOffHint(pc: PairedPc, wifiEnabled: Boolean, presence: AdbTransport?): Boolean =
     pc.usedWifiDebugging && !wifiEnabled && presence != AdbTransport.USB

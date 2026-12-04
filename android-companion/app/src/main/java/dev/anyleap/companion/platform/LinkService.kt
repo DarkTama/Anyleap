@@ -114,15 +114,17 @@ class LinkService : Service() {
         )
         scope.launch {
             // The first value restores every paired PC after a reboot or process death.
-            app.pcStore.changes.collect {
+            combine(app.pcStore.changes, app.unpairStore.changes, ::Pair).collect { (pcs, unpairs) ->
                 app.link.sync()
-                if (it.isEmpty()) stopSelf()
+                if (pcs.isEmpty() && unpairs.isEmpty()) stopSelf()
             }
         }
         scope.launch {
-            combine(app.pcStore.changes, app.link.states, app.link.signals) { pcs, states, signals ->
+            combine(
+                app.pcStore.changes, app.link.states, app.link.signals, app.unpairStore.changes,
+            ) { pcs, states, signals, unpairs ->
                 val onlineCount = pcs.count { states[it.pcId] is LinkState.Online }
-                Triple(pcs.size, onlineCount, linkText(pcs, states, signals.presence))
+                Triple(pcs.size, onlineCount, linkText(pcs, states, signals.presence, unpairs))
             }.distinctUntilChanged().collect { (pcCount, onlineCount, summary) ->
                 Log.i(TAG, "linkState pcs=$pcCount online=$onlineCount")
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(summary))
@@ -235,7 +237,7 @@ class LinkService : Service() {
         /** Call only from the foreground or from the boot broadcast. */
         fun start(context: Context) {
             val app = context.applicationContext as CompanionApp
-            if (app.pcStore.list().isNotEmpty()) {
+            if (app.hasLinkWork) {
                 ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java))
             }
         }

@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as CompanionApp
         // With the app open, restart the service if the system stopped it and retry at once.
-        if (app.pcStore.list().isNotEmpty()) {
+        if (app.hasLinkWork) {
             LinkService.start(this)
             app.link.nudge()
         }

@@ -7,8 +7,19 @@ import uniffi.anyleap_proto.PcBeaconInfo
  * Writes what a link state means for the stored PCs. Returns the name of a PC that has removed
  * this phone (it is deleted, which stops the retries), otherwise null.
  */
-fun PairedPcStore.record(pcId: String, state: LinkState, previous: LinkState?, nowMs: Long): String? {
-    val pc = list().find { it.pcId == pcId } ?: return null
+fun PairedPcStore.record(
+    pcId: String,
+    state: LinkState,
+    previous: LinkState?,
+    nowMs: Long,
+    pending: PairedPcStore? = null,
+): String? {
+    val pc = list().find { it.pcId == pcId }
+    if (pc == null) {
+        // A removal of ours that has now reached the PC: nothing to announce.
+        if (state is LinkState.Removed && pending?.list()?.any { it.pcId == pcId } == true) pending.remove(pcId)
+        return null
+    }
     if (state is LinkState.Removed) {
         remove(pcId)
         return pc.name

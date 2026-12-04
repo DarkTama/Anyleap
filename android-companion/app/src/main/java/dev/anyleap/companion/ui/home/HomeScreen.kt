@@ -130,7 +130,7 @@ fun HomeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("This phone stops sending new data to ${pc.name} immediately.")
                     Text("Data that PC already has stays there unless AnyLeap on that PC deletes it. AnyLeap will ask it to.")
-                    Muted("If the PC is offline, the request may never reach it. Remove this phone there as well.")
+                    Muted("If the PC is offline, AnyLeap keeps trying for 30 days. You can also remove this phone there.")
                 }
             },
             dismissButton = { TextButton({ unpairing = null }) { Text("Cancel") } },

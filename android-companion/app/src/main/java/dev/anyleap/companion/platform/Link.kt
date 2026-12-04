@@ -9,6 +9,8 @@ import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.data.expireUnpairs
+import dev.anyleap.companion.data.forget
 import dev.anyleap.companion.data.orderedHosts
 import dev.anyleap.companion.data.record
 import dev.anyleap.companion.data.rediscovered
@@ -38,6 +40,7 @@ class Link(
     private val context: Context,
     private val vault: IdentityVault,
     private val store: PairedPcStore,
+    private val unpairs: PairedPcStore,
 ) : LinkListener {
     private val phone by lazy {
         val identity = vault.loadOrCreate()
@@ -68,7 +71,7 @@ class Link(
                 val previous = states.value[pcId]
                 mutableStates.update { it + (pcId to state) }
                 mutableSignals.update { it.state(pcId, state) }
-                store.record(pcId, state, previous, System.currentTimeMillis())?.let { name ->
+                store.record(pcId, state, previous, System.currentTimeMillis(), unpairs)?.let { name ->
                     mutableRemovedBy.update { it + name }
                 }
             }
@@ -118,11 +121,19 @@ class Link(
     /** Gives the link the stored PCs; it keeps unchanged ones connected. */
     suspend fun sync() = withContext(Dispatchers.IO) { pcSet.withLock { setPcs() } }
 
-    private fun setPcs() = phone.setPcs(store.list().map { it.toTarget() })
+    private fun setPcs() {
+        phone.setPcs(store.list().map { it.toTarget() })
+        unpairs.expireUnpairs(System.currentTimeMillis())
+        phone.setPendingUnpairs(unpairs.list().map { it.toTarget() })
+    }
 
     /** Retry offline PCs now: network change, screen on, app opened. */
     fun nudge() {
-        scope.launch { phone.nudge() }
+        scope.launch {
+            // Also the moment to give up on removals older than 30 days.
+            pcSet.withLock { setPcs() }
+            phone.nudge()
+        }
     }
 
     /**
@@ -133,6 +144,8 @@ class Link(
         val paired = phone.pair(target, proof)
         pcSet.withLock {
             mutableStates.update { it - paired.pcId }
+            // Paired again: an old removal still waiting must not be delivered.
+            unpairs.remove(paired.pcId)
             store.upsert(
                 PairedPc(
                     pcId = paired.pcId,
@@ -149,11 +162,12 @@ class Link(
         paired
     }
 
-    /** Tells an online PC to forget this phone, then forgets the PC. */
+    /** Forgets the PC. If it cannot be told now, the link keeps trying for 30 days. */
     suspend fun unpair(pcId: String) = withContext(NonCancellable + Dispatchers.IO) {
         pcSet.withLock {
-            phone.unpair(pcId)
-            store.remove(pcId)
+            val told = phone.unpair(pcId)
+            forget(store, unpairs, pcId, told, System.currentTimeMillis())
+            setPcs()
             mutableStates.update { it - pcId }
             mutableSignals.update { it.state(pcId, LinkState.Removed) }
         }

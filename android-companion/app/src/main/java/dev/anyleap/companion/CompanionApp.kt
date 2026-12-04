@@ -22,7 +22,12 @@ class CompanionApp : Application() {
         )
     }
     val pcStore by lazy { PairedPcStore(File(filesDir, "pcs.json")) }
-    val link by lazy { Link(this, identityVault, pcStore) }
+    /** PCs removed while unreachable that still have to be told. */
+    val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
+    val link by lazy { Link(this, identityVault, pcStore, unpairStore) }
+
+    /** A PC to stay linked to, or one still to be told it was removed. */
+    val hasLinkWork get() = pcStore.list().isNotEmpty() || unpairStore.list().isNotEmpty()
 
     /** Set by the notification listener: the system's debugging notice is up. */
     val adbNotice = MutableStateFlow(false)
