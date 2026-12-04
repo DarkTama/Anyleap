@@ -517,8 +517,6 @@ impl PhoneLink {
             let conn = self.dialer.handshake(&host, port).await?;
             let fp = peer_fingerprint(&conn);
             conn.close(0u32.into(), b"fingerprint only");
-            // Let the close reach the PC before the runtime goes idle.
-            tokio::time::sleep(Duration::from_millis(50)).await;
             fp.ok_or_else(|| protocol_err("no certificate"))
         })
     }
@@ -534,13 +532,18 @@ impl PhoneLink {
     pub fn shutdown(&self) {
         self.pcs.lock().unwrap().clear();
         let runtime = self.runtime.lock().unwrap().take();
-        if let Some(endpoint) = self.dialer.endpoint.lock().unwrap().take() {
-            endpoint.close(0u32.into(), b"shutdown");
-        }
-        if let Some(runtime) = runtime {
-            // Safe from any thread, including an async one.
-            runtime.shutdown_background();
-        }
+        let endpoint = self.dialer.endpoint.lock().unwrap().take();
+        let Some(runtime) = runtime else { return };
+        // The runtime sends the QUIC close frames, so let it do that before it stops. On its
+        // own thread: this may be called from an async context, and the caller need not wait.
+        std::thread::spawn(move || {
+            if let Some(endpoint) = endpoint {
+                endpoint.close(0u32.into(), b"shutdown");
+                runtime.block_on(async {
+                    let _ = timeout(CLOSE_TIMEOUT, endpoint.wait_idle()).await;
+                });
+            }
+        });
     }
 }
 
