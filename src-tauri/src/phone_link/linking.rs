@@ -3,7 +3,10 @@
 //! for `run_linking`, whose adb call is passed in.
 use super::store::PairedPhone;
 use crate::device_identity::{DeviceInfo, DeviceTransports, ReconnectTarget};
-use anyleap_proto::phone::DebugStateWire;
+use crate::phone_hub::overview::{
+    BytesUsage, CellInfo, OverviewBattery, PhoneOverview, ScreenState, WifiInfo,
+};
+use anyleap_proto::phone::{AdbTransport, DebugStateWire, PhoneOverviewWire, ScreenWire};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -158,6 +161,64 @@ pub fn parse_companion_dump(stdout: &str) -> Option<String> {
         .filter_map(|line| line.trim().strip_prefix("anyleap-device-id="))
         .find(|id| id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .map(str::to_string)
+}
+
+/// How adb reaches the phone with this hardware serial right now.
+pub fn adb_transport(hw_serial: Option<&str>, adb: &[DeviceInfo]) -> Option<AdbTransport> {
+    let hw = hw_serial?;
+    let live = adb
+        .iter()
+        .find(|d| d.hw_serial.as_deref() == Some(hw) && d.state == "device")?;
+    Some(if live.transports.usb.is_some() {
+        AdbTransport::Usb
+    } else {
+        AdbTransport::Wifi
+    })
+}
+
+/// Longest string taken from a phone.
+const MAX_TEXT: usize = 64;
+
+/// The phone's Overview in the shape the Overview view already shows. The values come from
+/// another device, so lengths and ranges are clamped.
+pub fn overview_from_wire(ov: &PhoneOverviewWire, updated_at_ms: i64) -> PhoneOverview {
+    let text = |s: &Option<String>| s.as_ref().map(|s| s.chars().take(MAX_TEXT).collect());
+    let bars = |level: Option<u8>| level.map(|l| l.min(4));
+    PhoneOverview {
+        model: text(&ov.model),
+        brand: text(&ov.brand),
+        android_version: text(&ov.android_version),
+        security_patch: text(&ov.security_patch),
+        battery: ov.battery.as_ref().map(|b| OverviewBattery {
+            level: b.level.map(|l| l.min(100)),
+            charging: b.charging,
+            temp_c: b.temp_c,
+            health: text(&b.health),
+        }),
+        storage: ov.storage.map(|u| BytesUsage {
+            used_bytes: u.used_bytes,
+            total_bytes: u.total_bytes,
+        }),
+        ram: ov.ram.map(|u| BytesUsage {
+            used_bytes: u.used_bytes,
+            total_bytes: u.total_bytes,
+        }),
+        wifi: ov.wifi.as_ref().map(|w| WifiInfo {
+            ssid: text(&w.ssid),
+            signal_level: bars(w.signal_level),
+        }),
+        cellular: ov.cellular.as_ref().map(|c| CellInfo {
+            operator: text(&c.operator),
+            signal_level: bars(c.signal_level),
+        }),
+        screen: ov.screen.map(|s| match s {
+            ScreenWire::On => ScreenState::On,
+            ScreenWire::Off => ScreenState::Off,
+            ScreenWire::Locked => ScreenState::Locked,
+        }),
+        uptime_secs: ov.uptime_secs,
+        updated_at_ms,
+    }
 }
 
 /// The wireless endpoint to connect adb to, from what the phone reports about itself.
@@ -347,6 +408,58 @@ mod tests {
             companion_guard("phone_get_overview", &json!({"serial": "companion-a"})),
             Ok(())
         );
+    }
+
+    #[test]
+    fn overview_wire_maps_to_phone_overview() {
+        use anyleap_proto::phone::*;
+        let wire = PhoneOverviewWire {
+            model: Some("M".repeat(500)),
+            brand: Some("B".into()),
+            android_version: Some("16".into()),
+            security_patch: Some("2026-01-01".into()),
+            battery: Some(BatteryWire {
+                level: Some(250),
+                charging: Some(true),
+                temp_c: Some(31.5),
+                health: Some("Good".into()),
+            }),
+            storage: Some(UsageWire {
+                used_bytes: 1,
+                total_bytes: 2,
+            }),
+            ram: Some(UsageWire {
+                used_bytes: 3,
+                total_bytes: 4,
+            }),
+            wifi: Some(WifiWire {
+                ssid: None,
+                signal_level: Some(9),
+            }),
+            cellular: Some(CellWire {
+                operator: Some("Op".into()),
+                signal_level: Some(2),
+            }),
+            screen: Some(ScreenWire::Locked),
+            uptime_secs: Some(60),
+        };
+        let ov = overview_from_wire(&wire, 42);
+        assert_eq!(ov.model.as_ref().unwrap().chars().count(), 64);
+        assert_eq!(ov.brand.as_deref(), Some("B"));
+        assert_eq!(ov.android_version.as_deref(), Some("16"));
+        assert_eq!(ov.security_patch.as_deref(), Some("2026-01-01"));
+        let battery = ov.battery.unwrap();
+        assert_eq!((battery.level, battery.charging), (Some(100), Some(true)));
+        assert_eq!(
+            (battery.temp_c, battery.health.as_deref()),
+            (Some(31.5), Some("Good"))
+        );
+        assert_eq!(ov.storage.unwrap().total_bytes, 2);
+        assert_eq!(ov.ram.unwrap().used_bytes, 3);
+        assert_eq!(ov.wifi.unwrap().signal_level, Some(4));
+        assert_eq!(ov.cellular.unwrap().operator.as_deref(), Some("Op"));
+        assert_eq!(ov.screen, Some(ScreenState::Locked));
+        assert_eq!((ov.uptime_secs, ov.updated_at_ms), (Some(60), 42));
     }
 
     #[test]

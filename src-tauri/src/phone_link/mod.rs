@@ -10,10 +10,13 @@ mod tests;
 
 use crate::device_identity::{DeviceInfo, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
+use crate::phone_hub::overview::PhoneOverview;
+use crate::phone_hub::poller::PhoneOverviewEvent;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
 use anyleap_proto::phone::{
-    DebugStateWire, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT, PHONE_PROTO_VERSION,
+    AdbTransport, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT,
+    PHONE_PROTO_VERSION,
 };
 use linking::{CompanionInfo, CompanionPhone, LinkQuestion};
 use pairing::PairingWindow;
@@ -31,6 +34,10 @@ use tauri::{AppHandle, Emitter, Manager};
 const STATUS_EVENT: &str = "phone-link-status";
 /// Something about a paired phone's device entry changed; the UI lists devices again.
 const CHANGED_EVENT: &str = "phone-link-changed";
+/// A frozen Companion may not answer its dump at all.
+/// While a phone is linked, adb is listed this often so a new adb connection from this PC
+/// (a USB plug, say) is claimed soon, also with the window hidden.
+const PRESENCE_INTERVAL: Duration = Duration::from_secs(10);
 /// A frozen Companion may not answer its dump at all.
 const DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPANION_SERVICE: &str = "dev.anyleap.companion/.platform.LinkService";
@@ -136,8 +143,12 @@ type Notify = Arc<dyn Fn(ServerEvent) + Send + Sync>;
 /// What a connected phone last told us.
 #[derive(Default)]
 struct PhoneLive {
-    overview: Option<PhoneOverviewWire>,
+    /// With the time it arrived.
+    overview: Option<(PhoneOverviewWire, i64)>,
     debug: Option<DebugStateWire>,
+    rtt_ms: Option<u32>,
+    /// What this connection was last told about adb.
+    presence_sent: Option<Option<AdbTransport>>,
 }
 
 #[derive(Default)]
@@ -148,6 +159,14 @@ struct Live {
     tried: HashSet<(String, String)>,
     /// adb's last device list, without the phone link entries.
     adb: Vec<DeviceInfo>,
+    /// The Overview or Devices view is open.
+    watching: bool,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Owns the server's lifecycle; independent of Tauri so it can be tested on loopback.
@@ -283,7 +302,14 @@ impl PhoneLink {
                             link.record(&event);
                         }
                         let gone = matches!(&event, ServerEvent::Status(s) if !s.connected);
+                        let arrived = match &event {
+                            ServerEvent::Status(s) if s.connected => Some(s.device_id.clone()),
+                            _ => None,
+                        };
                         notify(event);
+                        if let Some((link, device_id)) = link.as_ref().zip(arrived) {
+                            link.greet(&device_id).await;
+                        }
                         if let Some(link) = link.filter(|_| gone) {
                             link.stop_if_idle().await;
                         }
@@ -343,10 +369,17 @@ impl PhoneLink {
                 live.phones.remove(&s.device_id);
                 live.questions.remove(&s.device_id);
             }
-            ServerEvent::Status(_) => {}
+            // A new connection knows nothing yet.
+            ServerEvent::Status(s) => {
+                live.phones
+                    .insert(s.device_id.clone(), PhoneLive::default());
+            }
+            ServerEvent::Rtt(s) => {
+                live.phones.entry(s.device_id.clone()).or_default().rtt_ms = s.rtt_ms;
+            }
             ServerEvent::Overview { device_id, ov } => {
                 live.phones.entry(device_id.clone()).or_default().overview =
-                    Some(ov.as_ref().clone());
+                    Some((ov.as_ref().clone(), now_ms()));
             }
             ServerEvent::Debug { device_id, state } => {
                 live.phones.entry(device_id.clone()).or_default().debug = Some(*state);
@@ -365,12 +398,12 @@ impl PhoneLink {
                 CompanionPhone {
                     model: state
                         .and_then(|s| s.overview.as_ref())
-                        .and_then(|o| o.model.clone()),
+                        .and_then(|(o, _)| linking::overview_from_wire(o, 0).model),
                     info: CompanionInfo {
                         device_id: phone.device_id.clone(),
                         name: phone.name.clone(),
                         connected,
-                        rtt_ms: None,
+                        rtt_ms: state.and_then(|s| s.rtt_ms),
                         debug,
                         foreign_adb: debug.is_some_and(|d| d.foreign),
                         link_question: live.questions.get(&phone.device_id).cloned(),
@@ -475,6 +508,83 @@ impl PhoneLink {
         )
     }
 
+    /// The device list entry a paired phone currently belongs to.
+    pub(crate) fn entry_serial(&self, device_id: &str) -> Option<String> {
+        let adb = self.live.lock().unwrap().adb.clone();
+        linking::merge_companions(adb, &self.companion_phones())
+            .into_iter()
+            .find(|d| {
+                d.companion
+                    .as_ref()
+                    .is_some_and(|c| c.device_id == device_id)
+            })
+            .map(|d| d.serial)
+    }
+
+    /// The Companion's Overview for the phone known by `serial` (an entry, adb or hardware
+    /// serial). `Some` means the Companion is providing it and adb need not be asked.
+    pub fn companion_overview(&self, serial: &str) -> Option<PhoneOverview> {
+        let phones = self.companion_phones();
+        let merged = linking::merge_companions(self.live.lock().unwrap().adb.clone(), &phones);
+        let device_id = merged.into_iter().find_map(|d| {
+            let known = [Some(&d.serial), d.hw_serial.as_ref()]
+                .into_iter()
+                .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
+                .any(|s| s.is_some_and(|s| s == serial));
+            d.companion
+                .filter(|c| known && c.connected)
+                .map(|c| c.device_id)
+        })?;
+        let live = self.live.lock().unwrap();
+        let (ov, at) = live.phones.get(&device_id)?.overview.as_ref()?;
+        Some(linking::overview_from_wire(ov, *at))
+    }
+
+    /// Tell each connected phone how adb on this PC reaches it, where that changed.
+    pub async fn publish_presence(&self) {
+        let Some(server) = self.server() else { return };
+        let due: Vec<(String, Option<AdbTransport>)> = {
+            let phones = self.companion_phones();
+            let mut live = self.live.lock().unwrap();
+            let adb = live.adb.clone();
+            phones
+                .iter()
+                .filter(|p| p.info.connected)
+                .filter_map(|p| {
+                    let now = linking::adb_transport(p.record.hw_serial.as_deref(), &adb);
+                    let state = live.phones.entry(p.info.device_id.clone()).or_default();
+                    (state.presence_sent != Some(now)).then(|| {
+                        state.presence_sent = Some(now);
+                        (p.info.device_id.clone(), now)
+                    })
+                })
+                .collect()
+        };
+        for (device_id, transport) in due {
+            server
+                .send(&device_id, &PhoneMsg::AdbPresence { transport })
+                .await;
+        }
+    }
+
+    /// The desktop's Overview or Devices view opened or closed.
+    pub async fn set_watch(&self, overview: bool) {
+        self.live.lock().unwrap().watching = overview;
+        let Some(server) = self.server() else { return };
+        for device_id in server.connected_device_ids() {
+            server.send(&device_id, &PhoneMsg::Watch { overview }).await;
+        }
+    }
+
+    /// What a phone that just connected needs to know.
+    async fn greet(&self, device_id: &str) {
+        let overview = self.live.lock().unwrap().watching;
+        if let Some(server) = self.server() {
+            server.send(device_id, &PhoneMsg::Watch { overview }).await;
+        }
+        self.publish_presence().await;
+    }
+
     pub async fn unpair(self: &Arc<Self>, device_id: &str) -> Result<(), String> {
         // Store first: a handshake in flight re-checks it after registering.
         self.store.remove(device_id);
@@ -487,10 +597,15 @@ impl PhoneLink {
 
 fn on_event(app: &AppHandle, event: ServerEvent) {
     match event {
-        ServerEvent::Status(status) => {
+        ServerEvent::Status(status) | ServerEvent::Rtt(status) => {
             let _ = app.emit(STATUS_EVENT, status);
         }
-        ServerEvent::Overview { .. } => {}
+        ServerEvent::Overview { device_id, ov } => {
+            if let Some(serial) = state(app).ok().and_then(|l| l.entry_serial(&device_id)) {
+                let overview = linking::overview_from_wire(&ov, now_ms());
+                let _ = app.emit("phone-overview", PhoneOverviewEvent { serial, overview });
+            }
+        }
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             assist_adb(app, &device_id);
@@ -534,11 +649,33 @@ async fn companion_dump(app: AppHandle, serial: String) -> Option<String> {
 }
 
 /// Merge the paired phones into adb's list, and link what can be linked in the background.
+/// The Overview the Companion provides for this phone, if it does.
+pub(crate) fn companion_overview(app: &AppHandle, serial: &str) -> Option<PhoneOverview> {
+    state(app).ok()?.companion_overview(serial)
+}
+
+/// Keep adb presence current while any phone is linked.
+async fn watch_adb(app: AppHandle) {
+    let mut ticks = tokio::time::interval(PRESENCE_INTERVAL);
+    loop {
+        ticks.tick().await;
+        if state(&app).is_ok_and(|l| l.phones().iter().any(|p| p.connected)) {
+            let _ = crate::commands::list_devices(app.clone()).await;
+        }
+    }
+}
+
 pub(crate) fn with_companions(app: &AppHandle, adb: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
     let Ok(link) = state(app) else { return adb };
+    let changed = link.live.lock().unwrap().adb != adb;
     let merged = link.merge_devices(adb.clone());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        if changed {
+            // Another view may have listed it first; tell every view.
+            let _ = app.emit(CHANGED_EVENT, ());
+        }
+        link.publish_presence().await;
         let dump = |serial| companion_dump(app.clone(), serial);
         if link.run_linking(&adb, dump).await {
             let _ = app.emit(CHANGED_EVENT, ());
@@ -560,6 +697,7 @@ pub fn init(app: &AppHandle) {
         Err(e) => return eprintln!("[phone-link] {e}"),
     };
     link.set_beacon_routes(lan_beacon_routes);
+    tauri::async_runtime::spawn(watch_adb(app.clone()));
     app.manage(link.clone());
     tauri::async_runtime::spawn(async move {
         if let Err(e) = link.sync().await {
@@ -627,6 +765,12 @@ pub fn phone_link_answer(
 ) -> Result<(), String> {
     state(&app)?.answer_link(&device_id, &hw_serial, same)?;
     let _ = app.emit(CHANGED_EVENT, ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn phone_link_watch(app: AppHandle, overview: bool) -> Result<(), String> {
+    state(&app)?.set_watch(overview).await;
     Ok(())
 }
 

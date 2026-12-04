@@ -31,6 +31,7 @@ import {
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { logActivity } from "@/stores/activityStore";
+import { isCompanionSerial } from "@/lib/deviceStatus";
 import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
 
 interface OverviewViewProps {
@@ -145,6 +146,9 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
   const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
 
+  // SPEC-35: without adb there is nothing to mirror, toggle or poll.
+  const noAdb = isCompanionSerial(serial);
+
   const sessions = useAppStore((s) => s.sessions);
   const activeSession = sessions.find((s) => s.serial === serial);
 
@@ -161,6 +165,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
     setActionError(null);
     setToggles(null);
 
+    if (isCompanionSerial(serial)) return;
     getPhoneToggles(serial)
       .then((res) => {
         if (!cancelled) setToggles(res);
@@ -296,6 +301,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
         )}
 
         {/* Quick actions card */}
+        {!noAdb && (
         <section className="rounded-xl border border-ink-700 bg-ink-900 p-3.5">
           <div className="flex flex-wrap items-center gap-3">
             <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-text-muted">
@@ -419,6 +425,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
             </div>
           )}
         </section>
+        )}
 
         {/* 2x2 Status Cards (Variant A) */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -649,8 +656,11 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-text-muted">
-            Fast values refresh every 30 s while this tab is open; storage and RAM every 5 min.
+            {noAdb
+              ? "Sent by the Companion, every 30 s while this tab is open."
+              : "Fast values refresh every 30 s while this tab is open; storage and RAM every 5 min."}
           </span>
+          {!noAdb && (
           <button
             type="button"
             disabled={refreshing}
@@ -660,6 +670,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
             <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
             Refresh now
           </button>
+          )}
         </div>
       </div>
     </div>

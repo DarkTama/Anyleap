@@ -77,16 +77,16 @@ Link client contract for the Companion (UniFFI):
 - `set_rtt_reporting(on)` -> `on_rtt(pc, ms)` at once, then every 5 s.
 - `on_watch(pc, overview)`: repeat the Overview every 30 s only while at least one online PC is watching; still send it on connect and on battery or screen change.
 - Any `on_state` other than `Online` voids that PC's last `on_adb_presence` and `on_watch`.
-- `Link.kt` overrides `onRtt`, `onAdbPresence` and `onWatch` as no-ops until the phone side is built.
+- Desktop: sends `Watch` and `AdbPresence` after every connection and on change; while a phone is linked it lists adb every 10 s, so the foreign-debugger grace period must exceed that and the app's 15 s refresh. A phone the desktop has not linked yet is told `AdbPresence(None)`, even if this PC has it on adb.
 
 - [x] Companion side (unverified on device): Overview on connect, on battery or screen change and every 30 s while a PC watches; debug state with the wireless debugging port; foreign-device warning (banner and notification, 17 s grace = the desktop's 15 s adb refresh + 2 s); latency chips; "also over debugging" and "debugging is off" lines; `dumpsys activity service dev.anyleap.companion/.platform.LinkService` prints `anyleap-device-id=<id>`
 - [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row)
-- [ ] Overview as the first live payload
-- [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device, and needs the Companion's `dump()` line)
-- [ ] `adb` awareness both sides + foreign-device warning (phone and PC)
+- [x] Overview as the first live payload (desktop side; unverified on device until the Companion sends it)
+- [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device)
+- [x] `adb` awareness both sides + foreign-device warning (phone and PC); unverified on device
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
-- [ ] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines (not built in 1b-2)
+- [x] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines; unverified on device
 - [ ] Known gap: desktop unpair of an offline phone: the phone keeps retrying until the PC listens again
 - [ ] Known gap: phone unpair while offline leaves the phone listed on the desktop
 

@@ -442,6 +442,10 @@ async fn run_poller_loop(app: AppHandle, serial: String, generation: u64, notify
             mut ov,
         ) = snapshot;
 
+        // SPEC-35: while the Companion provides the Overview, adb is not asked for it.
+        let watch_overview =
+            watch_overview && crate::phone_link::companion_overview(&app, &serial).is_none();
+
         let now = now_ms();
         let need_static = next_due(now, last_static, PollTier::Static, watch_overview);
         let need_fast = next_due(now, last_fast, PollTier::Fast, watch_overview);
@@ -558,7 +562,8 @@ async fn run_poller_loop(app: AppHandle, serial: String, generation: u64, notify
 
             let cur = now_ms();
             let mut wait_ms = 30_000u64;
-            if entry.sections.contains("overview") {
+            // A covered Overview has nothing due, so it must not shorten the wait.
+            if watch_overview {
                 let fast_rem = entry
                     .last_fast_ms
                     .map_or(0, |l| FAST_POLL_MS.saturating_sub(cur.saturating_sub(l)));
@@ -591,6 +596,10 @@ pub async fn phone_hub_watch(
     sections: Vec<String>,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
+    // SPEC-35: a Companion-only phone pushes its Overview; there is nothing to poll.
+    if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+        return Ok(());
+    }
     trigger_apps_prefetch_for_serial(&app, &serial);
     let spawn_info = {
         let mut poller = state.poller.lock().map_err(crate::state::poison_error)?;
@@ -656,6 +665,13 @@ pub async fn phone_get_overview(
     refresh: bool,
 ) -> Result<PhoneOverview, String> {
     validate_serial(&serial)?;
+    // SPEC-35: the Companion wins while it provides the Overview.
+    if let Some(ov) = crate::phone_link::companion_overview(&app, &serial) {
+        return Ok(ov);
+    }
+    if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+        return Err("Waiting for the phone".to_string());
+    }
     let cached = {
         let poller = state.poller.lock().map_err(crate::state::poison_error)?;
         poller.overviews.get(&serial).cloned()

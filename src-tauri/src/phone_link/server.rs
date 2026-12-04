@@ -21,6 +21,7 @@ const MAX_HELLO: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 64;
 /// Unpaired connections that may be waiting in the handshake at once.
 const MAX_PENDING: usize = 8;
+const RTT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A phone connected or disconnected.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -29,12 +30,16 @@ pub struct LinkStatus {
     pub device_id: String,
     pub name: String,
     pub connected: bool,
+    /// Only on the periodic latency samples.
+    pub rtt_ms: Option<u32>,
 }
 
 /// What the server reports, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerEvent {
     Status(LinkStatus),
+    /// A latency sample of a connected phone; sends no traffic of its own.
+    Rtt(LinkStatus),
     Overview {
         device_id: String,
         ov: Box<PhoneOverviewWire>,
@@ -124,6 +129,41 @@ impl LinkServer {
         )
     }
 
+    /// Best effort: a phone that is gone gets nothing, and its handler notices that.
+    pub async fn send(&self, device_id: &str, msg: &PhoneMsg) {
+        let send = self
+            .connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.send.clone());
+        if let Some(send) = send {
+            let _ = timeout(CLOSE_TIMEOUT, async {
+                write_frame(&mut *send.lock().await, msg).await
+            })
+            .await;
+        }
+    }
+
+    fn sample_rtt(self: Arc<Self>, conn: quinn::Connection, device_id: String, name: String) {
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(RTT_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = conn.closed() => return,
+                    _ = ticks.tick() => {}
+                }
+                let rtt_ms = conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                let _ = self.events.send(ServerEvent::Rtt(LinkStatus {
+                    device_id: device_id.clone(),
+                    name: name.clone(),
+                    connected: true,
+                    rtt_ms: Some(rtt_ms),
+                }));
+            }
+        });
+    }
+
     pub fn disconnect(&self, device_id: &str) {
         let mut connected = self.connected.lock().unwrap();
         if let Some(peer) = connected.remove(device_id) {
@@ -165,6 +205,7 @@ impl LinkServer {
             device_id: device_id.to_string(),
             name,
             connected,
+            rtt_ms: None,
         }));
     }
 
@@ -274,7 +315,7 @@ impl LinkServer {
             if let Some(older) = connected.insert(device_id.clone(), peer) {
                 older.conn.close(0u32.into(), b"replaced");
             }
-            self.emit(&device_id, name, true);
+            self.emit(&device_id, name.clone(), true);
         }
         // An unpair that ran during this handshake may have missed the entry above.
         if self.store.by_fingerprint(&fp).is_none() {
@@ -290,6 +331,7 @@ impl LinkServer {
         let welcomed = write_frame(&mut *writer, &welcome).await.is_ok();
         drop(writer);
         if welcomed {
+            Arc::clone(&self).sample_rtt(conn.clone(), device_id.clone(), name);
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
                 let event = match msg {
                     PhoneMsg::Unpair {} => {

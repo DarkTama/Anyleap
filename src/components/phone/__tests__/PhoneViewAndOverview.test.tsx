@@ -217,6 +217,42 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(mockPhoneHubUnwatch).toHaveBeenCalledWith("192.168.1.50:5555");
   });
 
+  it("offers a Companion-only phone just its Overview, without adb controls", async () => {
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "companion-abc",
+          hw_serial: null,
+          state: "companion",
+          model: "Model",
+          product: null,
+        },
+      ],
+    });
+    await act(async () => {
+      root.render(
+        <PhoneView
+          subTab="gallery"
+          onSubTabChange={() => {}}
+          selectedSerial="companion-abc"
+          onSelectSerial={() => {}}
+          notifications={[]}
+          notificationsLoading={false}
+          notificationsError={null}
+          onRefreshNotifications={() => {}}
+        />,
+      );
+    });
+    const nav = container.querySelector('nav[aria-label="Phone sections"]')!;
+    expect(nav.textContent).toBe("PhoneOverview");
+    expect(container.textContent).toContain("Battery");
+    for (const adbOnly of ["Quick actions", "Mirror", "Audio only", "Bluetooth", "Refresh now"]) {
+      expect(container.textContent).not.toContain(adbOnly);
+    }
+    expect(mockGetPhoneToggles).not.toHaveBeenCalled();
+    expect(mockPhoneGetConversations).not.toHaveBeenCalled();
+  });
+
   it("renders resolved overview data immediately on mount without waiting for poll tick", async () => {
     mockPhoneGetOverview.mockResolvedValueOnce({
       model: "Pixel 8",

@@ -34,6 +34,7 @@ import {
 import { MSG_NEEDS_REPAIR, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
+import { useCompanionEvents } from "@/lib/companionEvents";
 import { deviceHealth, reportDeviceError } from "@/lib/deviceHealth";
 import {
   isPermissionGranted,
@@ -268,6 +269,11 @@ function App() {
       unlistenPromise.then((un) => un()).catch(() => {});
     };
   }, [applyNotifications]);
+
+  // SPEC-35: Companion phones repeat their Overview only while a view shows it.
+  useCompanionEvents(
+    activeTab === "devices" || (activeTab === "phone" && phoneSubTab === "overview"),
+  );
 
   // Keep notification polling active in background when desktopNotifications OR (historyEnabled && backgroundCapture) is enabled and Phone tab is closed
   useEffect(() => {
@@ -1188,7 +1194,7 @@ function App() {
           <PhoneView
             subTab={phoneSubTab}
             onSubTabChange={setPhoneSubTab}
-            selectedSerial={activePhoneSerial}
+            selectedSerial={selectedPhoneSerial ?? activePhoneSerial}
             onSelectSerial={setSelectedPhoneSerial}
             notifications={phoneNotifications}
             notificationsLoading={notificationsLoading}

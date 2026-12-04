@@ -534,6 +534,7 @@ type States = Arc<Mutex<Vec<(String, LinkState)>>>;
 struct Heard {
     rtt: Mutex<Vec<u32>>,
     presence: Mutex<Vec<Option<AdbTransport>>>,
+    watch: Mutex<Option<bool>>,
 }
 
 struct Recorder(States, Arc<Heard>);
@@ -548,7 +549,9 @@ impl LinkListener for Recorder {
     fn on_adb_presence(&self, _pc_id: String, transport: Option<AdbTransport>) {
         self.1.presence.lock().unwrap().push(transport);
     }
-    fn on_watch(&self, _pc_id: String, _overview: bool) {}
+    fn on_watch(&self, _pc_id: String, overview: bool) {
+        *self.1.watch.lock().unwrap() = Some(overview);
+    }
 }
 
 fn companion() -> (Arc<Companion>, States) {
@@ -617,9 +620,13 @@ fn removed(s: &LinkState) -> bool {
 
 /// A desktop lifecycle with one paired and connected companion.
 async fn paired_desk() -> (Desk, Arc<Companion>, States, PcTarget) {
+    paired_desk_hearing(Arc::default()).await
+}
+
+async fn paired_desk_hearing(heard: Arc<Heard>) -> (Desk, Arc<Companion>, States, PcTarget) {
     let desk = desk();
     let (_, token, _) = desk.link.start_pairing().await.unwrap();
-    let (phone, states) = companion();
+    let (phone, states) = companion_hearing(heard);
     let t = target(
         &desk.link.identity.fingerprint(),
         desk.addr.port(),
@@ -960,7 +967,7 @@ fn qr_hosts_skip_non_private_interfaces() {
 async fn next_event(events: &mut broadcast::Receiver<ServerEvent>) -> ServerEvent {
     loop {
         let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
-        if !matches!(event, ServerEvent::Status(_)) {
+        if !matches!(event, ServerEvent::Status(_) | ServerEvent::Rtt(_)) {
             return event;
         }
     }
@@ -1067,4 +1074,91 @@ async fn linking_uses_the_dump_and_falls_back_to_asking_once() {
     let merged = desk.link.merge_devices(adb("HW2"));
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].companion.as_ref().unwrap().device_id, id);
+}
+
+/// Wait until `check` holds.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let held = async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, held)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn companion_overview_suppresses_adb_overview() {
+    let heard: Arc<Heard> = Arc::default();
+    let (desk, phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let serial = super::linking::companion_serial(&id);
+
+    // Connected but silent (an older Companion): adb keeps providing the Overview.
+    assert!(desk.link.companion_overview(&serial).is_none());
+    phone.send_overview(PhoneOverviewWire {
+        model: Some("M".into()),
+        ..Default::default()
+    });
+    eventually("overview", || {
+        desk.link.companion_overview(&serial).is_some()
+    })
+    .await;
+    // Another phone's adb serial is not covered.
+    assert!(desk.link.companion_overview("USB-OTHER").is_none());
+
+    // Linked and on adb: the adb serial and the hardware serial are covered too.
+    desk.link
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        transports: crate::device_identity::DeviceTransports {
+            usb: Some("USB1".into()),
+            wifi: None,
+        },
+        ..Default::default()
+    }]);
+    for known in ["USB1", "HW1"] {
+        assert!(desk.link.companion_overview(known).is_some(), "{known}");
+    }
+
+    // adb presence reaches the phone once per change.
+    desk.link.publish_presence().await;
+    desk.link.publish_presence().await;
+    eventually("presence", || {
+        heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Usb))
+    })
+    .await;
+    let said = heard.presence.lock().unwrap().len();
+    desk.link.publish_presence().await;
+    desk.link.merge_devices(vec![]);
+    desk.link.publish_presence().await;
+    eventually("presence gone", || {
+        heard.presence.lock().unwrap().last() == Some(&None)
+    })
+    .await;
+    assert_eq!(heard.presence.lock().unwrap().len(), said + 1);
+
+    desk.link.set_watch(true).await;
+    eventually("watch", || *heard.watch.lock().unwrap() == Some(true)).await;
+
+    // The link drops: adb takes over again.
+    phone.shutdown();
+    eventually("dropped", || desk.link.companion_overview("HW1").is_none()).await;
+}
+
+#[tokio::test]
+async fn server_samples_link_latency() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    eventually("rtt", || {
+        desk.link.companion_phones()[0]
+            .info
+            .rtt_ms
+            .is_some_and(|ms| ms < 1000)
+    })
+    .await;
 }

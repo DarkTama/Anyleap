@@ -203,6 +203,7 @@ pub fn run() {
             phone_link::phone_link_current_pin,
             phone_link::phone_link_unpair,
             phone_link::phone_link_answer,
+            phone_link::phone_link_watch,
             // --- end SPEC-35 ---
             show_main_window,
         ]))

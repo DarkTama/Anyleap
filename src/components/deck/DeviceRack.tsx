@@ -17,6 +17,7 @@ import {
   findSessionForDevice,
   getNicknameKey,
   isWifiSerial,
+  isCompanionSerial,
   MSG_NEEDS_REPAIR,
   resolveDeviceNickname,
   resolveDeviceTarget,
@@ -298,13 +299,17 @@ export function DeviceRack({
           });
           const nicknameKey = getNicknameKey({ serial: dev.serial, device: dev });
           const transport: TransportKind = wireless ? "wifi" : "usb";
+          const companion = dev.companion;
+          // A stand-in serial is not something to show.
+          const shownSerial = isCompanionSerial(dev.serial) ? (dev.model ?? "") : dev.serial;
 
           return (
             <DeviceListItem
-              key={dev.hw_serial || dev.serial}
-              title={dev.model || dev.product || dev.serial}
-              subtitle={nickname ? `"${nickname}"` : dev.serial}
-              telemetryLabel={dev.serial}
+              key={isCompanionSerial(dev.serial) ? dev.serial : dev.hw_serial || dev.serial}
+              companionDevice={companion ? dev : undefined}
+              title={companion?.name || dev.model || dev.product || dev.serial}
+              subtitle={nickname ? `"${nickname}"` : shownSerial}
+              telemetryLabel={shownSerial}
               status={status}
               offlineTone="danger"
               isSelected={isSelected}
@@ -317,7 +322,7 @@ export function DeviceRack({
               isBusy={isBusy}
               showDoctor={dev.state !== "device" || failedSerial === dev.serial}
               showDisconnect={wireless}
-              canQuickAction={true}
+              canQuickAction={!isCompanionSerial(dev.serial)}
               canForget={false}
               quickAction={quickAction}
               quickInput={quickInput}
@@ -342,7 +347,7 @@ export function DeviceRack({
         {/* Saved devices */}
         {savedRows.map((r) => {
           const { saved, device, status } = r;
-          const serial = device?.serial;
+          const serial = device && !isCompanionSerial(device.serial) ? device.serial : undefined;
           const targetSerial = serial ?? (saved.lastSerial || `${saved.host}:${saved.port}`);
           const isSelected = Boolean(
             selectedSerial === targetSerial ||
@@ -388,6 +393,7 @@ export function DeviceRack({
           return (
             <DeviceListItem
               key={saved.id}
+              companionDevice={device?.companion ? device : undefined}
               title={saved.label || targetSerial}
               subtitle={nickname ? `"${nickname}"` : targetSerial}
               telemetryLabel={telemetryLabel}
@@ -400,8 +406,11 @@ export function DeviceRack({
               isOfflineDimmed={true}
               transport={transport}
               battery={
-                serial
-                  ? resolveBatteryChipData(overviewBySerial[serial], batteryMap[serial])
+                device
+                  ? resolveBatteryChipData(
+                      overviewBySerial[device.serial],
+                      batteryMap[device.serial],
+                    )
                   : null
               }
               repairMsg={rowRepairMsg}

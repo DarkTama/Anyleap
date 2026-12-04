@@ -165,6 +165,7 @@ export function dedupeDevices(devices: DeviceInfo[]): DeviceInfo[] {
         usb: usbSerial,
         wifi: wifiSerial,
       },
+      companion: items.find((i) => i.companion)?.companion,
     });
   }
 
@@ -579,8 +580,11 @@ export function resolveDeviceTarget(
 
   const device = matchedDev ?? null;
   const saved = matchedSaved ?? null;
+  // A saved phone reached only over the Companion keeps its adb address for adb actions.
+  const adbDevice = device && !(saved && isCompanionSerial(device.serial)) ? device : null;
   const activeSerial =
-    device?.serial ?? (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : null);
+    adbDevice?.serial ??
+    (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : null);
   const hwSerial = device?.hw_serial ?? saved?.hw_serial ?? null;
   const hasUsb = Boolean(device?.transports?.usb || (device && isUsbSerial(device.serial)));
   const hasWifi = Boolean(

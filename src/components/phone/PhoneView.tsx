@@ -18,7 +18,7 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { pushToDevice } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import { isWifiSerial } from "@/lib/deviceStatus";
+import { isCompanionSerial, isWifiSerial } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   onPhoneAudioState,
@@ -100,7 +100,7 @@ function formatUpdatedAgo(updatedAtMs: number | undefined, nowMs: number): strin
 }
 
 export function PhoneView({
-  subTab,
+  subTab: requestedTab,
   onSubTabChange,
   selectedSerial,
   onSelectSerial,
@@ -114,7 +114,8 @@ export function PhoneView({
   const savedDevices = useAppStore((s) => s.savedDevices);
   const nicknames = useAppStore((s) => s.nicknames);
   const notificationStorage = useAppStore((s) => s.notificationStorage);
-  const onlineDevices = devices.filter((d) => d.state === "device");
+  // "companion": reached over the phone link while adb is not (SPEC-35).
+  const onlineDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
 
@@ -183,6 +184,17 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
+  // Without adb only the Overview is live; a phone once seen over adb also keeps its history.
+  const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
+  const navItems = noAdb
+    ? NAV_ITEMS.filter(
+        ({ id }) =>
+          id === "overview" ||
+          (Boolean(activeDevice?.hw_serial) && (id === "notifications" || id === "money")),
+      )
+    : NAV_ITEMS;
+  const subTab = navItems.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
+
   const overview = usePhoneHubStore((s) =>
     activeSerial ? s.overviewsBySerial[activeSerial] : undefined,
   );
@@ -218,12 +230,12 @@ export function PhoneView({
     destDir: string;
     isFilesTab: boolean;
   }>({
-    serial: activeSerial,
+    serial: noAdb ? null : activeSerial,
     destDir: dropDestination,
     isFilesTab: subTab === "files",
   });
   dropTargetRef.current = {
-    serial: activeSerial,
+    serial: noAdb ? null : activeSerial,
     destDir: dropDestination,
     isFilesTab: subTab === "files",
   };
@@ -328,11 +340,13 @@ export function PhoneView({
         if (!cancelled) applyOverview(activeSerial, ov);
       })
       .catch(() => {});
-    phoneGetConversations(activeSerial)
-      .then((convs) => {
-        if (!cancelled) applyConversations(activeSerial, convs);
-      })
-      .catch(() => {});
+    if (!isCompanionSerial(activeSerial)) {
+      phoneGetConversations(activeSerial)
+        .then((convs) => {
+          if (!cancelled) applyConversations(activeSerial, convs);
+        })
+        .catch(() => {});
+    }
 
     return () => {
       cancelled = true;
@@ -410,7 +424,7 @@ export function PhoneView({
         <div className="px-2.5 pt-1 pb-2 font-mono text-[10px] font-bold uppercase tracking-wider text-text-muted">
           Phone
         </div>
-        {NAV_ITEMS.map(({ id, label, Icon }) => {
+        {navItems.map(({ id, label, Icon }) => {
           const isCurrent = subTab === id;
           return (
             <button
@@ -467,7 +481,7 @@ export function PhoneView({
                   ))
                 : onlineDevices.map((d) => (
                     <option key={d.serial} value={d.serial} className={optionClass}>
-                      {nicknames[d.serial] || d.model || d.serial}
+                      {nicknames[d.serial] || d.companion?.name || d.model || d.serial}
                     </option>
                   ))}
             </select>
@@ -476,6 +490,11 @@ export function PhoneView({
                 <>
                   <WifiOff className="h-3.5 w-3.5 text-text-muted" />
                   Offline
+                </>
+              ) : noAdb ? (
+                <>
+                  <Smartphone className="h-3.5 w-3.5 text-mist-300" />
+                  Companion
                 </>
               ) : isWireless ? (
                 <>
@@ -497,8 +516,8 @@ export function PhoneView({
             <NotificationsView
               serial={activeSerial}
               hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline}
-              notifications={notifications}
+              isOffline={isOffline || noAdb}
+              notifications={noAdb ? [] : notifications}
               loading={notificationsLoading}
               error={notificationsError}
               onRefresh={onRefreshNotifications}
@@ -507,7 +526,7 @@ export function PhoneView({
           ) : subTab === "money" ? (
             <MoneyView
               hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline}
+              isOffline={isOffline || noAdb}
               onOpenSettings={onOpenSettings}
             />
           ) : isOffline ? (

@@ -1,5 +1,5 @@
 import { Check, Pencil, X } from "lucide-react";
-import type { DeviceStatus } from "@/lib/deviceStatus";
+import { isCompanionSerial, type DeviceStatus } from "@/lib/deviceStatus";
 import {
   DeviceConnectionControls,
   type QuickActionState,
@@ -10,10 +10,14 @@ import {
   TransportChip,
   type TransportKind,
 } from "./DeviceConditionChips";
+import { CompanionChips } from "../CompanionStatus";
+import type { DeviceInfo } from "@/lib/types";
 
 export type { TransportKind };
 
 interface DeviceListItemProps {
+  /** A paired Companion phone (SPEC-35); adds its chips. */
+  companionDevice?: DeviceInfo;
   title: string;
   subtitle: string;
   telemetryLabel: string;
@@ -61,6 +65,7 @@ interface DeviceListItemProps {
  * and connection/mirroring controls.
  */
 export function DeviceListItem({
+  companionDevice,
   title,
   subtitle,
   telemetryLabel,
@@ -101,8 +106,13 @@ export function DeviceListItem({
   onCloseQuickInput,
   onForget,
 }: DeviceListItemProps) {
+  // Without adb there is no transport to show and nothing adb could do.
+  const noAdb = Boolean(companionDevice && companionDevice.state !== "device");
+
   const dotClass =
-    status === "mirroring"
+    noAdb && companionDevice?.companion?.connected
+      ? "bg-status-success"
+      : status === "mirroring"
       ? "bg-gold-400"
       : status === "connected"
       ? "bg-status-success"
@@ -192,9 +202,10 @@ export function DeviceListItem({
 
       {/* Compact Condition Chips: Transport, Battery %, Status */}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        <TransportChip transport={transport} />
+        {companionDevice && <CompanionChips device={companionDevice} />}
+        {!noAdb && <TransportChip transport={transport} />}
         <BatteryChip battery={battery} showUnknown={true} />
-        <StatusChip status={status} reconnecting={reconnecting} />
+        {!noAdb && <StatusChip status={status} reconnecting={reconnecting} />}
       </div>
 
       {repairMsg && (
@@ -215,6 +226,7 @@ export function DeviceListItem({
         </div>
       )}
 
+      {!(companionDevice && isCompanionSerial(companionDevice.serial) && !canForget) && (
       <DeviceConnectionControls
         serial={serial}
         status={status}
@@ -238,6 +250,7 @@ export function DeviceListItem({
         onCloseQuickInput={onCloseQuickInput}
         onForget={onForget}
       />
+      )}
     </div>
   );
 }
