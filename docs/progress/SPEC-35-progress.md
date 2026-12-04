@@ -90,6 +90,23 @@ Link client contract for the Companion (UniFFI):
 - [x] Desktop unpair of an offline phone is delivered on its next connection (kept 30 days, no beacons for it alone); unverified on device
 - [x] Phone unpair of an offline PC is stored on the phone and delivered when the PC is reachable (kept 30 days); the link service keeps running while one is pending; unverified on device
 
+### Phase 1c — Manual checklist (maintainer; no worker uses the phone in 1c)
+
+Setup: the desktop from `feat/spec35-companion` and the Companion built from the same head. Every item is **unverified** until ticked here.
+
+- [ ] (unverified) A phone that is on `adb` and paired with the Companion shows as one device entry, with its earlier notification and money history
+- [ ] (unverified) Linking worked from the `dumpsys` id, or the desktop asked once whether both are the same phone (record which)
+- [ ] (unverified) Overview values appear on the desktop and refresh (battery, storage, RAM, Wi-Fi and cellular signal, screen state)
+- [ ] (unverified) Latency chip on the phone card and on the desktop
+- [ ] (unverified) While the PC uses `adb`: "Also connected over ... debugging" on the phone, the `adb` chip on the desktop, and the ongoing notification names it
+- [ ] (unverified) Wireless debugging off: amber row on the phone card (only after that PC has used wireless debugging once) and amber note on the desktop
+- [ ] (unverified) Wireless debugging on again: the port is reported and the desktop reconnects `adb` without waiting for discovery (record the time)
+- [ ] (unverified) The debugging notice going away on `adb` disconnect clears the warning (record whether the notice is removed)
+- [ ] (unverified) Foreign warning, only with a second computer free to `adb connect`: banner, "Security" notification and its "Open Developer options" action after about 17 s; no warning when only the paired PC connects. Without a second computer, leave unticked
+- [ ] (unverified) Desktop unpair while the phone's Wi-Fi is off: the phone shows it was removed after Wi-Fi is back
+- [ ] (unverified) Phone unpair while the PC is closed: the PC drops the phone after it is opened again
+- [ ] (unverified) After some hours with the screen off: the link is still connected and the process is the same
+
 ### Phase 2 — Notifications
 - [ ] Real-time push and Messages
 - [ ] Inline reply and two-way dismiss
