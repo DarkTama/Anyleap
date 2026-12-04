@@ -59,7 +59,7 @@
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [ ] `ForegroundService`, multi-PC in the app
 - [ ] Pairing screens (QR / PIN)
-- [ ] Keystore-wrapped private key
+- [x] Keystore-wrapped private key
 - [x] Android backup disabled
 
 ### Phase 1c — Overview and desktop UI

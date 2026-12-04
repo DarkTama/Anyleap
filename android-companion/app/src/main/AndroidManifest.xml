@@ -13,6 +13,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
+        android:name=".CompanionApp"
         android:label="AnyLeap"
         android:theme="@style/Theme.AnyLeap"
         android:allowBackup="false"

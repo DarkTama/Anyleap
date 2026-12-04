@@ -53,5 +53,7 @@ dependencies {
     implementation(libs.lifecycle.compose)
     // UniFFI's Kotlin bindings call the library through JNA.
     implementation(variantOf(libs.jna) { artifactType("aar") })
+    implementation(libs.coroutines.android)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }
