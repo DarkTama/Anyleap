@@ -58,7 +58,12 @@
 - [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [x] `ForegroundService` (`connectedDevice`), multi-PC, Home, unpair both ways, rediscovery after an address change
-- [ ] On-phone check of 1b-2: pair (QR and PIN), screen off, Wi-Fi off/on, process death, unpair both ways; reboot by the maintainer
+- [ ] On-phone check of 1b-2 (partly run 2026-12-04, Android 16 test phone, battery-exempt):
+  - passed: pairing, PIN pairing with short code, Remove on the desktop (phone says it was removed and drops the PC), online again after Wi-Fi off/on with the app in front (server list)
+  - not run: process death, unpair from the phone, reboot, overnight survival, non-exempt freeze case
+- [ ] Finding: the ROM freezes the app's whole UID in the background (`cgroup.freeze=1`) despite the foreground service, notification access and the battery exemption; the PC shows the phone as not connected until the app is brought forward
+- [ ] Finding: the "Run in background" row opens the global battery list, where the app is hidden under the default filter; open the app's own battery page, with a fallback
+- [ ] Check: after Wi-Fi off/on the maintainer saw "Offline" on the PC while the phone showed Connected; likely the `adb` device card (its connection dropped), not the phone link; confirm which screen
 - [x] Pairing screens (QR / PIN)
 - [x] Keystore-wrapped private key
 - [x] Permission onboarding
