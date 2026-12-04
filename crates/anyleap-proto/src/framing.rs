@@ -33,6 +33,35 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    let Some(body) = read_frame_body(r, max).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(std::io::Error::other)
+}
+
+/// Like `read_frame` but ignores frames that are not a known `T`, so a newer peer
+/// stays connected. Skipped frames are not logged: they may carry phone content.
+pub async fn read_frame_skip_unknown<R, T>(r: &mut R) -> std::io::Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    loop {
+        let Some(body) = read_frame_body(r, MAX_FRAME).await? else {
+            return Ok(None);
+        };
+        if let Ok(v) = serde_json::from_slice(&body) {
+            return Ok(Some(v));
+        }
+    }
+}
+
+async fn read_frame_body<R>(r: &mut R, max: usize) -> std::io::Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -45,9 +74,7 @@ where
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(std::io::Error::other)
+    Ok(Some(body))
 }
 
 #[cfg(test)]
@@ -80,5 +107,29 @@ mod tests {
         let mut r: &[u8] = b"\x00\x00\x00\x07\"hel";
         let err = read_frame::<_, String>(&mut r).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn unknown_kind_is_skipped() {
+        use crate::phone::PhoneMsg;
+        let welcome = PhoneMsg::Welcome {
+            proto: 1,
+            pc_id: "id".into(),
+            pc_name: "pc".into(),
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &serde_json::json!({"kind": "future_thing"}))
+            .await
+            .unwrap();
+        write_frame(&mut buf, &welcome).await.unwrap();
+        let mut r = buf.as_slice();
+        let got = read_frame_skip_unknown::<_, PhoneMsg>(&mut r)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(welcome));
+        let end = read_frame_skip_unknown::<_, PhoneMsg>(&mut r)
+            .await
+            .unwrap();
+        assert_eq!(end, None);
     }
 }

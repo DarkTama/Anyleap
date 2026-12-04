@@ -28,9 +28,9 @@ Read this before the first edit. `AGENTS.md` still applies.
 Commands from `.github/workflows/android-ci.yml`:
 
 ```bash
-cargo test -p anyleap-proto --locked
+cargo test -p anyleap-proto --features ffi --locked
 export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"   # CI runner variable
-cargo ndk -t arm64-v8a build -p anyleap-proto --release --locked   # cargo-ndk 4.1.2
+cargo ndk -t arm64-v8a build -p anyleap-proto --features ffi --release --locked   # cargo-ndk 4.1.2
 cargo run -p anyleap-proto --features cli --bin uniffi-bindgen --locked -- \
   generate --library target/aarch64-linux-android/release/libanyleap_proto.so \
   --language kotlin --no-format --out-dir target/kotlin
@@ -38,19 +38,19 @@ cargo run -p anyleap-proto --features cli --bin uniffi-bindgen --locked -- \
 
 The AGENTS.md §2 Rust commands use `--manifest-path src-tauri/Cargo.toml`. For this crate also run what desktop CI runs: `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check --workspace --all-targets --locked`, and `cargo fmt -p anyleap-proto -- --check`.
 
-## Local toolchain (maintainer's Windows machine, checked 2026-12-03)
+## Local toolchain (maintainer's Windows machine, checked 2026-12-04)
 
 | Tool | State |
 |---|---|
-| `cargo-ndk` | missing |
-| Android SDK / NDK | missing (no `%LOCALAPPDATA%\Android\Sdk`; `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` unset) |
-| Rust target `aarch64-linux-android` | missing |
-| JDK | Temurin 21 (first on PATH) and 25 |
-| `gradle` | not on PATH |
+| Android SDK | `%LOCALAPPDATA%\Android\Sdk` (`ANDROID_HOME` set, user scope), platforms android-36/36.1/37.0, build-tools 36.0.0/37.0.0 |
+| NDK | `30.0.16248370` (`ANDROID_NDK_HOME` set) |
+| `cargo-ndk` | 4.1.2 |
+| Rust target `aarch64-linux-android` | installed |
+| `.so` build | `cargo ndk -t arm64-v8a build -p anyleap-proto --features ffi --release --locked` (~1 min) |
+| `adb` | SDK `platform-tools` is deliberately NOT on PATH (its 37.0.3 differs from the bundled 37.0.1): use `%LOCALAPPDATA%\AnyLeap\adb.exe` |
+| `gradle` | not on PATH (the Phase 1b project brings `gradlew`) |
 
-Re-check before relying on this. While the toolchain is missing, the `.so` is proven by `android-ci`; report it that way. Leave installs to the maintainer.
-
-Bindings can be checked locally against the host library: `cargo build -p anyleap-proto --release --locked`, then the bindgen command with `--library target/release/anyleap_proto.dll`.
+Bindings can be checked locally against the host library: `cargo build -p anyleap-proto --features ffi --release --locked`, then the bindgen command with `--library target/release/anyleap_proto.dll`.
 
 ## Test phone
 

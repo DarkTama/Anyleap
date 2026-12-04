@@ -1,34 +1,36 @@
 //! Phone link primitives shared by AnyLeap Desktop and AnyLeap Companion (SPEC-35 Phase 0).
 pub mod framing;
+pub mod phone;
 pub mod pin;
 pub mod tls;
 
+#[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
-#[derive(uniffi::Record)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct PhoneIdentity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
     pub fingerprint: String,
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn proto_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn phone_alpn() -> String {
     String::from_utf8_lossy(tls::PHONE_ALPN).into_owned()
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn cert_fingerprint(cert_der: Vec<u8>) -> String {
     tls::fingerprint(&cert_der)
 }
 
 /// Panics (surfaced to Kotlin as an exception) only if key generation fails.
-#[uniffi::export]
+#[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn generate_identity() -> PhoneIdentity {
     let id = tls::Identity::generate().expect("identity generation");
     PhoneIdentity {

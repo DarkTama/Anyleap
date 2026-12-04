@@ -43,7 +43,7 @@ jobs:
           workspaces: .
 
       - name: Host tests
-        run: cargo test -p anyleap-proto --locked
+        run: cargo test -p anyleap-proto --features ffi --locked
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
@@ -51,7 +51,7 @@ jobs:
       - name: Build arm64-v8a library
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo ndk -t arm64-v8a build -p anyleap-proto --release --locked
+          cargo ndk -t arm64-v8a build -p anyleap-proto --features ffi --release --locked
 
       - name: Generate Kotlin bindings
         run: |
