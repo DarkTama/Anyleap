@@ -50,9 +50,9 @@
 - [x] Commands `phone_link_start_pairing`, `_cancel_pairing`, `_list_phones`, `_unpair`; event `phone-link-status`
 
 ### Phase 1b — Proofs and Companion link
-- [ ] First: on-phone platform proofs — notification text parity (compare by hash/length), notification access after a non-store install, overnight service survival, allowed foreground-service type for a 24/7 LAN link and its Play declaration, UniFFI 0.29 → 0.33 decision
-- [ ] Proof: the system adb-connected notification is visible to the listener, USB and wireless (record package/channel/text of that notification only, never other notification content)
-- [ ] Proof: can the app discover its own `_adb-tls-connect._tcp` service through `NsdManager` (record yes/no only)
+- [x] On-phone platform proofs (1b-1): see the findings below; overnight service survival moves to the Companion overnight run
+- [x] Proof: the system adb-connected notification is visible to the listener: yes for wireless; USB untested (see findings)
+- [x] Proof: the app can discover its own `_adb-tls-connect._tcp` service through `NsdManager`: yes
 - [x] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
 - [x] PC announcement: UDP 4182 beacon every 2 s while the server listens, private-LAN interfaces only
 - [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
@@ -114,6 +114,54 @@
 ## Later (not scheduled)
 
 - Companion re-enables wireless debugging itself after a one-time `WRITE_SECURE_SETTINGS` grant over `adb`. Rejected for now: the grant is not limited to debugging, widens the blast radius, and Play may object.
+
+## Phase 1b-1 findings (2026-12-04)
+
+Throwaway probe app (not committed) on the Android 16 test phone over wireless debugging, not on charger, not exempted from battery optimisation.
+
+### Phone
+
+| Proof | Answer | Evidence |
+|---|---|---|
+| Rust `.so` loads, bindings work, phone reaches UDP 4181 | yes | `refused: not_paired` from a test server binary (not the installed desktop app); UniFFI 0.29 build |
+| Notification access after `adb install` | yes, direct | granted without a restricted-settings step |
+| Notification access after a file install | yes, direct, for one path only | third-party file manager with existing install permission: no install prompt, no restricted-settings step |
+| Same for an APK downloaded by a browser or messenger | inconclusive | untested; that install source is what the platform restricts |
+| Notification text parity, money-source apps | yes | 8 of 8 compared, 8 exact (5 configured) |
+| Parity, chat apps | yes | 5 of 5, exact |
+| Parity, other apps | mostly | 48 of 52 pass, 47 exact; 4 shorter titles with equal bodies, cause not investigated |
+| Parity, system | inconclusive | nothing to compare |
+| Parity on notifications posted later (events log) | inconclusive | the app was frozen; 1 chat and 1 other compared (both exact), no money |
+| Wireless adb system notification visible to the listener | yes | package `android`, channel `DEVELOPER_IMPORTANT`, id 62, ongoing, "Wireless debugging connected" |
+| That notification disappears on disconnect | inconclusive | adb reconnected by itself within 6 s |
+| USB debugging notification | inconclusive | untested, no cable |
+| NSD self-discovery of the adb service | yes (wireless) | resolved to the phone's own address, port equal to the adb port |
+| `Settings.Global` `adb_enabled` / `adb_wifi_enabled` | readable | both 1 |
+| UDP broadcast reception with a `MulticastLock` | screen on yes, screen off no | of 179 sent: 49 received screen on, 3 screen off |
+| Wi-Fi off/on | inconclusive | untested |
+| Survival of a `connectedDevice` foreground service with a listener | short run only, superseded by the Companion overnight run | see below |
+
+### Survival (short run only, superseded by the Companion overnight run)
+
+- Probe running 18:51 to 20:58 (about 2 h). It recorded data only until 19:06:30: 3 heartbeats of about 26 expected.
+- At 20:56 the process was alive (same pid, never restarted, service still reported foreground), but the kernel showed the **whole app UID frozen** (`cgroup.freeze=1` at UID level) while the activity manager reported `isFrozen=false`. Vendor power management is the inferred cause; the exact freeze time is unknown, and one heartbeat was already late during the session.
+- While frozen, neither the heartbeat nor the notification listener ran, and an explicit adb broadcast to the app was not delivered.
+- Before that: no service or listener disconnects, no doze entry recorded, LAN connect 3 of 3, battery 64 to 62 % in 15 minutes (whole phone 52 % at 20:56). Wireless adb stayed connected.
+
+### Desk research (official pages read 2026-12-04)
+
+- **Foreground service type:** `connectedDevice` (no time limit, may start from boot; needs `FOREGROUND_SERVICE_CONNECTED_DEVICE` and e.g. `CHANGE_WIFI_MULTICAST_STATE`; Play declaration with a video). Fallback `specialUse`. `dataSync` is limited to 6 h a day. [Types](https://developer.android.com/develop/background-work/services/fgs/service-types), [timeouts](https://developer.android.com/develop/background-work/services/fgs/timeout), [Android 15 changes](https://developer.android.com/about/versions/15/behavior-changes-15), [Play requirements](https://support.google.com/googleplay/android-developer/answer/13392821)
+- **UniFFI:** move to 0.33 (done in 1b-2); no breaking change touches the crate. [Changelog](https://raw.githubusercontent.com/mozilla/uniffi-rs/main/CHANGELOG.md)
+- **QR scanning without Google Play services:** the zxing-cpp Android wrapper, offline, about 2 MB for all ABIs. [Wrapper](https://raw.githubusercontent.com/zxing-cpp/zxing-cpp/master/wrappers/android/README.md)
+- **Local network permission (doc-based, not testable on the Android 16 test phone):** targeting API 37 needs `ACCESS_LOCAL_NETWORK` for UDP send and receive, TCP and NSD. [Permission](https://developer.android.com/privacy-and-security/local-network-permission)
+- **Restricted settings:** required for apps installed from a downloaded or local file; notification access is covered. `adb install` is not mentioned. [Android 15 CDD §9.8](https://source.android.com/docs/compatibility/15/android-15-cdd), [help](https://support.google.com/android/answer/12623953)
+
+### Consequences for the design
+
+- A foreground service and a notification listener are **not enough** on this phone. The Companion must be tested with the battery settings the user can change (exemption, vendor background or auto-start controls), and onboarding must treat them as needed rather than optional until that is proven. Without it, notification forwarding and the live link stop in the background.
+- PC discovery by broadcast cannot be relied on with the screen off: use the last known address, and discover again at screen-on or network change.
+- Foreign-`adb` detection by the system notification and reporting the wireless debugging port are both feasible (wireless).
+- Money parsing can use the listener's text.
 
 ## Carry-over decisions for Phase 1b
 
