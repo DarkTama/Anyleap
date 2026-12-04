@@ -29,5 +29,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Exported for the system only: the bind permission is held by nothing else. -->
+        <service
+            android:name=".platform.CompanionNotificationListener"
+            android:exported="true"
+            android:label="AnyLeap"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

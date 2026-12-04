@@ -60,6 +60,7 @@
 - [ ] `ForegroundService`, multi-PC in the app
 - [ ] Pairing screens (QR / PIN)
 - [x] Keystore-wrapped private key
+- [x] Permission onboarding
 - [x] Android backup disabled
 
 ### Phase 1c — Overview and desktop UI

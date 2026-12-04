@@ -6,12 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import dev.anyleap.companion.ui.onboarding.OnboardingScreen
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 
 class MainActivity : ComponentActivity() {
@@ -21,11 +16,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
         setContent {
-            AnyLeapTheme {
-                Scaffold { padding ->
-                    Text("AnyLeap", Modifier.padding(padding).padding(16.dp), style = MaterialTheme.typography.titleLarge)
-                }
-            }
+            AnyLeapTheme { OnboardingScreen(onContinue = {}) }
         }
     }
 }
