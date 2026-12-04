@@ -8,12 +8,18 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.platform.AccessGrants
+import dev.anyleap.companion.platform.LinkService
+import dev.anyleap.companion.ui.home.HomeScreen
 import dev.anyleap.companion.ui.onboarding.OnboardingScreen
 import dev.anyleap.companion.ui.onboarding.onboardingRows
 import dev.anyleap.companion.ui.onboarding.requiredLeft
@@ -30,22 +36,55 @@ class MainActivity : ComponentActivity() {
         setContent { AnyLeapTheme { App(application as CompanionApp) } }
     }
 
-    private enum class Screen { Onboarding, Pair, Paired }
+    override fun onResume() {
+        super.onResume()
+        val app = application as CompanionApp
+        // With the app open, restart the service if the system stopped it and retry at once.
+        if (app.pcStore.list().isNotEmpty()) {
+            LinkService.start(this)
+            app.link.nudge()
+        }
+    }
+
+    private enum class Screen { Onboarding, Home, Pair, Paired }
 
     @Composable
     private fun App(app: CompanionApp) {
+        val pcs by app.pcStore.changes.collectAsStateWithLifecycle()
+        val removedBy by app.link.removedBy.collectAsStateWithLifecycle()
         var screen by rememberSaveable {
             val ready = requiredLeft(onboardingRows(Build.VERSION.SDK_INT, AccessGrants.current(app))) == 0
-            mutableStateOf(if (ready) Screen.Pair else Screen.Onboarding)
+            mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
         var pairedName by rememberSaveable { mutableStateOf("") }
-        when (screen) {
-            Screen.Onboarding -> OnboardingScreen(onContinue = { screen = Screen.Pair })
-            Screen.Pair -> PairScreen(app.link, onBack = null, onPaired = { pairedName = it.name; screen = Screen.Paired })
-            Screen.Paired -> {
-                BackHandler { screen = Screen.Pair }
-                PairedScreen(pairedName, onDone = { screen = Screen.Pair })
+        // With no PC there is nothing to show on Home: pairing is the first screen.
+        val shown = if (screen == Screen.Home && pcs.isEmpty()) Screen.Pair else screen
+        when (shown) {
+            Screen.Onboarding -> OnboardingScreen(onContinue = {
+                LinkService.start(app)
+                screen = Screen.Home
+            })
+            Screen.Home -> HomeScreen(app.pcStore, app.link, onPairAnother = { screen = Screen.Pair })
+            Screen.Pair -> {
+                val back = if (pcs.isEmpty()) null else ({ screen = Screen.Home })
+                if (back != null) BackHandler(onBack = back)
+                PairScreen(app.link, onBack = back, onPaired = {
+                    pairedName = it.name
+                    LinkService.start(app)
+                    screen = Screen.Paired
+                })
             }
+            Screen.Paired -> {
+                BackHandler { screen = Screen.Home }
+                PairedScreen(pairedName, onDone = { screen = Screen.Home })
+            }
+        }
+        removedBy.firstOrNull()?.let { name ->
+            AlertDialog(
+                onDismissRequest = app.link::acknowledgeRemoval,
+                text = { Text("$name removed this phone") },
+                confirmButton = { TextButton(app.link::acknowledgeRemoval) { Text("OK") } },
+            )
         }
     }
 }

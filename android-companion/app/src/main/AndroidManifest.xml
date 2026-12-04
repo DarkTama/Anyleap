@@ -31,6 +31,18 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".platform.LinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Not exported: only the system delivers the boot broadcast here. -->
+        <receiver android:name=".platform.BootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Exported for the system only: the bind permission is held by nothing else. -->
         <service
             android:name=".platform.CompanionNotificationListener"

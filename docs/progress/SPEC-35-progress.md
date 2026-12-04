@@ -57,7 +57,8 @@
 - [x] PC announcement: UDP 4182 beacon every 2 s while the server listens, private-LAN interfaces only
 - [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
-- [ ] `ForegroundService`, multi-PC in the app
+- [x] `ForegroundService` (`connectedDevice`), multi-PC, Home, unpair both ways, rediscovery after an address change
+- [ ] On-phone check of 1b-2: pair (QR and PIN), screen off, Wi-Fi off/on, process death, unpair both ways; reboot by the maintainer
 - [x] Pairing screens (QR / PIN)
 - [x] Keystore-wrapped private key
 - [x] Permission onboarding
@@ -69,13 +70,14 @@
 - [ ] `adb` awareness both sides + foreign-device warning (phone and PC)
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
-- [ ] Paired-PC list with "may manage settings" switch and unpair
+- [ ] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines (not built in 1b-2)
 
 ### Phase 2 — Notifications
 - [ ] Real-time push and Messages
 - [ ] Inline reply and two-way dismiss
 - [ ] DND toggle
 - [ ] Notification forwarding filter on the phone
+- [ ] "May manage settings" switch per PC (arrives with the first manageable setting; not built in 1b-2)
 
 ### Phase 3 — Money
 - [ ] Parser moved into `anyleap-proto`

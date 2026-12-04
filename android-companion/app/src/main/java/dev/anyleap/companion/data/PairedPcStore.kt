@@ -15,6 +15,8 @@ data class PairedPc(
     val fingerprint: String,
     val lastAddress: String?,
     val pairedAtMs: Long,
+    /** When the link to this PC was last up. */
+    val lastSeenMs: Long? = null,
 )
 
 /** The paired PCs in `pcs.json`. One instance per file; an unreadable file counts as no PCs. */
@@ -44,6 +46,7 @@ class PairedPcStore(private val file: File) {
                 .put("fingerprint", pc.fingerprint)
                 .put("lastAddress", pc.lastAddress)
                 .put("pairedAtMs", pc.pairedAtMs)
+                .put("lastSeenMs", pc.lastSeenMs)
         })
         file.writeAtomically(json.toString().toByteArray())
         state.value = pcs
@@ -64,6 +67,7 @@ class PairedPcStore(private val file: File) {
                     fingerprint = o.getString("fingerprint"),
                     lastAddress = if (o.has("lastAddress")) o.getString("lastAddress") else null,
                     pairedAtMs = o.getLong("pairedAtMs"),
+                    lastSeenMs = if (o.has("lastSeenMs")) o.getLong("lastSeenMs") else null,
                 )
             }
         } catch (e: JSONException) {
