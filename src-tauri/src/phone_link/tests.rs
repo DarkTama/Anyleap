@@ -3,6 +3,10 @@ use super::pairing::PairingWindow;
 use super::server::{LinkServer, LinkStatus};
 use super::store::{LinkIdentity, PhoneTrustStore};
 use super::{should_listen, PhoneLink};
+use anyleap_proto::beacon::PcBeacon;
+use anyleap_proto::client::{
+    LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
+};
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::phone::{PairingProof, PhoneMsg, RefuseReason};
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
@@ -513,4 +517,286 @@ async fn unauthenticated_handshakes_are_capped() {
     let (_endpoint, next) = silent(port).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(next.close_reason().is_none());
+}
+
+// --- The real phone-side client against the real server ---
+
+type States = Arc<Mutex<Vec<(String, LinkState)>>>;
+
+struct Recorder(States);
+
+impl LinkListener for Recorder {
+    fn on_state(&self, pc_id: String, state: LinkState) {
+        self.0.lock().unwrap().push((pc_id, state));
+    }
+}
+
+fn companion() -> (Arc<Companion>, States) {
+    let id = new_phone();
+    let states = States::default();
+    let link = Companion::new(
+        id.cert.to_vec(),
+        id.key,
+        "Stand-in".into(),
+        Box::new(Recorder(states.clone())),
+    );
+    (link, states)
+}
+
+/// Run a blocking client call off the test's reactor, which also drives the server.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+fn target(fp: &str, port: u16, host: &str) -> PcTarget {
+    PcTarget {
+        pc_id: fp[..16].into(),
+        name: "PC".into(),
+        hosts: vec![host.into()],
+        port,
+        fingerprint: fp.into(),
+    }
+}
+
+async fn wait_state(states: &States, pc_id: &str, want: fn(&LinkState) -> bool, secs: u64) {
+    let found = async {
+        loop {
+            let last = states
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(id, _)| id == pc_id)
+                .map(|(_, s)| s.clone());
+            if last.is_some_and(|s| want(&s)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    if timeout(Duration::from_secs(secs), found).await.is_err() {
+        panic!("state never reached: {:?}", states.lock().unwrap());
+    }
+}
+
+fn online(s: &LinkState) -> bool {
+    *s == LinkState::Online
+}
+
+fn offline(s: &LinkState) -> bool {
+    matches!(s, LinkState::Offline { .. })
+}
+
+fn removed(s: &LinkState) -> bool {
+    *s == LinkState::Removed
+}
+
+/// A desktop lifecycle with one paired and connected companion.
+async fn paired_desk() -> (Desk, Arc<Companion>, States, PcTarget) {
+    let desk = desk();
+    let (_, token, _) = desk.link.start_pairing().await.unwrap();
+    let (phone, states) = companion();
+    let t = target(
+        &desk.link.identity.fingerprint(),
+        desk.addr.port(),
+        "127.0.0.1",
+    );
+    let p = phone.clone();
+    let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
+        .await
+        .unwrap();
+    phone.set_pcs(vec![paired.clone()]);
+    wait_state(&states, &paired.pc_id, online, 5).await;
+    (desk, phone, states, paired)
+}
+
+#[tokio::test]
+async fn qr_pair_then_online() {
+    let (desk, _phone, _states, paired) = paired_desk().await;
+    assert_eq!(paired.pc_id, desk.link.identity.pc_id());
+    assert_eq!(paired.name, super::server::pc_name());
+    let listed = desk.link.phones();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].connected);
+}
+
+/// Send `beacon` to a loopback port until the client has had time to hear it.
+fn beacon_to(port: u16, beacon: PcBeacon) {
+    tokio::spawn(async move {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for _ in 0..20 {
+            let _ = socket.send_to(&beacon.encode(), ("127.0.0.1", port)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+fn beacon_for(fp: &str, port: u16) -> PcBeacon {
+    PcBeacon {
+        proto: 1,
+        pc_id: fp[..16].into(),
+        name: "Beacon PC".into(),
+        port,
+        fingerprint: fp.into(),
+    }
+}
+
+async fn discover_one(phone: &Arc<Companion>, fp: &str, link_port: u16) -> PcTarget {
+    let listen = free_port().port();
+    beacon_to(listen, beacon_for(fp, link_port));
+    let p = phone.clone();
+    let mut found = blocking(move || p.discover_on(listen, 1)).await;
+    assert_eq!(found.len(), 1, "deduplicated by pc id: {found:?}");
+    let b = found.remove(0);
+    PcTarget {
+        pc_id: b.pc_id,
+        name: b.name,
+        hosts: vec![b.host],
+        port: b.port,
+        fingerprint: b.fingerprint,
+    }
+}
+
+#[tokio::test]
+async fn pin_pair_pins_beacon_fingerprint() {
+    let pc = pc().await;
+    let (pin, _, _) = pc.window.open();
+    let fp = pc.server.fingerprint();
+    let (phone, _) = companion();
+    let found = discover_one(&phone, &fp, pc.server.local_port()).await;
+    assert_eq!(found.fingerprint, fp);
+    let p = phone.clone();
+    let paired = blocking(move || p.pair(found, PairProof::Pin { pin }))
+        .await
+        .unwrap();
+    assert_eq!(paired.fingerprint, fp);
+    assert!(!pc.store.is_empty());
+}
+
+/// A server that only records whether the client sent anything after the TLS handshake.
+fn silent_server() -> (u16, Identity, tokio::task::JoinHandle<bool>) {
+    let id = new_phone();
+    let endpoint = quinn::Endpoint::server(
+        anyleap_proto::tls::server_config(&id).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let saw = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        // Ends with an error when the client closes without having opened a stream.
+        let sent = timeout(WAIT, conn.accept_bi()).await.unwrap().is_ok();
+        sent || conn.stats().frame_rx.stream > 0 || conn.stats().frame_rx.datagram > 0
+    });
+    (port, id, saw)
+}
+
+#[tokio::test]
+async fn fingerprint_mismatch_sends_nothing() {
+    let (port, _id, saw) = silent_server();
+    let (phone, _) = companion();
+    let wrong = target(&"ab".repeat(32), port, "127.0.0.1");
+    let result = blocking(move || {
+        phone.pair(
+            wrong,
+            PairProof::Pin {
+                pin: "123456".into(),
+            },
+        )
+    })
+    .await;
+    assert_eq!(result, Err(LinkError::FingerprintMismatch));
+    assert!(!saw.await.unwrap(), "the phone sent data to an unpinned PC");
+}
+
+#[tokio::test]
+async fn fetch_fingerprint_sends_nothing() {
+    let (port, id, saw) = silent_server();
+    let (phone, _) = companion();
+    let got = blocking(move || phone.fetch_fingerprint("127.0.0.1".into(), port)).await;
+    assert_eq!(got, Ok(fingerprint(&id.cert)));
+    assert!(!saw.await.unwrap());
+}
+
+#[tokio::test]
+async fn reconnect_after_server_restart() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let server = desk.link.server().unwrap();
+    server.stop();
+    *desk.link.server.lock().unwrap() = None;
+    drop(server);
+    wait_state(&states, &paired.pc_id, offline, 5).await;
+    desk.link.sync().await.unwrap();
+    phone.nudge();
+    wait_state(&states, &paired.pc_id, online, 5).await;
+}
+
+#[tokio::test]
+async fn stale_address_recovers_via_beacon() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let mut stale = paired.clone();
+    stale.hosts = vec!["127.0.0.2".into()];
+    phone.set_pcs(vec![stale]);
+    wait_state(&states, &paired.pc_id, offline, 10).await;
+    let found = discover_one(&phone, &paired.fingerprint, desk.addr.port()).await;
+    assert_eq!(found.pc_id, paired.pc_id);
+    phone.update_hosts(found.pc_id, found.hosts);
+    wait_state(&states, &paired.pc_id, online, 5).await;
+}
+
+#[tokio::test]
+async fn phone_unpair_removes_phone_on_desktop() {
+    let (desk, phone, _states, paired) = paired_desk().await;
+    desk.link.cancel_pairing().await.unwrap();
+    let pc_id = paired.pc_id.clone();
+    blocking(move || phone.unpair(pc_id)).await;
+    let gone = async {
+        while !desk.link.phones().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, gone).await.expect("phone still listed");
+    // Nothing left to serve, so the port is freed.
+    assert_not_listening(desk.addr).await;
+    assert!(!desk.events.lock().unwrap().last().unwrap().1);
+}
+
+#[tokio::test]
+async fn desktop_unpair_stops_retries() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let device_id = desk.link.phones()[0].phone.device_id.clone();
+    desk.link.unpair(&device_id).await.unwrap();
+    wait_state(&states, &paired.pc_id, removed, 5).await;
+    let seen = states.lock().unwrap().len();
+    phone.nudge();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(states.lock().unwrap().len(), seen, "still retrying");
+}
+
+#[tokio::test]
+async fn reconnect_refused_as_not_paired_is_removed() {
+    // The phone was offline while the desktop forgot it.
+    let pc = pc().await;
+    pc.window.open();
+    let (phone, states) = companion();
+    let t = target(
+        &pc.server.fingerprint(),
+        pc.server.local_port(),
+        "127.0.0.1",
+    );
+    let pc_id = t.pc_id.clone();
+    phone.set_pcs(vec![t]);
+    wait_state(&states, &pc_id, removed, 5).await;
+}
+
+#[tokio::test]
+async fn one_offline_pc_does_not_block_another() {
+    let (_desk, phone, states, paired) = paired_desk().await;
+    let offline_pc = target(&"cd".repeat(32), free_port().port(), "127.0.0.1");
+    phone.set_pcs(vec![]);
+    states.lock().unwrap().clear();
+    phone.set_pcs(vec![offline_pc.clone(), paired.clone()]);
+    // Well inside the unreachable PC's connect timeout.
+    wait_state(&states, &paired.pc_id, online, 3).await;
+    wait_state(&states, &offline_pc.pc_id, offline, 10).await;
 }

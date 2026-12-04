@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HELLO: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 64;
 /// Unpaired connections that may be waiting in the handshake at once.
@@ -28,13 +29,20 @@ pub struct LinkStatus {
     pub connected: bool,
 }
 
+struct Peer {
+    conn: quinn::Connection,
+    name: String,
+    /// The control stream; held while `Welcome` is written so nothing overtakes it.
+    send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+}
+
 pub struct LinkServer {
     endpoint: quinn::Endpoint,
     port: u16,
     identity: Arc<LinkIdentity>,
     store: Arc<PhoneTrustStore>,
     window: Arc<PairingWindow>,
-    connected: Mutex<HashMap<String, (quinn::Connection, String)>>,
+    connected: Mutex<HashMap<String, Peer>>,
     events: broadcast::Sender<LinkStatus>,
     pending: Semaphore,
 }
@@ -90,10 +98,33 @@ impl LinkServer {
 
     pub fn disconnect(&self, device_id: &str) {
         let mut connected = self.connected.lock().unwrap();
-        if let Some((conn, name)) = connected.remove(device_id) {
-            conn.close(0u32.into(), b"disconnected");
-            self.emit(device_id, name, false);
+        if let Some(peer) = connected.remove(device_id) {
+            peer.conn.close(0u32.into(), b"disconnected");
+            self.emit(device_id, peer.name, false);
         }
+    }
+
+    /// Tell a connected phone it has been removed, then close.
+    pub async fn unpair(&self, device_id: &str) {
+        let removed = self.connected.lock().unwrap().remove(device_id);
+        let Some(peer) = removed else { return };
+        // Delivered before returning, because the caller may stop the server next. The phone
+        // closes once it has read it: closing from here first would discard the frame.
+        let _ = timeout(CLOSE_TIMEOUT, async {
+            let mut send = peer.send.lock().await;
+            write_frame(&mut *send, &PhoneMsg::Unpair {}).await?;
+            let _ = send.finish();
+            peer.conn.closed().await;
+            std::io::Result::Ok(())
+        })
+        .await;
+        peer.conn.close(0u32.into(), b"unpaired");
+        // Emitted last: the listener stops an idle server, which would cut the delivery.
+        self.emit(device_id, peer.name, false);
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.identity.fingerprint()
     }
 
     pub fn stop(&self) {
@@ -191,8 +222,8 @@ impl LinkServer {
             Err(reason) => {
                 let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
                 let _ = send.finish();
-                // Let the reply be delivered before the close discards it.
-                let _ = timeout(Duration::from_secs(2), send.stopped()).await;
+                // The phone closes once it has read the reply; closing first would discard it.
+                let _ = timeout(CLOSE_TIMEOUT, conn.closed()).await;
                 conn.close(2u32.into(), b"refused");
                 return;
             }
@@ -200,13 +231,18 @@ impl LinkServer {
 
         drop(slot);
 
+        let send = Arc::new(tokio::sync::Mutex::new(send));
+        let mut writer = send.lock().await;
         // Registered before `Welcome`, so a welcomed phone is always listed.
         {
             let mut connected = self.connected.lock().unwrap();
-            if let Some((older, _)) =
-                connected.insert(device_id.clone(), (conn.clone(), name.clone()))
-            {
-                older.close(0u32.into(), b"replaced");
+            let peer = Peer {
+                conn: conn.clone(),
+                name: name.clone(),
+                send: send.clone(),
+            };
+            if let Some(older) = connected.insert(device_id.clone(), peer) {
+                older.conn.close(0u32.into(), b"replaced");
             }
             self.emit(&device_id, name, true);
         }
@@ -221,9 +257,17 @@ impl LinkServer {
             pc_id: self.identity.pc_id(),
             pc_name: pc_name(),
         };
-        if write_frame(&mut send, &welcome).await.is_ok() {
-            // No message kinds are handled yet; read until the phone goes away.
-            while let Ok(Some(_)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {}
+        let welcomed = write_frame(&mut *writer, &welcome).await.is_ok();
+        drop(writer);
+        if welcomed {
+            while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
+                if msg == (PhoneMsg::Unpair {}) {
+                    eprintln!("[phone-link] {device_id} unpaired itself");
+                    self.store.remove(&device_id);
+                    self.disconnect(&device_id);
+                    return;
+                }
+            }
         }
         conn.close(0u32.into(), b"bye");
 
@@ -231,10 +275,10 @@ impl LinkServer {
         // A newer connection for this phone owns the entry now.
         if connected
             .get(&device_id)
-            .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
+            .is_some_and(|p| p.conn.stable_id() == conn.stable_id())
         {
-            if let Some((_, name)) = connected.remove(&device_id) {
-                self.emit(&device_id, name, false);
+            if let Some(peer) = connected.remove(&device_id) {
+                self.emit(&device_id, peer.name, false);
             }
         }
     }

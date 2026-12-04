@@ -61,7 +61,9 @@ jobs:
 
       - name: Check exported Kotlin functions
         run: |
-          for name in generateIdentity certFingerprint phoneAlpn protoVersion; do
+          for name in generateIdentity certFingerprint phoneAlpn protoVersion \
+              PhoneLink LinkListener PcTarget PairProof LinkState LinkException PcBeaconInfo QrPairing \
+              parsePairingQr shortCode setPcs nudge unpair discover fetchFingerprint updateHosts shutdown; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

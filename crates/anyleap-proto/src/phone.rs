@@ -40,6 +40,8 @@ pub enum PhoneMsg {
     Refused {
         reason: RefuseReason,
     },
+    /// Either side forgets the other.
+    Unpair {},
 }
 
 const URI_PREFIX: &str = "anyleap-phone://pair?";

@@ -55,7 +55,8 @@
 - [ ] Proof: can the app discover its own `_adb-tls-connect._tcp` service through `NsdManager` (record yes/no only)
 - [ ] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
 - [ ] PC announcement (discovery)
-- [ ] Link client, `ForegroundService`, multi-PC
+- [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
+- [ ] `ForegroundService`, multi-PC in the app
 - [ ] Pairing screens (QR / PIN)
 - [ ] Keystore-wrapped private key
 - [ ] Android backup disabled

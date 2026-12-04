@@ -76,7 +76,7 @@ impl PhoneLink {
     }
 
     /// Start or stop the server so that it matches `should_listen`.
-    pub async fn sync(&self) -> Result<(), String> {
+    pub async fn sync(self: &Arc<Self>) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         let wanted = should_listen(self.store.is_empty(), self.window.is_open());
         match self.server() {
@@ -84,16 +84,28 @@ impl PhoneLink {
                 let server = self.start_server().await?;
                 *self.server.lock().unwrap() = Some(server);
             }
-            Some(server) if !wanted => {
-                server.stop();
-                *self.server.lock().unwrap() = None;
-            }
+            Some(server) if !wanted => self.stop_server(server),
             _ => {}
         }
         Ok(())
     }
 
-    async fn start_server(&self) -> Result<Arc<LinkServer>, String> {
+    fn stop_server(&self, server: Arc<LinkServer>) {
+        server.stop();
+        *self.server.lock().unwrap() = None;
+    }
+
+    /// `sync` that never starts: a phone that unpaired itself may leave nothing to serve.
+    async fn stop_if_idle(&self) {
+        let _guard = self.lifecycle.lock().await;
+        if let Some(server) = self.server() {
+            if !should_listen(self.store.is_empty(), self.window.is_open()) {
+                self.stop_server(server);
+            }
+        }
+    }
+
+    async fn start_server(self: &Arc<Self>) -> Result<Arc<LinkServer>, String> {
         // A just-stopped endpoint releases its socket asynchronously, so retry briefly.
         let mut attempts = 0;
         let server = loop {
@@ -112,11 +124,18 @@ impl PhoneLink {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let (mut events, notify) = (server.subscribe(), self.notify.clone());
+        let link = Arc::downgrade(self);
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 match events.recv().await {
-                    Ok(status) => notify(status),
+                    Ok(status) => {
+                        let gone = !status.connected;
+                        notify(status);
+                        if let Some(link) = link.upgrade().filter(|_| gone) {
+                            link.stop_if_idle().await;
+                        }
+                    }
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => break,
                 }
@@ -144,7 +163,7 @@ impl PhoneLink {
         Ok((pin, token, expires))
     }
 
-    pub async fn cancel_pairing(&self) -> Result<(), String> {
+    pub async fn cancel_pairing(self: &Arc<Self>) -> Result<(), String> {
         self.window.close();
         self.sync().await
     }
@@ -164,11 +183,11 @@ impl PhoneLink {
             .collect()
     }
 
-    pub async fn unpair(&self, device_id: &str) -> Result<(), String> {
+    pub async fn unpair(self: &Arc<Self>, device_id: &str) -> Result<(), String> {
         // Store first: a handshake in flight re-checks it after registering.
         self.store.remove(device_id);
         if let Some(server) = self.server() {
-            server.disconnect(device_id);
+            server.unpair(device_id).await;
         }
         self.sync().await
     }
