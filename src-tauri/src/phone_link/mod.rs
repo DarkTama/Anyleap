@@ -7,11 +7,14 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use anyleap_proto::phone::{QrPayload, PHONE_LINK_PORT};
+use crate::kvm::discovery::broadcast_addr;
+use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
+use anyleap_proto::client::short_code;
+use anyleap_proto::phone::{QrPayload, PHONE_LINK_PORT, PHONE_PROTO_VERSION};
 use pairing::PairingWindow;
 use serde::Serialize;
 use server::{pc_name, LinkServer, LinkStatus};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +22,65 @@ use store::{LinkIdentity, PairedPhone, PhoneTrustStore};
 use tauri::{AppHandle, Emitter, Manager};
 
 const STATUS_EVENT: &str = "phone-link-status";
+const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Adapter names that never carry the phone's LAN (VPN and virtual switches).
+const VIRTUAL_ADAPTERS: [&str; 13] = [
+    "vpn",
+    "tailscale",
+    "zerotier",
+    "wireguard",
+    "openvpn",
+    "tap",
+    "tun",
+    "virtual",
+    "vethernet",
+    "vmware",
+    "hyper-v",
+    "docker",
+    "wsl",
+];
+
+/// `(local address, broadcast destination)` per private-LAN interface in `(name, ip, netmask)`.
+pub(crate) fn beacon_routes(
+    interfaces: &[(String, Ipv4Addr, Ipv4Addr)],
+) -> Vec<(Ipv4Addr, SocketAddr)> {
+    interfaces
+        .iter()
+        .filter(|(name, ip, _)| {
+            let name = name.to_lowercase();
+            ip.is_private() && !VIRTUAL_ADAPTERS.iter().any(|v| name.contains(v))
+        })
+        .map(|(_, ip, mask)| (*ip, (broadcast_addr(*ip, *mask), BEACON_PORT).into()))
+        .collect()
+}
+
+fn lan_beacon_routes() -> Vec<(Ipv4Addr, SocketAddr)> {
+    let interfaces: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) => Some((i.name, v4.ip, v4.netmask)),
+            _ => None,
+        })
+        .collect();
+    beacon_routes(&interfaces)
+}
+
+async fn send_beacon(routes: &[(Ipv4Addr, SocketAddr)], datagram: &[u8]) {
+    for (local, dest) in routes {
+        // A socket per interface, so the broadcast leaves on that interface.
+        let sent = async {
+            let socket = tokio::net::UdpSocket::bind((*local, 0)).await?;
+            socket.set_broadcast(true)?;
+            socket.send_to(datagram, dest).await
+        };
+        // Best effort: an interface may disappear at any time.
+        let _ = sent.await;
+    }
+}
+
+type BeaconRoutes = Arc<dyn Fn() -> Vec<(Ipv4Addr, SocketAddr)> + Send + Sync>;
 
 pub(crate) fn should_listen(store_empty: bool, window_open: bool) -> bool {
     !store_empty || window_open
@@ -36,6 +98,7 @@ pub struct PhoneStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PairingInfo {
     pub pin: String,
+    pub short_code: String,
     pub qr_uri: String,
     pub expires_at_ms: i64,
 }
@@ -52,6 +115,8 @@ pub struct PhoneLink {
     /// Serialises start/stop decisions.
     lifecycle: tokio::sync::Mutex<()>,
     notify: Notify,
+    /// Unset (no beacon) unless the app, or a test, provides it.
+    beacon_routes: Mutex<Option<BeaconRoutes>>,
 }
 
 impl PhoneLink {
@@ -68,7 +133,42 @@ impl PhoneLink {
             server: Mutex::default(),
             lifecycle: Default::default(),
             notify: Arc::new(notify),
+            beacon_routes: Mutex::default(),
         }))
+    }
+
+    /// Where to announce this PC while the server listens.
+    pub(crate) fn set_beacon_routes(
+        &self,
+        routes: impl Fn() -> Vec<(Ipv4Addr, SocketAddr)> + Send + Sync + 'static,
+    ) {
+        *self.beacon_routes.lock().unwrap() = Some(Arc::new(routes));
+    }
+
+    /// Announce every 2 s for as long as `server` is the running one.
+    fn spawn_beacon(self: &Arc<Self>, server: &Arc<LinkServer>) {
+        let Some(routes) = self.beacon_routes.lock().unwrap().clone() else {
+            return;
+        };
+        let datagram = PcBeacon {
+            proto: PHONE_PROTO_VERSION,
+            pc_id: self.identity.pc_id(),
+            name: pc_name(),
+            port: server.local_port(),
+            fingerprint: self.identity.fingerprint(),
+        }
+        .encode();
+        let (link, server) = (Arc::downgrade(self), Arc::downgrade(server));
+        tokio::spawn(async move {
+            let current = || {
+                let running = link.upgrade()?.server()?;
+                std::ptr::eq(Arc::as_ptr(&running), server.as_ptr()).then_some(())
+            };
+            while current().is_some() {
+                send_beacon(&routes(), &datagram).await;
+                tokio::time::sleep(BEACON_INTERVAL).await;
+            }
+        });
     }
 
     fn server(&self) -> Option<Arc<LinkServer>> {
@@ -82,7 +182,8 @@ impl PhoneLink {
         match self.server() {
             None if wanted => {
                 let server = self.start_server().await?;
-                *self.server.lock().unwrap() = Some(server);
+                *self.server.lock().unwrap() = Some(server.clone());
+                self.spawn_beacon(&server);
             }
             Some(server) if !wanted => self.stop_server(server),
             _ => {}
@@ -220,6 +321,7 @@ pub fn init(app: &AppHandle) {
         Ok(link) => link,
         Err(e) => return eprintln!("[phone-link] {e}"),
     };
+    link.set_beacon_routes(lan_beacon_routes);
     app.manage(link.clone());
     tauri::async_runtime::spawn(async move {
         if let Err(e) = link.sync().await {
@@ -255,6 +357,7 @@ pub async fn phone_link_start_pairing(app: AppHandle) -> Result<PairingInfo, Str
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
     Ok(PairingInfo {
+        short_code: short_code(link.identity.fingerprint()),
         pin,
         qr_uri,
         expires_at_ms,
@@ -264,6 +367,12 @@ pub async fn phone_link_start_pairing(app: AppHandle) -> Result<PairingInfo, Str
 #[tauri::command]
 pub async fn phone_link_cancel_pairing(app: AppHandle) -> Result<(), String> {
     state(&app)?.cancel_pairing().await
+}
+
+/// The PIN to show now, `None` once the window is closed or expired.
+#[tauri::command]
+pub fn phone_link_current_pin(app: AppHandle) -> Option<String> {
+    state(&app).ok()?.window.pin()
 }
 
 #[tauri::command]

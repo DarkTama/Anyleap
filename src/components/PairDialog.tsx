@@ -11,6 +11,7 @@ import { upsertSaved } from "@/lib/savedDevices";
 import { resolveDeviceTarget } from "@/lib/deviceStatus";
 import { syncDevicesAndMigrate } from "@/lib/deviceSync";
 import { useQrPairingSession, type QrPaired } from "@/lib/qrPairingSession";
+import { CompanionPairPanel } from "@/components/phone/CompanionPairPanel";
 import type { MdnsService, SavedDevice } from "@/lib/types";
 
 type Mode = "qr" | "mdns" | "manual";
@@ -24,6 +25,7 @@ export function PairDialog({ onClose }: { onClose: () => void }) {
   const setError = useAppStore((s) => s.setError);
 
   const [mode, setMode] = useState<Mode>("qr");
+  const [companion, setCompanion] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -115,7 +117,7 @@ export function PairDialog({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const qr = useQrPairingSession(mode === "qr", {
+  const qr = useQrPairingSession(!companion && mode === "qr", {
     discover: () => discoverWireless().catch(() => []),
     pair: pairDevice,
     onPaired: (r) => void connectAfterPair(r),
@@ -211,188 +213,216 @@ export function PairDialog({ onClose }: { onClose: () => void }) {
   return (
     <Card>
       <CardHeader className="flex-row items-center justify-between">
-        <CardTitle>Add wireless device</CardTitle>
+        <CardTitle>{companion ? "Pair a phone" : "Add wireless device"}</CardTitle>
         <Button size="icon" variant="ghost" onClick={onClose} aria-label="Close">
           <X className="h-4 w-4" />
         </Button>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex gap-2">
+        <div className="flex gap-2" role="group" aria-label="How to connect">
           <Button
             size="sm"
-            variant={mode === "qr" ? "default" : "outline"}
-            onClick={() => switchMode("qr")}
+            variant={companion ? "outline" : "default"}
+            aria-pressed={!companion}
+            onClick={() => setCompanion(false)}
           >
-            QR code
+            Wireless debugging
           </Button>
           <Button
             size="sm"
-            variant={mode === "mdns" ? "default" : "outline"}
-            onClick={() => switchMode("mdns")}
+            variant={companion ? "default" : "outline"}
+            aria-pressed={companion}
+            onClick={() => {
+              setError(null);
+              setCompanion(true);
+            }}
           >
-            Auto-discover
-          </Button>
-          <Button
-            size="sm"
-            variant={mode === "manual" ? "default" : "outline"}
-            onClick={() => switchMode("manual")}
-          >
-            Manual
+            Phone (Companion)
           </Button>
         </div>
 
-        {mode === "qr" && (
-          <div className="space-y-3">
-            <p className="text-xs text-text-muted">
-              On your phone: Settings → Developer options → <b className="text-text-strong">Wireless debugging</b> →{" "}
-              <b className="text-text-strong">Pair device with QR code</b>, then scan this:
-            </p>
-            <div className="relative flex justify-center rounded-md bg-white p-4">
-              {challenge ? (
-                <QRCodeSVG
-                  value={challenge.payload}
-                  size={208}
-                  fgColor="#000000"
-                  bgColor="#ffffff"
-                />
-              ) : (
-                <div className="flex h-[208px] w-[208px] items-center justify-center text-center text-sm text-neutral-500">
-                  {qr.phase === "expired"
-                    ? "Expired"
-                    : qr.phase === "failed"
-                      ? "Pairing failed"
-                      : "No active code"}
-                </div>
-              )}
-            </div>
-            {qr.phase === "listening" && (
-              <p className="text-center text-xs text-text-muted">Code refreshes in {mmss}</p>
-            )}
-            {qr.phase === "failed" && qr.error && (
-              <p className="text-xs text-red-400">Pairing failed: {qr.error}</p>
-            )}
-            <div className="flex items-center justify-between">
-              <p className="flex items-center gap-2 text-xs text-text-muted">
-                {qrBusy && <Loader2 className="h-3.5 w-3.5 animate-spin text-gold-400" />}
-                {qrStatus ?? (qr.phase === "expired" ? "Code expired." : "")}
-              </p>
-              {(qr.phase === "expired" || qr.phase === "failed" || qr.phase === "listening") && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setError(null);
-                    setQrStatus(null);
-                    qr.restart();
-                  }}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  {qr.phase === "expired"
-                    ? "Expired – Refresh"
-                    : qr.phase === "failed"
-                      ? "Try again"
-                      : "New code"}
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {mode === "mdns" && (
-          <div className="space-y-2">
-            <p className="text-xs text-text-muted">
-              On your phone: <b className="text-text-strong">Wireless debugging</b> → <b className="text-text-strong">Pair device with pairing code</b>,
-              then Refresh.
-            </p>
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-text-muted">
-                Discovered pairing endpoints
-              </label>
-              <Button size="sm" variant="outline" onClick={refreshServices} disabled={busy}>
-                <RefreshCw className={busy ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
-                Refresh
+        {companion ? (
+          <CompanionPairPanel onClose={onClose} />
+        ) : (
+          <>
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant={mode === "qr" ? "default" : "outline"}
+                onClick={() => switchMode("qr")}
+              >
+                QR code
+              </Button>
+              <Button
+                size="sm"
+                variant={mode === "mdns" ? "default" : "outline"}
+                onClick={() => switchMode("mdns")}
+              >
+                Auto-discover
+              </Button>
+              <Button
+                size="sm"
+                variant={mode === "manual" ? "default" : "outline"}
+                onClick={() => switchMode("manual")}
+              >
+                Manual
               </Button>
             </div>
-            {pairingServices.length === 0 ? (
-              <p className="text-xs text-text-muted">
-                None found yet. Open the pairing screen, then Refresh. If nothing appears,
-                your network may block mDNS — use Manual.
-              </p>
-            ) : (
-              <select
-                className={selectClass}
-                value={selected}
-                onChange={(e) => setSelected(e.target.value)}
-              >
-                <option value="">Select a device…</option>
-                {pairingServices.map((s) => (
-                  <option key={`${s.host}:${s.port}`} value={`${s.host}:${s.port}`}>
-                    {s.host}:{s.port}
-                  </option>
-                ))}
-              </select>
+
+            {mode === "qr" && (
+              <div className="space-y-3">
+                <p className="text-xs text-text-muted">
+                  On your phone: Settings → Developer options → <b className="text-text-strong">Wireless debugging</b> →{" "}
+                  <b className="text-text-strong">Pair device with QR code</b>, then scan this:
+                </p>
+                <div className="relative flex justify-center rounded-md bg-white p-4">
+                  {challenge ? (
+                    <QRCodeSVG
+                      value={challenge.payload}
+                      size={208}
+                      fgColor="#000000"
+                      bgColor="#ffffff"
+                    />
+                  ) : (
+                    <div className="flex h-[208px] w-[208px] items-center justify-center text-center text-sm text-neutral-500">
+                      {qr.phase === "expired"
+                        ? "Expired"
+                        : qr.phase === "failed"
+                          ? "Pairing failed"
+                          : "No active code"}
+                    </div>
+                  )}
+                </div>
+                {qr.phase === "listening" && (
+                  <p className="text-center text-xs text-text-muted">Code refreshes in {mmss}</p>
+                )}
+                {qr.phase === "failed" && qr.error && (
+                  <p className="text-xs text-red-400">Pairing failed: {qr.error}</p>
+                )}
+                <div className="flex items-center justify-between">
+                  <p className="flex items-center gap-2 text-xs text-text-muted">
+                    {qrBusy && <Loader2 className="h-3.5 w-3.5 animate-spin text-gold-400" />}
+                    {qrStatus ?? (qr.phase === "expired" ? "Code expired." : "")}
+                  </p>
+                  {(qr.phase === "expired" || qr.phase === "failed" || qr.phase === "listening") && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setError(null);
+                        setQrStatus(null);
+                        qr.restart();
+                      }}
+                    >
+                      <RefreshCw className="h-4 w-4" />
+                      {qr.phase === "expired"
+                        ? "Expired – Refresh"
+                        : qr.phase === "failed"
+                          ? "Try again"
+                          : "New code"}
+                    </Button>
+                  )}
+                </div>
+              </div>
             )}
-            <input
-              className={selectClass}
-              placeholder="6-digit pairing code"
-              inputMode="numeric"
-              value={mdnsCode}
-              onChange={(e) => setMdnsCode(e.target.value)}
-            />
-            <Button
-              onClick={pairViaMdns}
-              disabled={busy || !selected || mdnsCode.trim().length !== 6}
-            >
-              Pair &amp; connect
-            </Button>
-          </div>
-        )}
 
-        {mode === "manual" && (
-          <div className="space-y-2">
-            <p className="text-xs text-text-muted">
-              On your phone: <b className="text-text-strong">Wireless debugging</b> → <b className="text-text-strong">Pair device with pairing code</b>.
-            </p>
-            <input
-              className={selectClass}
-              placeholder="Phone IP (e.g. 192.168.1.42)"
-              value={ip}
-              onChange={(e) => setIp(e.target.value)}
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                className={selectClass}
-                placeholder="Pairing port"
-                inputMode="numeric"
-                value={pairPort}
-                onChange={(e) => setPairPort(e.target.value)}
-              />
-              <input
-                className={selectClass}
-                placeholder="6-digit code"
-                inputMode="numeric"
-                value={pairCode}
-                onChange={(e) => setPairCode(e.target.value)}
-              />
-            </div>
-            <input
-              className={selectClass}
-              placeholder="Connect port (from Wireless debugging)"
-              inputMode="numeric"
-              value={connectPort}
-              onChange={(e) => setConnectPort(e.target.value)}
-            />
-            <p className="text-[11px] text-text-muted">
-              Pairing port + code come from the "Pair with code" dialog; the connect port is on
-              the main Wireless debugging screen.
-            </p>
-            <Button onClick={pairViaManual} disabled={busy}>
-              Pair &amp; connect
-            </Button>
-          </div>
-        )}
+            {mode === "mdns" && (
+              <div className="space-y-2">
+                <p className="text-xs text-text-muted">
+                  On your phone: <b className="text-text-strong">Wireless debugging</b> → <b className="text-text-strong">Pair device with pairing code</b>,
+                  then Refresh.
+                </p>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-text-muted">
+                    Discovered pairing endpoints
+                  </label>
+                  <Button size="sm" variant="outline" onClick={refreshServices} disabled={busy}>
+                    <RefreshCw className={busy ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+                    Refresh
+                  </Button>
+                </div>
+                {pairingServices.length === 0 ? (
+                  <p className="text-xs text-text-muted">
+                    None found yet. Open the pairing screen, then Refresh. If nothing appears,
+                    your network may block mDNS — use Manual.
+                  </p>
+                ) : (
+                  <select
+                    className={selectClass}
+                    value={selected}
+                    onChange={(e) => setSelected(e.target.value)}
+                  >
+                    <option value="">Select a device…</option>
+                    {pairingServices.map((s) => (
+                      <option key={`${s.host}:${s.port}`} value={`${s.host}:${s.port}`}>
+                        {s.host}:{s.port}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <input
+                  className={selectClass}
+                  placeholder="6-digit pairing code"
+                  inputMode="numeric"
+                  value={mdnsCode}
+                  onChange={(e) => setMdnsCode(e.target.value)}
+                />
+                <Button
+                  onClick={pairViaMdns}
+                  disabled={busy || !selected || mdnsCode.trim().length !== 6}
+                >
+                  Pair &amp; connect
+                </Button>
+              </div>
+            )}
 
-        {status && <p className="text-xs text-text-muted">{status}</p>}
+            {mode === "manual" && (
+              <div className="space-y-2">
+                <p className="text-xs text-text-muted">
+                  On your phone: <b className="text-text-strong">Wireless debugging</b> → <b className="text-text-strong">Pair device with pairing code</b>.
+                </p>
+                <input
+                  className={selectClass}
+                  placeholder="Phone IP (e.g. 192.168.1.42)"
+                  value={ip}
+                  onChange={(e) => setIp(e.target.value)}
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    className={selectClass}
+                    placeholder="Pairing port"
+                    inputMode="numeric"
+                    value={pairPort}
+                    onChange={(e) => setPairPort(e.target.value)}
+                  />
+                  <input
+                    className={selectClass}
+                    placeholder="6-digit code"
+                    inputMode="numeric"
+                    value={pairCode}
+                    onChange={(e) => setPairCode(e.target.value)}
+                  />
+                </div>
+                <input
+                  className={selectClass}
+                  placeholder="Connect port (from Wireless debugging)"
+                  inputMode="numeric"
+                  value={connectPort}
+                  onChange={(e) => setConnectPort(e.target.value)}
+                />
+                <p className="text-[11px] text-text-muted">
+                  Pairing port + code come from the "Pair with code" dialog; the connect port is on
+                  the main Wireless debugging screen.
+                </p>
+                <Button onClick={pairViaManual} disabled={busy}>
+                  Pair &amp; connect
+                </Button>
+              </div>
+            )}
+
+            {status && <p className="text-xs text-text-muted">{status}</p>}
+          </>
+        )}
       </CardContent>
     </Card>
   );

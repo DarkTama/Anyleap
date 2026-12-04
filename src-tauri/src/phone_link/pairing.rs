@@ -38,6 +38,16 @@ impl PairingWindow {
         (pin, token, expires_at)
     }
 
+    /// The PIN of the open window; it changes after a lockout.
+    pub fn pin(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.is_live())
+            .map(|s| s.gate.pin())
+    }
+
     pub fn close(&self) {
         *self.0.lock().unwrap() = None;
     }

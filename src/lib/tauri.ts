@@ -396,3 +396,25 @@ export const setTransferFoldersConfig = (
 
 export const getDefaultTransferFolders = () =>
   invoke<DefaultTransferFolders>("get_default_transfer_folders");
+
+// --- SPEC-35 ---
+export interface PhonePairingInfo {
+  pin: string;
+  shortCode: string;
+  qrUri: string;
+  expiresAtMs: number;
+}
+
+export interface PhoneLinkPhone {
+  deviceId: string;
+  name: string;
+  connected: boolean;
+}
+
+export const phoneLinkStartPairing = () => invoke<PhonePairingInfo>("phone_link_start_pairing");
+export const phoneLinkCancelPairing = () => invoke<void>("phone_link_cancel_pairing");
+export const phoneLinkListPhones = () => invoke<PhoneLinkPhone[]>("phone_link_list_phones");
+export const phoneLinkCurrentPin = () => invoke<string | null>("phone_link_current_pin");
+export const phoneLinkUnpair = (deviceId: string) =>
+  invoke<void>("phone_link_unpair", { deviceId });
+// --- end SPEC-35 ---

@@ -2,7 +2,7 @@
 use super::pairing::PairingWindow;
 use super::server::{LinkServer, LinkStatus};
 use super::store::{LinkIdentity, PhoneTrustStore};
-use super::{should_listen, PhoneLink};
+use super::{beacon_routes, should_listen, PhoneLink};
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
@@ -10,7 +10,7 @@ use anyleap_proto::client::{
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::phone::{PairingProof, PhoneMsg, RefuseReason};
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -799,4 +799,79 @@ async fn one_offline_pc_does_not_block_another() {
     // Well inside the unreachable PC's connect timeout.
     wait_state(&states, &paired.pc_id, online, 3).await;
     wait_state(&states, &offline_pc.pc_id, offline, 10).await;
+}
+
+#[test]
+fn beacon_skips_non_private_interfaces() {
+    let iface = |name: &str, ip: [u8; 4], mask: [u8; 4]| {
+        (name.to_string(), Ipv4Addr::from(ip), Ipv4Addr::from(mask))
+    };
+    let c = [255, 255, 255, 0];
+    let routes = beacon_routes(&[
+        iface("Wi-Fi", [192, 168, 1, 10], c),
+        iface("Ethernet", [10, 0, 0, 5], [255, 0, 0, 0]),
+        iface("Ethernet 2", [172, 20, 1, 5], [255, 255, 240, 0]),
+        iface("Ethernet 3", [172, 40, 1, 5], c),
+        iface("Public", [203, 0, 113, 9], c),
+        iface("Link local", [169, 254, 1, 1], c),
+        iface("Tailscale", [100, 64, 0, 28], c),
+        iface("ZeroTier One [abc]", [10, 147, 19, 1], c),
+        iface("office VPN", [192, 168, 50, 2], c),
+        iface("vEthernet (WSL)", [172, 25, 0, 1], c),
+        iface("VirtualBox Host-Only Network", [192, 168, 56, 1], c),
+    ]);
+    let got: Vec<String> = routes
+        .iter()
+        .map(|(local, dest)| format!("{local} {dest}"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "192.168.1.10 192.168.1.255:4182",
+            "10.0.0.5 10.255.255.255:4182",
+            "172.20.1.5 172.20.15.255:4182",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn beacon_only_while_listening() {
+    let desk = desk();
+    let ear = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dest = ear.local_addr().unwrap();
+    desk.link
+        .set_beacon_routes(move || vec![(Ipv4Addr::LOCALHOST, dest)]);
+    let mut buf = [0u8; 1024];
+    let quiet = Duration::from_millis(2_500);
+
+    desk.link.sync().await.unwrap();
+    assert!(timeout(quiet, ear.recv_from(&mut buf)).await.is_err());
+
+    desk.link.start_pairing().await.unwrap();
+    for _ in 0..2 {
+        let (n, _) = timeout(Duration::from_secs(3), ear.recv_from(&mut buf))
+            .await
+            .expect("no beacon")
+            .unwrap();
+        let beacon = PcBeacon::decode(&buf[..n]).unwrap();
+        assert_eq!(beacon.fingerprint, desk.link.identity.fingerprint());
+        assert_eq!(beacon.port, desk.addr.port());
+    }
+
+    desk.link.cancel_pairing().await.unwrap();
+    while timeout(Duration::from_millis(100), ear.recv_from(&mut buf))
+        .await
+        .is_ok()
+    {}
+    assert!(timeout(quiet, ear.recv_from(&mut buf)).await.is_err());
+}
+
+#[test]
+fn current_pin_follows_the_window() {
+    let window = PairingWindow::default();
+    assert_eq!(window.pin(), None);
+    let (pin, _, _) = window.open();
+    assert_eq!(window.pin(), Some(pin));
+    window.close();
+    assert_eq!(window.pin(), None);
 }

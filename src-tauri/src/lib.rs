@@ -200,6 +200,7 @@ pub fn run() {
             phone_link::phone_link_start_pairing,
             phone_link::phone_link_cancel_pairing,
             phone_link::phone_link_list_phones,
+            phone_link::phone_link_current_pin,
             phone_link::phone_link_unpair,
             // --- end SPEC-35 ---
             show_main_window,

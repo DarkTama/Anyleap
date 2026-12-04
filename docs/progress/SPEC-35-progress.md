@@ -54,7 +54,8 @@
 - [ ] Proof: the system adb-connected notification is visible to the listener, USB and wireless (record package/channel/text of that notification only, never other notification content)
 - [ ] Proof: can the app discover its own `_adb-tls-connect._tcp` service through `NsdManager` (record yes/no only)
 - [x] Scaffold `android-companion/` (Kotlin + Jetpack Compose, Ink & Gold)
-- [ ] PC announcement (discovery)
+- [x] PC announcement: UDP 4182 beacon every 2 s while the server listens, private-LAN interfaces only
+- [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [ ] `ForegroundService`, multi-PC in the app
 - [ ] Pairing screens (QR / PIN)
@@ -67,7 +68,6 @@
 - [ ] `adb` awareness both sides + foreign-device warning (phone and PC)
 - [ ] `adb` assist: report the wireless debugging port; report debugging turned off (PC message, phone notification that opens the setting)
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
-- [ ] Desktop pairing UI (must show the current PIN: it changes after a lockout)
 - [ ] Paired-PC list with "may manage settings" switch and unpair
 
 ### Phase 2 — Notifications
