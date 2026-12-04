@@ -45,6 +45,7 @@ if-addrs = "0.13"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 kamadak-exif = "0.6"
 anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
+anyleap-proto = { path = "../crates/anyleap-proto" }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"

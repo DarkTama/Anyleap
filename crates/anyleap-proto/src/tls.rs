@@ -46,6 +46,14 @@ impl Identity {
         })
     }
 
+    /// Rebuild a persisted identity; validity is checked when a TLS config is built.
+    pub fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Self {
+        Self {
+            cert: cert.into(),
+            key,
+        }
+    }
+
     pub fn key_der(&self) -> PrivatePkcs8KeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.clone())
     }
@@ -198,6 +206,14 @@ mod tests {
             fingerprint(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn from_der_keeps_cert_and_key() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::from_der(a.cert.to_vec(), a.key.clone());
+        assert_eq!((&a.cert, &a.key), (&b.cert, &b.key));
+        assert!(server_config(&b).is_ok());
     }
 
     #[test]

@@ -57,6 +57,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 name = "anyleap"
 version = "1.3.0"
 dependencies = [
+ "anyleap-proto",
  "anyleap-vcam-ipc",
  "bytes",
  "if-addrs",

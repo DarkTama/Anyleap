@@ -11,6 +11,7 @@ pub mod secure_watch;
 // --- SPEC-27a ---
 pub mod phone_hub;
 // --- end SPEC-27a ---
+pub mod phone_link;
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
