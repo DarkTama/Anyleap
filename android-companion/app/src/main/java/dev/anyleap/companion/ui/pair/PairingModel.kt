@@ -27,6 +27,10 @@ fun scanned(text: String, parse: (String) -> QrPairing?): QrPairing? = parse(tex
 
 fun canPair(hasTarget: Boolean, pin: String, busy: Boolean): Boolean = hasTarget && pin.length == 6 && !busy
 
+/** Without an answer from the PC the code is still good; after a refusal it is not worth resending. */
+fun canRescan(error: LinkException): Boolean =
+    error is LinkException.Unreachable || error is LinkException.Protocol
+
 /** `host` or `host:port`. */
 fun parseAddress(input: String): Pair<String, Int>? {
     val text = input.trim()

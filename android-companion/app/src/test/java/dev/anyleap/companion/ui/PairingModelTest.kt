@@ -1,6 +1,7 @@
 package dev.anyleap.companion.ui
 
 import dev.anyleap.companion.ui.pair.canPair
+import dev.anyleap.companion.ui.pair.canRescan
 import dev.anyleap.companion.ui.pair.pairingError
 import dev.anyleap.companion.ui.pair.parseAddress
 import dev.anyleap.companion.ui.pair.scanned
@@ -36,6 +37,14 @@ class PairingModelTest {
         assertSame(pairing, scanned("anyleap://x") { asked = it; pairing })
         assertEquals("anyleap://x", asked)
         assertNull(scanned("https://example.org") { null })
+    }
+
+    @Test
+    fun a_code_that_never_got_an_answer_can_be_scanned_again() {
+        assertTrue(canRescan(LinkException.Unreachable("timed out")))
+        assertTrue(canRescan(LinkException.Protocol("x")))
+        assertFalse(canRescan(LinkException.Refused("bad_proof")))
+        assertFalse(canRescan(LinkException.FingerprintMismatch()))
     }
 
     @Test

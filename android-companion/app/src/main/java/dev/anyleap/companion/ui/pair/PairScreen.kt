@@ -86,7 +86,7 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onPaired: (PcTarget) -> Unit) 
     var error by remember { mutableStateOf<String?>(null) }
     var target by remember { mutableStateOf<PcTarget?>(null) }
     var pin by rememberSaveable { mutableStateOf("") }
-    // A rejected code stays in front of the camera; do not send it again.
+    // A refused code stays in front of the camera; do not send it again.
     var lastScan by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
@@ -98,6 +98,12 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onPaired: (PcTarget) -> Unit) 
                 onPaired(link.pair(to, proof))
             } catch (e: LinkException) {
                 error = pairingError(e, qr = proof is PairProof.QrToken)
+                busy = false
+                if (canRescan(e)) {
+                    // A pause, so a code still in view is not retried at once.
+                    delay(3000)
+                    lastScan = ""
+                }
             } finally {
                 busy = false
             }

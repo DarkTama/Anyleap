@@ -12,6 +12,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -19,6 +20,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.LinkService
+import dev.anyleap.companion.ui.Screen
+import dev.anyleap.companion.ui.settle
 import dev.anyleap.companion.ui.home.HomeScreen
 import dev.anyleap.companion.ui.onboarding.OnboardingScreen
 import dev.anyleap.companion.ui.onboarding.onboardingRows
@@ -46,8 +49,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private enum class Screen { Onboarding, Home, Pair, Paired }
-
     @Composable
     private fun App(app: CompanionApp) {
         val pcs by app.pcStore.changes.collectAsStateWithLifecycle()
@@ -57,9 +58,8 @@ class MainActivity : ComponentActivity() {
             mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
         var pairedName by rememberSaveable { mutableStateOf("") }
-        // With no PC there is nothing to show on Home: pairing is the first screen.
-        val shown = if (screen == Screen.Home && pcs.isEmpty()) Screen.Pair else screen
-        when (shown) {
+        LaunchedEffect(screen, pcs.isEmpty()) { screen = settle(screen, pcs.isNotEmpty()) }
+        when (screen) {
             Screen.Onboarding -> OnboardingScreen(onContinue = {
                 LinkService.start(app)
                 screen = Screen.Home
