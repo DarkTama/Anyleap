@@ -41,7 +41,7 @@ bytes = "1"
 rand = "0.8"
 regex = "1"
 sha2 = "0.10"
-if-addrs = "0.13"
+if-addrs = "0.15"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 kamadak-exif = "0.6"
 anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
