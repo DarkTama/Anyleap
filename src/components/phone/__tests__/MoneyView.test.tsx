@@ -144,6 +144,10 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
   let root: Root;
 
   beforeEach(() => {
+    // Fixtures are seconds old and the view totals "this month": mid-month, so they are
+    // in it whenever the suite runs. Only Date is faked; timers stay real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 15, 12, 0));
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     mockPhoneGetTransactions.mockReset();
     mockPhoneApplyTransactionCorrection.mockReset();
@@ -167,6 +171,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       root.unmount();
     });
     container.remove();
+    vi.useRealTimers();
   });
 
   it("renders setup empty state when history is off and navigates to Settings", async () => {
@@ -284,6 +289,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
 
     const vaTx1 = makeTx({
       id: "va_1",
+      timestampMs: Date.now() - 1_000,
       direction: "out",
       amountMinor: 200_000_00,
       classification: "possible_transfer",
@@ -292,6 +298,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     });
     const vaTx2 = makeTx({
       id: "va_2",
+      timestampMs: Date.now() - 2_000,
       direction: "out",
       amountMinor: 100_000_00,
       classification: "possible_transfer",
@@ -300,6 +307,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     });
     const vaTx3 = makeTx({
       id: "va_3",
+      timestampMs: Date.now() - 3_000,
       direction: "out",
       amountMinor: 50_000_00,
       classification: "possible_transfer",
