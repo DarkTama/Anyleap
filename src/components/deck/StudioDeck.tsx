@@ -286,7 +286,16 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
               port: parsed.port,
               lastSerial: activeSerial!,
             }
-          : null);
+          : activeSerial && resolved.hwSerial && isWifiSerial(activeSerial)
+            ? {
+                id: resolved.hwSerial,
+                hw_serial: resolved.hwSerial,
+                label: activeSerial,
+                host: "",
+                port: 0,
+                lastSerial: activeSerial,
+              }
+            : null);
       if (!savedTarget) return;
 
       const res = await reconnectSavedDevice(savedTarget, { silent: false });

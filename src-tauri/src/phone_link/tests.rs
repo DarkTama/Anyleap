@@ -362,7 +362,8 @@ fn free_port() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(21_000);
     loop {
         let addr = SocketAddr::from(([127, 0, 0, 1], NEXT.fetch_add(1, Ordering::Relaxed)));
-        if UdpSocket::bind(addr).is_ok() {
+        // Discovery binds the wildcard address, which another program may hold alone.
+        if UdpSocket::bind(("0.0.0.0", addr.port())).is_ok() && UdpSocket::bind(addr).is_ok() {
             return addr;
         }
     }
@@ -1367,4 +1368,35 @@ async fn mdns_named_adb_with_same_ip_links_and_claims() {
             "{instance}"
         );
     }
+}
+
+#[tokio::test]
+async fn cable_plus_mdns_keeps_both_and_links_by_address() {
+    use crate::device_identity::{merge_devices, parse_adb_devices, parse_mdns_services};
+    const NAMED: &str = "adb-HW1-abc123._adb-tls-connect._tcp";
+    let heard: Arc<Heard> = Arc::default();
+    let (desk, _phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    let mdns = parse_mdns_services("adb-HW1-abc123\t_adb-tls-connect._tcp\t127.0.0.1:37000\n");
+    let hw = [("HW1", "HW1"), (NAMED, "HW1")]
+        .map(|(serial, hw)| (serial.to_string(), hw.to_string()))
+        .into();
+    let listed = parse_adb_devices(&format!("HW1 device\n{NAMED} device\n"));
+    let adb = merge_devices(listed, &hw, &mdns).devices;
+    assert_eq!(adb.len(), 1);
+    assert_eq!(adb[0].transports.usb.as_deref(), Some("HW1"));
+    assert_eq!(adb[0].transports.wifi.as_deref(), Some(NAMED));
+
+    desk.link.set_mdns(mdns);
+    let merged = desk.link.merge_devices(adb);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        desk.link.phones()[0].phone.hw_serial.as_deref(),
+        Some("HW1")
+    );
+    desk.link.publish_presence().await;
+    // The cable is the transport named; either way adb is claimed.
+    eventually("claimed", || {
+        heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Usb))
+    })
+    .await;
 }

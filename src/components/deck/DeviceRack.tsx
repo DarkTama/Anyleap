@@ -18,6 +18,7 @@ import {
   getNicknameKey,
   isWifiSerial,
   isCompanionSerial,
+  disconnectArgs,
   MSG_NEEDS_REPAIR,
   resolveDeviceNickname,
   resolveDeviceTarget,
@@ -188,12 +189,12 @@ export function DeviceRack({
   };
 
   const handleDisconnect = async (serial: string) => {
-    const [host, port] = serial.split(":");
-    if (!host || !port) return;
+    const args = disconnectArgs(serial);
+    if (!args) return;
     setBusySerial(serial);
     setError(null);
     try {
-      await disconnectDevice(host, Number(port));
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",
@@ -290,7 +291,7 @@ export function DeviceRack({
               (dev.transports?.wifi && selectedSerial === dev.transports.wifi),
           );
           const isBusy = busySerial === dev.serial;
-          const wireless = dev.serial.includes(":");
+          const wireless = isWifiSerial(dev.serial);
           const status = deviceStatusOf(dev, sessions);
           const session = findSessionForDevice({ device: dev }, sessions);
           const nickname = resolveDeviceNickname(nicknames, {

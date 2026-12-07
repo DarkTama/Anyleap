@@ -13,8 +13,25 @@ export function parseHostPort(serial: string): { host: string; port: number } | 
   return { host, port };
 }
 
+/**
+ * A wireless transport: `host:port`, or the mDNS service name adb lists it under
+ * (`adb-<serial>-<suffix>._adb-tls-connect._tcp`). Only `parseHostPort` promises an address.
+ */
 export function isWifiSerial(serial: string): boolean {
-  return parseHostPort(serial) !== null;
+  return parseHostPort(serial) !== null || mdnsSerialHardware(serial) !== null;
+}
+
+/** The hardware serial inside an mDNS service name; null for any other serial. */
+export function mdnsSerialHardware(serial: string): string | null {
+  const m = serial.match(/^adb-(.+?)(?:-[^-.]+)?\._adb-tls-connect\._tcp\.?$/);
+  return m ? m[1] : null;
+}
+
+/** The arguments of `disconnectDevice` for a wireless serial; port 0 means by name. */
+export function disconnectArgs(serial: string): [string, number] | null {
+  const hp = parseHostPort(serial);
+  if (hp) return [hp.host, hp.port];
+  return isWifiSerial(serial) ? [serial, 0] : null;
 }
 
 /** The stand-in serial of a phone only the Companion reaches (SPEC-35). Not an adb serial. */
@@ -349,6 +366,9 @@ export function migrateSavedDevices(
 
     const liveWifi = live?.transports?.wifi ?? (live && isWifiSerial(live.serial) ? live.serial : null);
     const liveWifiHp = liveWifi ? parseHostPort(liveWifi) : null;
+    // A service name is not an address to remember.
+    const liveEndpoint = liveWifiHp ? liveWifi : null;
+    const storedUsb = candidate.transports?.usb;
     const liveUsb = live?.transports?.usb ?? (live && isUsbSerial(live.serial) ? live.serial : null);
 
     const mdnsConnect = hw
@@ -360,7 +380,7 @@ export function migrateSavedDevices(
     const updatedHost = liveWifiHp?.host ?? (live?.state === "device" ? mdnsConnect?.host : undefined) ?? host;
     const updatedPort = liveWifiHp?.port ?? (live?.state === "device" ? mdnsConnect?.port : undefined) ?? port;
     const updatedWifi =
-      liveWifi ??
+      liveEndpoint ??
       (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.transports?.wifi ?? null);
 
     const updated: SavedDevice = {
@@ -369,9 +389,10 @@ export function migrateSavedDevices(
       label: raw.label,
       host: updatedHost,
       port: updatedPort,
-      lastSerial: liveWifi ?? (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.lastSerial),
+      lastSerial: liveEndpoint ?? (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.lastSerial),
       transports: {
-        usb: liveUsb ?? candidate.transports?.usb ?? null,
+        // Earlier versions filed a service name under USB.
+        usb: liveUsb ?? (storedUsb && isUsbSerial(storedUsb) ? storedUsb : null),
         wifi: updatedWifi,
       },
     };

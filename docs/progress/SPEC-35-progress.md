@@ -90,6 +90,8 @@ Link client contract for the Companion (UniFFI):
 - [x] Desktop unpair of an offline phone is delivered on its next connection (kept 30 days, no beacons for it alone); unverified on device
 - [x] Phone unpair of an offline PC is stored on the phone and delivered when the PC is reachable (kept 30 days); the link service keeps running while one is pending (kept by maintainer decision); Home lists each pending removal and the ongoing notification names it when it is all the service is doing; unverified on device
 
+- [x] An `adb` entry listed by its mDNS service name is a wireless transport on the desktop (chips, reconnect, disconnect by name, address linking); unverified on device
+
 ### Phase 1c — Manual checklist (maintainer; no worker uses the phone in 1c)
 
 Setup: the desktop from `feat/spec35-companion` and the Companion built from the same head. Every item is **unverified** until ticked here.
@@ -98,6 +100,8 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) Linking worked from the `dumpsys` id, or the desktop asked once whether both are the same phone (record which)
 - [ ] (unverified) Pair while `adb` is connected: no red warning in the first minute (a phone not yet linked to its `adb` entry is told "no adb", so the desktop's own connection may be flagged until linking finishes)
 - [ ] (unverified) Overview values appear on the desktop and refresh (battery, storage, RAM, Wi-Fi and cellular signal, screen state)
+- [ ] (unverified) A wireless connection `adb devices` lists by its service name shows as Wireless, not USB, and no second `IP:port` connection is added beside it
+- [ ] (unverified) Disconnect on such an entry removes it (record whether `adb` reconnects it by itself)
 - [ ] (unverified) Latency chip on the phone card and on the desktop
 - [ ] (unverified) While the PC uses `adb`: "Also connected over ... debugging" on the phone, the `adb` chip on the desktop, and the ongoing notification names it
 - [ ] (unverified) Wireless debugging off: amber row on the phone card (only after that PC has used wireless debugging once) and amber note on the desktop

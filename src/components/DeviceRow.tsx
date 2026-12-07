@@ -25,6 +25,7 @@ import {
   savedHardwareKey,
   getNicknameKey,
   isWifiSerial,
+  disconnectArgs,
   MSG_NEEDS_REPAIR,
   resolveDeviceNickname,
 } from "@/lib/deviceStatus";
@@ -56,11 +57,6 @@ function StatusBadge({ status, mode }: { status: DeviceStatus; mode?: string }) 
     );
   }
   return <Badge className={STATUS_STYLE[status]}>{STATUS_LABEL[status]}</Badge>;
-}
-
-function splitSerial(serial: string): [string, number] {
-  const [host, port] = serial.split(":");
-  return [host, Number(port)];
 }
 
 /** A connected device that is not a saved wireless device (USB or ad-hoc wireless). */
@@ -136,12 +132,12 @@ export function DeviceRow({ device }: { device: DeviceInfo }) {
   }
 
   async function disconnect() {
-    const [host, port] = splitSerial(device.serial);
-    if (!host || !port) return;
+    const args = disconnectArgs(device.transports?.wifi ?? device.serial);
+    if (!args) return;
     setBusy(true);
     setError(null);
     try {
-      await disconnectDevice(host, port);
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",
@@ -389,12 +385,12 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
 
   async function disconnect() {
     const wifiEp = device?.transports?.wifi ?? (serial && isWifiSerial(serial) ? serial : null);
-    if (!wifiEp) return;
-    const [host, port] = splitSerial(wifiEp);
+    const args = wifiEp ? disconnectArgs(wifiEp) : null;
+    if (!args) return;
     setBusy(true);
     setError(null);
     try {
-      await disconnectDevice(host, port);
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",

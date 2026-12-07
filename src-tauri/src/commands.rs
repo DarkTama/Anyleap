@@ -12,8 +12,8 @@ pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
     decide_reconnect, finalize_reconnect_result, find_mdns_connect_match, is_auth_connect_error,
     is_wifi_serial, merge_devices, parse_adb_devices, parse_hw_serial_shell_output,
-    parse_mdns_services, DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult,
-    ReconnectTarget, HW_SERIAL_PROP_SEP,
+    parse_mdns_services, split_wifi_serial, DeviceInfo, MdnsService, ReconnectDecision,
+    ReconnectResult, ReconnectTarget, HW_SERIAL_PROP_SEP,
 };
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::state::{poison_error, AppState, Session};
@@ -2740,6 +2740,15 @@ async fn try_adb_connect(app: &AppHandle, host: &str, port: u16) -> Result<Strin
     }
 }
 
+/// Port 0: `host` is a whole adb serial, such as an mDNS service name.
+fn disconnect_target(host: String, port: u16) -> String {
+    if port == 0 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Connect to a wireless device (`adb connect host:port`).
 #[tauri::command]
 pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<String, String> {
@@ -2938,7 +2947,7 @@ pub(crate) fn end_sessions_for_unexpected_disconnect(app: &AppHandle, serial: &s
 /// Disconnect a wireless device (idempotent).
 #[tauri::command]
 pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Result<(), String> {
-    let target = format!("{host}:{port}");
+    let target = disconnect_target(host, port);
     let ended = app
         .try_state::<AppState>()
         .and_then(|st| {
@@ -4671,7 +4680,7 @@ pub(crate) fn sequence_doctor_checks(input: &DoctorCheckInput) -> Vec<DoctorChec
 
     // 5. Wireless only: TCP connect to host:port within 2 s
     match target_serial {
-        Some(serial) if is_wifi_serial(serial) => match &input.wireless_tcp {
+        Some(serial) if split_wifi_serial(serial).is_some() => match &input.wireless_tcp {
             Some(Ok(())) => {
                 checks.push(DoctorCheck {
                     id: "wireless_tcp".into(),
@@ -4926,7 +4935,7 @@ pub async fn run_connection_doctor(
     // 5. Wireless TCP connect within 2s
     let target_serial = serial.as_deref().filter(|s| !s.is_empty());
     let wireless_tcp = match target_serial {
-        Some(s) if is_wifi_serial(s) => {
+        Some(s) if split_wifi_serial(s).is_some() => {
             let addr = s.to_string();
             let res = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -5041,6 +5050,13 @@ mod spec18_tests {
         assert_eq!(checks[4].status, "skip"); // wireless_tcp (usb)
         assert_eq!(checks[5].status, "skip"); // device_shell
         assert_eq!(checks[6].status, "skip"); // android_version
+    }
+
+    #[test]
+    fn disconnect_target_keeps_a_service_name() {
+        let named = "adb-HW1-abc123._adb-tls-connect._tcp";
+        assert_eq!(disconnect_target(named.into(), 0), named);
+        assert_eq!(disconnect_target("10.0.0.5".into(), 5555), "10.0.0.5:5555");
     }
 
     #[test]

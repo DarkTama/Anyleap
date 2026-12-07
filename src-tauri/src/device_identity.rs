@@ -105,8 +105,34 @@ pub fn is_valid_device_state(state: &str) -> bool {
     )
 }
 
+/// A wireless transport: `host:port`, or the mDNS service name adb lists it under.
+/// Only `split_wifi_serial` promises an address.
 pub fn is_wifi_serial(serial: &str) -> bool {
-    split_wifi_serial(serial).is_some()
+    split_wifi_serial(serial).is_some() || mdns_connect_instance(serial).is_some()
+}
+
+/// `adb-<serial>-<suffix>` of `adb-<serial>-<suffix>._adb-tls-connect._tcp`.
+pub fn mdns_connect_instance(serial: &str) -> Option<&str> {
+    serial
+        .trim_end_matches('.')
+        .strip_suffix(SVC_CONNECT)?
+        .strip_suffix('.')
+        .filter(|instance| !instance.is_empty())
+}
+
+/// Where a wireless serial connects to. A service name is looked up by instance, else by
+/// the hardware serial inside it.
+pub fn wireless_endpoint(serial: &str, mdns: &[MdnsService]) -> Option<(String, u16)> {
+    if let Some(endpoint) = split_wifi_serial(serial) {
+        return Some(endpoint);
+    }
+    let instance = mdns_connect_instance(serial)?;
+    let hw = parse_mdns_instance_serial(instance);
+    let connect = || mdns.iter().filter(|s| s.service_type == SVC_CONNECT);
+    connect()
+        .find(|s| s.name == instance)
+        .or_else(|| connect().find(|s| hw.is_some() && s.hw_serial == hw))
+        .map(|s| (s.host.clone(), s.port))
 }
 
 pub fn split_wifi_serial(serial: &str) -> Option<(String, u16)> {
@@ -272,6 +298,9 @@ pub fn parse_mdns_services(text: &str) -> Vec<MdnsService> {
 }
 
 fn mdns_hw_for_endpoint(mdns: &[MdnsService], serial: &str) -> Option<String> {
+    if let Some(instance) = mdns_connect_instance(serial) {
+        return parse_mdns_instance_serial(instance);
+    }
     let (host, port) = split_wifi_serial(serial)?;
     let mut best: Option<&MdnsService> = None;
     for svc in mdns {
@@ -412,7 +441,13 @@ pub fn merge_devices(
         }
 
         usb_items.sort_by_key(|b| std::cmp::Reverse(state_rank(&b.state)));
-        wifi_items.sort_by_key(|b| std::cmp::Reverse(state_rank(&b.state)));
+        // Among equals, `host:port` first: it can be parsed, saved and reconnected.
+        wifi_items.sort_by_key(|b| {
+            (
+                std::cmp::Reverse(state_rank(&b.state)),
+                split_wifi_serial(&b.serial).is_none(),
+            )
+        });
 
         let best_usb = usb_items.first().cloned();
         let best_wifi = wifi_items.first().cloned();
@@ -522,11 +557,10 @@ pub fn decide_reconnect(
         }
         if !target.host.is_empty() && !is_loopback_host(&target.host) {
             let prefix = format!("{}:", target.host);
-            if d.transports
-                .wifi
-                .as_deref()
-                .is_some_and(|w| w.starts_with(&prefix))
-            {
+            if d.transports.wifi.as_deref().is_some_and(|w| {
+                w.starts_with(&prefix)
+                    || wireless_endpoint(w, mdns).is_some_and(|(host, _)| host == target.host)
+            }) {
                 return true;
             }
         }
@@ -535,15 +569,15 @@ pub fn decide_reconnect(
 
     if let Some(dev) = matched_live {
         if dev.state == "device" {
+            // Live under any name: connecting again would only add a second transport.
             if let Some(ref wifi) = dev.transports.wifi {
-                if let Some((h, p)) = split_wifi_serial(wifi) {
-                    return ReconnectDecision::AlreadyConnected {
-                        serial: dev.serial.clone(),
-                        hw_serial: dev.hw_serial.clone(),
-                        host: Some(h),
-                        port: Some(p),
-                    };
-                }
+                let (host, port) = wireless_endpoint(wifi, mdns).unzip();
+                return ReconnectDecision::AlreadyConnected {
+                    serial: dev.serial.clone(),
+                    hw_serial: dev.hw_serial.clone(),
+                    host,
+                    port,
+                };
             }
         } else if dev.state == "unauthorized" && dev.transports.usb.is_none() {
             return ReconnectDecision::NeedsRepair {
@@ -608,6 +642,69 @@ pub fn finalize_reconnect_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NAMED: &str = "adb-HW1-abc123._adb-tls-connect._tcp";
+
+    #[test]
+    fn mdns_service_serial_is_wireless() {
+        assert!(is_wifi_serial(NAMED));
+        assert!(is_wifi_serial(&format!("{NAMED}.")));
+        assert!(!is_wifi_serial("HW1"));
+        assert!(!is_wifi_serial("adb-HW1-abc123._adb-tls-pairing._tcp"));
+        // It carries no port of its own.
+        assert_eq!(split_wifi_serial(NAMED), None);
+
+        let list = |extra: &str| {
+            parse_adb_devices(&format!(
+                "List of devices attached\n{NAMED} device\n{extra}"
+            ))
+        };
+        let mdns =
+            parse_mdns_services("adb-HW1-abc123\t_adb-tls-connect._tcp\t192.168.1.5:37000\n");
+        // Even without a `getprop` answer the hardware serial comes from the name.
+        let merged = merge_devices(list(""), &HashMap::new(), &mdns).devices;
+        assert_eq!(merged[0].transports.wifi.as_deref(), Some(NAMED));
+        assert_eq!(merged[0].transports.usb, None);
+        assert_eq!(merged[0].hw_serial.as_deref(), Some("HW1"));
+
+        // The same phone also connected by address: the address form is preferred.
+        let hw = HashMap::from([("192.168.1.5:37000".to_string(), "HW1".to_string())]);
+        let both = merge_devices(list("192.168.1.5:37000 device\n"), &hw, &mdns).devices;
+        assert_eq!(both.len(), 1);
+        assert_eq!(
+            both[0].transports.wifi.as_deref(),
+            Some("192.168.1.5:37000")
+        );
+
+        // Offline while the same phone is live by cable: cleaned up like a dead
+        // `host:port` entry.
+        let listed = parse_adb_devices(&format!(
+            "HW1 device
+{NAMED} offline
+"
+        ));
+        let result = merge_devices(listed, &HashMap::new(), &mdns);
+        assert_eq!(result.dead_serials, vec![NAMED.to_string()]);
+        assert_eq!(result.devices[0].transports.wifi, None);
+
+        // Reconnect treats it as connected, by hardware serial or by address.
+        for hw_serial in [Some("HW1".to_string()), None] {
+            let target = ReconnectTarget {
+                hw_serial,
+                host: "192.168.1.5".into(),
+                port: 40000,
+            };
+            assert_eq!(
+                decide_reconnect(&target, &merged, &mdns),
+                ReconnectDecision::AlreadyConnected {
+                    serial: NAMED.into(),
+                    hw_serial: Some("HW1".into()),
+                    host: Some("192.168.1.5".into()),
+                    port: Some(37000),
+                }
+            );
+        }
+    }
 
     #[test]
     fn parses_mdns_instance_serial_variants() {

@@ -458,7 +458,7 @@ impl PhoneLink {
             };
             let mut live = self.live.lock().unwrap();
             let found =
-                linking::wireless_at(&ip, &live.adb, &live.mdns).and_then(linking::linkable_hw);
+                linking::wireless_at(&ip, &live.adb, &live.mdns).and_then(|d| d.hw_serial.clone());
             let Some(hw) = found else { continue };
             live.questions.remove(&id);
             if self.store.update(&id, |p| p.hw_serial = Some(hw)) {
