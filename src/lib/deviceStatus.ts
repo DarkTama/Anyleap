@@ -27,7 +27,10 @@ export function mdnsSerialHardware(serial: string): string | null {
   return m ? m[1] : null;
 }
 
-/** The arguments of `disconnectDevice` for a wireless serial; port 0 means by name. */
+/**
+ * The arguments of `disconnectDevice` for a wireless serial. Port 0 hands over the whole
+ * serial; the backend resolves a service name to its address.
+ */
 export function disconnectArgs(serial: string): [string, number] | null {
   const hp = parseHostPort(serial);
   if (hp) return [hp.host, hp.port];

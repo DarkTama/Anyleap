@@ -101,7 +101,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) Pair while `adb` is connected: no red warning in the first minute (a phone not yet linked to its `adb` entry is told "no adb", so the desktop's own connection may be flagged until linking finishes)
 - [ ] (unverified) Overview values appear on the desktop and refresh (battery, storage, RAM, Wi-Fi and cellular signal, screen state)
 - [ ] (unverified) A wireless connection `adb devices` lists by its service name shows as Wireless, not USB, and no second `IP:port` connection is added beside it
-- [ ] (unverified) Disconnect on such an entry removes it (record whether `adb` reconnects it by itself)
+- [ ] (unverified) Disconnect a service-named wireless `adb` device from the desktop: it goes away, or the app says it could not be disconnected (record which, and whether `adb` reconnects it by itself)
 - [ ] (unverified) Latency chip on the phone card and on the desktop
 - [ ] (unverified) While the PC uses `adb`: "Also connected over ... debugging" on the phone, the `adb` chip on the desktop, and the ongoing notification names it
 - [ ] (unverified) Wireless debugging off: amber row on the phone card (only after that PC has used wireless debugging once) and amber note on the desktop

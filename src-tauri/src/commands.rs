@@ -11,9 +11,10 @@ use tauri_plugin_shell::ShellExt;
 pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
     decide_reconnect, finalize_reconnect_result, find_mdns_connect_match, is_auth_connect_error,
-    is_wifi_serial, merge_devices, parse_adb_devices, parse_hw_serial_shell_output,
-    parse_mdns_services, split_wifi_serial, DeviceInfo, MdnsService, ReconnectDecision,
-    ReconnectResult, ReconnectTarget, HW_SERIAL_PROP_SEP,
+    is_wifi_serial, mdns_connect_instance, merge_devices, parse_adb_devices,
+    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, wireless_endpoint,
+    DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
+    HW_SERIAL_PROP_SEP,
 };
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::state::{poison_error, AppState, Session};
@@ -806,6 +807,11 @@ async fn list_devices_with_mdns(
         }
     }
 
+    let live_transports: Vec<String> = raw
+        .iter()
+        .filter(|d| d.state == "device")
+        .map(|d| d.serial.clone())
+        .collect();
     let merged = merge_devices(raw, &hw_serials, &mdns);
     // --- SPEC-27a ---
     let live_serials: Vec<String> = merged
@@ -818,13 +824,12 @@ async fn list_devices_with_mdns(
     crate::phone_hub::apps::trigger_apps_prefetch_for_serials(app, &live_serials);
     // --- end SPEC-27a ---
     for dead in &merged.dead_serials {
-        if let Ok(cmd) = adb_cmd(app).await {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                cmd.args(["disconnect", dead]).output(),
-            )
-            .await;
-        }
+        let targets = disconnect_candidates(dead, &mdns, &live_transports);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            adb_disconnect(dead, targets, |t| run_adb_disconnect(app.clone(), t)),
+        )
+        .await;
     }
     Ok((merged.devices, mdns))
 }
@@ -2749,6 +2754,56 @@ fn disconnect_target(host: String, port: u16) -> String {
     }
 }
 
+const MSG_CANNOT_DISCONNECT: &str = "adb could not disconnect this wireless debugging connection. Turn Wireless debugging off on the phone to end it.";
+
+/// What to hand `adb disconnect`, in order. adb appends `:5555` to a target without a
+/// port, so a service name is tried by its advertised address first, unless that address
+/// is a `live` transport of its own.
+fn disconnect_candidates(serial: &str, mdns: &[MdnsService], live: &[String]) -> Vec<String> {
+    let address = mdns_connect_instance(serial)
+        .and_then(|_| wireless_endpoint(serial, mdns))
+        .map(|(host, port)| format!("{host}:{port}"))
+        .filter(|address| !live.contains(address));
+    address.into_iter().chain([serial.to_string()]).collect()
+}
+
+/// `run` is one `adb disconnect`: whether it succeeded, and its output in lower case.
+/// "no such device" means already gone for an address, but nothing matched for a name.
+async fn adb_disconnect<F, Fut>(serial: &str, targets: Vec<String>, run: F) -> Result<(), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(bool, String), String>>,
+{
+    for target in targets {
+        let (ok, out) = run(target).await?;
+        if ok || out.contains("disconnected") {
+            return Ok(());
+        }
+        if !out.contains("no such device") {
+            return Err(out.trim().to_string());
+        }
+    }
+    match mdns_connect_instance(serial) {
+        Some(_) => Err(MSG_CANNOT_DISCONNECT.to_string()),
+        None => Ok(()),
+    }
+}
+
+async fn run_adb_disconnect(app: AppHandle, target: String) -> Result<(bool, String), String> {
+    let output = adb_cmd(&app)
+        .await?
+        .args(["disconnect", &target])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output.status.success(), combined.to_lowercase()))
+}
+
 /// Connect to a wireless device (`adb connect host:port`).
 #[tauri::command]
 pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<String, String> {
@@ -2971,28 +3026,17 @@ pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Resul
             run_flex_end_cleanup(&app, req).await;
         }
     }
-    let output = adb_cmd(&app)
-        .await?
-        .args(["disconnect", &target])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout).to_lowercase(),
-        String::from_utf8_lossy(&output.stderr).to_lowercase()
-    );
-    if output.status.success()
-        || combined.contains("disconnected")
-        || combined.contains("no such device")
-    {
-        // --- SPEC-27a ---
-        crate::phone_hub::poller::on_disconnect(&app, &target);
-        // --- end SPEC-27a ---
-        Ok(())
-    } else {
-        Err(combined.trim().to_string())
-    }
+    // Only a service name needs the advertised address.
+    let mdns = match mdns_connect_instance(&target) {
+        Some(_) => discover_wireless(app.clone()).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let targets = disconnect_candidates(&target, &mdns, &[]);
+    adb_disconnect(&target, targets, |t| run_adb_disconnect(app.clone(), t)).await?;
+    // --- SPEC-27a ---
+    crate::phone_hub::poller::on_disconnect(&app, &target);
+    // --- end SPEC-27a ---
+    Ok(())
 }
 
 /// Keycodes that act on a specific display and must be `-d`-targeted when the
@@ -5057,6 +5101,67 @@ mod spec18_tests {
         let named = "adb-HW1-abc123._adb-tls-connect._tcp";
         assert_eq!(disconnect_target(named.into(), 0), named);
         assert_eq!(disconnect_target("10.0.0.5".into(), 5555), "10.0.0.5:5555");
+    }
+
+    const NAMED: &str = "adb-HW1-abc123._adb-tls-connect._tcp";
+
+    fn advertised() -> Vec<MdnsService> {
+        parse_mdns_services("adb-HW1-abc123\t_adb-tls-connect._tcp\t192.168.1.5:37000\n")
+    }
+
+    #[test]
+    fn disconnect_argument_per_serial_form() {
+        let mdns = advertised();
+        // A service name: its address first, then the name.
+        assert_eq!(
+            disconnect_candidates(NAMED, &mdns, &[]),
+            ["192.168.1.5:37000", NAMED]
+        );
+        // Nothing advertised: only the name is left.
+        assert_eq!(disconnect_candidates(NAMED, &[], &[]), [NAMED]);
+        // The address belongs to a live connection of its own: it must not be cut.
+        let live = ["192.168.1.5:37000".to_string()];
+        assert_eq!(disconnect_candidates(NAMED, &mdns, &live), [NAMED]);
+        // Every other serial is handed over as it is.
+        for serial in ["192.168.1.5:37000", "HW1"] {
+            assert_eq!(disconnect_candidates(serial, &mdns, &[]), [serial]);
+        }
+    }
+
+    /// Answers as the bundled adb (37.0.1) words them; `gone` lists what it knows.
+    async fn disconnect_with(serial: &str, gone: &[&str]) -> (Result<(), String>, Vec<String>) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let result = adb_disconnect(
+            serial,
+            disconnect_candidates(serial, &advertised(), &[]),
+            |target| {
+                asked.lock().unwrap().push(target.clone());
+                let answer = if gone.contains(&target.as_str()) {
+                    (true, format!("disconnected {target}"))
+                } else if target.contains(':') {
+                    (false, format!("error: no such device '{target}'"))
+                } else {
+                    (false, format!("error: no such device '{target}:5555'"))
+                };
+                async move { Ok(answer) }
+            },
+        )
+        .await;
+        (result, asked.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn service_named_disconnect_falls_back_and_never_fakes_success() {
+        let (result, asked) = disconnect_with(NAMED, &["192.168.1.5:37000"]).await;
+        assert_eq!((result, asked.len()), (Ok(()), 1));
+
+        let (result, asked) = disconnect_with(NAMED, &[]).await;
+        assert_eq!(asked, ["192.168.1.5:37000", NAMED]);
+        assert_eq!(result, Err(MSG_CANNOT_DISCONNECT.to_string()));
+
+        // An address that is already gone is still a success, as before.
+        let (result, _) = disconnect_with("10.0.0.9:5555", &[]).await;
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
