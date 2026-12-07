@@ -45,8 +45,13 @@ class UnpairingTest {
     }
 
     @Test
+    fun home_names_each_pending_removal() {
+        assertEquals("Removing Desk-Tama — waiting for it to come online", pendingRemovalText("Desk-Tama"))
+    }
+
+    @Test
     fun the_notification_says_why_it_is_still_there() {
-        assertEquals("Telling Desk-Tama it was removed", linkText(emptyList(), emptyMap(), emptyMap(), listOf(desk)))
+        assertEquals("Removing Desk-Tama when it comes online", linkText(emptyList(), emptyMap(), emptyMap(), listOf(desk)))
         assertEquals("Waiting for your PCs", linkText(listOf(desk), emptyMap(), emptyMap(), listOf(desk)))
     }
 }

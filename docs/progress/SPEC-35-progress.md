@@ -80,7 +80,7 @@ Link client contract for the Companion (UniFFI):
 - Desktop: sends `Watch` and `AdbPresence` after every connection and on change; while a phone is linked it lists adb every 10 s, so the foreign-debugger grace period must exceed that and the app's 15 s refresh. A phone the desktop has not linked yet is told `AdbPresence(None)`, even if this PC has it on adb.
 
 - [x] Companion side (unverified on device): Overview on connect, on battery or screen change and every 30 s while a PC watches; debug state with the wireless debugging port; foreign-device warning (banner and notification, 17 s grace = the desktop's 15 s adb refresh + 2 s); latency chips; "also over debugging" and "debugging is off" lines; `dumpsys activity service dev.anyleap.companion/.platform.LinkService` prints `anyleap-device-id=<id>`
-- [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row); a PC that cannot report `adb` (older protocol) makes its own connection look foreign; a removal still pending keeps the link service and its notification up to 30 days with no way to cancel it
+- [ ] Known limits: one paired PC claiming adb hides any other debugger; the USB debugging notice is not recognised; removal of the notice on disconnect is unproven (also cleared when debugging is turned off); no phone notification when debugging is turned off (only the in-app row); a PC that cannot report `adb` (older protocol) makes its own connection look foreign; a removal still pending keeps the link service and its notification up to 30 days with no way to cancel it (accepted)
 - [x] Overview as the first live payload (desktop side; unverified on device until the Companion sends it)
 - [x] One device entry: identity linking with the `adb` entry and `hw_serial` history (adb dump, or ask once on the desktop; unverified on device)
 - [x] `adb` awareness both sides + foreign-device warning (phone and PC); unverified on device
@@ -88,7 +88,7 @@ Link client contract for the Companion (UniFFI):
 - [ ] Link latency on both sides from QUIC RTT, good/fair/poor (thresholds in the 1c plan); `adb` round-trip suggests the mirror preset
 - [x] Foreign-device warning banner and notification on Home; amber "debugging is off" row; latency chips and `adb` lines; unverified on device
 - [x] Desktop unpair of an offline phone is delivered on its next connection (kept 30 days, no beacons for it alone); unverified on device
-- [x] Phone unpair of an offline PC is stored on the phone and delivered when the PC is reachable (kept 30 days); the link service keeps running while one is pending; unverified on device
+- [x] Phone unpair of an offline PC is stored on the phone and delivered when the PC is reachable (kept 30 days); the link service keeps running while one is pending (kept by maintainer decision); Home lists each pending removal and the ongoing notification names it when it is all the service is doing; unverified on device
 
 ### Phase 1c — Manual checklist (maintainer; no worker uses the phone in 1c)
 
@@ -105,7 +105,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) The debugging notice going away on `adb` disconnect clears the warning (record whether the notice is removed)
 - [ ] (unverified) Foreign warning, only with a second computer free to `adb connect`: banner, "Security" notification and its "Open Developer options" action after about 17 s; no warning when only the paired PC connects. Without a second computer, leave unticked
 - [ ] (unverified) Desktop unpair while the phone's Wi-Fi is off: the phone shows it was removed after Wi-Fi is back
-- [ ] (unverified) Phone unpair while the PC is closed: the PC drops the phone after it is opened again
+- [ ] (unverified) Phone unpair while the PC is closed: Home shows "Removing <PC> — waiting for it to come online"; the PC drops the phone after it is opened again and the row goes away
 - [ ] (unverified) After some hours with the screen off: the link is still connected and the process is the same
 
 ### Phase 2 — Notifications

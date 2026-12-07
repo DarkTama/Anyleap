@@ -63,21 +63,24 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun App(app: CompanionApp) {
         val pcs by app.pcStore.changes.collectAsStateWithLifecycle()
+        val removals by app.unpairStore.changes.collectAsStateWithLifecycle()
+        // A pending removal alone is still something Home has to show.
+        val hasHome = pcs.isNotEmpty() || removals.isNotEmpty()
         val removedBy by app.link.removedBy.collectAsStateWithLifecycle()
         var screen by rememberSaveable {
             val ready = requiredLeft(onboardingRows(Build.VERSION.SDK_INT, AccessGrants.current(app))) == 0
             mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
         var pairedName by rememberSaveable { mutableStateOf("") }
-        LaunchedEffect(screen, pcs.isEmpty()) { screen = settle(screen, pcs.isNotEmpty()) }
+        LaunchedEffect(screen, hasHome) { screen = settle(screen, hasHome) }
         when (screen) {
             Screen.Onboarding -> OnboardingScreen(onContinue = {
                 LinkService.start(app)
                 screen = Screen.Home
             })
-            Screen.Home -> HomeScreen(app.pcStore, app.link, app.debug, onPairAnother = { screen = Screen.Pair })
+            Screen.Home -> HomeScreen(app.pcStore, app.unpairStore, app.link, app.debug, onPairAnother = { screen = Screen.Pair })
             Screen.Pair -> {
-                val back = if (pcs.isEmpty()) null else ({ screen = Screen.Home })
+                val back = if (!hasHome) null else ({ screen = Screen.Home })
                 if (back != null) BackHandler(onBack = back)
                 PairScreen(app.link, onBack = back, onPaired = {
                     pairedName = it.name

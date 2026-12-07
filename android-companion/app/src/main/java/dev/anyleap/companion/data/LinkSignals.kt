@@ -42,7 +42,7 @@ fun linkText(
     unpairs: List<PairedPc> = emptyList(),
 ): String {
     if (pcs.isEmpty() && unpairs.isNotEmpty()) {
-        return "Telling ${unpairs.joinToString { it.name }} it was removed"
+        return "Removing ${unpairs.joinToString { it.name }} when it comes online"
     }
     return linkSummary(pcs, states) + pcs.mapNotNull { pc ->
         presence[pc.pcId]?.let { " · ${pc.name} also over ${it.debuggingName} debugging" }

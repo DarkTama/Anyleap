@@ -51,6 +51,7 @@ import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.debuggingName
 import dev.anyleap.companion.data.debuggingOffHint
 import dev.anyleap.companion.data.latencyBand
+import dev.anyleap.companion.data.pendingRemovalText
 import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Link
@@ -69,11 +70,13 @@ import uniffi.anyleap_proto.LinkState
 @Composable
 fun HomeScreen(
     store: PairedPcStore,
+    removals: PairedPcStore,
     link: Link,
     debugState: StateFlow<DebugView>,
     onPairAnother: () -> Unit,
 ) {
     val pcs by store.changes.collectAsStateWithLifecycle()
+    val pending by removals.changes.collectAsStateWithLifecycle()
     val states by link.states.collectAsStateWithLifecycle()
     val signals by link.signals.collectAsStateWithLifecycle()
     val debug by debugState.collectAsStateWithLifecycle()
@@ -118,6 +121,9 @@ fun HomeScreen(
                     onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
                     onUnpair = { unpairing = pc },
                 )
+            }
+            items(pending, key = { "removing-${it.pcId}" }) { pc ->
+                InkCard { Muted(pendingRemovalText(pc.name)) }
             }
         }
     }

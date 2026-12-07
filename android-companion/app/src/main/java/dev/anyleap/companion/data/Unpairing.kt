@@ -17,3 +17,6 @@ fun forget(paired: PairedPcStore, pending: PairedPcStore, pcId: String, told: Bo
 fun PairedPcStore.expireUnpairs(nowMs: Long) {
     for (pc in list()) if (nowMs - pc.pairedAtMs >= UNPAIR_KEPT_MS) remove(pc.pcId)
 }
+
+/** The Home row of a removal that has not reached its PC yet. */
+fun pendingRemovalText(name: String): String = "Removing $name — waiting for it to come online"
