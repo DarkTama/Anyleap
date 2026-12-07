@@ -68,6 +68,10 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
     act(() => {
       root.unmount();
     });
@@ -131,7 +135,44 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(mockPhoneOpenApp).toHaveBeenCalledWith("serial-1", "app.example.chat");
   });
 
+  it("moves items to Yesterday as soon as midnight passes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 5, 15, 23, 59, 50));
+    const items: PhoneHubNotification[] = [
+      {
+        key: "k-late",
+        package: "com.example.chat",
+        appLabel: "Example Chat",
+        title: "Late one",
+        text: "Still up?",
+        postedUnix: Math.floor(Date.now() / 1000) - 60,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="serial-1"
+          notifications={items}
+          loading={false}
+          error={null}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Today");
+
+    // Eleven seconds later: past midnight, well before the 30 s refresh.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_000);
+    });
+    expect(container.textContent).toContain("Yesterday");
+    expect(container.textContent).not.toContain("Today");
+  });
+
   it("renders date sections, stacks same-title items, clamps with Show more, and collapses app groups", async () => {
+    // Midday: the items 2 and 5 minutes old are both "today", whenever the suite runs.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 15, 12, 0));
     const nowSec = Math.floor(Date.now() / 1000);
     const yesterdaySec = nowSec - 24 * 3600;
     const earlierSec = nowSec - 5 * 24 * 3600;

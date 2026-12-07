@@ -357,7 +357,22 @@ export function NotificationsView({
   useEffect(() => {
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(id);
+    // The day sections change at local midnight, not at the next 30 s tick. A timer that
+    // fires a moment early simply arms again for the same midnight.
+    let midnight: ReturnType<typeof setTimeout>;
+    const armMidnight = () => {
+      const now = new Date();
+      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      midnight = setTimeout(() => {
+        setNowMs(Date.now());
+        armMidnight();
+      }, next.getTime() - now.getTime());
+    };
+    armMidnight();
+    return () => {
+      clearInterval(id);
+      clearTimeout(midnight);
+    };
   }, []);
 
   // Remember app labels seen in notifications for muted summary and filter chips.
