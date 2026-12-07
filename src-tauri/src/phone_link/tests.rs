@@ -1330,3 +1330,41 @@ async fn different_ip_does_not_claim() {
     assert!(desk.link.phones()[0].phone.hw_serial.is_none());
     assert_eq!(merged.len(), 2);
 }
+
+/// adb may name a wireless debugging connection after its mDNS service, which carries no
+/// address. Built with the real parsers, so it has the shape the app lists.
+#[tokio::test]
+async fn mdns_named_adb_with_same_ip_links_and_claims() {
+    use crate::device_identity::{merge_devices, parse_adb_devices, parse_mdns_services};
+    const NAMED: &str = "adb-HW1-abc123._adb-tls-connect._tcp";
+    let listed = parse_adb_devices(&format!(
+        "List of devices attached\n{NAMED} device model:M\n"
+    ));
+    // The second case: the advertised suffix has changed, the hardware serial has not.
+    for (instance, hw) in [("adb-HW1-abc123", Some("HW1")), ("adb-HW1-zzz999", None)] {
+        let heard: Arc<Heard> = Arc::default();
+        let (desk, _phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+        let mdns = parse_mdns_services(&format!(
+            "{instance}\t_adb-tls-connect._tcp\t127.0.0.1:37000\n"
+        ));
+        let hw_serials = hw
+            .map(|hw| (NAMED.to_string(), hw.to_string()))
+            .into_iter()
+            .collect();
+        let adb = merge_devices(listed.clone(), &hw_serials, &mdns).devices;
+
+        desk.link.set_mdns(mdns);
+        desk.link.merge_devices(adb);
+        desk.link.publish_presence().await;
+        eventually("claimed as wireless", || {
+            heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Wifi))
+        })
+        .await;
+        // The hardware serial, never the service name.
+        assert_eq!(
+            desk.link.phones()[0].phone.hw_serial.as_deref(),
+            Some("HW1"),
+            "{instance}"
+        );
+    }
+}

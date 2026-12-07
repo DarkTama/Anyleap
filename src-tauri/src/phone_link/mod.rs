@@ -8,7 +8,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use crate::device_identity::{DeviceInfo, ReconnectTarget};
+use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
 use crate::phone_hub::overview::PhoneOverview;
 use crate::phone_hub::poller::PhoneOverviewEvent;
@@ -160,6 +160,8 @@ struct Live {
     tried: HashSet<(String, String)>,
     /// adb's last device list, without the phone link entries.
     adb: Vec<DeviceInfo>,
+    /// The mDNS services adb saw with that list.
+    mdns: Vec<MdnsService>,
     /// The Overview or Devices view is open.
     watching: bool,
 }
@@ -431,6 +433,11 @@ impl PhoneLink {
             .collect()
     }
 
+    /// Set before `merge_devices`: it gives an address to an entry named by its service.
+    pub fn set_mdns(&self, mdns: Vec<MdnsService>) {
+        self.live.lock().unwrap().mdns = mdns;
+    }
+
     /// adb's device list with the paired phones merged in.
     pub fn merge_devices(&self, adb: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
         self.live.lock().unwrap().adb = adb.clone();
@@ -450,7 +457,8 @@ impl PhoneLink {
                 continue;
             };
             let mut live = self.live.lock().unwrap();
-            let found = linking::wireless_at(&ip, &live.adb).and_then(|d| d.hw_serial.clone());
+            let found =
+                linking::wireless_at(&ip, &live.adb, &live.mdns).and_then(linking::linkable_hw);
             let Some(hw) = found else { continue };
             live.questions.remove(&id);
             if self.store.update(&id, |p| p.hw_serial = Some(hw)) {
@@ -602,7 +610,7 @@ impl PhoneLink {
                     let now =
                         linking::adb_transport(p.record.hw_serial.as_deref(), &adb).or_else(|| {
                             let ip = server.remote_ip(&p.info.device_id)?;
-                            linking::wireless_at(&ip, &adb).map(|_| AdbTransport::Wifi)
+                            linking::wireless_at(&ip, &adb, &live.mdns).map(|_| AdbTransport::Wifi)
                         });
                     let state = live.phones.entry(p.info.device_id.clone()).or_default();
                     (state.presence_sent != Some(now)).then(|| {
@@ -728,8 +736,13 @@ async fn watch_adb(app: AppHandle) {
     }
 }
 
-pub(crate) fn with_companions(app: &AppHandle, adb: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+pub(crate) fn with_companions(
+    app: &AppHandle,
+    adb: Vec<DeviceInfo>,
+    mdns: Vec<MdnsService>,
+) -> Vec<DeviceInfo> {
     let Ok(link) = state(app) else { return adb };
+    link.set_mdns(mdns);
     let changed = link.live.lock().unwrap().adb != adb;
     let merged = link.merge_devices(adb.clone());
     let app = app.clone();

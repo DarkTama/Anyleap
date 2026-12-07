@@ -2,7 +2,10 @@
 //! two are shown together, and what a phone without adb may be asked to do. Pure except
 //! for `run_linking`, whose adb call is passed in.
 use super::store::PairedPhone;
-use crate::device_identity::{split_wifi_serial, DeviceInfo, DeviceTransports, ReconnectTarget};
+use crate::device_identity::{
+    parse_mdns_instance_serial, split_wifi_serial, DeviceInfo, DeviceTransports, MdnsService,
+    ReconnectTarget, SVC_CONNECT,
+};
 use crate::phone_hub::overview::{
     BytesUsage, CellInfo, OverviewBattery, PhoneOverview, ScreenState, WifiInfo,
 };
@@ -169,24 +172,62 @@ pub fn adb_transport(hw_serial: Option<&str>, adb: &[DeviceInfo]) -> Option<AdbT
     let live = adb
         .iter()
         .find(|d| d.hw_serial.as_deref() == Some(hw) && d.state == "device")?;
-    Some(if live.transports.usb.is_some() {
+    let cable = live.transports.usb.as_deref();
+    Some(if cable.is_some_and(|s| mdns_instance(s).is_none()) {
         AdbTransport::Usb
     } else {
         AdbTransport::Wifi
     })
 }
 
+/// `adb-<serial>-<suffix>` when adb names a wireless connection after its mDNS service.
+/// `parse_adb_devices` files such an entry under USB.
+fn mdns_instance(serial: &str) -> Option<&str> {
+    serial
+        .trim_end_matches('.')
+        .strip_suffix(SVC_CONNECT)?
+        .strip_suffix('.')
+}
+
+/// The address of a wireless adb serial, `host:port` or an mDNS service name. A name is
+/// looked up by instance, else by the hardware serial inside it.
+fn wireless_host(serial: &str, mdns: &[MdnsService]) -> Option<String> {
+    if let Some((host, _)) = split_wifi_serial(serial) {
+        return Some(host);
+    }
+    let instance = mdns_instance(serial)?;
+    let hw = parse_mdns_instance_serial(instance);
+    let connect = || mdns.iter().filter(|s| s.service_type == SVC_CONNECT);
+    connect()
+        .find(|s| s.name == instance)
+        .or_else(|| connect().find(|s| hw.is_some() && s.hw_serial == hw))
+        .map(|s| s.host.clone())
+}
+
 /// The live wireless adb connection to the address a phone's link comes from. One address
 /// is one device, so this is that phone, whatever the dump or the user have said so far.
-pub fn wireless_at<'a>(phone_ip: &str, adb: &'a [DeviceInfo]) -> Option<&'a DeviceInfo> {
+pub fn wireless_at<'a>(
+    phone_ip: &str,
+    adb: &'a [DeviceInfo],
+    mdns: &[MdnsService],
+) -> Option<&'a DeviceInfo> {
     adb.iter().find(|d| {
         d.state == "device"
-            && d.transports
-                .wifi
-                .as_deref()
-                .and_then(split_wifi_serial)
-                .is_some_and(|(host, _)| host == phone_ip)
+            && [&d.transports.wifi, &d.transports.usb]
+                .into_iter()
+                .flatten()
+                .any(|s| wireless_host(s, mdns).as_deref() == Some(phone_ip))
     })
+}
+
+/// The hardware serial to remember for an adb entry. Without a `getprop` answer a
+/// service-named entry carries its name there, which is not one.
+pub fn linkable_hw(device: &DeviceInfo) -> Option<String> {
+    let hw = device.hw_serial.as_deref()?;
+    match mdns_instance(hw) {
+        Some(instance) => parse_mdns_instance_serial(instance),
+        None => Some(hw.to_string()),
+    }
 }
 
 /// Longest string taken from a phone.

@@ -832,9 +832,9 @@ async fn list_devices_with_mdns(
 /// List USB/TCP devices known to adb, merged by hardware serial (preferring live USB).
 #[tauri::command]
 pub async fn list_devices(app: AppHandle) -> Result<Vec<DeviceInfo>, String> {
-    let (devices, _) = list_devices_with_mdns(&app).await?;
+    let (devices, mdns) = list_devices_with_mdns(&app).await?;
     // --- SPEC-35 ---
-    Ok(crate::phone_link::with_companions(&app, devices))
+    Ok(crate::phone_link::with_companions(&app, devices, mdns))
 }
 
 /// scrcpy stderr patterns that suggest a (possibly transient) encoder/connection
