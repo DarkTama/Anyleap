@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, AlertCircle, Settings, Wallet } from "lucide-react";
+import { useDayRollover } from "@/lib/useDayRollover";
 import {
   MONEY_SOURCE_TYPE_LABELS,
   type MoneySourceType,
@@ -84,6 +85,9 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [period, setPeriod] = useState<MoneyPeriod>("month");
+  // Totals are taken from the clock at each render: render again when the date changes.
+  const [, setDay] = useState(0);
+  useDayRollover(() => setDay((n) => n + 1));
   const [selectedCurrency, setSelectedCurrency] = useState<string | null>(null);
   const [directionFilter, setDirectionFilter] = useState<MoneyDirectionFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");

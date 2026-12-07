@@ -464,4 +464,88 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     await flush();
     expect(container.textContent).toContain("Item 55");
   });
+  describe("a tab left open across a day or month boundary", () => {
+    const EMPTY = "No matching transactions in this period.";
+
+    /** Shows one expense made a minute before `now`, with timers faked too. */
+    async function openAt(now: Date) {
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      useAppStore.getState().setNotificationStorage(enabledStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        transactions: [makeTx({ timestampMs: Date.now() - 60_000 })],
+        liabilityEvents: [],
+        subAccountNicknames: {},
+        currencies: ["IDR"],
+        ruleWarnings: [],
+      });
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" />);
+      });
+      await flush();
+      expect(container.textContent).not.toContain(EMPTY);
+    }
+
+    const pass = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+
+    it("rolls the Today totals over at midnight, and again the next night", async () => {
+      await openAt(new Date(2026, 5, 15, 23, 59, 59));
+      const today = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Today",
+      );
+      await act(async () => {
+        today!.click();
+      });
+      expect(container.textContent).toContain("IDR 120,000");
+
+      await pass(2_000);
+      expect(container.textContent).toContain(EMPTY);
+
+      // Re-armed: an expense of the new day leaves Today at the following midnight.
+      mockPhoneGetTransactions.mockResolvedValue({
+        transactions: [makeTx({ id: "new", timestampMs: Date.now() })],
+        liabilityEvents: [],
+        subAccountNicknames: {},
+        currencies: ["IDR"],
+        ruleWarnings: [],
+      });
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW2" />);
+      });
+      await flush();
+      expect(container.textContent).not.toContain(EMPTY);
+      await pass(24 * 3600 * 1000);
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it("rolls the month totals over at a month end", async () => {
+      await openAt(new Date(2026, 5, 30, 23, 59, 59));
+      await pass(2_000);
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it.each([
+      ["focus", () => window.dispatchEvent(new Event("focus"))],
+      ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
+    ])("catches up on %s after sleeping past the boundary", async (_name, wake) => {
+      await openAt(new Date(2026, 5, 30, 22, 0));
+      // Asleep: the clock jumps, no timer has fired.
+      vi.setSystemTime(new Date(2026, 6, 1, 9, 0));
+      await act(async () => {
+        wake();
+      });
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it("leaves no timer behind when closed", async () => {
+      await openAt(new Date(2026, 5, 15, 12, 0));
+      await act(async () => {
+        root.render(<div />);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
 });

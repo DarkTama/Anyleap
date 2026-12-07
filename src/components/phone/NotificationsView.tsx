@@ -26,6 +26,7 @@ import {
 } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { useAppStore } from "@/store/useAppStore";
+import { useDayRollover } from "@/lib/useDayRollover";
 import { saveAppPrefs, saveNotificationStorage } from "@/lib/persist";
 import {
   formatMoneySourceLabel,
@@ -357,23 +358,10 @@ export function NotificationsView({
   useEffect(() => {
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 30_000);
-    // The day sections change at local midnight, not at the next 30 s tick. A timer that
-    // fires a moment early simply arms again for the same midnight.
-    let midnight: ReturnType<typeof setTimeout>;
-    const armMidnight = () => {
-      const now = new Date();
-      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-      midnight = setTimeout(() => {
-        setNowMs(Date.now());
-        armMidnight();
-      }, next.getTime() - now.getTime());
-    };
-    armMidnight();
-    return () => {
-      clearInterval(id);
-      clearTimeout(midnight);
-    };
+    return () => clearInterval(id);
   }, []);
+  // The day sections change at local midnight, not at the next 30 s tick.
+  useDayRollover(() => setNowMs(Date.now()));
 
   // Remember app labels seen in notifications for muted summary and filter chips.
   const labelByPkg = useMemo(() => {
