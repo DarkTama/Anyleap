@@ -90,7 +90,7 @@ Link client contract for the Companion (UniFFI):
 - [x] Desktop unpair of an offline phone is delivered on its next connection (kept 30 days, no beacons for it alone); unverified on device
 - [x] Phone unpair of an offline PC is stored on the phone and delivered when the PC is reachable (kept 30 days); the link service keeps running while one is pending (kept by maintainer decision); Home lists each pending removal and the ongoing notification names it when it is all the service is doing; unverified on device
 
-- [x] An `adb` entry listed by its mDNS service name is a wireless transport on the desktop (chips, reconnect, disconnect by name, address linking); unverified on device
+- [x] An `adb` entry listed by its mDNS service name is a wireless transport on the desktop (chips, reconnect, disconnect by advertised address, address linking); unverified on device
 
 ### Phase 1c — Manual checklist (maintainer; no worker uses the phone in 1c)
 

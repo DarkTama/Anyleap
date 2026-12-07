@@ -2760,10 +2760,15 @@ const MSG_CANNOT_DISCONNECT: &str = "adb could not disconnect this wireless debu
 /// port, so a service name is tried by its advertised address first, unless that address
 /// is a `live` transport of its own.
 fn disconnect_candidates(serial: &str, mdns: &[MdnsService], live: &[String]) -> Vec<String> {
+    // A live transport may itself be listed by a name, so compare where each one connects.
+    let in_use = |endpoint: &(String, u16)| {
+        live.iter()
+            .any(|l| wireless_endpoint(l, mdns).as_ref() == Some(endpoint))
+    };
     let address = mdns_connect_instance(serial)
         .and_then(|_| wireless_endpoint(serial, mdns))
-        .map(|(host, port)| format!("{host}:{port}"))
-        .filter(|address| !live.contains(address));
+        .filter(|endpoint| !in_use(endpoint))
+        .map(|(host, port)| format!("{host}:{port}"));
     address.into_iter().chain([serial.to_string()]).collect()
 }
 
@@ -5122,6 +5127,12 @@ mod spec18_tests {
         // The address belongs to a live connection of its own: it must not be cut.
         let live = ["192.168.1.5:37000".to_string()];
         assert_eq!(disconnect_candidates(NAMED, &mdns, &live), [NAMED]);
+        // So is a live transport listed under another service name: a stale name resolves to
+        // that same address through its hardware serial.
+        let live = ["adb-HW1-abc123._adb-tls-connect._tcp".to_string()];
+        let stale = "adb-HW1-old999._adb-tls-connect._tcp";
+        assert_eq!(disconnect_candidates(stale, &mdns, &live), [stale]);
+
         // Every other serial is handed over as it is.
         for serial in ["192.168.1.5:37000", "HW1"] {
             assert_eq!(disconnect_candidates(serial, &mdns, &[]), [serial]);
