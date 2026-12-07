@@ -434,7 +434,29 @@ impl PhoneLink {
     /// adb's device list with the paired phones merged in.
     pub fn merge_devices(&self, adb: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
         self.live.lock().unwrap().adb = adb.clone();
+        self.link_by_address();
         linking::merge_companions(adb, &self.companion_phones())
+    }
+
+    /// Link each connected, unlinked phone whose wireless adb connection is already listed.
+    fn link_by_address(&self) {
+        let Some(server) = self.server() else { return };
+        for p in self.companion_phones() {
+            if !p.info.connected || p.record.hw_serial.is_some() {
+                continue;
+            }
+            let id = p.info.device_id;
+            let Some(ip) = server.remote_ip(&id) else {
+                continue;
+            };
+            let mut live = self.live.lock().unwrap();
+            let found = linking::wireless_at(&ip, &live.adb).and_then(|d| d.hw_serial.clone());
+            let Some(hw) = found else { continue };
+            live.questions.remove(&id);
+            if self.store.update(&id, |p| p.hw_serial = Some(hw)) {
+                eprintln!("[phone-link] linked {id} to its wireless adb connection");
+            }
+        }
     }
 
     /// Ask adb which paired phone each device is. `dump` returns the Companion's service
@@ -567,6 +589,7 @@ impl PhoneLink {
     /// Tell each connected phone how adb on this PC reaches it, where that changed.
     pub async fn publish_presence(&self) {
         let Some(server) = self.server() else { return };
+        self.link_by_address();
         let due: Vec<(String, Option<AdbTransport>)> = {
             let phones = self.companion_phones();
             let mut live = self.live.lock().unwrap();
@@ -575,7 +598,12 @@ impl PhoneLink {
                 .iter()
                 .filter(|p| p.info.connected)
                 .filter_map(|p| {
-                    let now = linking::adb_transport(p.record.hw_serial.as_deref(), &adb);
+                    // By address too: adb may not have told its hardware serial yet.
+                    let now =
+                        linking::adb_transport(p.record.hw_serial.as_deref(), &adb).or_else(|| {
+                            let ip = server.remote_ip(&p.info.device_id)?;
+                            linking::wireless_at(&ip, &adb).map(|_| AdbTransport::Wifi)
+                        });
                     let state = live.phones.entry(p.info.device_id.clone()).or_default();
                     (state.presence_sent != Some(now)).then(|| {
                         state.presence_sent = Some(now);

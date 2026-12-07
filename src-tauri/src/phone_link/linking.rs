@@ -2,7 +2,7 @@
 //! two are shown together, and what a phone without adb may be asked to do. Pure except
 //! for `run_linking`, whose adb call is passed in.
 use super::store::PairedPhone;
-use crate::device_identity::{DeviceInfo, DeviceTransports, ReconnectTarget};
+use crate::device_identity::{split_wifi_serial, DeviceInfo, DeviceTransports, ReconnectTarget};
 use crate::phone_hub::overview::{
     BytesUsage, CellInfo, OverviewBattery, PhoneOverview, ScreenState, WifiInfo,
 };
@@ -173,6 +173,19 @@ pub fn adb_transport(hw_serial: Option<&str>, adb: &[DeviceInfo]) -> Option<AdbT
         AdbTransport::Usb
     } else {
         AdbTransport::Wifi
+    })
+}
+
+/// The live wireless adb connection to the address a phone's link comes from. One address
+/// is one device, so this is that phone, whatever the dump or the user have said so far.
+pub fn wireless_at<'a>(phone_ip: &str, adb: &'a [DeviceInfo]) -> Option<&'a DeviceInfo> {
+    adb.iter().find(|d| {
+        d.state == "device"
+            && d.transports
+                .wifi
+                .as_deref()
+                .and_then(split_wifi_serial)
+                .is_some_and(|(host, _)| host == phone_ip)
     })
 }
 

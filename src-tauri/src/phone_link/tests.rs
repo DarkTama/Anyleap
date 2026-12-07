@@ -1275,3 +1275,58 @@ async fn linking_is_retried_after_a_reconnect_and_claims_adb_at_once() {
     })
     .await;
 }
+
+/// adb's entry for a wireless debugging connection to `host`.
+fn wireless_adb(host: &str, hw: Option<&str>) -> Vec<DeviceInfo> {
+    let serial = format!("{host}:37000");
+    vec![DeviceInfo {
+        serial: serial.clone(),
+        hw_serial: hw.map(str::to_string),
+        state: "device".into(),
+        transports: crate::device_identity::DeviceTransports {
+            usb: None,
+            wifi: Some(serial),
+        },
+        ..Default::default()
+    }]
+}
+
+#[tokio::test]
+async fn wifi_adb_with_same_ip_links_and_claims() {
+    let heard: Arc<Heard> = Arc::default();
+    let (desk, _phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    let claimed = || heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Wifi));
+
+    // The hardware serial is not known yet: claimed, nothing to remember.
+    desk.link.merge_devices(wireless_adb("127.0.0.1", None));
+    desk.link.publish_presence().await;
+    eventually("claim without a hardware serial", claimed).await;
+    assert!(desk.link.phones()[0].phone.hw_serial.is_none());
+
+    // Known: linked at once, one entry, no dump and no question.
+    let merged = desk
+        .link
+        .merge_devices(wireless_adb("127.0.0.1", Some("HW1")));
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].companion.is_some());
+    assert_eq!(
+        desk.link.phones()[0].phone.hw_serial.as_deref(),
+        Some("HW1")
+    );
+    assert!(claimed());
+}
+
+#[tokio::test]
+async fn different_ip_does_not_claim() {
+    let heard: Arc<Heard> = Arc::default();
+    let (desk, _phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    let merged = desk
+        .link
+        .merge_devices(wireless_adb("192.168.7.9", Some("HW1")));
+    desk.link.publish_presence().await;
+    eventually("told", || !heard.presence.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(heard.presence.lock().unwrap().iter().all(Option::is_none));
+    assert!(desk.link.phones()[0].phone.hw_serial.is_none());
+    assert_eq!(merged.len(), 2);
+}
