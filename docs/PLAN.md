@@ -76,6 +76,10 @@ Settled: each mirroring mode owns its settings (`modeDefaults`), launch settings
 
 Settled: `transferFolders` in `settings.json` + `src-tauri/src/transfer_paths.rs` provide one configurable PC receive folder (default `<Downloads>\AnyLeap`), an opt-in **Ask where to save each time** switch (default off), a configurable phone upload folder (default `/sdcard/Download`), automatic collision renaming (`name (1).ext`), fallback notices on missing/unwritable folders, and **Show in folder** actions across Phone Hub, screenshots, and multi-PC transfers.
 
+## Platform expansion — macOS Apple Silicon (SPEC-36)
+
+Proposed: Apple Silicon support lands in five phases — **0** build / packaging / CI (`tauri.windows.conf.json` split, `Info.plist`, `macos-14` CI job); **1** bidirectional Core KVM (`keymap.rs` HID usage, capability negotiation, CoreGraphics monitors, `injector_macos.rs`, `hooks_macos.rs`, TCC onboarding); **2** clipboard / Open on Linked PC / session sync; **3** ScreenCaptureKit audio bridge + media keys; **4** Developer ID signing, notarization, `.dmg` and the `darwin-aarch64` updater target. Canonical key identity on the wire is USB HID Usage Page `0x07`, advertised with additive `platform` / `capabilities` fields so Windows v1.x peers keep working unchanged. Windows-only continuity features stay Windows-only and are hidden on macOS until their phase lands. Linux stays deferred to a separate spec.
+
 ## Milestones
 
 1. **M0 — Docs & decisions** (this commit): plan, architecture, wireless flows, settings map.

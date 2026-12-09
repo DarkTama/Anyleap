@@ -36,7 +36,7 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 11 | Phone hub | SPEC-27 | in-progress | In progress (27a backend data service; 27b/27c UI). |
 | 5 | Native virtual webcam (Media Foundation) | SPEC-15 | queued | Windows 11 only; phone camera AND Linked PC webcam. Existing spec. |
 | 6 | PC display streaming | SPEC-13 | queued | Reuse the QUIC connection from #1 (SPEC-19). |
-| 13 | Cross-platform Linux/macOS input adapters | — | blocked | Blocked on contributors/testers; Windows first. |
+| 13 | Cross-platform macOS/Linux input adapters — Apple Silicon Computer Link | SPEC-36 | spec-draft | Phase 0 (build/packaging/CI) + Phase 1 (bidirectional Core KVM) planned; spec awaiting approval. Linux deferred to a separate spec. |
 | 14 | Android companion app (notification replies, SMS, calls, QUIC link reusing SPEC-19 pairing) | — | queued | Long-term post-v1.0.0. |
 
 ## Out of scope (requires an Android companion app)

@@ -27,6 +27,17 @@ A software-defined keyboard, video, and mouse multiplexer that allows a single p
 | **Forget** | `kvm_forget_peer` | Removes a peer's pinned fingerprint from `TrustStore` by `computer_id` and closes any active session with it. |
 | **Bring cursor back** | `kvm_emergency_release` | Un-traps the Main PC cursor and sends `EmergencyRelease` / `ReleaseAll`. |
 
+#### Cross-Platform Input Primitives (`SPEC-36`)
+
+| Term | Meaning |
+|---|---|
+| **Platform seam** | An OS-specific adapter that mirrors the existing `#[cfg(windows)]` implementation (`hooks_macos.rs`, `injector_macos.rs`, macOS branches in `monitors.rs`), while wire format, seam math, and key tables stay in pure shared modules. |
+| **HID usage** | Canonical physical-key identity on the wire: USB HID Usage Page `0x07` (`0x04..=0xE7`). Windows scan codes and macOS `CGKeyCode`s both translate to it, so a key press means the same physical key on every OS. Travels in the optional `KeyEvent.hid_usage`. |
+| **Capability negotiation** | Additive `platform` (`"windows"` / `"macos"` / `"linux"`) and `capabilities` (e.g. `hid_keys`, `png_clipboard`, `audio_bridge`) fields on `Pair` / `PairAck`. Legacy Windows v1.x peers send neither and are normalized to `platform = "windows"` with legacy capabilities. |
+| **TCC** | macOS Transparency, Consent & Control permission model. **Accessibility** is required to inject input (Linked PC) and to capture it (Main PC); **Input Monitoring** is required to observe the keyboard; **Screen & System Audio Recording** is required for the Phase 3 audio bridge. Deep-linked from the Computers tab. |
+| **Logical points** | macOS display and `CGEvent` coordinates. Unlike Windows physical pixels, Retina displays report half as many points as backing pixels; `MonitorDisplay.scale_factor` carries the ratio so seams and `along_px` stay exact across mixed-DPI layouts. |
+| **Injected-event tag** | `kCGEventSourceUserData = 0x414C_4B56` stamped on every event AnyLeap injects on macOS, so the local `CGEventTap` can pass self-injected input through instead of forwarding it back. |
+
 ### Trust Store
 `kvm_trusted_peers.json` in the app data dir: the peers (`computer_id`, `name`, `fingerprint`) a PC has paired with. A connection from an unknown fingerprint may only send `Pair`; everything else closes it.
 
