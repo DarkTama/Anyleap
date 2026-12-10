@@ -30,6 +30,7 @@ import uniffi.anyleap_proto.DebugStateWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
+import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
 import uniffi.anyleap_proto.PcTarget
@@ -117,6 +118,9 @@ class Link(
     fun sendOverview(overview: PhoneOverviewWire) {
         scope.launch { phone.sendOverview(overview) }
     }
+
+    /** Does not block, but the first use builds the link: not for the main thread. */
+    fun setNotifications(items: List<NotifWire>) = phone.setNotifications(items)
 
     fun sendDebugState(state: DebugStateWire) {
         scope.launch { phone.sendDebugState(state) }
