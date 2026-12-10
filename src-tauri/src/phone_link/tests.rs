@@ -9,7 +9,7 @@ use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
 };
 use anyleap_proto::framing::{read_frame, write_frame};
-use anyleap_proto::notif::NotifWire;
+use anyleap_proto::notif::{ActionResult, NotifWire};
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
     PHONE_PROTO_VERSION,
@@ -562,6 +562,21 @@ struct Heard {
     rtt: Mutex<Vec<u32>>,
     presence: Mutex<Vec<Option<AdbTransport>>>,
     watch: Mutex<Option<bool>>,
+    /// `(id, key, reply text)` of each action asked for.
+    asked: Mutex<Vec<(u32, String, String)>>,
+    /// With both set, every action is answered at once.
+    answer: Mutex<Option<ActionResult>>,
+    phone: Mutex<std::sync::Weak<Companion>>,
+}
+
+impl Heard {
+    fn acted(&self, pc_id: String, id: u32, key: String, text: String) {
+        self.asked.lock().unwrap().push((id, key, text));
+        let answer = *self.answer.lock().unwrap();
+        if let (Some(result), Some(phone)) = (answer, self.phone.lock().unwrap().upgrade()) {
+            phone.send_action_result(pc_id, id, result);
+        }
+    }
 }
 
 struct Recorder(States, Arc<Heard>);
@@ -579,8 +594,12 @@ impl LinkListener for Recorder {
     fn on_watch(&self, _pc_id: String, overview: bool) {
         *self.1.watch.lock().unwrap() = Some(overview);
     }
-    fn on_dismiss(&self, _pc_id: String, _id: u32, _key: String) {}
-    fn on_reply(&self, _pc_id: String, _id: u32, _key: String, _text: String) {}
+    fn on_dismiss(&self, pc_id: String, id: u32, key: String) {
+        self.1.acted(pc_id, id, key, String::new());
+    }
+    fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
+        self.1.acted(pc_id, id, key, text);
+    }
 }
 
 fn companion() -> (Arc<Companion>, States) {
@@ -1567,4 +1586,125 @@ async fn answering_a_link_signals_the_rekey() {
         device_id: id,
         hw_serial: "HW1".into(),
     }));
+}
+
+/// A linked pair whose phone has pushed `items` and answers actions with `answer`.
+async fn acting(
+    items: Vec<NotifWire>,
+    answer: Option<ActionResult>,
+) -> (Desk, Arc<Companion>, Arc<Heard>, String) {
+    let heard: Arc<Heard> = Arc::default();
+    *heard.answer.lock().unwrap() = answer;
+    let (desk, phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+    let serial = format!("companion-{}", desk.link.phones()[0].phone.device_id);
+    phone.set_notifications(items);
+    until("snapshot", || desk.link.provides_notifications(&serial)).await;
+    (desk, phone, heard, serial)
+}
+
+fn chat(key: &str, posted_ms: i64) -> NotifWire {
+    NotifWire {
+        title: "Sam".into(),
+        is_messaging: true,
+        can_reply: true,
+        ..note(key, posted_ms)
+    }
+}
+
+const SAM: &str = "com.example.chat::Sam";
+
+#[tokio::test]
+async fn dismiss_round_trip_ok() {
+    let (desk, _phone, heard, serial) = acting(vec![note("a", 1)], Some(ActionResult::Ok)).await;
+    assert_eq!(desk.link.dismiss(&serial, "a", WAIT).await, Ok(()));
+    assert_eq!(heard.asked.lock().unwrap()[0].1, "a");
+}
+
+#[tokio::test]
+async fn dismiss_unknown_key_is_gone() {
+    let (desk, _phone, _heard, serial) = acting(Vec::new(), Some(ActionResult::Gone)).await;
+    assert_eq!(
+        desk.link.dismiss(&serial, "a", WAIT).await,
+        Err("This notification is no longer on the phone".to_string())
+    );
+}
+
+#[tokio::test]
+async fn refused_action_and_absent_phone_are_readable_errors() {
+    let (desk, _phone, _heard, serial) = acting(Vec::new(), Some(ActionResult::NotAllowed)).await;
+    assert_eq!(
+        desk.link.dismiss(&serial, "a", WAIT).await,
+        Err("The phone did not allow this action".to_string())
+    );
+    assert_eq!(
+        desk.link.dismiss("companion-nobody", "a", WAIT).await,
+        Err("The phone is not connected".to_string())
+    );
+}
+
+#[tokio::test]
+async fn reply_times_out_as_failed() {
+    let (desk, _phone, _heard, serial) = acting(vec![chat("a", 1)], None).await;
+    let wait = Duration::from_millis(200);
+    assert_eq!(
+        desk.link.reply(&serial, SAM, "hello", wait).await,
+        Err("The phone did not answer".to_string())
+    );
+}
+
+#[tokio::test]
+async fn pending_fails_at_once_on_link_loss() {
+    let (desk, phone, heard, serial) = acting(vec![chat("a", 1)], None).await;
+    let link = desk.link.clone();
+    let wait = Duration::from_secs(60);
+    let pending = tokio::spawn(async move { link.dismiss(&serial, "a", wait).await });
+    until("request", || !heard.asked.lock().unwrap().is_empty()).await;
+    phone.shutdown();
+    let result = timeout(WAIT, pending)
+        .await
+        .expect("still waiting")
+        .unwrap();
+    assert_eq!(result, Err("The phone did not answer".to_string()));
+}
+
+#[tokio::test]
+async fn reply_goes_to_the_newest_replyable_notification() {
+    let newest_cannot = NotifWire {
+        can_reply: false,
+        ..chat("c", 3)
+    };
+    let items = vec![chat("a", 1), chat("b", 2), newest_cannot];
+    let (desk, _phone, heard, serial) = acting(items, Some(ActionResult::Ok)).await;
+    assert_eq!(
+        desk.link.replyable(&serial),
+        std::collections::HashSet::from([SAM.to_string()])
+    );
+    let sent = desk.link.reply(&serial, SAM, "  hello ", WAIT).await;
+    assert_eq!(sent, Ok("hello".to_string()));
+    let asked = heard.asked.lock().unwrap();
+    assert_eq!((asked[0].1.as_str(), asked[0].2.as_str()), ("b", "hello"));
+}
+
+#[tokio::test]
+async fn reply_without_replyable_notification_errors() {
+    let cannot = NotifWire {
+        can_reply: false,
+        ..chat("a", 1)
+    };
+    let (desk, _phone, heard, serial) = acting(vec![cannot], Some(ActionResult::Ok)).await;
+    assert_eq!(
+        desk.link.reply(&serial, SAM, "hello", WAIT).await,
+        Err("This conversation cannot be answered from the PC right now".to_string())
+    );
+    assert!(heard.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reply_rejects_empty_and_caps_text() {
+    let (desk, _phone, heard, serial) = acting(vec![chat("a", 1)], Some(ActionResult::Ok)).await;
+    assert!(desk.link.reply(&serial, SAM, " \n ", WAIT).await.is_err());
+    assert!(heard.asked.lock().unwrap().is_empty());
+    let sent = desk.link.reply(&serial, SAM, &"é".repeat(5000), WAIT).await;
+    assert_eq!(sent.map(|t| t.chars().count()), Ok(4096));
 }

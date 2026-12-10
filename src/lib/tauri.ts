@@ -419,6 +419,10 @@ export const phoneLinkUnpair = (deviceId: string) =>
   invoke<void>("phone_link_unpair", { deviceId });
 export const phoneLinkWatch = (overview: boolean) =>
   invoke<void>("phone_link_watch", { overview });
+export const phoneLinkDismiss = (serial: string, key: string) =>
+  invoke<void>("phone_link_dismiss", { serial, key });
+export const phoneLinkReply = (serial: string, conversationKey: string, text: string) =>
+  invoke<void>("phone_link_reply", { serial, conversationKey, text });
 export const phoneLinkAnswer = (deviceId: string, hwSerial: string, same: boolean) =>
   invoke<void>("phone_link_answer", { deviceId, hwSerial, same });
 // --- end SPEC-35 ---

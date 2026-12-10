@@ -189,6 +189,7 @@ function App() {
         title: n.title,
         text: n.text,
         postedUnix: n.posted_unix,
+        dismissable: n.dismissable,
       }));
       applyNotifications(activePhoneSerial, normalized);
     } catch (e) {

@@ -204,6 +204,8 @@ pub fn run() {
             phone_link::phone_link_unpair,
             phone_link::phone_link_answer,
             phone_link::phone_link_watch,
+            phone_link::notifs::phone_link_dismiss,
+            phone_link::notifs::phone_link_reply,
             // --- end SPEC-35 ---
             show_main_window,
         ]))

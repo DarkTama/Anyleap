@@ -290,4 +290,5 @@ export interface PhoneNotification {
   title: string;
   text: string;
   posted_unix: number;
+  dismissable?: boolean;
 }

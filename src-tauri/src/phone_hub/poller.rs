@@ -47,6 +47,7 @@ pub struct PhoneHubNotification {
     pub title: String,
     pub text: String,
     pub posted_unix: i64,
+    pub dismissable: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -392,6 +393,7 @@ pub(crate) fn publish_notifications(
             title: rec.base.title.clone(),
             text: rec.base.text.clone(),
             posted_unix: rec.base.posted_unix,
+            dismissable: rec.base.dismissable,
         });
     }
 
@@ -835,6 +837,7 @@ mod tests {
                     title: "Alex".into(),
                     text: "hi".into(),
                     posted_unix: 1_700_000_000,
+                    dismissable: false,
                 },
                 shortcut: Some("alex".into()),
                 conversation_title: None,

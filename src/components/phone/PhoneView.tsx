@@ -553,7 +553,10 @@ export function PhoneView({
               {subTab === "overview" && (
                 <OverviewView serial={activeSerial} isWireless={isWireless} />
               )}
-              {subTab === "messages" && <MessagesView serial={activeSerial} />}
+              {subTab === "messages" && <MessagesView
+                  serial={activeSerial}
+                  companion={Boolean(activeDevice?.companion?.connected) || noAdb}
+                />}
               {subTab === "gallery" && (
                 <GalleryView
                   serial={activeSerial}

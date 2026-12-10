@@ -16,6 +16,15 @@ const mockPhoneGetNotificationHistory = vi.fn<(...args: unknown[]) => Promise<un
 const mockPhoneSetNotificationHidden = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneDeleteAllNotificationData = vi.fn((..._args: unknown[]) => Promise.resolve({}));
 
+const mockPhoneLinkDismiss = vi.fn((..._args: unknown[]) => Promise.resolve());
+const mockPhoneLinkReply = vi.fn((..._args: unknown[]) => Promise.resolve());
+
+vi.mock("@/lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri")>()),
+  phoneLinkDismiss: (...args: unknown[]) => mockPhoneLinkDismiss(...args),
+  phoneLinkReply: (...args: unknown[]) => mockPhoneLinkReply(...args),
+}));
+
 vi.mock("@/services/phoneHubService", () => ({
   phoneOpenApp: (...args: unknown[]) => mockPhoneOpenApp(...args),
   phoneGetConversations: (...args: unknown[]) => mockPhoneGetConversations(...args),
@@ -55,6 +64,9 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     mockPhoneGetNotificationHistory.mockResolvedValue([]);
     mockPhoneSetNotificationHidden.mockClear();
     mockPhoneDeleteAllNotificationData.mockClear();
+    mockPhoneLinkDismiss.mockClear();
+    mockPhoneLinkReply.mockReset();
+    mockPhoneLinkReply.mockResolvedValue(undefined);
     usePhoneHubStore.getState().reset();
     useAppStore.getState().setNotificationStorage({
       ...DEFAULT_NOTIFICATION_STORAGE,
@@ -104,6 +116,123 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     await act(async () => menu.click());
     expect(container.textContent).toContain("Mute Chat");
     expect(container.textContent).not.toContain("on PC");
+  });
+
+  const companionItem = (key: string, dismissable: boolean): PhoneHubNotification => ({
+    key,
+    package: "app.example.chat",
+    appLabel: "Chat",
+    title: `Title ${key}`,
+    text: "Sample body",
+    postedUnix: Math.floor(Date.now() / 1000),
+    dismissable,
+  });
+
+  async function renderNotifications(items: PhoneHubNotification[]) {
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="companion-abc"
+          noAdb
+          notifications={items}
+          loading={false}
+          error={null}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+  }
+
+  const dismissButtons = () =>
+    container.querySelectorAll<HTMLButtonElement>('button[aria-label="Dismiss on phone"]');
+
+  it("offers Dismiss on phone only for dismissable notifications", async () => {
+    await renderNotifications([companionItem("a", true), companionItem("b", false)]);
+    expect(dismissButtons()).toHaveLength(1);
+    expect(container.textContent).toContain("Companion · live");
+    await act(async () => dismissButtons()[0].click());
+    expect(mockPhoneLinkDismiss).toHaveBeenCalledWith("companion-abc", "a");
+    expect(container.textContent).not.toContain("Title a");
+    expect(container.textContent).toContain("Title b");
+  });
+
+  it("keeps the notification and says why when the dismiss fails", async () => {
+    mockPhoneLinkDismiss.mockRejectedValueOnce("The phone did not answer");
+    await renderNotifications([companionItem("a", true)]);
+    await act(async () => dismissButtons()[0].click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "The phone did not answer",
+    );
+    expect(container.textContent).toContain("Title a");
+  });
+
+  async function openChat(canReply: boolean, companion = true) {
+    const conversation: Conversation = {
+      package: "app.example.chat",
+      appLabel: "Chat",
+      key: "app.example.chat::Alex",
+      title: "Alex",
+      isGroup: false,
+      messages: [{ sender: "Alex", text: "Sample line", timestampMs: 1000 }],
+      unread: 0,
+      canReply,
+    };
+    mockPhoneGetConversations.mockResolvedValue([conversation]);
+    await act(async () => {
+      root.render(<MessagesView serial="companion-abc" companion={companion} />);
+    });
+    const row = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Alex"),
+    )!;
+    await act(async () => row.click());
+  }
+
+  async function typeAndEnter(text: string) {
+    const box = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        box,
+        text,
+      );
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+  }
+
+  it("shows the composer only for a chat the phone can answer, and sends on Enter", async () => {
+    await openChat(true);
+    await typeAndEnter("On my way");
+    expect(mockPhoneLinkReply).toHaveBeenCalledWith(
+      "companion-abc",
+      "app.example.chat::Alex",
+      "On my way",
+    );
+    expect(container.querySelector("textarea")!.value).toBe("");
+    expect(container.textContent).toContain(
+      "Kept in memory until AnyLeap closes or the phone is unpaired.",
+    );
+  });
+
+  it("keeps the draft and shows the error when a reply is rejected", async () => {
+    mockPhoneLinkReply.mockRejectedValue("The phone did not answer");
+    await openChat(true);
+    await typeAndEnter("On my way");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "The phone did not answer",
+    );
+    expect(container.querySelector("textarea")!.value).toBe("On my way");
+  });
+
+  it("says why when the chat cannot be answered, and leaves adb-only copy alone", async () => {
+    await openChat(false);
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).toContain(
+      "This chat cannot be answered from the PC right now.",
+    );
+    await openChat(false, false);
+    expect(container.textContent).toContain("Read-only — replies need the phone.");
   });
 
   it("excludes muted apps from NotificationsView list and allows muting/unmuting", async () => {

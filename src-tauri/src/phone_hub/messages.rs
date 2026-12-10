@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -13,6 +13,12 @@ pub struct ChatMessage {
     pub sender: String,
     pub text: String,
     pub timestamp_ms: i64,
+    /// Sent from this PC and not yet seen in the app's own notification.
+    #[serde(skip)]
+    pub local_echo: bool,
+    /// The app's `(sender, time)` for a line sent from this PC, so it is not added again.
+    #[serde(skip)]
+    pub adopted: Option<(String, i64)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -25,6 +31,9 @@ pub struct Conversation {
     pub is_group: bool,
     pub messages: Vec<ChatMessage>,
     pub unread: u32,
+    /// Filled in when read: whether the phone can take a reply right now.
+    #[serde(default)]
+    pub can_reply: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +42,33 @@ pub struct MessageStore {
 }
 
 const MAX_MESSAGES_PER_CONVERSATION: usize = 200;
+/// How far apart an echo and the app's copy of it may be dated.
+const ECHO_WINDOW_MS: i64 = 120_000;
+const SELF_SENDER: &str = "You";
+
+/// Whether `sender` is someone who already writes in this chat, so a line of theirs is not the
+/// app's copy of a reply sent from here. `at` is the line being judged.
+// ponytail: someone who never wrote before and repeats the reply within the window is still
+// merged, and a user who also types on the phone gets a twin bubble; both end if the wire
+// ever marks the user's own lines.
+fn is_other_side(messages: &[ChatMessage], sender: &str, at: i64) -> bool {
+    sender != SELF_SENDER
+        && messages.iter().any(|m| {
+            m.sender == sender && m.timestamp_ms != at && !m.local_echo && m.adopted.is_none()
+        })
+}
+
+/// Which conversation a notification belongs to.
+pub(crate) fn conversation_key(rec: &ParsedNotificationRecord) -> String {
+    let conv_id = rec
+        .shortcut
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| rec.conversation_title.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| (!rec.base.title.is_empty()).then_some(rec.base.title.as_str()))
+        .unwrap_or(rec.base.key.as_str());
+    format!("{}::{conv_id}", rec.base.package)
+}
 
 impl MessageStore {
     pub(crate) fn ingest(
@@ -49,14 +85,7 @@ impl MessageStore {
                 continue;
             }
 
-            let conv_id = rec
-                .shortcut
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| rec.conversation_title.as_deref().filter(|s| !s.is_empty()))
-                .or_else(|| (!rec.base.title.is_empty()).then_some(rec.base.title.as_str()))
-                .unwrap_or(rec.base.key.as_str());
-            let key = format!("{}::{conv_id}", rec.base.package);
+            let key = conversation_key(rec);
 
             let app_label = labels
                 .get(&rec.base.package)
@@ -79,6 +108,8 @@ impl MessageStore {
                         sender: m.sender.clone(),
                         text: m.text.clone(),
                         timestamp_ms: m.timestamp_ms,
+                        local_echo: false,
+                        adopted: None,
                     })
                     .collect()
             } else if !rec.base.text.is_empty() {
@@ -95,6 +126,8 @@ impl MessageStore {
                     sender,
                     text,
                     timestamp_ms: rec.base.posted_unix.saturating_mul(1000),
+                    local_echo: false,
+                    adopted: None,
                 }]
             } else {
                 Vec::new()
@@ -112,6 +145,7 @@ impl MessageStore {
                 is_group: rec.is_group,
                 messages: Vec::new(),
                 unread: 0,
+                can_reply: false,
             });
             let label_changed = conv.app_label != app_label;
             conv.app_label = app_label;
@@ -134,11 +168,27 @@ impl MessageStore {
                     }
                 }
                 let duplicate = conv.messages.iter().any(|existing| {
-                    existing.sender == msg.sender
-                        && existing.text == msg.text
-                        && existing.timestamp_ms == msg.timestamp_ms
+                    existing.text == msg.text
+                        && ((existing.sender == msg.sender
+                            && existing.timestamp_ms == msg.timestamp_ms)
+                            || existing.adopted.as_ref().is_some_and(|(sender, ts)| {
+                                *sender == msg.sender && *ts == msg.timestamp_ms
+                            }))
                 });
-                if !duplicate {
+                if duplicate {
+                    continue;
+                }
+                let theirs = is_other_side(&conv.messages, &msg.sender, msg.timestamp_ms);
+                let echoed = conv.messages.iter_mut().find(|e| {
+                    !theirs
+                        && e.local_echo
+                        && e.text == msg.text
+                        && (e.timestamp_ms - msg.timestamp_ms).abs() <= ECHO_WINDOW_MS
+                });
+                if let Some(echo) = echoed {
+                    echo.local_echo = false;
+                    echo.adopted = Some((msg.sender, msg.timestamp_ms));
+                } else {
                     conv.messages.push(msg);
                     added = added.saturating_add(1);
                 }
@@ -158,6 +208,67 @@ impl MessageStore {
         }
 
         changed
+    }
+
+    /// `(sender, time)` of the lines in a conversation that say `text`.
+    pub(crate) fn lines_with_text(
+        &self,
+        serial: &str,
+        key: &str,
+        text: &str,
+    ) -> HashSet<(String, i64)> {
+        self.by_serial
+            .get(serial)
+            .and_then(|convs| convs.get(key))
+            .into_iter()
+            .flat_map(|conv| &conv.messages)
+            .filter(|m| m.text == text)
+            .map(|m| (m.sender.clone(), m.timestamp_ms))
+            .collect()
+    }
+
+    /// Show a reply the phone accepted. A line with that text that is not in `before` is the
+    /// app's own copy, already here: it becomes the reply instead of gaining a twin.
+    pub(crate) fn echo(
+        &mut self,
+        serial: &str,
+        key: &str,
+        text: &str,
+        now_ms: i64,
+        before: &HashSet<(String, i64)>,
+    ) {
+        let Some(conv) = self.by_serial.get_mut(serial).and_then(|c| c.get_mut(key)) else {
+            return;
+        };
+        let arrived = conv.messages.iter().position(|m| {
+            m.text == text
+                && !m.local_echo
+                && m.adopted.is_none()
+                && !before.contains(&(m.sender.clone(), m.timestamp_ms))
+                && !is_other_side(&conv.messages, &m.sender, m.timestamp_ms)
+        });
+        match arrived {
+            Some(index) => {
+                let line = &mut conv.messages[index];
+                let sender = std::mem::replace(&mut line.sender, SELF_SENDER.to_string());
+                line.adopted = Some((sender, line.timestamp_ms));
+                conv.unread = conv.unread.saturating_sub(1);
+            }
+            None => {
+                conv.messages.push(ChatMessage {
+                    sender: SELF_SENDER.to_string(),
+                    text: text.to_string(),
+                    // The PC clock may trail the phone's, which dates every other line.
+                    timestamp_ms: conv
+                        .messages
+                        .last()
+                        .map_or(now_ms, |last| now_ms.max(last.timestamp_ms)),
+                    local_echo: true,
+                    adopted: None,
+                });
+                conv.messages.sort_by_key(|m| m.timestamp_ms);
+            }
+        }
     }
 
     pub fn conversations(&self, serial: &str) -> Vec<Conversation> {
@@ -226,7 +337,9 @@ pub fn phone_get_conversations(
         let store = state.messages.lock().map_err(crate::state::poison_error)?;
         store.conversations(&key)
     };
+    let replyable = crate::phone_link::notifs::replyable(&app, &serial);
     for conv in &mut convs {
+        conv.can_reply = replyable.contains(&conv.key);
         if conv.app_label.is_empty() || conv.app_label == conv.package {
             let resolved = resolve_app_label_cached(&app, &state, &serial, &conv.package, None);
             if resolved != conv.package {
@@ -306,6 +419,7 @@ mod tests {
                 title: "Alex".into(),
                 text: "msg 249".into(),
                 posted_unix: 1_700_000_249,
+                dismissable: false,
             },
             shortcut: Some("alex_1".into()),
             conversation_title: None,
@@ -364,6 +478,158 @@ mod tests {
                 .conversations("companion-x")
                 .len(),
             1
+        );
+    }
+
+    const ECHO_KEY: &str = "com.example.chat::Sam";
+
+    /// Sam's chat as the app reports it, with these `(sender, text, ts)` lines.
+    fn sam(lines: &[(&str, &str, i64)]) -> ParsedNotificationRecord {
+        ParsedNotificationRecord {
+            base: crate::phone_files::PhoneNotification {
+                key: "k1".into(),
+                package: "com.example.chat".into(),
+                app_label: None,
+                title: "Sam".into(),
+                text: String::new(),
+                posted_unix: 1_700_000_000,
+                dismissable: true,
+            },
+            shortcut: None,
+            conversation_title: None,
+            is_group: false,
+            is_messaging: true,
+            messages: lines
+                .iter()
+                .map(|(sender, text, ts)| crate::phone_files::ParsedChatEntry {
+                    sender: sender.to_string(),
+                    text: text.to_string(),
+                    timestamp_ms: *ts,
+                })
+                .collect(),
+        }
+    }
+
+    fn lines(store: &MessageStore) -> Vec<(String, String)> {
+        store.conversations("d")[0]
+            .messages
+            .iter()
+            .map(|m| (m.sender.clone(), m.text.clone()))
+            .collect()
+    }
+
+    fn expect(want: &[(&str, &str)]) -> Vec<(String, String)> {
+        want.iter()
+            .map(|(s, t)| (s.to_string(), t.to_string()))
+            .collect()
+    }
+
+    const T: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn local_echo_merges_with_app_update() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "here");
+        store.echo("d", ECHO_KEY, "here", T + 5_000, &before);
+        assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
+
+        // The app's own update repeats the reply, under a name of its choosing.
+        let update = sam(&[("Sam", "where", T), ("Me", "here", T + 6_000)]);
+        for _ in 0..2 {
+            assert!(store
+                .ingest("d", std::slice::from_ref(&update), &none)
+                .is_empty());
+            assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
+        }
+    }
+
+    #[test]
+    fn app_update_that_beats_the_answer_is_adopted() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        // An older "ok" from Sam is not the reply being sent.
+        store.ingest("d", &[sam(&[("Sam", "ok", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "ok");
+        let update = sam(&[("Sam", "ok", T), ("Me", "ok", T + 6_000)]);
+        store.ingest("d", std::slice::from_ref(&update), &none);
+        store.echo("d", ECHO_KEY, "ok", T + 7_000, &before);
+        assert_eq!(lines(&store), expect(&[("Sam", "ok"), ("You", "ok")]));
+        assert!(store.ingest("d", &[update], &none).is_empty());
+        assert_eq!(lines(&store).len(), 2);
+    }
+
+    #[test]
+    fn app_copy_already_signed_you_is_not_doubled() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "here");
+        let update = sam(&[("Sam", "where", T), ("You", "here", T + 6_000)]);
+        store.ingest("d", &[update], &none);
+        store.echo("d", ECHO_KEY, "here", T + 7_000, &before);
+        assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
+    }
+
+    #[test]
+    fn the_other_side_saying_the_same_words_is_kept() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        // The app never repeats the reply; Sam answers with the same word.
+        let before = store.lines_with_text("d", ECHO_KEY, "ok");
+        store.echo("d", ECHO_KEY, "ok", T + 5_000, &before);
+        store.ingest("d", &[sam(&[("Sam", "ok", T + 30_000)])], &none);
+        assert_eq!(
+            lines(&store),
+            expect(&[("Sam", "where"), ("You", "ok"), ("Sam", "ok")])
+        );
+    }
+
+    #[test]
+    fn the_same_words_arriving_during_the_send_are_not_taken() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "ok");
+        store.ingest("d", &[sam(&[("Sam", "ok", T + 4_000)])], &none);
+        store.echo("d", ECHO_KEY, "ok", T + 5_000, &before);
+        assert_eq!(
+            lines(&store),
+            expect(&[("Sam", "where"), ("Sam", "ok"), ("You", "ok")])
+        );
+    }
+
+    #[test]
+    fn a_reply_never_sorts_above_the_line_it_answers() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        // The PC clock is behind the phone's.
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "here");
+        store.echo("d", ECHO_KEY, "here", T - 9_000, &before);
+        assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
+    }
+
+    #[test]
+    fn echo_does_not_swallow_a_different_text() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "here");
+        store.echo("d", ECHO_KEY, "here", T + 5_000, &before);
+        store.ingest("d", &[sam(&[("Sam", "good", T + 6_000)])], &none);
+        // The same words long afterwards are a new message too.
+        store.ingest("d", &[sam(&[("Sam", "here", T + 600_000)])], &none);
+        assert_eq!(
+            lines(&store),
+            expect(&[
+                ("Sam", "where"),
+                ("You", "here"),
+                ("Sam", "good"),
+                ("Sam", "here")
+            ])
         );
     }
 

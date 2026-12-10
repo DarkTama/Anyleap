@@ -1432,6 +1432,7 @@ mod tests {
             title: title.to_string(),
             text: text.to_string(),
             posted_unix,
+            dismissable: false,
         }
     }
 

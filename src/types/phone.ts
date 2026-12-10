@@ -58,6 +58,8 @@ export interface PhoneHubNotification {
   title: string;
   text: string;
   postedUnix: number;
+  /** Only the Companion can clear a notification on the phone. */
+  dismissable?: boolean;
 }
 
 export interface PhoneNotificationsEvent {
@@ -79,6 +81,7 @@ export interface Conversation {
   isGroup: boolean;
   messages: ChatMessage[];
   unread: number;
+  canReply?: boolean;
 }
 
 export interface PhoneMessagesUpdatedEvent {

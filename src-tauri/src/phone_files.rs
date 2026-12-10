@@ -38,6 +38,9 @@ pub struct PhoneNotification {
     pub title: String,
     pub text: String,
     pub posted_unix: i64,
+    /// The PC may clear it on the phone; only the Companion can.
+    #[serde(default)]
+    pub dismissable: bool,
 }
 
 /// Single-quote a string for the Android `sh` shell.
@@ -664,6 +667,7 @@ pub(crate) fn parse_dumpsys_notifications_rich(output: &str) -> Vec<ParsedNotifi
                     title: rec.title,
                     text: body,
                     posted_unix: rec.posted_unix,
+                    dismissable: false,
                 },
                 shortcut: rec.shortcut,
                 conversation_title: rec.conversation_title,
@@ -1161,6 +1165,7 @@ pub async fn get_device_notifications(
                 title: n.title.clone(),
                 text: n.text.clone(),
                 posted_unix: n.posted_unix,
+                dismissable: false,
             })
             .collect();
         crate::phone_hub::vault::ingest_notifications_into_vault(

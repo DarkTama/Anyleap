@@ -22,7 +22,7 @@ pub fn companion_serial(device_id: &str) -> String {
 }
 
 /// Commands that answer for a `companion-` serial without running adb.
-const SERVES_COMPANION: [&str; 7] = [
+const SERVES_COMPANION: [&str; 9] = [
     "phone_get_overview",
     "phone_hub_watch",
     "phone_hub_unwatch",
@@ -30,6 +30,8 @@ const SERVES_COMPANION: [&str; 7] = [
     "phone_get_conversations",
     "phone_mark_conversation_read",
     "phone_get_notification_history",
+    "phone_link_dismiss",
+    "phone_link_reply",
 ];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.
@@ -444,6 +446,8 @@ mod tests {
             "get_device_notifications",
             "phone_get_conversations",
             "phone_mark_conversation_read",
+            "phone_link_dismiss",
+            "phone_link_reply",
         ] {
             let args = json!({"serial": "companion-a"});
             assert_eq!(companion_guard(command, &args), Ok(()), "{command}");

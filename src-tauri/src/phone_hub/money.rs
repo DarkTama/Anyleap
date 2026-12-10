@@ -1683,6 +1683,7 @@ pub fn run_capture_harness_from_dumpsys(
                 title: rec.base.title,
                 text: rec.base.text,
                 posted_unix: rec.base.posted_unix,
+                dismissable: false,
             };
 
             match parse_notification_for_sources(
@@ -1829,6 +1830,7 @@ mod tests {
             title: title.to_string(),
             text: text.to_string(),
             posted_unix,
+            dismissable: false,
         }
     }
 
@@ -3297,6 +3299,7 @@ NotificationRecord(0x3333: pkg=com.example.bank user=UserHandle{0} id=3 tag=null
                 title: r.base.title,
                 text: r.base.text,
                 posted_unix: r.base.posted_unix,
+                dismissable: false,
             })
             .collect();
         assert_eq!(items.len(), 3);

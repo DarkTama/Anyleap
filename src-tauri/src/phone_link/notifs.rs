@@ -1,12 +1,176 @@
 //! Notifications the Companion pushes (SPEC-35 Phase 2a), fed into the same pipeline as
 //! the adb poller's. Titles and texts are never logged.
 use super::linking::{companion_serial, SERIAL_PREFIX};
+use super::store::now_ms;
 use crate::phone_files::{ParsedChatEntry, ParsedNotificationRecord, PhoneNotification};
 use crate::phone_hub::apps::resolve_app_label_for_identity;
-use crate::phone_hub::poller::{publish_notifications, PhoneNotificationsEvent};
+use crate::phone_hub::messages::conversation_key;
+use crate::phone_hub::poller::{
+    publish_notifications, PhoneMessagesUpdatedEvent, PhoneNotificationsEvent,
+};
 use crate::phone_hub::PhoneHubState;
-use anyleap_proto::notif::NotifWire;
+use anyleap_proto::notif::{ActionResult, NotifWire, MAX_REPLY_CHARS};
+use anyleap_proto::phone::PhoneMsg;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::oneshot;
+
+/// How long the phone has to answer a dismiss or reply.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+const NOT_CONNECTED: &str = "The phone is not connected";
+const NO_ANSWER: &str = "The phone did not answer";
+
+fn outcome(result: ActionResult) -> Result<(), String> {
+    Err(match result {
+        ActionResult::Ok => return Ok(()),
+        ActionResult::Gone => "This notification is no longer on the phone",
+        ActionResult::NotAllowed => "The phone did not allow this action",
+        ActionResult::Failed => NO_ANSWER,
+    }
+    .to_string())
+}
+
+impl super::PhoneLink {
+    /// Ask the phone for one action and wait for its answer. Losing the link drops the
+    /// phone's live state, and the sender with it, so the wait ends at once.
+    async fn ask(
+        &self,
+        device_id: &str,
+        request: impl FnOnce(u32) -> PhoneMsg,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let server = self.server().ok_or(NOT_CONNECTED)?;
+        let id = self.next_action.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = oneshot::channel();
+        self.live
+            .lock()
+            .unwrap()
+            .phones
+            .get_mut(device_id)
+            .ok_or(NOT_CONNECTED)?
+            .pending
+            .insert(id, answer);
+        server.send(device_id, &request(id)).await;
+        let result = tokio::time::timeout(wait, answered).await;
+        if let Some(phone) = self.live.lock().unwrap().phones.get_mut(device_id) {
+            phone.pending.remove(&id);
+        }
+        outcome(match result {
+            Ok(Ok(result)) => result,
+            _ => ActionResult::Failed,
+        })
+    }
+
+    pub(crate) async fn dismiss(
+        &self,
+        serial: &str,
+        key: &str,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let device_id = self.connected_device_for(serial).ok_or(NOT_CONNECTED)?;
+        let key = key.to_string();
+        self.ask(&device_id, |id| PhoneMsg::Dismiss { id, key }, wait)
+            .await
+    }
+
+    /// Answer a chat through its newest notification that allows it. Returns the text sent.
+    pub(crate) async fn reply(
+        &self,
+        serial: &str,
+        conversation: &str,
+        text: &str,
+        wait: Duration,
+    ) -> Result<String, String> {
+        let text: String = text.trim().chars().take(MAX_REPLY_CHARS).collect();
+        if text.is_empty() {
+            return Err("Type a reply first".to_string());
+        }
+        let device_id = self.connected_device_for(serial).ok_or(NOT_CONNECTED)?;
+        let items = self.replyable_items(&device_id);
+        let key = to_records(&items)
+            .iter()
+            .zip(&items)
+            .filter(|(rec, _)| conversation_key(rec) == conversation)
+            .max_by_key(|(_, wire)| wire.posted_ms)
+            .map(|(_, wire)| wire.key.clone())
+            .ok_or("This conversation cannot be answered from the PC right now")?;
+        let sent = text.clone();
+        self.ask(&device_id, |id| PhoneMsg::Reply { id, key, text }, wait)
+            .await?;
+        Ok(sent)
+    }
+
+    fn replyable_items(&self, device_id: &str) -> Vec<NotifWire> {
+        let mut items = self.notifications(device_id).unwrap_or_default();
+        items.retain(|n| n.can_reply);
+        items
+    }
+
+    /// The conversations of this phone that can be answered now.
+    pub(crate) fn replyable(&self, serial: &str) -> HashSet<String> {
+        let Some(device_id) = self.connected_device_for(serial) else {
+            return HashSet::new();
+        };
+        to_records(&self.replyable_items(&device_id))
+            .iter()
+            .map(conversation_key)
+            .collect()
+    }
+}
+
+pub(crate) fn replyable(app: &AppHandle, serial: &str) -> HashSet<String> {
+    super::state(app)
+        .map(|l| l.replyable(serial))
+        .unwrap_or_default()
+}
+
+fn messages_updated(app: &AppHandle, serial: &str, conversation_key: &str) {
+    let _ = app.emit(
+        "phone-messages-updated",
+        PhoneMessagesUpdatedEvent {
+            serial: serial.to_string(),
+            conversation_key: conversation_key.to_string(),
+        },
+    );
+}
+
+#[tauri::command]
+pub async fn phone_link_dismiss(app: AppHandle, serial: String, key: String) -> Result<(), String> {
+    super::state(&app)?
+        .dismiss(&serial, &key, ACTION_TIMEOUT)
+        .await
+}
+
+#[tauri::command]
+pub async fn phone_link_reply(
+    app: AppHandle,
+    serial: String,
+    conversation_key: String,
+    text: String,
+) -> Result<(), String> {
+    let link = super::state(&app)?;
+    let store_key = link.message_key_for(&serial).ok_or(NOT_CONNECTED)?;
+    // What already says this, so the app's own update is recognised if it beats the answer.
+    let before = app
+        .try_state::<PhoneHubState>()
+        .and_then(|s| {
+            let store = s.messages.lock().ok()?;
+            Some(store.lines_with_text(&store_key, &conversation_key, text.trim()))
+        })
+        .unwrap_or_default();
+    let sent = link
+        .reply(&serial, &conversation_key, &text, ACTION_TIMEOUT)
+        .await?;
+    if let Some(state) = app.try_state::<PhoneHubState>() {
+        if let Ok(mut store) = state.messages.lock() {
+            store.echo(&store_key, &conversation_key, &sent, now_ms(), &before);
+        }
+    }
+    messages_updated(&app, &serial, &conversation_key);
+    Ok(())
+}
 
 /// The records the dumpsys parser would give for the same notifications.
 pub(crate) fn to_records(items: &[NotifWire]) -> Vec<ParsedNotificationRecord> {
@@ -20,6 +184,7 @@ pub(crate) fn to_records(items: &[NotifWire]) -> Vec<ParsedNotificationRecord> {
                 title: n.title.clone(),
                 text: n.text.clone(),
                 posted_unix: n.posted_ms / 1000,
+                dismissable: n.clearable,
             },
             shortcut: n.shortcut.clone(),
             conversation_title: n.conversation_title.clone(),
@@ -68,6 +233,8 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
         &to_records(&items),
         |r| label(app, &state, &identity, r),
     );
+    // What can be answered may have changed without a new message.
+    messages_updated(app, serial, "");
 }
 
 /// A view asked about `serial`. The phone sends only changes, and the entry serial changes
@@ -118,10 +285,11 @@ pub(crate) fn lost(app: &AppHandle, device_id: &str) {
     let _ = app.emit(
         "phone-notifications",
         PhoneNotificationsEvent {
-            serial,
+            serial: serial.clone(),
             items: Vec::new(),
         },
     );
+    messages_updated(app, &serial, "");
 }
 
 /// History captured before the phone was linked joins the phone's own.
@@ -198,11 +366,17 @@ mod tests {
                 line("second", 1_700_000_200_000),
             ],
             can_reply: true,
-            clearable: true,
+            clearable: false,
         };
         assert_eq!(
-            to_records(&[wire]),
+            to_records(std::slice::from_ref(&wire)),
             parse_dumpsys_notifications_rich(dumpsys)
         );
+        // Only the Companion can clear one.
+        let clearable = NotifWire {
+            clearable: true,
+            ..wire
+        };
+        assert!(to_records(&[clearable])[0].base.dismissable);
     }
 }

@@ -15,7 +15,7 @@ use crate::phone_hub::overview::PhoneOverview;
 use crate::phone_hub::poller::PhoneOverviewEvent;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
-use anyleap_proto::notif::NotifWire;
+use anyleap_proto::notif::{ActionResult, NotifWire};
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT,
     PHONE_PROTO_VERSION,
@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
@@ -151,6 +152,8 @@ struct PhoneLive {
     debug: Option<DebugStateWire>,
     /// `None` until the first snapshot.
     notifs: Option<Vec<NotifWire>>,
+    /// Dismisses and replies awaiting this connection's answer, by request id.
+    pending: HashMap<u32, tokio::sync::oneshot::Sender<ActionResult>>,
     rtt_ms: Option<u32>,
     /// What this connection was last told about adb.
     presence_sent: Option<Option<AdbTransport>>,
@@ -181,6 +184,7 @@ pub struct PhoneLink {
     lifecycle: tokio::sync::Mutex<()>,
     notify: Notify,
     live: Mutex<Live>,
+    next_action: AtomicU32,
     /// Unset (no beacon) unless the app, or a test, provides it.
     beacon_routes: Mutex<Option<BeaconRoutes>>,
 }
@@ -200,6 +204,7 @@ impl PhoneLink {
             lifecycle: Default::default(),
             notify: Arc::new(notify),
             live: Mutex::default(),
+            next_action: AtomicU32::new(1),
             beacon_routes: Mutex::default(),
         }))
     }
@@ -411,8 +416,20 @@ impl PhoneLink {
             ServerEvent::Notifications { device_id, items } => {
                 live.phones.entry(device_id.clone()).or_default().notifs = Some(items.clone());
             }
-            ServerEvent::ActionResult { .. }
-            | ServerEvent::NotificationsLost { .. }
+            ServerEvent::ActionResult {
+                device_id,
+                id,
+                result,
+            } => {
+                let waiting = live
+                    .phones
+                    .get_mut(device_id)
+                    .and_then(|p| p.pending.remove(id));
+                if let Some(waiting) = waiting {
+                    let _ = waiting.send(*result);
+                }
+            }
+            ServerEvent::NotificationsLost { .. }
             | ServerEvent::Linked { .. }
             | ServerEvent::Forgotten => {}
         }
