@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { History, Info, Lock, MessageSquare, Send, Users } from "lucide-react";
+import { Check, Copy, History, Info, Lock, MessageSquare, Send, Users } from "lucide-react";
 import {
   phoneGetConversations,
   phoneMarkConversationRead,
@@ -21,15 +21,30 @@ const SELF_SENDER = "You";
 interface ComposerProps {
   serial: string;
   conversation: Conversation;
+  companion: boolean;
   onSent: () => Promise<void>;
 }
 
-/** Keyed by conversation, so a draft never follows the user into another chat. */
-function ReplyComposer({ serial, conversation, onSent }: ComposerProps) {
+/**
+ * The foot of a thread. Keyed by conversation, so a draft never follows the user into another
+ * chat, and mounted also while the chat cannot be answered, so that draft is not lost.
+ */
+function ReplyComposer({ serial, conversation, companion, onSent }: ComposerProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const inputId = `reply-${conversation.key}`;
+  const canReply = Boolean(conversation.canReply);
+
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopied(true);
+    } catch {
+      setError("Could not copy the draft");
+    }
+  }
 
   async function send() {
     const text = draft.trim();
@@ -66,38 +81,78 @@ function ReplyComposer({ serial, conversation, onSent }: ComposerProps) {
           {error}
         </div>
       )}
-      <div className="flex items-end gap-2">
-        <label htmlFor={inputId} className="sr-only">
-          Reply to {conversation.title}
-        </label>
-        <textarea
-          id={inputId}
-          rows={2}
-          maxLength={MAX_REPLY_CHARS}
-          placeholder={`Reply to ${conversation.title}`}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-          className="min-w-0 flex-1 resize-none rounded-lg border border-ink-700 bg-ink-950 px-3 py-2 text-xs text-text-strong placeholder:text-text-muted focus:border-gold-400 focus:outline-none"
-        />
-        <button
-          type="button"
-          disabled={!draft.trim() || sending !== null}
-          onClick={() => void send()}
-          className="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-gold-400 px-3 py-2 text-xs font-semibold text-ink-950 disabled:opacity-50 cursor-pointer"
-        >
-          <Send className="h-3.5 w-3.5" />
-          Send
-        </button>
-      </div>
-      <div className="mt-1 text-right font-mono text-[10px] text-text-muted">
-        {draft.length} / {MAX_REPLY_CHARS}
-      </div>
+      {canReply ? (
+        <>
+          <div className="flex items-end gap-2">
+            <label htmlFor={inputId} className="sr-only">
+              Reply to {conversation.title}
+            </label>
+            <textarea
+              id={inputId}
+              rows={2}
+              maxLength={MAX_REPLY_CHARS}
+              placeholder={`Reply to ${conversation.title}`}
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setCopied(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+              className="min-w-0 flex-1 resize-none rounded-lg border border-ink-700 bg-ink-950 px-3 py-2 text-xs text-text-strong placeholder:text-text-muted focus:border-gold-400 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={!draft.trim() || sending !== null}
+              onClick={() => void send()}
+              className="btn-tactile inline-flex items-center gap-1.5 rounded-lg bg-gold-400 px-3 py-2 text-xs font-semibold text-ink-950 disabled:opacity-50 cursor-pointer"
+            >
+              <Send className="h-3.5 w-3.5" />
+              Send
+            </button>
+          </div>
+          <div className="mt-1 text-right font-mono text-[10px] text-text-muted">
+            {draft.length} / {MAX_REPLY_CHARS}
+          </div>
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+          {companion ? (
+            <>
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span>This chat cannot be answered from the PC right now.</span>
+            </>
+          ) : (
+            <>
+              <Info className="h-3.5 w-3.5 shrink-0" />
+              <span>Read-only — replies need the phone.</span>
+            </>
+          )}
+          {draft && (
+            <button
+              type="button"
+              onClick={() => void copyDraft()}
+              className="btn-tactile ml-auto inline-flex items-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] text-text hover:border-gold-400 hover:text-text-strong cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3 w-3 text-status-success" />
+                  Draft copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" />
+                  Copy draft
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -414,28 +469,13 @@ export function MessagesView({ serial, companion = false }: MessagesViewProps) {
               })}
             </div>
 
-            {selectedConversation.canReply ? (
-              <ReplyComposer
-                key={`${serial}::${selectedConversation.key}`}
-                serial={serial}
-                conversation={selectedConversation}
-                onSent={refreshConversations}
-              />
-            ) : (
-              <div className="flex items-center gap-2 border-t border-ink-700 bg-ink-900 px-4 py-2 text-xs text-text-muted">
-                {companion ? (
-                  <>
-                    <Lock className="h-3.5 w-3.5 shrink-0" />
-                    <span>This chat cannot be answered from the PC right now.</span>
-                  </>
-                ) : (
-                  <>
-                    <Info className="h-3.5 w-3.5 shrink-0" />
-                    <span>Read-only — replies need the phone.</span>
-                  </>
-                )}
-              </div>
-            )}
+            <ReplyComposer
+              key={`${serial}::${selectedConversation.key}`}
+              serial={serial}
+              conversation={selectedConversation}
+              companion={companion}
+              onSent={refreshConversations}
+            />
           </>
         )}
       </section>

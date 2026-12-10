@@ -225,6 +225,68 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.querySelector("textarea")!.value).toBe("On my way");
   });
 
+  async function stopBeingAnswerable() {
+    const list = usePhoneHubStore.getState().conversationsBySerial["companion-abc"];
+    await act(async () => {
+      usePhoneHubStore.getState().applyConversations(
+        "companion-abc",
+        list.map((c) => ({ ...c, canReply: false })),
+      );
+    });
+  }
+
+  const copyDraftButton = () =>
+    Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Copy draft"),
+    );
+
+  async function type(text: string) {
+    const box = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        box,
+        text,
+      );
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("keeps a half-typed reply when the chat stops being answerable", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await openChat(true);
+    await type("Half a thought");
+    await stopBeingAnswerable();
+    expect(container.textContent).toContain(
+      "This chat cannot be answered from the PC right now.",
+    );
+    await act(async () => copyDraftButton()!.click());
+    expect(writeText).toHaveBeenCalledWith("Half a thought");
+    expect(container.textContent).toContain("Draft copied");
+    // Answerable again: the text is back in the box.
+    const list = usePhoneHubStore.getState().conversationsBySerial["companion-abc"];
+    await act(async () => {
+      usePhoneHubStore.getState().applyConversations(
+        "companion-abc",
+        list.map((c) => ({ ...c, canReply: true })),
+      );
+    });
+    expect(container.querySelector("textarea")!.value).toBe("Half a thought");
+  });
+
+  it("keeps the draft when a reply fails because the chat is no longer answerable", async () => {
+    await openChat(true);
+    mockPhoneLinkReply.mockImplementation(async () => {
+      await stopBeingAnswerable();
+      throw "This conversation cannot be answered from the PC right now";
+    });
+    await typeAndEnter("On my way");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "This conversation cannot be answered from the PC right now",
+    );
+    expect(copyDraftButton()).toBeDefined();
+  });
+
   it("says why when the chat cannot be answered, and leaves adb-only copy alone", async () => {
     await openChat(false);
     expect(container.querySelector("textarea")).toBeNull();
