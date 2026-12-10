@@ -5,6 +5,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.DebugStateWire
 import uniffi.anyleap_proto.PhoneOverviewWire
@@ -94,10 +96,19 @@ class Link(
         scope.launch { mutableSignals.update(change) }
     }
 
-    // No notifications are pushed yet, so no PC has anything to act on.
-    override fun onDismiss(pcId: String, id: UInt, key: String) = Unit
+    override fun onDismiss(pcId: String, id: UInt, key: String) = answer("dismiss", pcId, id) { dismiss(key) }
 
-    override fun onReply(pcId: String, id: UInt, key: String, text: String) = Unit
+    override fun onReply(pcId: String, id: UInt, key: String, text: String) =
+        answer("reply", pcId, id) { reply(context, key, text) }
+
+    // Off the link thread. Neither the key nor the text is logged.
+    private fun answer(name: String, pcId: String, id: UInt, action: () -> ActionResult) {
+        scope.launch {
+            val result = action()
+            Log.i("AnyLeapNotif", "action=$name id=$id result=$result")
+            phone.sendActionResult(pcId, id, result)
+        }
+    }
 
     override fun onRtt(pcId: String, rttMs: UInt) = signal { it.rtt(pcId, rttMs.toInt()) }
 
