@@ -161,12 +161,17 @@ impl MessageStore {
                     }
                 }
                 let duplicate = conv.messages.iter().any(|existing| {
+                    // The user's own line is named differently by adb and by the Companion.
+                    let both_mine = existing.from_me && msg.from_me;
+                    let same = |sender: &str, ts: i64| {
+                        ts == msg.timestamp_ms && (both_mine || sender == msg.sender)
+                    };
                     existing.text == msg.text
-                        && ((existing.sender == msg.sender
-                            && existing.timestamp_ms == msg.timestamp_ms)
-                            || existing.adopted.as_ref().is_some_and(|(sender, ts)| {
-                                *sender == msg.sender && *ts == msg.timestamp_ms
-                            }))
+                        && (same(&existing.sender, existing.timestamp_ms)
+                            || existing
+                                .adopted
+                                .as_ref()
+                                .is_some_and(|(sender, ts)| same(sender, *ts)))
                 });
                 if duplicate {
                     continue;
@@ -326,7 +331,7 @@ pub fn phone_get_conversations(
     serial: String,
 ) -> Result<Vec<Conversation>, String> {
     validate_serial(&serial)?;
-    let key = crate::phone_link::message_key_for(&app, &serial).unwrap_or_else(|| serial.clone());
+    let key = crate::phone_hub::poller::message_key(&app, &serial);
     let mut convs = {
         let store = state.messages.lock().map_err(crate::state::poison_error)?;
         store.conversations(&key)
@@ -352,7 +357,7 @@ pub fn phone_mark_conversation_read(
     key: String,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
-    let device = crate::phone_link::message_key_for(&app, &serial).unwrap_or(serial);
+    let device = crate::phone_hub::poller::message_key(&app, &serial);
     let mut store = state.messages.lock().map_err(crate::state::poison_error)?;
     store.mark_read(&device, &key);
     Ok(())

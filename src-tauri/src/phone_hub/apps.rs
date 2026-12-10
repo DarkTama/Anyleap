@@ -513,7 +513,8 @@ pub(crate) fn trigger_apps_prefetch_for_serial(app: &AppHandle, serial: &str) {
             });
             if !label_map.is_empty() {
                 let updated_keys = if let Ok(mut msgs) = state.messages.lock() {
-                    msgs.refresh_app_labels(&serial_c, &label_map)
+                    let key = crate::phone_hub::poller::message_key(&app_c, &serial_c);
+                    msgs.refresh_app_labels(&key, &label_map)
                 } else {
                     Vec::new()
                 };

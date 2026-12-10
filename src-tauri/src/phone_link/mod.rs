@@ -631,6 +631,13 @@ impl PhoneLink {
 
     /// The connected Companion behind an entry, adb or hardware serial.
     pub(crate) fn connected_device_for(&self, serial: &str) -> Option<String> {
+        self.companion_for(serial)
+            .filter(|c| c.connected)
+            .map(|c| c.device_id)
+    }
+
+    /// The paired Companion behind such a serial, connected or not.
+    fn companion_for(&self, serial: &str) -> Option<CompanionInfo> {
         let phones = self.companion_phones();
         let merged = linking::merge_companions(self.live.lock().unwrap().adb.clone(), &phones);
         merged.into_iter().find_map(|d| {
@@ -638,9 +645,7 @@ impl PhoneLink {
                 .into_iter()
                 .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
                 .any(|s| s.is_some_and(|s| s == serial));
-            d.companion
-                .filter(|c| known && c.connected)
-                .map(|c| c.device_id)
+            d.companion.filter(|_| known)
         })
     }
 
@@ -674,10 +679,11 @@ impl PhoneLink {
         self.notifying_device(serial).is_some()
     }
 
-    /// Where this phone's conversations are kept while the Companion provides them.
+    /// Where a paired phone's conversations are kept, whichever source is reading them, so a
+    /// dropped link does not move them. `None`: an adb phone without a Companion.
     pub(crate) fn message_key_for(&self, serial: &str) -> Option<String> {
-        self.notifying_device(serial)
-            .map(|id| companion_serial(&id))
+        self.companion_for(serial)
+            .map(|c| companion_serial(&c.device_id))
     }
 
     /// Tell each connected phone how adb on this PC reaches it, where that changed.

@@ -555,7 +555,7 @@ export function PhoneView({
               )}
               {subTab === "messages" && <MessagesView
                   serial={activeSerial}
-                  companion={Boolean(activeDevice?.companion?.connected) || noAdb}
+                  companion={Boolean(activeDevice?.companion) || noAdb}
                 />}
               {subTab === "gallery" && (
                 <GalleryView

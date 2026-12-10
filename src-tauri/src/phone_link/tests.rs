@@ -1,15 +1,17 @@
 //! Loopback tests: a Rust stand-in phone against the real link server.
+use super::notifs::to_records;
 use super::pairing::PairingWindow;
 use super::server::{LinkServer, ServerEvent};
 use super::store::{LinkIdentity, PhoneTrustStore};
 use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
 use crate::device_identity::{DeviceInfo, DeviceTransports};
+use crate::phone_files::parse_dumpsys_notifications_rich;
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
 };
 use anyleap_proto::framing::{read_frame, write_frame};
-use anyleap_proto::notif::{ActionResult, NotifWire};
+use anyleap_proto::notif::{ActionResult, ChatLineWire, NotifWire};
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
     PHONE_PROTO_VERSION,
@@ -1506,7 +1508,7 @@ async fn link_loss_clears_snapshot_and_provides_is_false() {
     let serial = format!("companion-{id}");
     // Connected, but nothing has been provided yet: adb is still asked.
     assert!(!desk.link.provides_notifications(&serial));
-    assert_eq!(desk.link.message_key_for(&serial), None);
+    assert_eq!(desk.link.message_key_for(&serial), Some(serial.clone()));
     phone.set_notifications(Vec::new());
     until("provided", || desk.link.provides_notifications(&serial)).await;
     assert_eq!(desk.link.message_key_for(&serial), Some(serial.clone()));
@@ -1518,6 +1520,104 @@ async fn link_loss_clears_snapshot_and_provides_is_false() {
     until("lost", || desk.other.lock().unwrap().contains(&lost)).await;
     assert_eq!(keys(&desk, &id), None);
     assert!(!desk.link.provides_notifications(&serial));
+    assert_eq!(desk.link.message_key_for(&serial), Some(serial.clone()));
+}
+
+#[tokio::test]
+async fn a_linked_phone_keeps_one_message_store_across_link_loss() {
+    use crate::phone_hub::messages::MessageStore;
+
+    // The same chat as adb reads it: the second line has no sender, so the user wrote it.
+    const DUMP: &str = r#"Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x0123abcd: pkg=com.example.chat user=UserHandle{0} id=7 tag=null importance=4 key=0|com.example.chat|7|null|10100: Notification(channel=dm shortcut=conv_sam flags=AUTO_CANCEL category=msg vis=PRIVATE))
+      key=0|com.example.chat|7|null|10100
+      notification=
+            when=1700000300000/1700000300000
+            extras={
+                android.title=String (Sam)
+                android.text=String (third)
+                android.template=String (android.app.Notification$MessagingStyle)
+                android.messages=Bundle[] (3)
+                  [0] Bundle[{sender=Sam, text=first, time=1700000100000}]
+                  [1] Bundle[{text=mine, time=1700000200000}]
+                  [2] Bundle[{sender=Sam, text=third, time=1700000300000}]
+            }
+"#;
+    let line = |sender: &str, text: &str, ts_ms, from_me| ChatLineWire {
+        sender: sender.into(),
+        text: text.into(),
+        ts_ms,
+        from_me,
+    };
+    let sam = |messages| NotifWire {
+        title: "Sam".into(),
+        shortcut: Some("conv_sam".into()),
+        is_messaging: true,
+        messages,
+        ..note("0|com.example.chat|7|null|10100", 1_700_000_200_000)
+    };
+    let first = sam(vec![
+        line("Sam", "first", 1_700_000_100_000, false),
+        line("Robin", "mine", 1_700_000_200_000, true),
+    ]);
+    let other = NotifWire {
+        title: "Kim".into(),
+        shortcut: Some("conv_kim".into()),
+        is_messaging: true,
+        messages: vec![line("Kim", "hello", 1_700_000_050_000, false)],
+        ..note("0|com.example.chat|8|null|10100", 1_700_000_050_000)
+    };
+
+    let (desk, phone, states, paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    desk.link
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        ..Default::default()
+    }]);
+    let mut store = MessageStore::default();
+    // Where the app files what it reads for the adb serial.
+    let key = || desk.link.message_key_for("USB1").unwrap_or("USB1".into());
+    let none = Default::default();
+
+    phone.set_notifications(vec![first.clone(), other]);
+    until("provided", || desk.link.provides_notifications("USB1")).await;
+    let from_phone = |desk: &Desk| to_records(&desk.link.notifications(&id).unwrap());
+    store.ingest(&key(), &from_phone(&desk), &none);
+
+    desk.link.server().unwrap().disconnect(&id);
+    wait_state(&states, &paired.pc_id, offline, 5).await;
+    until("lost", || !desk.link.provides_notifications("USB1")).await;
+    store.ingest(&key(), &parse_dumpsys_notifications_rich(DUMP), &none);
+
+    phone.nudge();
+    until("back", || desk.link.provides_notifications("USB1")).await;
+    store.ingest(&key(), &from_phone(&desk), &none);
+
+    assert_eq!(store.tracked_serials(), [format!("companion-{id}")]);
+    let mut texts: Vec<(String, Vec<String>)> = store
+        .conversations(&key())
+        .into_iter()
+        .map(|c| (c.title, c.messages.into_iter().map(|m| m.text).collect()))
+        .collect();
+    texts.sort();
+    assert_eq!(
+        texts,
+        [
+            ("Kim".to_string(), vec!["hello".to_string()]),
+            (
+                "Sam".to_string(),
+                vec!["first".into(), "mine".into(), "third".into()]
+            ),
+        ]
+    );
+    // An adb phone with no Companion keeps its own store.
+    assert_eq!(desk.link.message_key_for("OTHER"), None);
 }
 
 #[tokio::test]

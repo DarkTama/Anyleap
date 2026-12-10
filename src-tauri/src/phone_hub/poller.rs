@@ -358,7 +358,8 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
     };
     ensure_labels_for_packages(app, &state, serial, &identity, &unique_pkgs).await;
 
-    publish_notifications(app, &state, serial, serial, &identity, &records, |rec| {
+    let key = message_key(app, serial);
+    publish_notifications(app, &state, serial, &key, &identity, &records, |rec| {
         resolve_app_label_for_identity(
             app,
             &state,
@@ -368,6 +369,11 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
         )
     });
     Ok(())
+}
+
+/// Where the Messages read for `serial` are filed.
+pub(crate) fn message_key(app: &AppHandle, serial: &str) -> String {
+    crate::phone_link::message_key_for(app, serial).unwrap_or_else(|| serial.to_string())
 }
 
 /// What a fresh list of notifications goes through, whether adb or the Companion read it:
