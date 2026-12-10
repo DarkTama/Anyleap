@@ -112,11 +112,26 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) Phone unpair while the PC is closed: Home shows "Removing <PC> — waiting for it to come online"; the PC drops the phone after it is opened again and the row goes away
 - [ ] (unverified) After some hours with the screen off: the link is still connected and the process is the same
 
+### Phase 2a — Manual checklist (maintainer; no worker uses the phone in 2a)
+
+Setup: the desktop from `feat/spec35-companion` and the Companion built from the same head (both ends must be this build: an older Companion sends no `from_me`, so each PC reply would show twice). Never note notification or message content here; counts and times only. Every item is **unverified** until ticked here.
+
+- [ ] (unverified) A new notification appears on the PC within 2 s with the phone's screen on, and within 2 s with the screen off (record both times)
+- [ ] (unverified) App names show for chat and money notifications (labels come from the phone)
+- [ ] (unverified) Clearing a notification on the phone removes it on the PC
+- [ ] (unverified) "Dismiss on phone" from the PC removes it on the phone; a notification the phone keeps pinned offers no dismiss
+- [ ] (unverified) Reply from the PC to a one-to-one chat and to a group: it arrives in the chat app and shows once on the PC, also after the app updates its notification; the user's own lines show as "You"
+- [ ] (unverified) After a PC reply, the app's updated notification raises no extra desktop toast
+- [ ] (unverified) Chat lines carry the right sender names in a group
+- [ ] (unverified) While the Companion is connected the desktop does not poll notifications over `adb`; with `adb` also connected and history on, there are no duplicate history entries
+- [ ] (unverified) Drop and restore the link (phone Wi-Fi off/on) with a single-line chat open: no twin bubble, conversations stay, a half-typed reply is kept
+- [ ] (unverified) Reconnect does not raise toasts for notifications already shown
+
 ### Phase 2 — Notifications
 Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 3 done (unverified with a phone): dismiss and reply from the PC. Own chat lines are marked on the wire (`from_me`), so a PC reply merges only with them. A paired phone keeps one Messages store across link loss. A reply draft survives the chat becoming unanswerable. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
 
-- [ ] Real-time push and Messages
-- [ ] Inline reply and two-way dismiss
+- [x] Real-time push and Messages (code; on-device checks in the Phase 2a manual checklist)
+- [x] Inline reply and two-way dismiss (code; on-device checks in the Phase 2a manual checklist)
 - [ ] DND toggle
 - [ ] Notification forwarding filter on the phone
 - [ ] "May manage settings" switch per PC (arrives with the first manageable setting; not built in 1b-2)
