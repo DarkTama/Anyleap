@@ -10,6 +10,8 @@ import type { ChatMessage, Conversation } from "@/types/phone";
 
 interface MessagesViewProps {
   serial: string;
+  /** Stays the same when the phone's serial changes; `serial` when not given. */
+  phoneId?: string;
   /** The Companion feeds this phone: chats outlive adb and may be answered. */
   companion?: boolean;
 }
@@ -20,6 +22,7 @@ const SELF_SENDER = "You";
 
 interface ComposerProps {
   serial: string;
+  draftId: string;
   conversation: Conversation;
   companion: boolean;
   onSent: () => Promise<void>;
@@ -29,8 +32,11 @@ interface ComposerProps {
  * The foot of a thread. Keyed by conversation, so a draft never follows the user into another
  * chat, and mounted also while the chat cannot be answered, so that draft is not lost.
  */
-function ReplyComposer({ serial, conversation, companion, onSent }: ComposerProps) {
-  const [draft, setDraft] = useState("");
+function ReplyComposer({ serial, draftId, conversation, companion, onSent }: ComposerProps) {
+  // Held outside the component: a dropped link or a new serial remounts it.
+  const draft = usePhoneHubStore((s) => s.replyDrafts[draftId] ?? "");
+  const setReplyDraft = usePhoneHubStore((s) => s.setReplyDraft);
+  const setDraft = (text: string) => setReplyDraft(draftId, text);
   const [sending, setSending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -57,7 +63,8 @@ function ReplyComposer({ serial, conversation, companion, onSent }: ComposerProp
       await onSent();
     } catch (e) {
       setError(String(e));
-      setDraft(text);
+      const typedSince = usePhoneHubStore.getState().replyDrafts[draftId];
+      setDraft(typedSince ? `${text}\n${typedSince}` : text);
     } finally {
       setSending(null);
     }
@@ -182,7 +189,11 @@ function formatMessageTime(ms: number): string {
   });
 }
 
-export function MessagesView({ serial, companion = false }: MessagesViewProps) {
+export function MessagesView({
+  serial,
+  phoneId = serial,
+  companion = false,
+}: MessagesViewProps) {
   const conversations = usePhoneHubStore(
     (s) => s.conversationsBySerial[serial] ?? EMPTY_CONVERSATIONS,
   );
@@ -472,6 +483,7 @@ export function MessagesView({ serial, companion = false }: MessagesViewProps) {
             <ReplyComposer
               key={`${serial}::${selectedConversation.key}`}
               serial={serial}
+              draftId={`${phoneId}::${selectedConversation.key}`}
               conversation={selectedConversation}
               companion={companion}
               onSent={refreshConversations}

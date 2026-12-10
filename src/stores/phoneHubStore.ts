@@ -51,6 +51,8 @@ export interface PhoneHubState {
   applyMessagesUpdated: (serial: string, conversationKey: string, conversations?: Conversation[]) => void;
   markConversationReadLocal: (serial: string, key: string) => void;
   applyAudioState: (serial: string, playing: boolean) => void;
+  replyDrafts: Record<string, string>;
+  setReplyDraft: (id: string, text: string) => void;
   setMutedPackages: (packages: string[]) => void;
   mutePackage: (pkg: string) => void;
   unmutePackage: (pkg: string) => void;
@@ -70,6 +72,8 @@ export interface PhoneHubState {
 }
 
 const initialDataState = {
+  /** Unsent replies. In memory only, like the chats they belong to. */
+  replyDrafts: {} as Record<string, string>,
   overviewsBySerial: {} as Record<string, PhoneOverview>,
   staleBySerial: {} as Record<string, boolean>,
   notificationsBySerial: {} as Record<string, PhoneHubNotification[]>,
@@ -115,6 +119,9 @@ export const usePhoneHubStore = create<PhoneHubState>((set, get) => ({
     set((s) => ({
       notificationsBySerial: { ...s.notificationsBySerial, [serial]: items },
     })),
+
+  setReplyDraft: (id, text) =>
+    set((s) => ({ replyDrafts: { ...s.replyDrafts, [id]: text } })),
 
   applyConversations: (serial, conversations) =>
     set((s) => ({

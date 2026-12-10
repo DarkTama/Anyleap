@@ -166,7 +166,12 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.textContent).toContain("Title a");
   });
 
-  async function openChat(canReply: boolean, companion = true) {
+  async function openChat(
+    canReply: boolean,
+    companion = true,
+    serial = "companion-abc",
+    phoneId = "abc",
+  ) {
     const conversation: Conversation = {
       package: "app.example.chat",
       appLabel: "Chat",
@@ -179,7 +184,7 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     };
     mockPhoneGetConversations.mockResolvedValue([conversation]);
     await act(async () => {
-      root.render(<MessagesView serial="companion-abc" companion={companion} />);
+      root.render(<MessagesView serial={serial} phoneId={phoneId} companion={companion} />);
     });
     const row = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Alex"),
@@ -285,6 +290,29 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
       "This conversation cannot be answered from the PC right now",
     );
     expect(copyDraftButton()).toBeDefined();
+  });
+
+  it("keeps the draft across a lost view and a changed serial, for that phone only", async () => {
+    await openChat(true);
+    await type("Half a thought");
+    // The link drops (the view goes away), then adb gives the same phone another serial.
+    await act(async () => root.render(<div />));
+    await openChat(true, true, "USB1");
+    expect(container.querySelector("textarea")!.value).toBe("Half a thought");
+
+    await act(async () => root.render(<div />));
+    await openChat(true, true, "companion-other", "other");
+    expect(container.querySelector("textarea")!.value).toBe("");
+  });
+
+  it("keeps both texts when a send fails after more was typed", async () => {
+    let fail!: (reason: string) => void;
+    mockPhoneLinkReply.mockImplementation(() => new Promise<void>((_, reject) => (fail = reject)));
+    await openChat(true);
+    await typeAndEnter("First");
+    await type("Second");
+    await act(async () => fail("The phone did not answer"));
+    expect(container.querySelector("textarea")!.value).toBe("First\nSecond");
   });
 
   it("says why when the chat cannot be answered, and leaves adb-only copy alone", async () => {
