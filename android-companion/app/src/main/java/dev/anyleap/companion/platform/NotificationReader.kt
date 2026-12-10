@@ -42,6 +42,22 @@ fun extraText(value: CharSequence?): String = value?.toString().orEmpty()
 fun senderName(hasPerson: Boolean, personName: CharSequence?, userName: CharSequence?): String =
     if (hasPerson) extraText(personName) else extraText(userName).ifEmpty { "You" }
 
+/**
+ * Whether the phone user wrote a chat line. Some apps name the user on their own lines instead
+ * of leaving the person out: keys decide when set, names only when neither has one.
+ */
+fun isOwnLine(
+    personKey: String?,
+    personName: CharSequence?,
+    userKey: String?,
+    userName: CharSequence?,
+    hasPerson: Boolean,
+): Boolean = when {
+    !hasPerson -> true
+    personKey != null || userKey != null -> personKey == userKey
+    else -> extraText(personName).let { it.isNotEmpty() && it == extraText(userName) }
+}
+
 /** The raw fields of one notification. What is shown on a PC is decided in the Rust core. */
 fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): NotifInput {
     val notification = sbn.notification
@@ -68,7 +84,10 @@ fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): 
         // Oldest first, as the app added them. A nameless person: the Rust core names the chat.
         messages = style?.messages.orEmpty().map {
             val sender = senderName(it.person != null, it.person?.name, style?.user?.name)
-            ChatLineWire(sender, extraText(it.text), it.timestamp, fromMe = it.person == null)
+            val fromMe = isOwnLine(
+                it.person?.key, it.person?.name, style?.user?.key, style?.user?.name, it.person != null,
+            )
+            ChatLineWire(sender, extraText(it.text), it.timestamp, fromMe)
         },
         postedMs = sbn.postTime,
     )
