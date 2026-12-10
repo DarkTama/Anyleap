@@ -221,9 +221,10 @@ pub fn phone_get_conversations(
     serial: String,
 ) -> Result<Vec<Conversation>, String> {
     validate_serial(&serial)?;
+    let key = crate::phone_link::message_key_for(&app, &serial).unwrap_or_else(|| serial.clone());
     let mut convs = {
         let store = state.messages.lock().map_err(crate::state::poison_error)?;
-        store.conversations(&serial)
+        store.conversations(&key)
     };
     for conv in &mut convs {
         if conv.app_label.is_empty() || conv.app_label == conv.package {
@@ -238,13 +239,15 @@ pub fn phone_get_conversations(
 
 #[tauri::command]
 pub fn phone_mark_conversation_read(
+    app: AppHandle,
     state: State<'_, PhoneHubState>,
     serial: String,
     key: String,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
+    let device = crate::phone_link::message_key_for(&app, &serial).unwrap_or(serial);
     let mut store = state.messages.lock().map_err(crate::state::poison_error)?;
-    store.mark_read(&serial, &key);
+    store.mark_read(&device, &key);
     Ok(())
 }
 
@@ -337,6 +340,31 @@ mod tests {
         store.clear("SER_A");
         assert!(store.conversations("SER_A").is_empty());
         assert_eq!(store.conversations("SER_B").len(), 1);
+    }
+
+    #[test]
+    fn companion_conversations_survive_adb_cleanup() {
+        use crate::phone_hub::poller::disconnect_cleanup_state;
+        let raw = include_str!("../../tests/fixtures/phone_hub/notif_messaging_style.txt");
+        let records = parse_dumpsys_notifications_rich(raw);
+        let state = PhoneHubState::default();
+        state
+            .messages
+            .lock()
+            .unwrap()
+            .ingest("companion-x", &records, &HashMap::new());
+        disconnect_cleanup_state(&state, "adb-serial");
+        // What the reaper does with a key adb never lists.
+        disconnect_cleanup_state(&state, "companion-x");
+        assert_eq!(
+            state
+                .messages
+                .lock()
+                .unwrap()
+                .conversations("companion-x")
+                .len(),
+            1
+        );
     }
 
     #[test]

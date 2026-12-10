@@ -54,6 +54,8 @@ interface NotificationsViewProps {
   serial: string;
   hwSerial?: string;
   isOffline?: boolean;
+  /** Only the Companion reaches the phone, so nothing that needs adb is offered. */
+  noAdb?: boolean;
   notifications: PhoneHubNotification[];
   loading: boolean;
   error: string | null;
@@ -224,6 +226,7 @@ export function NotificationsView({
   serial,
   hwSerial,
   isOffline = false,
+  noAdb = false,
   notifications,
   loading,
   error,
@@ -1021,15 +1024,17 @@ export function NotificationsView({
                                         { "--transform-origin": "top right" } as React.CSSProperties
                                       }
                                     >
-                                      <button
-                                        type="button"
-                                        role="menuitem"
-                                        onClick={() => void handleOpenApp(group.pkg, group.label)}
-                                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-text hover:bg-ink-800 hover:text-text-strong focus-visible:bg-ink-800 focus-visible:text-text-strong cursor-pointer"
-                                      >
-                                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                                        Open {group.label} on PC
-                                      </button>
+                                      {!noAdb && (
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          onClick={() => void handleOpenApp(group.pkg, group.label)}
+                                          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-text hover:bg-ink-800 hover:text-text-strong focus-visible:bg-ink-800 focus-visible:text-text-strong cursor-pointer"
+                                        >
+                                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                                          Open {group.label} on PC
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         role="menuitem"

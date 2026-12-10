@@ -113,7 +113,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) After some hours with the screen off: the link is still connected and the process is the same
 
 ### Phase 2 — Notifications
-Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`; the app and desktop do not use them yet. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
+Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
 
 - [ ] Real-time push and Messages
 - [ ] Inline reply and two-way dismiss

@@ -153,10 +153,13 @@ function App() {
   const desktopNotifications = useAppStore((s) => s.appPrefs.desktopNotifications);
   const notificationStorage = useAppStore((s) => s.notificationStorage);
   const onlineDevices = devices.filter((d) => d.state === "device");
+  // SPEC-35: a Companion-only phone has notifications too. The cleanup below stays on adb
+  // devices, so a link that reconnects does not announce its notifications again.
+  const phoneDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
   const activePhoneSerial =
-    selectedPhoneSerial && onlineDevices.some((d) => d.serial === selectedPhoneSerial)
+    selectedPhoneSerial && phoneDevices.some((d) => d.serial === selectedPhoneSerial)
       ? selectedPhoneSerial
-      : onlineDevices[0]?.serial ?? null;
+      : phoneDevices[0]?.serial ?? null;
 
   const phoneNotifications = usePhoneHubStore((s) =>
     activePhoneSerial

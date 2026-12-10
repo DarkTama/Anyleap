@@ -3,6 +3,7 @@
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
 use anyleap_proto::phone::{
     DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
@@ -47,6 +48,25 @@ pub enum ServerEvent {
     Debug {
         device_id: String,
         state: DebugStateWire,
+    },
+    /// The full active set, replacing the previous one.
+    Notifications {
+        device_id: String,
+        items: Vec<NotifWire>,
+    },
+    ActionResult {
+        device_id: String,
+        id: u32,
+        result: ActionResult,
+    },
+    /// A phone that had sent its notifications is gone (reported by `PhoneLink`).
+    NotificationsLost {
+        device_id: String,
+    },
+    /// A phone's adb identity became known (reported by `PhoneLink`).
+    Linked {
+        device_id: String,
+        hw_serial: String,
     },
     /// A removed phone has now been told, so nothing waits for it any more.
     Forgotten,
@@ -355,6 +375,16 @@ impl LinkServer {
                     PhoneMsg::DebugState(state) => ServerEvent::Debug {
                         device_id: device_id.clone(),
                         state,
+                    },
+                    // Capped again: the sender is not trusted to have done it.
+                    PhoneMsg::Notifications { items } => ServerEvent::Notifications {
+                        device_id: device_id.clone(),
+                        items: cap_snapshot(items),
+                    },
+                    PhoneMsg::ActionResult { id, result } => ServerEvent::ActionResult {
+                        device_id: device_id.clone(),
+                        id,
+                        result,
                     },
                     _ => continue,
                 };

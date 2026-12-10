@@ -22,7 +22,15 @@ pub fn companion_serial(device_id: &str) -> String {
 }
 
 /// Commands that answer for a `companion-` serial without running adb.
-const SERVES_COMPANION: [&str; 3] = ["phone_get_overview", "phone_hub_watch", "phone_hub_unwatch"];
+const SERVES_COMPANION: [&str; 7] = [
+    "phone_get_overview",
+    "phone_hub_watch",
+    "phone_hub_unwatch",
+    "get_device_notifications",
+    "phone_get_conversations",
+    "phone_mark_conversation_read",
+    "phone_get_notification_history",
+];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.
 pub fn companion_guard(command: &str, args: &serde_json::Value) -> Result<(), &'static str> {
@@ -425,6 +433,24 @@ mod tests {
         );
         assert_eq!(
             companion_guard("phone_get_overview", &json!({"serial": "companion-a"})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn companion_serial_guard_lets_notification_commands_through() {
+        use serde_json::json;
+        for command in [
+            "get_device_notifications",
+            "phone_get_conversations",
+            "phone_mark_conversation_read",
+        ] {
+            let args = json!({"serial": "companion-a"});
+            assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
+        let history = json!({"hwSerial": "companion-a"});
+        assert_eq!(
+            companion_guard("phone_get_notification_history", &history),
             Ok(())
         );
     }

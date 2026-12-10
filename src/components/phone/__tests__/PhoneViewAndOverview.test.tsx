@@ -217,7 +217,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(mockPhoneHubUnwatch).toHaveBeenCalledWith("192.168.1.50:5555");
   });
 
-  it("offers a Companion-only phone just its Overview, without adb controls", async () => {
+  it("offers a Companion-only phone its pushed sections, without adb controls", async () => {
     useAppStore.setState({
       devices: [
         {
@@ -244,13 +244,52 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       );
     });
     const nav = container.querySelector('nav[aria-label="Phone sections"]')!;
-    expect(nav.textContent).toBe("PhoneOverview");
+    expect(nav.textContent).toBe("PhoneOverviewMessagesNotifications");
     expect(container.textContent).toContain("Battery");
     for (const adbOnly of ["Quick actions", "Mirror", "Audio only", "Bluetooth", "Refresh now"]) {
       expect(container.textContent).not.toContain(adbOnly);
     }
     expect(mockGetPhoneToggles).not.toHaveBeenCalled();
-    expect(mockPhoneGetConversations).not.toHaveBeenCalled();
+    expect(mockPhoneGetConversations).toHaveBeenCalledWith("companion-abc");
+  });
+
+  it("shows a Companion-only phone's notifications as live", async () => {
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "companion-abc",
+          hw_serial: null,
+          state: "companion",
+          model: "Model",
+          product: null,
+        },
+      ],
+    });
+    await act(async () => {
+      root.render(
+        <PhoneView
+          subTab="notifications"
+          onSubTabChange={() => {}}
+          selectedSerial="companion-abc"
+          onSelectSerial={() => {}}
+          notifications={[
+            {
+              key: "k1",
+              package: "com.example.chat",
+              appLabel: "Chat",
+              title: "Sample title",
+              text: "Sample body",
+              postedUnix: Math.floor(Date.now() / 1000),
+            },
+          ]}
+          notificationsLoading={false}
+          notificationsError={null}
+          onRefreshNotifications={() => {}}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Sample title");
+    expect(container.textContent).not.toContain("Offline — showing saved history");
   });
 
   it("renders resolved overview data immediately on mount without waiting for poll tick", async () => {

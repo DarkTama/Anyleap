@@ -184,13 +184,16 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  // Without adb only the Overview is live; a phone once seen over adb also keeps its history.
+  // Without adb the Companion provides the Overview, Messages and Notifications; a phone
+  // once seen over adb also keeps its money history.
   const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
   const navItems = noAdb
     ? NAV_ITEMS.filter(
         ({ id }) =>
           id === "overview" ||
-          (Boolean(activeDevice?.hw_serial) && (id === "notifications" || id === "money")),
+          id === "messages" ||
+          id === "notifications" ||
+          (Boolean(activeDevice?.hw_serial) && id === "money"),
       )
     : NAV_ITEMS;
   const subTab = navItems.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
@@ -340,13 +343,11 @@ export function PhoneView({
         if (!cancelled) applyOverview(activeSerial, ov);
       })
       .catch(() => {});
-    if (!isCompanionSerial(activeSerial)) {
-      phoneGetConversations(activeSerial)
-        .then((convs) => {
-          if (!cancelled) applyConversations(activeSerial, convs);
-        })
-        .catch(() => {});
-    }
+    phoneGetConversations(activeSerial)
+      .then((convs) => {
+        if (!cancelled) applyConversations(activeSerial, convs);
+      })
+      .catch(() => {});
 
     return () => {
       cancelled = true;
@@ -516,8 +517,9 @@ export function PhoneView({
             <NotificationsView
               serial={activeSerial}
               hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline || noAdb}
-              notifications={noAdb ? [] : notifications}
+              isOffline={isOffline}
+              noAdb={noAdb}
+              notifications={notifications}
               loading={notificationsLoading}
               error={notificationsError}
               onRefresh={onRefreshNotifications}

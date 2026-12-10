@@ -2,6 +2,7 @@
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
 pub mod linking;
+pub mod notifs;
 pub mod pairing;
 pub mod server;
 pub mod store;
@@ -14,11 +15,12 @@ use crate::phone_hub::overview::PhoneOverview;
 use crate::phone_hub::poller::PhoneOverviewEvent;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
+use anyleap_proto::notif::NotifWire;
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT,
     PHONE_PROTO_VERSION,
 };
-use linking::{CompanionInfo, CompanionPhone, LinkQuestion};
+use linking::{companion_serial, CompanionInfo, CompanionPhone, LinkQuestion};
 use pairing::PairingWindow;
 use serde::Serialize;
 use server::{pc_name, LinkServer, ServerEvent};
@@ -147,6 +149,8 @@ struct PhoneLive {
     /// With the time it arrived.
     overview: Option<(PhoneOverviewWire, i64)>,
     debug: Option<DebugStateWire>,
+    /// `None` until the first snapshot.
+    notifs: Option<Vec<NotifWire>>,
     rtt_ms: Option<u32>,
     /// What this connection was last told about adb.
     presence_sent: Option<Option<AdbTransport>>,
@@ -310,8 +314,8 @@ impl PhoneLink {
                 match events.recv().await {
                     Ok(event) => {
                         let link = link.upgrade();
-                        if let Some(link) = &link {
-                            link.record(&event);
+                        if let Some(device_id) = link.as_ref().and_then(|l| l.record(&event)) {
+                            notify(ServerEvent::NotificationsLost { device_id });
                         }
                         let gone = matches!(&event, ServerEvent::Status(s) if !s.connected)
                             || event == ServerEvent::Forgotten;
@@ -374,15 +378,17 @@ impl PhoneLink {
             .collect()
     }
 
-    /// Keep the latest state of each phone before anyone is told about it.
-    fn record(&self, event: &ServerEvent) {
+    /// Keep the latest state of each phone before anyone is told about it. Returns the
+    /// phone whose notifications went with it.
+    fn record(&self, event: &ServerEvent) -> Option<String> {
         let mut live = self.live.lock().unwrap();
         match event {
             ServerEvent::Status(s) if !s.connected => {
                 live.tried
                     .retain(|(device_id, _)| *device_id != s.device_id);
-                live.phones.remove(&s.device_id);
                 live.questions.remove(&s.device_id);
+                let gone = live.phones.remove(&s.device_id);
+                return gone.and_then(|p| p.notifs).map(|_| s.device_id.clone());
             }
             // A new connection knows nothing yet.
             ServerEvent::Status(s) => {
@@ -402,8 +408,15 @@ impl PhoneLink {
             ServerEvent::Debug { device_id, state } => {
                 live.phones.entry(device_id.clone()).or_default().debug = Some(*state);
             }
-            ServerEvent::Forgotten => {}
+            ServerEvent::Notifications { device_id, items } => {
+                live.phones.entry(device_id.clone()).or_default().notifs = Some(items.clone());
+            }
+            ServerEvent::ActionResult { .. }
+            | ServerEvent::NotificationsLost { .. }
+            | ServerEvent::Linked { .. }
+            | ServerEvent::Forgotten => {}
         }
+        None
     }
 
     pub(crate) fn companion_phones(&self) -> Vec<CompanionPhone> {
@@ -461,10 +474,25 @@ impl PhoneLink {
                 linking::wireless_at(&ip, &live.adb, &live.mdns).and_then(|d| d.hw_serial.clone());
             let Some(hw) = found else { continue };
             live.questions.remove(&id);
-            if self.store.update(&id, |p| p.hw_serial = Some(hw)) {
+            drop(live);
+            if self.link_to(&id, &hw) {
                 eprintln!("[phone-link] linked {id} to its wireless adb connection");
             }
         }
+    }
+
+    /// Record which adb phone this is. Must not be called with `live` held.
+    fn link_to(&self, device_id: &str, hw_serial: &str) -> bool {
+        let known = self
+            .store
+            .update(device_id, |p| p.hw_serial = Some(hw_serial.to_string()));
+        if known {
+            (self.notify)(ServerEvent::Linked {
+                device_id: device_id.to_string(),
+                hw_serial: hw_serial.to_string(),
+            });
+        }
+        known
     }
 
     /// Ask adb which paired phone each device is. `dump` returns the Companion's service
@@ -496,7 +524,7 @@ impl PhoneLink {
                 .and_then(|out| linking::parse_companion_dump(&out));
             match id {
                 Some(id) => {
-                    if self.store.update(&id, |p| p.hw_serial = Some(hw.clone())) {
+                    if self.link_to(&id, &hw) {
                         self.live.lock().unwrap().questions.remove(&id);
                         eprintln!("[phone-link] linked {id} to its adb entry");
                         changed = true;
@@ -534,13 +562,13 @@ impl PhoneLink {
             return Err("This question is no longer open".to_string());
         }
         live.questions.remove(device_id);
-        self.store.update(device_id, |p| {
-            if same {
-                p.hw_serial = Some(hw_serial.to_string());
-            } else {
-                p.not_same.push(hw_serial.to_string());
-            }
-        });
+        drop(live);
+        if same {
+            self.link_to(device_id, hw_serial);
+        } else {
+            self.store
+                .update(device_id, |p| p.not_same.push(hw_serial.to_string()));
+        }
         Ok(())
     }
 
@@ -578,9 +606,17 @@ impl PhoneLink {
     /// The Companion's Overview for the phone known by `serial` (an entry, adb or hardware
     /// serial). `Some` means the Companion is providing it and adb need not be asked.
     pub fn companion_overview(&self, serial: &str) -> Option<PhoneOverview> {
+        let device_id = self.connected_device_for(serial)?;
+        let live = self.live.lock().unwrap();
+        let (ov, at) = live.phones.get(&device_id)?.overview.as_ref()?;
+        Some(linking::overview_from_wire(ov, *at))
+    }
+
+    /// The connected Companion behind an entry, adb or hardware serial.
+    pub(crate) fn connected_device_for(&self, serial: &str) -> Option<String> {
         let phones = self.companion_phones();
         let merged = linking::merge_companions(self.live.lock().unwrap().adb.clone(), &phones);
-        let device_id = merged.into_iter().find_map(|d| {
+        merged.into_iter().find_map(|d| {
             let known = [Some(&d.serial), d.hw_serial.as_ref()]
                 .into_iter()
                 .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
@@ -588,10 +624,43 @@ impl PhoneLink {
             d.companion
                 .filter(|c| known && c.connected)
                 .map(|c| c.device_id)
-        })?;
-        let live = self.live.lock().unwrap();
-        let (ov, at) = live.phones.get(&device_id)?.overview.as_ref()?;
-        Some(linking::overview_from_wire(ov, *at))
+        })
+    }
+
+    pub(crate) fn notifications(&self, device_id: &str) -> Option<Vec<NotifWire>> {
+        self.live
+            .lock()
+            .unwrap()
+            .phones
+            .get(device_id)?
+            .notifs
+            .clone()
+    }
+
+    /// The name history is kept under: the adb phone's once linked.
+    pub(crate) fn identity_for(&self, device_id: &str) -> String {
+        self.store
+            .list()
+            .into_iter()
+            .find(|p| p.device_id == device_id)
+            .and_then(|p| p.hw_serial)
+            .unwrap_or_else(|| companion_serial(device_id))
+    }
+
+    fn notifying_device(&self, serial: &str) -> Option<String> {
+        self.connected_device_for(serial)
+            .filter(|id| self.notifications(id).is_some())
+    }
+
+    /// While `true`, adb need not be asked for this phone's notifications.
+    pub fn provides_notifications(&self, serial: &str) -> bool {
+        self.notifying_device(serial).is_some()
+    }
+
+    /// Where this phone's conversations are kept while the Companion provides them.
+    pub(crate) fn message_key_for(&self, serial: &str) -> Option<String> {
+        self.notifying_device(serial)
+            .map(|id| companion_serial(&id))
     }
 
     /// Tell each connected phone how adb on this PC reaches it, where that changed.
@@ -668,8 +737,29 @@ impl PhoneLink {
 fn on_event(app: &AppHandle, event: ServerEvent) {
     match event {
         ServerEvent::Status(status) | ServerEvent::Rtt(status) => {
+            // A phone that removed this PC shows up only as gone and no longer paired.
+            let unpaired = !status.connected
+                && state(app).is_ok_and(|l| {
+                    l.phones()
+                        .iter()
+                        .all(|p| p.phone.device_id != status.device_id)
+                });
+            if unpaired {
+                notifs::forget(app, &status.device_id);
+            }
             let _ = app.emit(STATUS_EVENT, status);
         }
+        ServerEvent::Notifications { device_id, .. } => {
+            if let Some(serial) = state(app).ok().and_then(|l| l.entry_serial(&device_id)) {
+                notifs::publish(app, &device_id, &serial);
+            }
+        }
+        ServerEvent::ActionResult { .. } => {}
+        ServerEvent::NotificationsLost { device_id } => notifs::lost(app, &device_id),
+        ServerEvent::Linked {
+            device_id,
+            hw_serial,
+        } => notifs::linked(app, &device_id, &hw_serial),
         ServerEvent::Overview { device_id, ov } => {
             if let Some(serial) = state(app).ok().and_then(|l| l.entry_serial(&device_id)) {
                 let overview = linking::overview_from_wire(&ov, now_ms());
@@ -723,6 +813,15 @@ async fn companion_dump(app: AppHandle, serial: String) -> Option<String> {
 /// The Overview the Companion provides for this phone, if it does.
 pub(crate) fn companion_overview(app: &AppHandle, serial: &str) -> Option<PhoneOverview> {
     state(app).ok()?.companion_overview(serial)
+}
+
+/// While `true`, the adb poller leaves this phone's notifications alone.
+pub(crate) fn provides_notifications(app: &AppHandle, serial: &str) -> bool {
+    state(app).is_ok_and(|l| l.provides_notifications(serial))
+}
+
+pub(crate) fn message_key_for(app: &AppHandle, serial: &str) -> Option<String> {
+    state(app).ok()?.message_key_for(serial)
 }
 
 /// Keep adb presence current while any phone is linked.
@@ -854,5 +953,8 @@ pub async fn phone_link_watch(app: AppHandle, overview: bool) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn phone_link_unpair(app: AppHandle, device_id: String) -> Result<(), String> {
-    state(&app)?.unpair(&device_id).await
+    state(&app)?.unpair(&device_id).await?;
+    // An offline phone gives no status event.
+    notifs::forget(&app, &device_id);
+    Ok(())
 }

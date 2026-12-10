@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 
 use crate::phone_files::parse_dumpsys_notifications_rich;
+use crate::phone_files::ParsedNotificationRecord;
 use crate::phone_hub::apps::{
     ensure_labels_for_packages, resolve_app_label_for_identity, trigger_apps_prefetch_for_serial,
 };
@@ -175,8 +176,11 @@ pub fn disconnect_cleanup_state(state: &PhoneHubState, serial: &str) {
     if let Ok(mut poller) = state.poller.lock() {
         poller.unwatch(serial);
     }
-    if let Ok(mut msgs) = state.messages.lock() {
-        msgs.clear(serial);
+    // Companion conversations do not depend on adb; only unpairing clears them.
+    if !serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+        if let Ok(mut msgs) = state.messages.lock() {
+            msgs.clear(serial);
+        }
     }
     if let Ok(mut media) = state.media_cache.lock() {
         media.remove(serial);
@@ -353,16 +357,33 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
     };
     ensure_labels_for_packages(app, &state, serial, &identity, &unique_pkgs).await;
 
-    let mut labels_map: HashMap<String, String> = HashMap::new();
-    let mut items = Vec::with_capacity(records.len());
-    for rec in &records {
-        let label = resolve_app_label_for_identity(
+    publish_notifications(app, &state, serial, serial, &identity, &records, |rec| {
+        resolve_app_label_for_identity(
             app,
             &state,
             &identity,
             &rec.base.package,
             rec.base.app_label.as_deref(),
-        );
+        )
+    });
+    Ok(())
+}
+
+/// What a fresh list of notifications goes through, whether adb or the Companion read it:
+/// Messages under `message_key`, history under `identity`, events for `serial`.
+pub(crate) fn publish_notifications(
+    app: &AppHandle,
+    state: &PhoneHubState,
+    serial: &str,
+    message_key: &str,
+    identity: &str,
+    records: &[ParsedNotificationRecord],
+    label_of: impl Fn(&ParsedNotificationRecord) -> String,
+) {
+    let mut labels_map: HashMap<String, String> = HashMap::new();
+    let mut items = Vec::with_capacity(records.len());
+    for rec in records {
+        let label = label_of(rec);
         labels_map.insert(rec.base.package.clone(), label.clone());
         items.push(PhoneHubNotification {
             key: rec.base.key.clone(),
@@ -375,12 +396,12 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
     }
 
     let changed_keys = if let Ok(mut msgs) = state.messages.lock() {
-        msgs.ingest(serial, &records, &labels_map)
+        msgs.ingest(message_key, records, &labels_map)
     } else {
         Vec::new()
     };
 
-    crate::phone_hub::vault::ingest_notifications_into_vault(app, &state, &identity, &items);
+    crate::phone_hub::vault::ingest_notifications_into_vault(app, state, identity, &items);
 
     let _ = app.emit(
         "phone-notifications",
@@ -399,8 +420,6 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
             },
         );
     }
-
-    Ok(())
 }
 
 async fn run_poller_loop(app: AppHandle, serial: String, generation: u64, notify: Arc<Notify>) {
@@ -445,6 +464,8 @@ async fn run_poller_loop(app: AppHandle, serial: String, generation: u64, notify
         // SPEC-35: while the Companion provides the Overview, adb is not asked for it.
         let watch_overview =
             watch_overview && crate::phone_link::companion_overview(&app, &serial).is_none();
+        // Likewise for notifications.
+        let watch_notif = watch_notif && !crate::phone_link::provides_notifications(&app, &serial);
 
         let now = now_ms();
         let need_static = next_due(now, last_static, PollTier::Static, watch_overview);
@@ -596,6 +617,9 @@ pub async fn phone_hub_watch(
     sections: Vec<String>,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
+    if sections.iter().any(|s| s == "notifications") {
+        crate::phone_link::notifs::republish(&app, &serial);
+    }
     // SPEC-35: a Companion-only phone pushes its Overview; there is nothing to poll.
     if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
         return Ok(());

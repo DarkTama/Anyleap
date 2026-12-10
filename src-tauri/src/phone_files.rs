@@ -1106,6 +1106,10 @@ pub async fn get_device_notifications(
     serial: String,
 ) -> Result<Vec<PhoneNotification>, String> {
     validate_serial(&serial)?;
+    // SPEC-35: while the Companion provides them, its snapshot is the answer.
+    if let Some(answer) = crate::phone_link::notifs::snapshot(&app, &state, &serial) {
+        return answer;
+    }
     let out = adb_cmd(&app)
         .await?
         .args([

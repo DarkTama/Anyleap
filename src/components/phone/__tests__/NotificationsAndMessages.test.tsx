@@ -78,6 +78,34 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     container.remove();
   });
 
+  it("does not offer to open an app when the phone has no adb", async () => {
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="companion-abc"
+          noAdb
+          notifications={[
+            {
+              key: "k1",
+              package: "app.example.chat",
+              appLabel: "Chat",
+              title: "Alex",
+              text: "Sample body",
+              postedUnix: Math.floor(Date.now() / 1000),
+            },
+          ]}
+          loading={false}
+          error={null}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+    const menu = container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!;
+    await act(async () => menu.click());
+    expect(container.textContent).toContain("Mute Chat");
+    expect(container.textContent).not.toContain("on PC");
+  });
+
   it("excludes muted apps from NotificationsView list and allows muting/unmuting", async () => {
     usePhoneHubStore.getState().setMutedPackages(["app.example.games"]);
 

@@ -3,12 +3,13 @@ use super::pairing::PairingWindow;
 use super::server::{LinkServer, ServerEvent};
 use super::store::{LinkIdentity, PhoneTrustStore};
 use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
-use crate::device_identity::DeviceInfo;
+use crate::device_identity::{DeviceInfo, DeviceTransports};
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
 };
 use anyleap_proto::framing::{read_frame, write_frame};
+use anyleap_proto::notif::NotifWire;
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
     PHONE_PROTO_VERSION,
@@ -355,6 +356,8 @@ struct Desk {
     addr: SocketAddr,
     events: Arc<Mutex<Vec<(String, bool)>>>,
     dir: PathBuf,
+    /// Everything that is neither a status nor a latency sample.
+    other: Arc<Mutex<Vec<ServerEvent>>>,
 }
 
 impl Drop for Desk {
@@ -382,16 +385,19 @@ fn desk() -> Desk {
     let addr = free_port();
     let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let seen = events.clone();
-    let link = PhoneLink::new(&dir, addr, move |event| {
-        if let ServerEvent::Status(s) = event {
-            seen.lock().unwrap().push((s.device_id, s.connected));
-        }
+    let other: Arc<Mutex<Vec<ServerEvent>>> = Arc::default();
+    let others = other.clone();
+    let link = PhoneLink::new(&dir, addr, move |event| match event {
+        ServerEvent::Status(s) => seen.lock().unwrap().push((s.device_id, s.connected)),
+        ServerEvent::Rtt(_) => {}
+        event => others.lock().unwrap().push(event),
     })
     .unwrap();
     Desk {
         link,
         addr,
         events,
+        other,
         dir,
     }
 }
@@ -1408,4 +1414,157 @@ async fn cable_plus_mdns_keeps_both_and_links_by_address() {
         heard.presence.lock().unwrap().last() == Some(&Some(AdbTransport::Usb))
     })
     .await;
+}
+
+// --- Notifications (Phase 2a) ---
+
+fn note(key: &str, posted_ms: i64) -> NotifWire {
+    NotifWire {
+        key: key.into(),
+        package: "com.example.chat".into(),
+        app_label: None,
+        title: "T".into(),
+        text: "B".into(),
+        posted_ms,
+        shortcut: None,
+        conversation_title: None,
+        is_group: false,
+        is_messaging: false,
+        messages: Vec::new(),
+        can_reply: false,
+        clearable: true,
+    }
+}
+
+async fn until(what: &str, check: impl Fn() -> bool) {
+    let met = async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, met).await.expect(what);
+}
+
+fn keys(desk: &Desk, id: &str) -> Option<Vec<String>> {
+    let items = desk.link.notifications(id)?;
+    Some(items.into_iter().map(|n| n.key).collect())
+}
+
+#[tokio::test]
+async fn snapshot_is_stored_and_replaced() {
+    let (desk, phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    assert_eq!(keys(&desk, &id), None);
+    phone.set_notifications(vec![note("a", 2), note("b", 1)]);
+    until("first snapshot", || {
+        keys(&desk, &id) == Some(vec!["a".into(), "b".into()])
+    })
+    .await;
+    phone.set_notifications(vec![note("c", 3)]);
+    until("replacement", || keys(&desk, &id) == Some(vec!["c".into()])).await;
+}
+
+#[tokio::test]
+async fn same_snapshot_on_reconnect_keeps_keys() {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let key = "0|com.example.chat|7|null|10100";
+    phone.set_notifications(vec![note(key, 1)]);
+    until("snapshot", || keys(&desk, &id) == Some(vec![key.into()])).await;
+    desk.link.server().unwrap().disconnect(&id);
+    wait_state(&states, &paired.pc_id, offline, 5).await;
+    phone.nudge();
+    until("snapshot again", || {
+        keys(&desk, &id) == Some(vec![key.into()])
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn link_loss_clears_snapshot_and_provides_is_false() {
+    let (desk, phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let serial = format!("companion-{id}");
+    // Connected, but nothing has been provided yet: adb is still asked.
+    assert!(!desk.link.provides_notifications(&serial));
+    assert_eq!(desk.link.message_key_for(&serial), None);
+    phone.set_notifications(Vec::new());
+    until("provided", || desk.link.provides_notifications(&serial)).await;
+    assert_eq!(desk.link.message_key_for(&serial), Some(serial.clone()));
+
+    phone.shutdown();
+    let lost = ServerEvent::NotificationsLost {
+        device_id: id.clone(),
+    };
+    until("lost", || desk.other.lock().unwrap().contains(&lost)).await;
+    assert_eq!(keys(&desk, &id), None);
+    assert!(!desk.link.provides_notifications(&serial));
+}
+
+#[tokio::test]
+async fn provides_notifications_resolves_adb_and_hw_serial_aliases() {
+    let (desk, phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    desk.link
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        transports: DeviceTransports {
+            usb: Some("USB1".into()),
+            wifi: Some("10.0.0.9:5555".into()),
+        },
+        ..Default::default()
+    }]);
+    phone.set_notifications(Vec::new());
+    until("provided", || desk.link.provides_notifications("USB1")).await;
+    for alias in ["HW1", "10.0.0.9:5555"] {
+        assert!(desk.link.provides_notifications(alias), "{alias}");
+        assert_eq!(
+            desk.link.message_key_for(alias),
+            Some(format!("companion-{id}"))
+        );
+    }
+    assert!(!desk.link.provides_notifications("OTHER"));
+    assert_eq!(desk.link.identity_for(&id), "HW1");
+}
+
+#[tokio::test]
+async fn oversized_snapshot_is_capped_on_receipt() {
+    let pc = pc().await;
+    let mut events = pc.server.subscribe();
+    let (_, t, _) = pc.window.open();
+    let id = new_phone();
+    let (r, mut phone) = dial(pc.server.local_port(), &id, hello(&id, token(&t))).await;
+    assert!(welcomed(r));
+    // A peer that does not cap before sending.
+    let items = (0..250).map(|n| note(&format!("k{n}"), n)).collect();
+    write_frame(&mut phone.send, &PhoneMsg::Notifications { items })
+        .await
+        .unwrap();
+    let ServerEvent::Notifications { items, .. } = next_event(&mut events).await else {
+        panic!("expected the snapshot");
+    };
+    assert_eq!(items.len(), 200);
+    assert_eq!(items[0].posted_ms, 249);
+}
+
+#[tokio::test]
+async fn answering_a_link_signals_the_rekey() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let adb = vec![DeviceInfo {
+        serial: "HW1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        ..Default::default()
+    }];
+    desk.link.run_linking(&adb, |_| async { None }).await;
+    desk.link.answer_link(&id, "HW1", true).unwrap();
+    assert!(desk.other.lock().unwrap().contains(&ServerEvent::Linked {
+        device_id: id,
+        hw_serial: "HW1".into(),
+    }));
 }

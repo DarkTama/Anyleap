@@ -885,6 +885,57 @@ impl VaultStore {
         Ok(self.status())
     }
 
+    /// Move everything saved under `from` to `to`; what `to` already has is dropped.
+    /// Returns how many entries `from` had.
+    pub fn rekey_device(&mut self, from: &str, to: &str) -> Result<usize, String> {
+        self.ensure_loaded()?;
+        let prefix = format!("{from}::");
+        let renamed = |id: &str| match id.strip_prefix(&prefix) {
+            Some(rest) => format!("{to}::{rest}"),
+            None => id.to_string(),
+        };
+
+        // Moves `$list` over and says how many entries that touched.
+        macro_rules! rekey {
+            ($list:expr) => {{
+                let mut taken: HashSet<String> = $list
+                    .iter()
+                    .filter(|e| e.hw_serial == to)
+                    .map(|e| e.dedupe_id.clone())
+                    .collect();
+                let mut moved = 0;
+                $list.retain_mut(|e| {
+                    if e.hw_serial != from {
+                        return true;
+                    }
+                    moved += 1;
+                    e.hw_serial = to.to_string();
+                    e.dedupe_id = renamed(&e.dedupe_id);
+                    taken.insert(e.dedupe_id.clone())
+                });
+                moved
+            }};
+        }
+
+        let history = rekey!(self.history.entries);
+        let money =
+            rekey!(self.transactions.transactions) + rekey!(self.transactions.liability_events);
+        if history > 0 {
+            let path = self.history_path()?;
+            encrypt_and_write(&path, &self.history)?;
+        }
+        if money > 0 {
+            crate::phone_hub::money::recompute_matches(
+                &mut self.transactions,
+                self.config.transfer_match_window_minutes,
+            );
+            let path = self.transactions_path()?;
+            encrypt_and_write(&path, &self.transactions)?;
+        }
+        self.rebuild_seen_dedupe_ids();
+        Ok(history + money)
+    }
+
     /// Ingest a batch of polled notifications.
     /// Returns `Ok(true)` if any encrypted vault file was written to disk, `Ok(false)` on idle/no-op.
     pub fn ingest_notifications(
@@ -1406,6 +1457,59 @@ mod tests {
             }],
             sensitive: true,
         }
+    }
+
+    #[test]
+    fn rekey_device_moves_entries_and_dedupe_stays_unique() {
+        let dir = temp_test_dir("rekey");
+        let mut store = VaultStore::new_with_dir(dir.clone());
+        let mut config = NotificationStorageConfig {
+            history_enabled: true,
+            ..Default::default()
+        };
+        config
+            .per_app
+            .insert("com.example.chat".into(), history_policy(30));
+        let now = now_unix_secs();
+        store.apply_config(config.clone(), now).unwrap();
+        let note = |key: &str| make_notif("com.example.chat", key, "T", "B", now);
+        // `k1` was captured both before and after the phone was linked.
+        store
+            .ingest_notifications("companion-a", &[note("k1"), note("k2")], now)
+            .unwrap();
+        store
+            .ingest_notifications("HW1", &[note("k1")], now)
+            .unwrap();
+
+        assert_eq!(store.rekey_device("companion-a", "HW1"), Ok(2));
+        let ids = |s: &VaultStore| {
+            let mut ids: Vec<String> = s
+                .history_vault()
+                .entries
+                .iter()
+                .map(|e| {
+                    assert_eq!(e.hw_serial, "HW1");
+                    e.dedupe_id.clone()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+        let expected = vec![
+            make_dedupe_id("HW1", "k1", now),
+            make_dedupe_id("HW1", "k2", now),
+        ];
+        assert_eq!(ids(&store), expected);
+        // Seen under the new name, and on disk.
+        assert_eq!(
+            store.ingest_notifications("HW1", &[note("k2")], now),
+            Ok(false)
+        );
+        let mut reloaded = VaultStore::new_with_dir(dir.clone());
+        reloaded.ensure_loaded().unwrap();
+        assert_eq!(ids(&reloaded), expected);
+        assert_eq!(store.rekey_device("companion-a", "HW1"), Ok(0));
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn make_tx(id: &str, pkg: &str, ts_ms: i64) -> StoredTransaction {
