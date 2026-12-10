@@ -67,7 +67,9 @@ jobs:
               PhoneLink LinkListener PcTarget PairProof LinkState LinkException PcBeaconInfo QrPairing \
               parsePairingQr shortCode setPcs nudge unpair discover fetchFingerprint updateHosts shutdown \
               sendOverview sendDebugState setRttReporting setPendingUnpairs onRtt onAdbPresence onWatch \
-              AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire; do
+              AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire \
+              notifFromInput NotifInput NotifWire ChatLineWire ActionResult setNotifications sendActionResult \
+              onDismiss onReply; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

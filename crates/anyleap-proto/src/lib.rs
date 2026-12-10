@@ -2,6 +2,7 @@
 pub mod beacon;
 pub mod client;
 pub mod framing;
+pub mod notif;
 pub mod phone;
 pub mod pin;
 pub mod tls;

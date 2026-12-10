@@ -1,8 +1,9 @@
 //! Phone link wire messages and the pairing QR payload (SPEC-35 Phase 1a).
 
+use crate::notif::{ActionResult, NotifWire};
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 2;
+pub const PHONE_PROTO_VERSION: u32 = 3;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -55,6 +56,26 @@ pub enum PhoneMsg {
     /// PC -> phone (v2): how this PC reaches the phone over adb, `None` if it does not.
     AdbPresence {
         transport: Option<AdbTransport>,
+    },
+    /// Phone -> PC (v3): the full active set, replacing the previous one.
+    Notifications {
+        items: Vec<NotifWire>,
+    },
+    /// PC -> phone (v3).
+    Dismiss {
+        id: u32,
+        key: String,
+    },
+    /// PC -> phone (v3).
+    Reply {
+        id: u32,
+        key: String,
+        text: String,
+    },
+    /// Phone -> PC (v3): the answer to the `Dismiss` or `Reply` with this id.
+    ActionResult {
+        id: u32,
+        result: ActionResult,
     },
 }
 
@@ -220,6 +241,7 @@ fn percent_decode(s: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::framing::{read_frame_skip_unknown, write_frame};
+    use crate::notif::ChatLineWire;
 
     fn payload() -> QrPayload {
         QrPayload {
@@ -312,6 +334,89 @@ mod tests {
         let mut r = buf.as_slice();
         let got = read_frame_skip_unknown::<_, V1Msg>(&mut r).await.unwrap();
         assert_eq!(got, Some(V1Msg::Unpair {}));
+    }
+
+    fn notification_kinds() -> Vec<(&'static str, PhoneMsg)> {
+        let item = NotifWire {
+            key: "0|com.example.chat|1|null|10001".into(),
+            package: "com.example.chat".into(),
+            app_label: None,
+            title: "T".into(),
+            text: "B".into(),
+            posted_ms: 1,
+            shortcut: Some("s".into()),
+            conversation_title: None,
+            is_group: false,
+            is_messaging: true,
+            messages: vec![ChatLineWire {
+                sender: "A".into(),
+                text: "hi".into(),
+                ts_ms: 1,
+            }],
+            can_reply: true,
+            clearable: true,
+        };
+        vec![
+            (
+                "notifications",
+                PhoneMsg::Notifications { items: vec![item] },
+            ),
+            (
+                "dismiss",
+                PhoneMsg::Dismiss {
+                    id: 1,
+                    key: "k".into(),
+                },
+            ),
+            (
+                "reply",
+                PhoneMsg::Reply {
+                    id: 2,
+                    key: "k".into(),
+                    text: "ok".into(),
+                },
+            ),
+            (
+                "action_result",
+                PhoneMsg::ActionResult {
+                    id: 2,
+                    result: ActionResult::NotAllowed,
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn notification_kinds_round_trip_frames() {
+        for (kind, msg) in notification_kinds() {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            let got = read_frame_skip_unknown::<_, PhoneMsg>(&mut buf.as_slice())
+                .await
+                .unwrap();
+            assert_eq!(got, Some(msg));
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_reader_skips_notifications() {
+        /// A version 2 build has no `notifications` kind.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V2Msg {
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in notification_kinds() {
+            write_frame(&mut buf, &msg).await.unwrap();
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let got = read_frame_skip_unknown::<_, V2Msg>(&mut buf.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(V2Msg::Unpair {}));
     }
 
     #[test]

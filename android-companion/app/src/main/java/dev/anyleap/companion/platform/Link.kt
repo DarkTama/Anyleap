@@ -93,6 +93,11 @@ class Link(
         scope.launch { mutableSignals.update(change) }
     }
 
+    // No notifications are pushed yet, so no PC has anything to act on.
+    override fun onDismiss(pcId: String, id: UInt, key: String) = Unit
+
+    override fun onReply(pcId: String, id: UInt, key: String, text: String) = Unit
+
     override fun onRtt(pcId: String, rttMs: UInt) = signal { it.rtt(pcId, rttMs.toInt()) }
 
     override fun onAdbPresence(pcId: String, transport: AdbTransport?) {

@@ -11,6 +11,7 @@ use anyleap_proto::client::{
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
+    PHONE_PROTO_VERSION,
 };
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -127,7 +128,13 @@ fn refused(reason: RefuseReason) -> Option<PhoneMsg> {
 }
 
 fn welcomed(r: Option<PhoneMsg>) -> bool {
-    matches!(r, Some(PhoneMsg::Welcome { proto: 2, .. }))
+    matches!(
+        r,
+        Some(PhoneMsg::Welcome {
+            proto: PHONE_PROTO_VERSION,
+            ..
+        })
+    )
 }
 
 fn new_phone() -> Identity {
@@ -566,6 +573,8 @@ impl LinkListener for Recorder {
     fn on_watch(&self, _pc_id: String, overview: bool) {
         *self.1.watch.lock().unwrap() = Some(overview);
     }
+    fn on_dismiss(&self, _pc_id: String, _id: u32, _key: String) {}
+    fn on_reply(&self, _pc_id: String, _id: u32, _key: String, _text: String) {}
 }
 
 fn companion() -> (Arc<Companion>, States) {

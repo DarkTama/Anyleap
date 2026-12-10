@@ -2,6 +2,7 @@
 
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
     RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
@@ -102,6 +103,10 @@ pub trait LinkListener: Send + Sync {
     /// This PC started or stopped showing the Overview: repeat it periodically only while
     /// at least one online PC is watching.
     fn on_watch(&self, pc_id: String, overview: bool);
+    /// This PC asks to clear a notification: answer with `send_action_result`.
+    fn on_dismiss(&self, pc_id: String, id: u32, key: String);
+    /// This PC asks to send an inline reply: answer with `send_action_result`.
+    fn on_reply(&self, pc_id: String, id: u32, key: String, text: String);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -149,6 +154,7 @@ struct Session {
 struct Outbox {
     overview: watch::Sender<Option<PhoneOverviewWire>>,
     debug: watch::Sender<Option<DebugStateWire>>,
+    notifications: watch::Sender<Option<Vec<NotifWire>>>,
     rtt_reporting: watch::Sender<bool>,
 }
 
@@ -347,9 +353,11 @@ impl Dialer {
     async fn feed(self: Arc<Self>, pc_id: String, session: Session) {
         let mut overview = self.outbox.overview.subscribe();
         let mut debug = self.outbox.debug.subscribe();
+        let mut notifications = self.outbox.notifications.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
         overview.mark_changed();
         debug.mark_changed();
+        notifications.mark_changed();
         reporting.mark_changed();
         let mut ticks = tokio::time::interval(RTT_INTERVAL);
         loop {
@@ -359,6 +367,10 @@ impl Dialer {
                     .clone()
                     .map(|ov| PhoneMsg::Overview { ov }),
                 Ok(()) = debug.changed() => (*debug.borrow_and_update()).map(PhoneMsg::DebugState),
+                Ok(()) = notifications.changed() => notifications
+                    .borrow_and_update()
+                    .clone()
+                    .map(|items| PhoneMsg::Notifications { items }),
                 Ok(()) = reporting.changed() => {
                     reporting.borrow_and_update();
                     ticks.reset_immediately();
@@ -447,6 +459,13 @@ impl Dialer {
                             }
                             Ok(Some(PhoneMsg::Watch { overview })) => {
                                 self.listener.on_watch(pc_id.clone(), overview)
+                            }
+                            Ok(Some(PhoneMsg::Dismiss { id, key })) => {
+                                self.listener.on_dismiss(pc_id.clone(), id, key)
+                            }
+                            Ok(Some(PhoneMsg::Reply { id, key, mut text })) => {
+                                truncate_chars(&mut text, MAX_REPLY_CHARS);
+                                self.listener.on_reply(pc_id.clone(), id, key, text)
                             }
                             Ok(Some(_)) => {}
                             _ => break,
@@ -669,6 +688,41 @@ impl PhoneLink {
         self.dialer.outbox.debug.send_replace(Some(state));
     }
 
+    /// The phone's active notifications, capped. Like `send_overview`, but an unchanged
+    /// set is not sent again to a PC that has it.
+    pub fn set_notifications(&self, items: Vec<NotifWire>) {
+        let items = Some(cap_snapshot(items));
+        self.dialer
+            .outbox
+            .notifications
+            .send_if_modified(|current| {
+                let changed = *current != items;
+                if changed {
+                    *current = items;
+                }
+                changed
+            });
+    }
+
+    /// Answer `on_dismiss` or `on_reply`. Dropped if that PC is no longer connected.
+    /// Never blocks.
+    pub fn send_action_result(&self, pc_id: String, id: u32, result: ActionResult) {
+        let session = self
+            .pcs
+            .lock()
+            .unwrap()
+            .get(&pc_id)
+            .and_then(|l| l.session.lock().unwrap().clone());
+        let (Some(handle), Some(session)) = (self.handle(), session) else {
+            return;
+        };
+        handle.spawn(async move {
+            let msg = PhoneMsg::ActionResult { id, result };
+            // A failed write means a dead link, which the read loop notices.
+            let _ = write_frame(&mut *session.send.lock().await, &msg).await;
+        });
+    }
+
     /// Turn `on_rtt` on while the UI is visible. Sends no traffic of its own.
     pub fn set_rtt_reporting(&self, on: bool) {
         self.dialer.outbox.rtt_reporting.send_replace(on);
@@ -727,6 +781,150 @@ impl Drop for PhoneLink {
 mod tests {
     use super::*;
     use crate::phone::{QrPayload, PHONE_LINK_PORT};
+
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        Dismiss(String, u32, String),
+        Reply(String, u32, String, usize),
+    }
+
+    struct Actions(std::sync::mpsc::Sender<Asked>);
+
+    impl LinkListener for Actions {
+        fn on_state(&self, _: String, _: LinkState) {}
+        fn on_rtt(&self, _: String, _: u32) {}
+        fn on_adb_presence(&self, _: String, _: Option<AdbTransport>) {}
+        fn on_watch(&self, _: String, _: bool) {}
+        fn on_dismiss(&self, pc_id: String, id: u32, key: String) {
+            let _ = self.0.send(Asked::Dismiss(pc_id, id, key));
+        }
+        fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
+            let _ = self
+                .0
+                .send(Asked::Reply(pc_id, id, key, text.chars().count()));
+        }
+    }
+
+    /// Accepts one phone connection and welcomes it.
+    async fn welcome(
+        endpoint: &quinn::Endpoint,
+    ) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        next(&mut recv).await;
+        let msg = PhoneMsg::Welcome {
+            proto: PHONE_PROTO_VERSION,
+            pc_id: "pc".into(),
+            pc_name: "PC".into(),
+        };
+        write_frame(&mut send, &msg).await.unwrap();
+        (conn, send, recv)
+    }
+
+    async fn next(recv: &mut quinn::RecvStream) -> PhoneMsg {
+        timeout(Duration::from_secs(10), read_frame_skip_unknown(recv))
+            .await
+            .expect("a frame in time")
+            .unwrap()
+            .expect("an open stream")
+    }
+
+    #[test]
+    fn snapshot_and_actions_over_a_link() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pc = Identity::generate().unwrap();
+        let endpoint = {
+            let _guard = rt.enter();
+            let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            quinn::Endpoint::server(crate::tls::server_config(&pc).unwrap(), any).unwrap()
+        };
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let phone = Identity::generate().unwrap();
+        let link = PhoneLink::new(
+            phone.cert.to_vec(),
+            phone.key,
+            "Phone".into(),
+            Box::new(Actions(asked_tx)),
+        );
+        let item = NotifWire {
+            key: "k".into(),
+            package: "com.example.chat".into(),
+            app_label: None,
+            title: "T".into(),
+            text: "B".repeat(5000),
+            posted_ms: 1,
+            shortcut: None,
+            conversation_title: None,
+            is_group: false,
+            is_messaging: false,
+            messages: Vec::new(),
+            can_reply: true,
+            clearable: true,
+        };
+        // Handed over before any PC is connected.
+        link.set_notifications(vec![item]);
+        link.set_pcs(vec![PcTarget {
+            pc_id: "pc".into(),
+            name: "PC".into(),
+            hosts: vec!["127.0.0.1".into()],
+            port: endpoint.local_addr().unwrap().port(),
+            fingerprint: fingerprint(&pc.cert),
+        }]);
+        let items_of = |msg: PhoneMsg| match msg {
+            PhoneMsg::Notifications { items } => items,
+            other => panic!("not a snapshot: {other:?}"),
+        };
+
+        let (conn, mut send, mut recv) = rt.block_on(welcome(&endpoint));
+        let items = items_of(rt.block_on(next(&mut recv)));
+        assert_eq!(items[0].text.len(), 4096);
+
+        rt.block_on(async {
+            let dismiss = PhoneMsg::Dismiss {
+                id: 7,
+                key: "k".into(),
+            };
+            write_frame(&mut send, &dismiss).await.unwrap();
+            let reply = PhoneMsg::Reply {
+                id: 8,
+                key: "k".into(),
+                text: "r".repeat(5000),
+            };
+            write_frame(&mut send, &reply).await.unwrap();
+        });
+        let wait = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(wait(), Asked::Dismiss("pc".into(), 7, "k".into()));
+        assert_eq!(wait(), Asked::Reply("pc".into(), 8, "k".into(), 4096));
+
+        link.send_action_result("nobody".into(), 1, ActionResult::Ok);
+        link.send_action_result("pc".into(), 7, ActionResult::Gone);
+        assert_eq!(
+            rt.block_on(next(&mut recv)),
+            PhoneMsg::ActionResult {
+                id: 7,
+                result: ActionResult::Gone
+            }
+        );
+
+        // An emptied set is still a snapshot.
+        link.set_notifications(Vec::new());
+        assert!(items_of(rt.block_on(next(&mut recv))).is_empty());
+
+        // A new connection gets the current set at once.
+        conn.close(0u32.into(), b"test");
+        link.nudge();
+        let (_conn, _send, mut recv) = rt.block_on(async {
+            tokio::select! {
+                c = welcome(&endpoint) => c,
+                _ = async { loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    link.nudge();
+                } } => unreachable!(),
+            }
+        });
+        assert!(items_of(rt.block_on(next(&mut recv))).is_empty());
+        link.shutdown();
+    }
 
     #[test]
     fn short_code_format() {
