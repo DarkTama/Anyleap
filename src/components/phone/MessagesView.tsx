@@ -6,7 +6,7 @@ import {
 } from "@/services/phoneHubService";
 import { phoneLinkReply } from "@/lib/tauri";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
-import type { Conversation } from "@/types/phone";
+import type { ChatMessage, Conversation } from "@/types/phone";
 
 interface MessagesViewProps {
   serial: string;
@@ -154,6 +154,11 @@ export function MessagesView({ serial, companion = false }: MessagesViewProps) {
     };
   }, [serial, applyConversations]);
 
+  // adb-only phones keep the names their dump gives.
+  const isOwn = (m: ChatMessage) =>
+    m.sender === SELF_SENDER || (companion && Boolean(m.fromMe));
+  const senderName = (m: ChatMessage) => (isOwn(m) ? SELF_SENDER : m.sender);
+
   // Group conversations by appLabel (preserving newest-first order)
   const appGroups = useMemo(() => {
     const map = new Map<string, { label: string; items: Conversation[] }>();
@@ -278,7 +283,7 @@ export function MessagesView({ serial, companion = false }: MessagesViewProps) {
                             }`}
                           >
                             {last
-                              ? `${c.isGroup ? `${last.sender}: ` : ""}${last.text}`
+                              ? `${c.isGroup ? `${senderName(last)}: ` : ""}${last.text}`
                               : ""}
                           </span>
                           {isUnread && (
@@ -381,19 +386,19 @@ export function MessagesView({ serial, companion = false }: MessagesViewProps) {
                     )}
                     <div
                       className={`max-w-[min(520px,85%)] ${
-                        m.sender === SELF_SENDER ? "self-end text-right" : ""
+                        isOwn(m) ? "self-end text-right" : ""
                       }`}
                     >
                       <div
                         className={`mb-0.5 text-[11px] font-semibold ${
-                          m.sender === SELF_SENDER ? "text-gold-400" : senderColorClass(m.sender)
+                          isOwn(m) ? "text-gold-400" : senderColorClass(m.sender)
                         }`}
                       >
-                        {m.sender}
+                        {senderName(m)}
                       </div>
                       <div
                         className={`border px-3 py-2 text-left text-xs leading-[17px] text-text-strong whitespace-pre-wrap break-words ${
-                          m.sender === SELF_SENDER
+                          isOwn(m)
                             ? "rounded-[12px_4px_12px_12px] border-gold-400/40 bg-ink-800"
                             : "rounded-[4px_12px_12px_12px] border-ink-700 bg-ink-900"
                         }`}

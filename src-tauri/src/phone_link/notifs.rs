@@ -197,6 +197,7 @@ pub(crate) fn to_records(items: &[NotifWire]) -> Vec<ParsedNotificationRecord> {
                     sender: m.sender.clone(),
                     text: m.text.clone(),
                     timestamp_ms: m.ts_ms,
+                    from_me: m.from_me,
                 })
                 .collect(),
         })
@@ -349,6 +350,7 @@ mod tests {
             sender: "Sam".into(),
             text: text.into(),
             ts_ms,
+            from_me: false,
         };
         let wire = NotifWire {
             key: "0|com.example.chat|7|null|10100".into(),

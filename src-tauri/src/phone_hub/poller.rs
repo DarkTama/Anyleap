@@ -847,6 +847,7 @@ mod tests {
                     sender: "Alex".into(),
                     text: "hi".into(),
                     timestamp_ms: 1_700_000_000_000,
+                    from_me: false,
                 }],
             };
             msgs.ingest("SER_A", std::slice::from_ref(&rec), &HashMap::new());

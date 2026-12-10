@@ -68,7 +68,7 @@ fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): 
         // Oldest first, as the app added them. A nameless person: the Rust core names the chat.
         messages = style?.messages.orEmpty().map {
             val sender = senderName(it.person != null, it.person?.name, style?.user?.name)
-            ChatLineWire(sender, extraText(it.text), it.timestamp)
+            ChatLineWire(sender, extraText(it.text), it.timestamp, fromMe = it.person == null)
         },
         postedMs = sbn.postTime,
     )

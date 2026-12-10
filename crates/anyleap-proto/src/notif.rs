@@ -19,6 +19,9 @@ pub struct ChatLineWire {
     pub sender: String,
     pub text: String,
     pub ts_ms: i64,
+    /// The phone user wrote this line.
+    #[serde(default)]
+    pub from_me: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -110,13 +113,20 @@ pub fn notif_from_input(input: NotifInput) -> Option<NotifWire> {
         .filter_map(|m| {
             let text = trimmed(&m.text);
             (!text.is_empty()).then(|| ChatLineWire {
-                sender: present(Some(m.sender)).unwrap_or_else(|| fallback_sender.to_string()),
+                sender: present(Some(m.sender)).unwrap_or_else(|| {
+                    if m.from_me {
+                        "You".to_string()
+                    } else {
+                        fallback_sender.to_string()
+                    }
+                }),
                 text,
                 ts_ms: if m.ts_ms > 0 {
                     m.ts_ms
                 } else {
                     input.posted_ms / 1000 * 1000
                 },
+                from_me: m.from_me,
             })
         })
         .collect();
@@ -196,6 +206,45 @@ pub fn cap_snapshot(mut items: Vec<NotifWire>) -> Vec<NotifWire> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn from_me_crosses_a_frame_and_an_old_line_has_none() {
+        let mine = ChatLineWire {
+            sender: "Me".into(),
+            text: "hi".into(),
+            ts_ms: 1,
+            from_me: true,
+        };
+        let old = serde_json::json!({"sender": "Sam", "text": "hi", "ts_ms": 1});
+        let mut buf = Vec::new();
+        crate::framing::write_frame(&mut buf, &mine).await.unwrap();
+        crate::framing::write_frame(&mut buf, &old).await.unwrap();
+        let mut r = buf.as_slice();
+        let a: ChatLineWire = crate::framing::read_frame(&mut r).await.unwrap().unwrap();
+        let b: ChatLineWire = crate::framing::read_frame(&mut r).await.unwrap().unwrap();
+        assert_eq!(a, mine);
+        assert!(!b.from_me);
+    }
+
+    #[test]
+    fn a_nameless_own_line_is_signed_you() {
+        let mut raw = input();
+        raw.conversation_title = Some("Team".into());
+        raw.messages = vec![
+            ChatLineWire {
+                from_me: true,
+                ..line("", "mine", 1)
+            },
+            line("", "theirs", 2),
+        ];
+        let n = notif_from_input(raw).unwrap();
+        let got: Vec<_> = n
+            .messages
+            .iter()
+            .map(|m| (m.sender.as_str(), m.from_me))
+            .collect();
+        assert_eq!(got, [("You", true), ("Team", false)]);
+    }
+
     fn input() -> NotifInput {
         NotifInput {
             key: "0|com.example.chat|1|null|10001".into(),
@@ -225,6 +274,7 @@ mod tests {
             sender: sender.into(),
             text: text.into(),
             ts_ms,
+            from_me: false,
         }
     }
 

@@ -13,6 +13,9 @@ pub struct ChatMessage {
     pub sender: String,
     pub text: String,
     pub timestamp_ms: i64,
+    /// The phone user wrote it.
+    #[serde(default)]
+    pub from_me: bool,
     /// Sent from this PC and not yet seen in the app's own notification.
     #[serde(skip)]
     pub local_echo: bool,
@@ -45,18 +48,6 @@ const MAX_MESSAGES_PER_CONVERSATION: usize = 200;
 /// How far apart an echo and the app's copy of it may be dated.
 const ECHO_WINDOW_MS: i64 = 120_000;
 const SELF_SENDER: &str = "You";
-
-/// Whether `sender` is someone who already writes in this chat, so a line of theirs is not the
-/// app's copy of a reply sent from here. `at` is the line being judged.
-// ponytail: someone who never wrote before and repeats the reply within the window is still
-// merged, and a user who also types on the phone gets a twin bubble; both end if the wire
-// ever marks the user's own lines.
-fn is_other_side(messages: &[ChatMessage], sender: &str, at: i64) -> bool {
-    sender != SELF_SENDER
-        && messages.iter().any(|m| {
-            m.sender == sender && m.timestamp_ms != at && !m.local_echo && m.adopted.is_none()
-        })
-}
 
 /// Which conversation a notification belongs to.
 pub(crate) fn conversation_key(rec: &ParsedNotificationRecord) -> String {
@@ -108,6 +99,7 @@ impl MessageStore {
                         sender: m.sender.clone(),
                         text: m.text.clone(),
                         timestamp_ms: m.timestamp_ms,
+                        from_me: m.from_me,
                         local_echo: false,
                         adopted: None,
                     })
@@ -126,6 +118,7 @@ impl MessageStore {
                     sender,
                     text,
                     timestamp_ms: rec.base.posted_unix.saturating_mul(1000),
+                    from_me: false,
                     local_echo: false,
                     adopted: None,
                 }]
@@ -178,9 +171,9 @@ impl MessageStore {
                 if duplicate {
                     continue;
                 }
-                let theirs = is_other_side(&conv.messages, &msg.sender, msg.timestamp_ms);
+                // Only the user's own line can be the app's copy of a reply sent from here.
                 let echoed = conv.messages.iter_mut().find(|e| {
-                    !theirs
+                    msg.from_me
                         && e.local_echo
                         && e.text == msg.text
                         && (e.timestamp_ms - msg.timestamp_ms).abs() <= ECHO_WINDOW_MS
@@ -241,11 +234,11 @@ impl MessageStore {
             return;
         };
         let arrived = conv.messages.iter().position(|m| {
-            m.text == text
+            m.from_me
+                && m.text == text
                 && !m.local_echo
                 && m.adopted.is_none()
                 && !before.contains(&(m.sender.clone(), m.timestamp_ms))
-                && !is_other_side(&conv.messages, &m.sender, m.timestamp_ms)
         });
         match arrived {
             Some(index) => {
@@ -263,6 +256,7 @@ impl MessageStore {
                         .messages
                         .last()
                         .map_or(now_ms, |last| now_ms.max(last.timestamp_ms)),
+                    from_me: true,
                     local_echo: true,
                     adopted: None,
                 });
@@ -409,6 +403,7 @@ mod tests {
                 sender: "Alex".to_string(),
                 text: format!("msg {i}"),
                 timestamp_ms: 1_700_000_000_000 + i * 1000,
+                from_me: false,
             });
         }
         let rec = ParsedNotificationRecord {
@@ -505,6 +500,7 @@ mod tests {
                     sender: sender.to_string(),
                     text: text.to_string(),
                     timestamp_ms: *ts,
+                    from_me: matches!(*sender, "Me" | "You"),
                 })
                 .collect(),
         }
@@ -610,6 +606,39 @@ mod tests {
         let before = store.lines_with_text("d", ECHO_KEY, "here");
         store.echo("d", ECHO_KEY, "here", T - 9_000, &before);
         assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
+    }
+
+    #[test]
+    fn a_reply_does_not_twin_when_the_user_also_types_on_the_phone() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest(
+            "d",
+            &[sam(&[("Sam", "where", T), ("Me", "wait", T + 1_000)])],
+            &none,
+        );
+        let before = store.lines_with_text("d", ECHO_KEY, "here");
+        store.echo("d", ECHO_KEY, "here", T + 5_000, &before);
+        store.ingest("d", &[sam(&[("Me", "here", T + 6_000)])], &none);
+        assert_eq!(
+            lines(&store),
+            expect(&[("Sam", "where"), ("Me", "wait"), ("You", "here")])
+        );
+    }
+
+    #[test]
+    fn a_group_member_repeating_the_words_is_not_merged() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[sam(&[("Sam", "who is in", T)])], &none);
+        let before = store.lines_with_text("d", ECHO_KEY, "me");
+        store.echo("d", ECHO_KEY, "me", T + 5_000, &before);
+        // Someone who has not written here before.
+        store.ingest("d", &[sam(&[("Kim", "me", T + 9_000)])], &none);
+        assert_eq!(
+            lines(&store),
+            expect(&[("Sam", "who is in"), ("You", "me"), ("Kim", "me")])
+        );
     }
 
     #[test]

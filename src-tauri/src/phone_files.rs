@@ -421,6 +421,7 @@ pub(crate) struct ParsedChatEntry {
     pub sender: String,
     pub text: String,
     pub timestamp_ms: i64,
+    pub from_me: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,6 +501,7 @@ fn parse_message_bundle(
         sender,
         text,
         timestamp_ms,
+        from_me: false,
     })
 }
 

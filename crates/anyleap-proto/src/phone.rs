@@ -352,6 +352,7 @@ mod tests {
                 sender: "A".into(),
                 text: "hi".into(),
                 ts_ms: 1,
+                from_me: false,
             }],
             can_reply: true,
             clearable: true,

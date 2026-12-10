@@ -235,6 +235,32 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.textContent).toContain("Read-only — replies need the phone.");
   });
 
+  it("shows the user's own lines as You, whatever name the phone gave them", async () => {
+    mockPhoneGetConversations.mockResolvedValue([
+      {
+        package: "app.example.chat",
+        appLabel: "Chat",
+        key: "app.example.chat::Alex",
+        title: "Alex",
+        isGroup: true,
+        messages: [{ sender: "Robin", text: "Mine from the phone", timestampMs: 1000, fromMe: true }],
+        unread: 0,
+      },
+    ]);
+    await act(async () => {
+      root.render(<MessagesView serial="companion-abc" companion />);
+    });
+    expect(container.textContent).toContain("You: Mine from the phone");
+    const row = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Alex"),
+    )!;
+    await act(async () => row.click());
+    const log = container.querySelector('[role="log"]')!;
+    expect(log.textContent).toContain("You");
+    expect(log.textContent).not.toContain("Robin");
+    expect(log.querySelector(".self-end")).not.toBeNull();
+  });
+
   it("excludes muted apps from NotificationsView list and allows muting/unmuting", async () => {
     usePhoneHubStore.getState().setMutedPackages(["app.example.games"]);
 

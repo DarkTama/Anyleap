@@ -71,6 +71,7 @@ export interface ChatMessage {
   sender: string;
   text: string;
   timestampMs: number;
+  fromMe?: boolean;
 }
 
 export interface Conversation {
