@@ -38,6 +38,10 @@ class LabelCache(private val lookup: (String) -> String?) : (String) -> String? 
 
 fun extraText(value: CharSequence?): String = value?.toString().orEmpty()
 
+/** A chat line without a person is the phone user's own. */
+fun senderName(hasPerson: Boolean, personName: CharSequence?, userName: CharSequence?): String =
+    if (hasPerson) extraText(personName) else extraText(userName).ifEmpty { "You" }
+
 /** The raw fields of one notification. What is shown on a PC is decided in the Rust core. */
 fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): NotifInput {
     val notification = sbn.notification
@@ -61,9 +65,10 @@ fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): 
         conversationTitle = style?.conversationTitle?.toString(),
         isGroup = style?.isGroupConversation == true,
         hasMessagingUser = style != null,
-        // Oldest first, as the app added them. No sender: the Rust core names the chat.
+        // Oldest first, as the app added them. A nameless person: the Rust core names the chat.
         messages = style?.messages.orEmpty().map {
-            ChatLineWire(extraText(it.person?.name), extraText(it.text), it.timestamp)
+            val sender = senderName(it.person != null, it.person?.name, style?.user?.name)
+            ChatLineWire(sender, extraText(it.text), it.timestamp)
         },
         postedMs = sbn.postTime,
     )

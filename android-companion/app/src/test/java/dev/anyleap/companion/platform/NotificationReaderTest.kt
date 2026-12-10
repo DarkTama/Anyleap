@@ -39,4 +39,14 @@ class NotificationReaderTest {
         assertEquals("", extraText(null))
         assertEquals("Title", extraText(StringBuilder("Title")))
     }
+
+    @Test
+    fun a_line_without_a_person_is_the_phone_users_own() {
+        assertEquals("Ana", senderName(hasPerson = true, personName = "Ana", userName = "Me"))
+        // A person without a name stays unnamed: the Rust core names the chat.
+        assertEquals("", senderName(hasPerson = true, personName = null, userName = "Me"))
+        assertEquals("Me", senderName(hasPerson = false, personName = null, userName = "Me"))
+        assertEquals("You", senderName(hasPerson = false, personName = null, userName = ""))
+        assertEquals("You", senderName(hasPerson = false, personName = null, userName = null))
+    }
 }
