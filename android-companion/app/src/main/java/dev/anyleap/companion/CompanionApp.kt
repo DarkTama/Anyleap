@@ -1,17 +1,23 @@
 package dev.anyleap.companion
 
 import android.app.Application
+import android.util.Log
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.platform.CompanionNotificationListener
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Forwarding
 import dev.anyleap.companion.platform.KeystoreKeyWrapper
+import dev.anyleap.companion.platform.BookLedger
 import dev.anyleap.companion.platform.Link
+import dev.anyleap.companion.platform.MoneyHub
+import dev.anyleap.companion.platform.MoneySender
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -19,6 +25,9 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.anyleap_proto.LinkState
+import uniffi.anyleap_proto.MoneyBatch
+import uniffi.anyleap_proto.MoneyBook
+import uniffi.anyleap_proto.MoneyConfigWire
 import uniffi.anyleap_proto.certFingerprint
 import uniffi.anyleap_proto.generateIdentity
 
@@ -37,7 +46,36 @@ class CompanionApp : Application() {
     val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
-    val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore) }
+    val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }) }
+
+    /** Money has its own Keystore key and its own file; not the identity's. */
+    val moneyStore by lazy { MoneyStore(filesDir, KeystoreKeyWrapper("anyleap_money"), System::currentTimeMillis) }
+
+    /**
+     * The one Money book of this process: the listener and the link may each start the process
+     * without an activity, and both come here.
+     */
+    val money: MoneyHub by lazy {
+        MoneyHub(
+            store = moneyStore,
+            // The records carry `companion-<device id>`, the id a PC knows this phone by.
+            open = { bytes ->
+                val device = "companion-" + identityVault.loadOrCreate().fingerprint.take(16)
+                BookLedger(MoneyBook.open(bytes, device))
+            },
+            sender = object : MoneySender {
+                override fun setConfig(cfg: MoneyConfigWire) = link.setMoneyConfig(cfg)
+                override fun sendBatch(pcId: String, batch: MoneyBatch) = link.sendMoneyBatch(pcId, batch)
+            },
+            // One thing at a time, apart from the link's queue and the main thread.
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1)),
+            now = System::currentTimeMillis,
+            installed = { runCatching { packageManager.getApplicationInfo(it, 0) }.isSuccess },
+            readActive = CompanionNotificationListener::readMoney,
+            // Counts, durations and result codes only.
+            log = { Log.i("AnyLeapMoney", it) },
+        )
+    }
     val forwarding by lazy { Forwarding(this, forwardingStore, link) }
 
     /** A PC to stay linked to, or one still to be told it was removed. */

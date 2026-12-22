@@ -160,10 +160,10 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 
 ### Phase 3 — Money
 - [ ] Parser moved into `anyleap-proto`
-- [ ] Encrypted full history on the phone
+- [x] Encrypted full history on the phone (code, Task 4: capture before the forwarding filter, `money.bin` sealed under its own Keystore key `anyleap_money`, an unreadable file kept aside, a newer one left alone; `MoneyHub` in `platform/MoneyCapture.kt`; unverified on a phone)
 - [ ] Money dashboard (optional biometric lock) and Money sources on the phone
 - [ ] `since_seq` / `ack_seq` sync into each PC's DPAPI store
-- [ ] Manage switch enforced for source edits from a PC
+- [ ] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is Task 6)
 
 ### Phase 4 — Media & sharing
 - [ ] Gallery with Photo Picker fallback

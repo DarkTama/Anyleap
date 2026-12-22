@@ -9,7 +9,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-private const val ALIAS = "anyleap_identity_wrap"
+private const val IDENTITY_ALIAS = "anyleap_identity_wrap"
 private const val STORE = "AndroidKeyStore"
 private const val IV_BYTES = 12
 
@@ -17,7 +17,7 @@ private const val IV_BYTES = 12
  * AES-256-GCM with a key that never leaves the Android Keystore. Blob: IV then ciphertext.
  * No user authentication or unlocked-device requirement: the link must restart while locked.
  */
-class KeystoreKeyWrapper : KeyWrapper {
+class KeystoreKeyWrapper(private val alias: String = IDENTITY_ALIAS) : KeyWrapper {
     override fun wrap(plain: ByteArray): ByteArray {
         val cipher = cipher()
         cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -34,8 +34,8 @@ class KeystoreKeyWrapper : KeyWrapper {
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance(STORE).apply { load(null) }
-        (store.getKey(ALIAS, null) as SecretKey?)?.let { return it }
-        val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        (store.getKey(alias, null) as SecretKey?)?.let { return it }
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)

@@ -8,6 +8,7 @@ import dev.anyleap.companion.data.isAdbNotice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import uniffi.anyleap_proto.MoneyNoticeWire
 import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.notifFromInput
 
@@ -45,6 +46,8 @@ class CompanionNotificationListener : NotificationListenerService() {
         notice.value = active?.any(::isDebugNotice) == true
         changed()
         reportDnd()
+        // The ones that came while the listener was not bound are still up.
+        money.rescan()
     }
 
     override fun onListenerDisconnected() {
@@ -68,6 +71,30 @@ class CompanionNotificationListener : NotificationListenerService() {
         val now = System.currentTimeMillis()
         Log.i(TAG, "posted id=${sbn.id} postTime=${sbn.postTime} now=$now delayMs=${now - sbn.postTime}")
         changed()
+        captureMoney(sbn)
+    }
+
+    private val money get() = (application as CompanionApp).money
+
+    /**
+     * Before the forwarding filter: an app turned off for the PCs is still a Money source. An app
+     * without a source is not read at all.
+     */
+    private fun captureMoney(sbn: StatusBarNotification) {
+        if (sbn.packageName == packageName || !money.wants(sbn.packageName)) return
+        runCatching { readMoneyNotice(sbn, ::appLabel) }.getOrNull()?.let { money.capture(listOf(it)) }
+    }
+
+    private fun appLabel(name: String): String? = runCatching {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, 0)).toString()
+    }.getOrNull()
+
+    /** The active notifications of the Money sources, read for the Money queue. */
+    private fun moneyRead(sources: Set<String>): List<MoneyNoticeWire> {
+        val active = runCatching { activeNotifications }.getOrNull() ?: return emptyList()
+        return moneyNotices(active.toList(), { it.packageName }, { it in sources && it != packageName }) {
+            runCatching { readMoneyNotice(it, ::appLabel) }.getOrNull()
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -116,6 +143,9 @@ class CompanionNotificationListener : NotificationListenerService() {
         val changes: StateFlow<Int> = mutableChanges
 
         private fun changed() = mutableChanges.update { it + 1 }
+
+        /** The Money sources' active notifications; empty while the listener is not bound. Not for the main thread. */
+        fun readMoney(sources: Set<String>): List<MoneyNoticeWire> = instance?.moneyRead(sources).orEmpty()
 
         /** Asks the collector to run again, as when the user's choices change. */
         fun requestSnapshot() = changed()

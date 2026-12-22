@@ -35,6 +35,8 @@ import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
+import uniffi.anyleap_proto.MoneyBatch
+import uniffi.anyleap_proto.MoneyConfigWire
 import uniffi.anyleap_proto.MoneyOp
 import uniffi.anyleap_proto.MoneySourceConfig
 import uniffi.anyleap_proto.NotifWire
@@ -50,6 +52,7 @@ class Link(
     private val store: PairedPcStore,
     private val unpairs: PairedPcStore,
     private val forwarding: ForwardingStore,
+    private val money: Lazy<MoneyHub>,
 ) : LinkListener {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -80,6 +83,9 @@ class Link(
 
     /** Called on a link thread: only hand over, never call back into the link from here. */
     override fun onState(pcId: String, state: LinkState) {
+        // At once and in the order the link reports: a PC that left gets nothing unasked, and
+        // one that comes back asks again.
+        if (state !is LinkState.Online && money.isInitialized()) money.value.forget(pcId)
         scope.launch {
             // Before the lock: a newer report must not be applied first and then voided.
             mutableSignals.update { it.state(pcId, state) }
@@ -127,15 +133,15 @@ class Link(
 
     private val dndSystem by lazy { DndSystem(context) }
 
-    /** Apart from the serial queue: a request waits for the phone's filter to change. */
-    private val dndScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** For requests from a PC that can take time (Do Not Disturb waits for the filter, Money for a save): apart from the serial queue. */
+    private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * Every request gets exactly one answer, whatever goes wrong. The name in the notice is the
      * one the phone stored for this PC. Neither it nor anything else about the PC is logged.
      */
     override fun onSetDnd(pcId: String, id: UInt, on: Boolean, askUser: Boolean) {
-        dndScope.launch {
+        requestScope.launch {
             val result = try {
                 val name = store.list().find { it.pcId == pcId }?.name ?: "A paired PC"
                 dndSystem.dnd.request(name, on, askUser)
@@ -150,19 +156,48 @@ class Link(
         }
     }
 
-    // Money on the phone arrives in a later step: a PC that asks is told it did not work, and the
-    // sync request is not answered (an empty answer would say "up to date").
-    override fun onMoneySince(pcId: String, epoch: String?, seq: ULong) = Unit
+    /** Answered from the saved book in the Money queue, which the link's queue never waits for. */
+    override fun onMoneySince(pcId: String, epoch: String?, seq: ULong) = money.value.since(pcId, epoch, seq)
 
+    /** Whether the PC may manage the phone's settings is read when the request runs, as for forwarding. */
     override fun onSetMoneySources(
         pcId: String,
         id: UInt,
         `package`: String,
         sources: List<MoneySourceConfig>,
-    ) = answer("set_money_sources", pcId, id) { ActionResult.FAILED }
+    ) {
+        // The right is read here, in the link's queue like onSetForwarding, then the Money queue takes over.
+        scope.launch {
+            val may = runCatching { mayManage(pcId) }.getOrDefault(false)
+            answerMoney("set_money_sources", pcId, id) { money.value.setSources(may, `package`, sources) }
+        }
+    }
 
     override fun onCorrectMoney(pcId: String, id: UInt, op: MoneyOp) =
-        answer("correct_money", pcId, id) { ActionResult.FAILED }
+        answerMoney("correct_money", pcId, id) { money.value.correct(op) }
+
+    /** Exactly one answer, also when the book throws. Apart from the link's queue: a save can be slow. */
+    private fun answerMoney(name: String, pcId: String, id: UInt, action: suspend () -> ActionResult) {
+        requestScope.launch {
+            val result = try {
+                action()
+            } catch (e: CancellationException) {
+                ActionResult.FAILED
+            } catch (e: Exception) {
+                ActionResult.FAILED
+            }
+            Log.i("AnyLeapNotif", "action=$name id=$id result=$result")
+            runCatching { phone.sendActionResult(pcId, id, result) }
+        }
+    }
+
+    /** Whether this PC may manage the phone's settings. */
+    private fun mayManage(pcId: String): Boolean = store.list().find { it.pcId == pcId }?.mayManage == true
+
+    /** The Money settings every connected PC (and each one that connects) is told. */
+    fun setMoneyConfig(cfg: MoneyConfigWire) = phone.setMoneyConfig(cfg)
+
+    fun sendMoneyBatch(pcId: String, batch: MoneyBatch) = phone.sendMoneyBatch(pcId, batch)
 
     /**
      * Tells the PCs the phone's Do Not Disturb state, once it is known, and drops the question to
@@ -287,6 +322,7 @@ class Link(
         pcSet.withLock {
             val told = phone.unpair(pcId)
             forget(store, unpairs, pcId, told, System.currentTimeMillis())
+            if (money.isInitialized()) money.value.forget(pcId)
             setPcs()
             mutableStates.update { it - pcId }
             mutableSignals.update { it.state(pcId, LinkState.Removed) }
