@@ -13,6 +13,9 @@ import uniffi.anyleap_proto.notifFromInput
 
 private const val TAG = "AnyLeapNotif"
 
+/** The notifications to send, and every app that has one up (name and label, if visible). */
+class Snapshot(val items: List<NotifWire>, val seen: Map<String, String?>)
+
 /** Watches the active notifications for the paired PCs. Logs ids, times and counts, never content. */
 class CompanionNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
@@ -60,13 +63,15 @@ class CompanionNotificationListener : NotificationListenerService() {
         }
     }
 
-    /** Everything but this app's own notifications, or null if the system did not hand them out. */
-    private fun forwardable(): List<NotifWire>? {
+    /** Null if the system did not hand the notifications out. */
+    private fun read(isForwarded: (String) -> Boolean): Snapshot? {
         val active = runCatching { activeNotifications }.getOrNull() ?: return null
-        return active.filter { it.packageName != packageName }.mapNotNull {
+        val others = active.filter { it.packageName != packageName }
+        val items = others.filter { isForwarded(it.packageName) }.mapNotNull {
             // Another app's extras can fail to unpack: that one is left out.
             runCatching { notifFromInput(readNotification(it, labels)) }.getOrNull()
         }
+        return Snapshot(items, others.associate { it.packageName to labels(it.packageName) })
     }
 
     companion object {
@@ -81,10 +86,16 @@ class CompanionNotificationListener : NotificationListenerService() {
 
         private fun changed() = mutableChanges.update { it + 1 }
 
-        /** The set the PCs should now have, or null to leave it as it is. Not for the main thread. */
-        fun snapshot(): List<NotifWire>? {
-            val listener = instance ?: return emptyList()
-            return listener.forwardable()?.also { Log.i(TAG, "snapshot count=${it.size}") }
+        /** Asks the collector for a new snapshot, as when the user's choices change. */
+        fun requestSnapshot() = changed()
+
+        /**
+         * What the PCs should now have, from the apps [isForwarded] lets through, or null to leave
+         * it as it is. Not for the main thread.
+         */
+        fun snapshot(isForwarded: (String) -> Boolean): Snapshot? {
+            val listener = instance ?: return Snapshot(emptyList(), emptyMap())
+            return listener.read(isForwarded)?.also { Log.i(TAG, "snapshot count=${it.items.size}") }
         }
     }
 }

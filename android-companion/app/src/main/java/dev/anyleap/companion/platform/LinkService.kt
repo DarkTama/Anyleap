@@ -28,6 +28,7 @@ import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.dumpLine
 import dev.anyleap.companion.data.linkSummary
 import dev.anyleap.companion.data.linkText
+import dev.anyleap.companion.data.ongoingText
 import dev.anyleap.companion.data.overviewWire
 import java.io.FileDescriptor
 import java.io.PrintWriter
@@ -122,9 +123,11 @@ class LinkService : Service() {
         scope.launch {
             combine(
                 app.pcStore.changes, app.link.states, app.link.signals, app.unpairStore.changes,
-            ) { pcs, states, signals, unpairs ->
+                // Choices that cannot be read: nothing is sent, and the user has to be told.
+                app.forwardingStore.blocked.map { it == null },
+            ) { pcs, states, signals, unpairs, unreadable ->
                 val onlineCount = pcs.count { states[it.pcId] is LinkState.Online }
-                Triple(pcs.size, onlineCount, linkText(pcs, states, signals.presence, unpairs))
+                Triple(pcs.size, onlineCount, ongoingText(linkText(pcs, states, signals.presence, unpairs), unreadable))
             }.distinctUntilChanged().collect { (pcCount, onlineCount, summary) ->
                 Log.i(TAG, "linkState pcs=$pcCount online=$onlineCount")
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(summary))

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
@@ -29,6 +30,7 @@ import kotlinx.coroutines.withContext
 import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.DebugStateWire
+import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
@@ -44,6 +46,7 @@ class Link(
     private val vault: IdentityVault,
     private val store: PairedPcStore,
     private val unpairs: PairedPcStore,
+    private val forwarding: ForwardingStore,
 ) : LinkListener {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -96,19 +99,34 @@ class Link(
         scope.launch { mutableSignals.update(change) }
     }
 
-    override fun onDismiss(pcId: String, id: UInt, key: String) = answer("dismiss", pcId, id) { dismiss(key) }
+    override fun onDismiss(pcId: String, id: UInt, key: String) =
+        answer("dismiss", pcId, id) { dismiss(key, forwarding::isForwarded) }
 
     override fun onReply(pcId: String, id: UInt, key: String, text: String) =
-        answer("reply", pcId, id) { reply(context, key, text) }
+        answer("reply", pcId, id) { reply(context, key, text, forwarding::isForwarded) }
 
-    // Replaced by the real handler with the forwarding filter.
+    /** The packages the PCs were last told about: a request about any other one is `Gone`. */
+    @Volatile private var knownApps: Set<String> = emptySet()
+
+    /**
+     * The right is read when the request runs, in the same queue as everything else, so a switch
+     * turned off a moment ago already counts. Neither the package nor the PC's name is logged.
+     */
     override fun onSetForwarding(pcId: String, id: UInt, `package`: String, forwarded: Boolean) =
-        answer("set_forwarding", pcId, id) { ActionResult.NOT_ALLOWED }
+        answer("set_forwarding", pcId, id) {
+            val mayManage = store.list().find { it.pcId == pcId }?.mayManage == true
+            decideForwarding(mayManage, `package` in knownApps, forwarding.blocked.value != null) ?: run {
+                forwarding.set(`package`, forwarded)
+                // A write that failed leaves the old choice standing.
+                if (forwarding.isForwarded(`package`) == forwarded) ActionResult.OK else ActionResult.FAILED
+            }
+        }
 
     // Off the link thread. Neither the key nor the text is logged.
     private fun answer(name: String, pcId: String, id: UInt, action: () -> ActionResult) {
         scope.launch {
-            val result = action()
+            // Whatever goes wrong, the PC gets an answer instead of waiting for its timeout.
+            val result = runCatching(action).getOrDefault(ActionResult.FAILED)
             Log.i("AnyLeapNotif", "action=$name id=$id result=$result")
             phone.sendActionResult(pcId, id, result)
         }
@@ -129,6 +147,12 @@ class Link(
     }
 
     override fun onWatch(pcId: String, overview: Boolean) = signal { it.watch(pcId, overview) }
+
+    /** The list of apps and whether each is forwarded. Does not block: not for the main thread. */
+    fun setForwardingApps(apps: List<ForwardingAppWire>) {
+        knownApps = apps.mapTo(HashSet()) { it.`package` }
+        phone.setForwardingApps(apps)
+    }
 
     fun sendOverview(overview: PhoneOverviewWire) {
         scope.launch { phone.sendOverview(overview) }
@@ -152,6 +176,8 @@ class Link(
     suspend fun sync() = withContext(Dispatchers.IO) { pcSet.withLock { setPcs() } }
 
     private fun setPcs() {
+        // Before the PCs, so a new session never starts without being told its right.
+        phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
         phone.setPcs(store.list().map { it.toTarget() })
         unpairs.expireUnpairs(System.currentTimeMillis())
         phone.setPendingUnpairs(unpairs.list().map { it.toTarget() })
@@ -190,6 +216,14 @@ class Link(
             setPcs()
         }
         paired
+    }
+
+    /** Lets the PC change settings, or not. Takes effect for a request that arrives from now on. */
+    suspend fun setMayManage(pcId: String, on: Boolean) = withContext(Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayManage = on)) }
+            setPcs()
+        }
     }
 
     /** Forgets the PC. If it cannot be told now, the link keeps trying for 30 days. */

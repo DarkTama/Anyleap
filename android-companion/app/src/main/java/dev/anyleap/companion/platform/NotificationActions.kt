@@ -18,16 +18,27 @@ fun decide(active: Boolean, clearable: Boolean, hasReply: Boolean, kind: ActionK
     else -> null
 }
 
-fun dismiss(key: String): ActionResult = act(key, ActionKind.DISMISS) { listener, _ ->
-    listener.cancelNotification(key)
+/** Why a PC's request to change an app's forwarding is refused, or null to go ahead. */
+fun decideForwarding(mayManage: Boolean, known: Boolean, readable: Boolean): ActionResult? = when {
+    !mayManage -> ActionResult.NOT_ALLOWED
+    !readable -> ActionResult.FAILED
+    !known -> ActionResult.GONE
+    else -> null
 }
+
+/** A PC can only act on what it was sent: not on this app's own notifications or turned-off apps. */
+fun canAct(packageName: String, self: String, isForwarded: (String) -> Boolean): Boolean =
+    packageName != self && isForwarded(packageName)
+
+fun dismiss(key: String, isForwarded: (String) -> Boolean): ActionResult =
+    act(key, ActionKind.DISMISS, isForwarded) { listener, _ -> listener.cancelNotification(key) }
 
 /**
  * Fills the app's own reply box and sends its PendingIntent. The text goes only into the
  * results; the keys, and everything else about the Intent, come from the notification.
  */
-fun reply(context: Context, key: String, text: String): ActionResult =
-    act(key, ActionKind.REPLY) { _, action ->
+fun reply(context: Context, key: String, text: String, isForwarded: (String) -> Boolean): ActionResult =
+    act(key, ActionKind.REPLY, isForwarded) { _, action ->
         // `decide` has made sure there is one.
         val replyTo = action!!
         val inputs = replyTo.remoteInputs.filter { it.allowFreeFormInput }.toTypedArray()
@@ -38,16 +49,16 @@ fun reply(context: Context, key: String, text: String): ActionResult =
         replyTo.actionIntent.send(context, 0, fillIn)
     }
 
-/** A PC can only act on what it was sent: not on this app's own notifications or filtered ones. */
 private fun act(
     key: String,
     kind: ActionKind,
+    isForwarded: (String) -> Boolean,
     run: (CompanionNotificationListener, Notification.Action?) -> Unit,
 ): ActionResult = runCatching {
     val listener = CompanionNotificationListener.instance ?: return ActionResult.FAILED
     val active = listener.activeNotifications ?: return ActionResult.FAILED
     val sbn = active.find {
-        it.key == key && it.packageName != listener.packageName &&
+        it.key == key && canAct(it.packageName, listener.packageName, isForwarded) &&
             notifFromInput(readNotification(it) { null }) != null
     }
     val action = sbn?.let { replyAction(it.notification) }

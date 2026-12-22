@@ -34,4 +34,24 @@ class PairedPcStoreTest {
             assertEquals(emptyList<PairedPc>(), PairedPcStore(file).list())
         }
     }
+
+    @Test
+    fun the_manage_right_is_off_unless_stored_and_survives_a_restart() {
+        val file = File(tmp.root, "pcs.json")
+        // A file from before the right existed.
+        file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1}]""")
+        assertEquals(false, PairedPcStore(file).list().single().mayManage)
+        val store = PairedPcStore(file)
+        store.upsert(store.list().single().copy(mayManage = true))
+        assertEquals(true, PairedPcStore(file).list().single().mayManage)
+    }
+
+    @Test
+    fun pairing_again_starts_without_the_manage_right() {
+        val store = PairedPcStore(File(tmp.root, "pcs.json"))
+        store.upsert(desk.copy(mayManage = true))
+        // What `Link.pair` stores for a PC that was paired before.
+        store.upsert(PairedPc(desk.pcId, desk.name, desk.hosts, desk.port, desk.fingerprint, null, 300))
+        assertEquals(false, store.list().single().mayManage)
+    }
 }
