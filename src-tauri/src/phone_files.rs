@@ -1139,6 +1139,11 @@ pub async fn get_device_notifications(
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut items = parse_dumpsys_notifications(&stdout);
+    crate::phone_link::settings::drop_blocked(
+        &mut items,
+        &crate::phone_link::blocked_packages(&app, &serial),
+        |n| &n.package,
+    );
     if !items.is_empty() {
         let identity = resolve_device_identity(&app, &state, &serial).await;
         let unique_pkgs: Vec<String> = {

@@ -7,6 +7,7 @@ use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
 use anyleap_proto::phone::{
     DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
+use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_config};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -58,6 +59,16 @@ pub enum ServerEvent {
         device_id: String,
         id: u32,
         result: ActionResult,
+    },
+    /// The phone's full app list, capped again on receipt.
+    ForwardingApps {
+        device_id: String,
+        apps: Vec<ForwardingAppWire>,
+    },
+    /// Whether this PC may change the phone's settings.
+    Access {
+        device_id: String,
+        can_manage: bool,
     },
     /// A phone that had sent its notifications is gone (reported by `PhoneLink`).
     NotificationsLost {
@@ -380,6 +391,14 @@ impl LinkServer {
                     PhoneMsg::Notifications { items } => ServerEvent::Notifications {
                         device_id: device_id.clone(),
                         items: cap_snapshot(items),
+                    },
+                    PhoneMsg::ForwardingApps { apps } => ServerEvent::ForwardingApps {
+                        device_id: device_id.clone(),
+                        apps: cap_apps(apps),
+                    },
+                    PhoneMsg::Access { can_manage } => ServerEvent::Access {
+                        device_id: device_id.clone(),
+                        can_manage,
                     },
                     PhoneMsg::ActionResult { id, result } => ServerEvent::ActionResult {
                         device_id: device_id.clone(),

@@ -22,7 +22,7 @@ pub fn companion_serial(device_id: &str) -> String {
 }
 
 /// Commands that answer for a `companion-` serial without running adb.
-const SERVES_COMPANION: [&str; 9] = [
+const SERVES_COMPANION: [&str; 11] = [
     "phone_get_overview",
     "phone_hub_watch",
     "phone_hub_unwatch",
@@ -32,6 +32,8 @@ const SERVES_COMPANION: [&str; 9] = [
     "phone_get_notification_history",
     "phone_link_dismiss",
     "phone_link_reply",
+    "phone_link_settings",
+    "phone_link_set_forwarding",
 ];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.

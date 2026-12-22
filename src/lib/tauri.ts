@@ -425,4 +425,23 @@ export const phoneLinkReply = (serial: string, conversationKey: string, text: st
   invoke<void>("phone_link_reply", { serial, conversationKey, text });
 export const phoneLinkAnswer = (deviceId: string, hwSerial: string, same: boolean) =>
   invoke<void>("phone_link_answer", { deviceId, hwSerial, same });
+export interface ForwardingApp {
+  package: string;
+  label: string;
+  forwarded: boolean;
+}
+
+/** The phone's last known forwarding list, for any alias of a paired phone. */
+export interface CompanionSettings {
+  apps: ForwardingApp[];
+  /** This PC may change the list. False while the phone is offline. */
+  canManage: boolean;
+  connected: boolean;
+}
+
+/** `null`: not a paired phone, or it has sent no list yet. */
+export const phoneLinkSettings = (serial: string) =>
+  invoke<CompanionSettings | null>("phone_link_settings", { serial });
+export const phoneLinkSetForwarding = (serial: string, pkg: string, forwarded: boolean) =>
+  invoke<void>("phone_link_set_forwarding", { serial, package: pkg, forwarded });
 // --- end SPEC-35 ---

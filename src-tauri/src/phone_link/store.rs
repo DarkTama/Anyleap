@@ -1,7 +1,9 @@
 //! Phone link identity and paired-phone trust store, under `app_data_dir()/phone_link/`.
 
+use anyleap_proto::settings::ForwardingAppWire;
 use anyleap_proto::tls::{fingerprint, Identity};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,17 +79,25 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    read_json(path)
+}
+
 // Temp file + rename so a crash mid-write cannot drop every entry.
 fn write_list<T: Serialize>(path: &Path, list: &[T]) {
+    write_json(path, list);
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
     let tmp = path.with_extension("json.tmp");
-    let result = serde_json::to_vec_pretty(list)
+    let result = serde_json::to_vec_pretty(value)
         .map_err(std::io::Error::other)
         .and_then(|json| {
             if let Some(dir) = path.parent() {
@@ -98,6 +108,42 @@ fn write_list<T: Serialize>(path: &Path, list: &[T]) {
         });
     if let Err(e) = result {
         eprintln!("[phone-link] could not save the trust store: {e}");
+    }
+}
+
+/// The last forwarding list each paired phone sent, in a file of its own: `PairedPhone` is
+/// also sent to the UI. Survives link loss and restarts; a phone's entry goes when it is
+/// unpaired. A missing or unreadable file loads empty, and the phone sends the list again
+/// when it connects.
+pub struct ForwardingStore {
+    lists: Mutex<HashMap<String, Vec<ForwardingAppWire>>>,
+    path: PathBuf,
+}
+
+impl ForwardingStore {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("forwarding.json");
+        Self {
+            lists: Mutex::new(read_json(&path)),
+            path,
+        }
+    }
+
+    pub fn get(&self, device_id: &str) -> Option<Vec<ForwardingAppWire>> {
+        self.lists.lock().unwrap().get(device_id).cloned()
+    }
+
+    pub fn set(&self, device_id: &str, apps: Vec<ForwardingAppWire>) {
+        let mut lists = self.lists.lock().unwrap();
+        lists.insert(device_id.to_string(), apps);
+        write_json(&self.path, &*lists);
+    }
+
+    pub fn remove(&self, device_id: &str) {
+        let mut lists = self.lists.lock().unwrap();
+        if lists.remove(device_id).is_some() {
+            write_json(&self.path, &*lists);
+        }
     }
 }
 
@@ -282,6 +328,43 @@ mod tests {
         s.bury("a", 1_000);
         s.unbury("fa");
         assert!(!PhoneTrustStore::load(&dir).has_tombstones_at(1_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn apps(list: &[(&str, bool)]) -> Vec<ForwardingAppWire> {
+        list.iter()
+            .map(|(package, forwarded)| ForwardingAppWire {
+                package: package.to_string(),
+                label: "L".into(),
+                forwarded: *forwarded,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forwarding_lists_persist_per_phone_and_delete() {
+        let dir = temp_dir();
+        let s = ForwardingStore::load(&dir);
+        assert_eq!(s.get("a"), None);
+        s.set("a", apps(&[("p.one", false)]));
+        s.set("b", apps(&[("p.two", true)]));
+        s.set("a", apps(&[("p.one", true)]));
+        let s = ForwardingStore::load(&dir);
+        assert_eq!(s.get("a"), Some(apps(&[("p.one", true)])));
+        assert_eq!(s.get("b"), Some(apps(&[("p.two", true)])));
+        s.remove("a");
+        let s = ForwardingStore::load(&dir);
+        assert_eq!(s.get("a"), None);
+        assert_eq!(s.get("b"), Some(apps(&[("p.two", true)])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_forwarding_file_loads_empty() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("forwarding.json"), b"{not json").unwrap();
+        assert_eq!(ForwardingStore::load(&dir).get("a"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

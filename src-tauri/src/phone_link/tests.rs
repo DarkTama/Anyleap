@@ -16,6 +16,7 @@ use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
     PHONE_PROTO_VERSION,
 };
+use anyleap_proto::settings::ForwardingAppWire;
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -569,6 +570,8 @@ struct Heard {
     /// With both set, every action is answered at once.
     answer: Mutex<Option<ActionResult>>,
     phone: Mutex<std::sync::Weak<Companion>>,
+    /// `(id, package, forwarded)` of each forwarding change asked for.
+    forwarding: Mutex<Vec<(u32, String, bool)>>,
 }
 
 impl Heard {
@@ -602,7 +605,17 @@ impl LinkListener for Recorder {
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
         self.1.acted(pc_id, id, key, text);
     }
-    fn on_set_forwarding(&self, _: String, _: u32, _: String, _: bool) {}
+    fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
+        self.1
+            .forwarding
+            .lock()
+            .unwrap()
+            .push((id, package, forwarded));
+        let answer = *self.1.answer.lock().unwrap();
+        if let (Some(result), Some(phone)) = (answer, self.1.phone.lock().unwrap().upgrade()) {
+            phone.send_action_result(pc_id, id, result);
+        }
+    }
 }
 
 fn companion() -> (Arc<Companion>, States) {
@@ -1808,4 +1821,268 @@ async fn reply_rejects_empty_and_caps_text() {
     assert!(heard.asked.lock().unwrap().is_empty());
     let sent = desk.link.reply(&serial, SAM, &"é".repeat(5000), WAIT).await;
     assert_eq!(sent.map(|t| t.chars().count()), Ok(4096));
+}
+
+// --- SPEC-35 Phase 2b: the phone's forwarding list on the desktop ---
+
+fn apps(list: &[(&str, bool)]) -> Vec<ForwardingAppWire> {
+    list.iter()
+        .map(|(package, forwarded)| ForwardingAppWire {
+            package: package.to_string(),
+            label: format!("Label of {package}"),
+            forwarded: *forwarded,
+        })
+        .collect()
+}
+
+/// `(apps as (package, forwarded), can_manage, connected)`.
+type SettingsView = (Vec<(String, bool)>, bool, bool);
+
+fn settings_of(desk: &Desk, serial: &str) -> Option<SettingsView> {
+    let s = desk.link.settings(serial)?;
+    let list = s
+        .apps
+        .into_iter()
+        .map(|a| (a.package, a.forwarded))
+        .collect();
+    Some((list, s.can_manage, s.connected))
+}
+
+fn pair_list(list: &[(&str, bool)]) -> Vec<(String, bool)> {
+    list.iter().map(|(p, f)| (p.to_string(), *f)).collect()
+}
+
+/// A paired phone that has sent a list and may (or may not) manage.
+async fn with_settings(manage: bool) -> (Desk, Arc<Companion>, States, PcTarget, String, String) {
+    let (desk, phone, states, paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let serial = format!("companion-{id}");
+    phone.set_managers(if manage {
+        vec![paired.pc_id.clone()]
+    } else {
+        vec![]
+    });
+    phone.set_forwarding_apps(apps(&[("p.on", true), ("p.off", false)]));
+    let want = pair_list(&[("p.on", true), ("p.off", false)]);
+    until("settings", || {
+        settings_of(&desk, &serial) == Some((want.clone(), manage, true))
+    })
+    .await;
+    (desk, phone, states, paired, id, serial)
+}
+
+#[tokio::test]
+async fn settings_arrive_and_survive_link_loss() {
+    let (desk, phone, _states, _paired, _id, serial) = with_settings(true).await;
+    phone.shutdown();
+    let want = pair_list(&[("p.on", true), ("p.off", false)]);
+    until("link lost", || {
+        settings_of(&desk, &serial) == Some((want.clone(), false, false))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_list_yet_means_no_settings() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    assert_eq!(desk.link.settings(&format!("companion-{id}")), None);
+    assert_eq!(desk.link.settings("NOT-A-PHONE"), None);
+}
+
+#[tokio::test]
+async fn settings_survive_restart() {
+    let (desk, _phone, _states, _paired, id, serial) = with_settings(true).await;
+    let again = PhoneLink::new(&desk.dir, free_port(), |_| {}).unwrap();
+    let s = again.settings(&serial).expect("stored list");
+    assert_eq!(s.apps.len(), 2);
+    assert!(!s.can_manage && !s.connected);
+    assert_eq!(
+        again.blocked_packages(&serial),
+        ["p.off".to_string()].into()
+    );
+    assert!(desk.dir.join("forwarding.json").exists());
+    // After a restart adb is listed again, and its alias leads to the same list.
+    again
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    again.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        ..Default::default()
+    }]);
+    assert_eq!(again.blocked_packages("USB1"), ["p.off".to_string()].into());
+}
+
+#[tokio::test]
+async fn unpair_deletes_the_stored_list() {
+    let (desk, _phone, _states, _paired, id, serial) = with_settings(false).await;
+    desk.link.unpair(&id).await.unwrap();
+    assert_eq!(desk.link.settings(&serial), None);
+    let again = PhoneLink::new(&desk.dir, free_port(), |_| {}).unwrap();
+    assert!(again.blocked_packages(&serial).is_empty());
+    assert!(!std::fs::read_to_string(desk.dir.join("forwarding.json"))
+        .unwrap_or_default()
+        .contains("p.off"));
+}
+
+#[tokio::test]
+async fn phone_unpair_deletes_the_stored_list() {
+    let (desk, phone, _states, paired, id, _serial) = with_settings(false).await;
+    assert!(blocking(move || phone.unpair(paired.pc_id)).await);
+    until("forgotten", || desk.link.store.list().is_empty()).await;
+    until("list deleted", || {
+        !std::fs::read_to_string(desk.dir.join("forwarding.json"))
+            .unwrap_or_default()
+            .contains(&id)
+    })
+    .await;
+}
+
+/// A paired phone that answers forwarding changes with `answer`.
+async fn changing(answer: Option<ActionResult>) -> (Desk, Arc<Companion>, Arc<Heard>, String) {
+    let heard: Arc<Heard> = Arc::default();
+    *heard.answer.lock().unwrap() = answer;
+    let (desk, phone, _states, paired) = paired_desk_hearing(heard.clone()).await;
+    *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+    let serial = format!("companion-{}", desk.link.phones()[0].phone.device_id);
+    phone.set_managers(vec![paired.pc_id]);
+    phone.set_forwarding_apps(apps(&[("p.on", true)]));
+    until("settings", || desk.link.settings(&serial).is_some()).await;
+    (desk, phone, heard, serial)
+}
+
+#[tokio::test]
+async fn set_forwarding_ok_and_not_allowed() {
+    let (desk, _phone, heard, serial) = changing(Some(ActionResult::Ok)).await;
+    assert_eq!(
+        desk.link.set_forwarding(&serial, "p.on", false, WAIT).await,
+        Ok(())
+    );
+    let asked = heard.forwarding.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].1.as_str(), asked[0].2), ("p.on", false));
+
+    *heard.answer.lock().unwrap() = Some(ActionResult::NotAllowed);
+    assert_eq!(
+        desk.link.set_forwarding(&serial, "p.on", true, WAIT).await,
+        Err("Turn on May manage settings for this PC on the phone first".to_string())
+    );
+    *heard.answer.lock().unwrap() = Some(ActionResult::Gone);
+    assert_eq!(
+        desk.link.set_forwarding(&serial, "p.on", true, WAIT).await,
+        Err("This app is no longer on the phone".to_string())
+    );
+    *heard.answer.lock().unwrap() = Some(ActionResult::Failed);
+    assert_eq!(
+        desk.link.set_forwarding(&serial, "p.on", true, WAIT).await,
+        Err("The phone did not answer".to_string())
+    );
+    assert_eq!(
+        desk.link
+            .set_forwarding("companion-nobody", "p.on", true, WAIT)
+            .await,
+        Err("The phone is not connected".to_string())
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_stored_optimistically() {
+    let (desk, _phone, _heard, serial) = changing(Some(ActionResult::Ok)).await;
+    desk.link
+        .set_forwarding(&serial, "p.on", false, WAIT)
+        .await
+        .unwrap();
+    // The phone has not sent a new list, so the stored one is unchanged.
+    assert_eq!(
+        settings_of(&desk, &serial).map(|s| s.0),
+        Some(pair_list(&[("p.on", true)]))
+    );
+}
+
+#[tokio::test]
+async fn blocked_packages_resolves_adb_alias_while_offline() {
+    let (desk, phone, _states, _paired, id, _serial) = with_settings(false).await;
+    desk.link
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "device".into(),
+        transports: DeviceTransports {
+            usb: Some("USB1".into()),
+            wifi: Some("10.0.0.9:5555".into()),
+        },
+        ..Default::default()
+    }]);
+    phone.shutdown();
+    until("offline", || !desk.link.phones()[0].connected).await;
+    let blocked: std::collections::HashSet<String> = ["p.off".to_string()].into();
+    for alias in ["USB1", "HW1", "10.0.0.9:5555", &format!("companion-{id}")] {
+        assert_eq!(desk.link.blocked_packages(alias), blocked, "{alias}");
+    }
+    // A phone that is not paired is unaffected.
+    assert!(desk.link.blocked_packages("OTHER").is_empty());
+}
+
+#[tokio::test]
+async fn empty_snapshot_clears_notifications() {
+    let (desk, phone, _states, _paired) = paired_desk().await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    phone.set_notifications(vec![note("a", 2)]);
+    until("first", || keys(&desk, &id) == Some(vec!["a".into()])).await;
+    phone.set_notifications(Vec::new());
+    until("emptied", || keys(&desk, &id) == Some(Vec::new())).await;
+    let emptied = ServerEvent::Notifications {
+        device_id: id.clone(),
+        items: Vec::new(),
+    };
+    until("event", || desk.other.lock().unwrap().contains(&emptied)).await;
+    // Still provided by the phone: adb is not asked.
+    assert!(desk.link.provides_notifications(&format!("companion-{id}")));
+}
+
+#[tokio::test]
+async fn conversations_of_a_blocked_app_stay_but_cannot_be_answered() {
+    use crate::phone_hub::messages::MessageStore;
+
+    let mut chat_item = chat("a", 1);
+    chat_item.shortcut = Some("conv_sam".into());
+    let (desk, phone, _heard, serial) = acting(vec![chat_item], Some(ActionResult::Ok)).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let mut store = MessageStore::default();
+    let none = Default::default();
+    store.ingest(
+        &serial,
+        &to_records(&desk.link.notifications(&id).unwrap()),
+        &none,
+    );
+    assert_eq!(desk.link.replyable(&serial).len(), 1);
+
+    // The app is turned off: the phone sends the list and then an empty set.
+    phone.set_forwarding_apps(apps(&[("com.example.chat", false)]));
+    phone.set_notifications(Vec::new());
+    until("cleared", || keys(&desk, &id) == Some(Vec::new())).await;
+    store.ingest(
+        &serial,
+        &to_records(&desk.link.notifications(&id).unwrap()),
+        &none,
+    );
+
+    assert_eq!(store.conversations(&serial).len(), 1);
+    assert!(desk.link.replyable(&serial).is_empty());
+    assert!(desk.link.reply(&serial, SAM, "hello", WAIT).await.is_err());
+}
+
+#[test]
+fn the_guard_lets_the_settings_commands_serve_a_companion_serial() {
+    use super::linking::companion_guard;
+    let args = serde_json::json!({ "serial": "companion-abc", "package": "p", "forwarded": true });
+    for command in ["phone_link_settings", "phone_link_set_forwarding"] {
+        assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+    }
+    // An adb command is still refused for the same serial.
+    assert!(companion_guard("get_phone_toggles", &args).is_err());
 }

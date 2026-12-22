@@ -18,9 +18,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
 /// How long the phone has to answer a dismiss or reply.
-const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
-const NOT_CONNECTED: &str = "The phone is not connected";
-const NO_ANSWER: &str = "The phone did not answer";
+pub(super) const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const NOT_CONNECTED: &str = "The phone is not connected";
+pub(super) const NO_ANSWER: &str = "The phone did not answer";
 
 fn outcome(result: ActionResult) -> Result<(), String> {
     Err(match result {
@@ -41,6 +41,16 @@ impl super::PhoneLink {
         request: impl FnOnce(u32) -> PhoneMsg,
         wait: Duration,
     ) -> Result<(), String> {
+        outcome(self.ask_result(device_id, request, wait).await?)
+    }
+
+    /// `ask` that hands the phone's answer to the caller, for a request with its own wording.
+    pub(super) async fn ask_result(
+        &self,
+        device_id: &str,
+        request: impl FnOnce(u32) -> PhoneMsg,
+        wait: Duration,
+    ) -> Result<ActionResult, String> {
         let server = self.server().ok_or(NOT_CONNECTED)?;
         let id = self.next_action.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
@@ -57,7 +67,7 @@ impl super::PhoneLink {
         if let Some(phone) = self.live.lock().unwrap().phones.get_mut(device_id) {
             phone.pending.remove(&id);
         }
-        outcome(match result {
+        Ok(match result {
             Ok(Ok(result)) => result,
             _ => ActionResult::Failed,
         })

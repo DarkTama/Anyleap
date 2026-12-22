@@ -17,6 +17,7 @@ use crate::phone_hub::overview::{
     parse_telephony, parse_uptime, parse_wifi, PhoneOverview,
 };
 use crate::phone_hub::{adb, resolve_device_identity, validate_serial, PhoneHubState};
+use crate::phone_link::settings::drop_blocked;
 
 pub const DEFAULT_NOTIF_POLL_SECS: u32 = 10;
 pub const MIN_NOTIF_POLL_SECS: u32 = 5;
@@ -340,7 +341,13 @@ async fn poll_slow_into(app: &AppHandle, serial: &str, ov: &mut PhoneOverview) -
 async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bool> {
     record_poll_count(app, serial);
     let stdout = run_adb_shell_checked(app, serial, NOTIFICATIONS_DUMPSYS_SCRIPT).await?;
-    let records = parse_dumpsys_notifications_rich(&stdout);
+    let mut records = parse_dumpsys_notifications_rich(&stdout);
+    // What the phone's user keeps on the phone stays out of this road too.
+    drop_blocked(
+        &mut records,
+        &crate::phone_link::blocked_packages(app, serial),
+        |r| &r.base.package,
+    );
     let Some(state) = app.try_state::<PhoneHubState>() else {
         return Ok(());
     };

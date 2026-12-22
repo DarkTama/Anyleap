@@ -30,6 +30,7 @@ import {
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { CompanionSettingsCard } from "./CompanionSettingsCard";
 import { logActivity } from "@/stores/activityStore";
 import { isCompanionSerial } from "@/lib/deviceStatus";
 import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
@@ -652,6 +653,8 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
             </div>
           </section>
         </div>
+
+        <CompanionSettingsCard serial={serial} />
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

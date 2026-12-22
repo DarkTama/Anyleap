@@ -5,6 +5,7 @@ pub mod linking;
 pub mod notifs;
 pub mod pairing;
 pub mod server;
+pub mod settings;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -31,12 +32,14 @@ use std::path::Path;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
+use store::{now_ms, ForwardingStore, LinkIdentity, PairedPhone, PhoneTrustStore};
 use tauri::{AppHandle, Emitter, Manager};
 
 const STATUS_EVENT: &str = "phone-link-status";
 /// Something about a paired phone's device entry changed; the UI lists devices again.
 const CHANGED_EVENT: &str = "phone-link-changed";
+/// A paired phone's forwarding list or this PC's right to change it arrived.
+const SETTINGS_EVENT: &str = "phone-link-settings";
 /// A frozen Companion may not answer its dump at all.
 /// While a phone is linked, adb is listed this often so a new adb connection from this PC
 /// (a USB plug, say) is claimed soon, also with the window hidden.
@@ -157,6 +160,9 @@ struct PhoneLive {
     rtt_ms: Option<u32>,
     /// What this connection was last told about adb.
     presence_sent: Option<Option<AdbTransport>>,
+    /// Whether the phone lets this PC change its settings. `false` until told, and gone
+    /// with the connection.
+    can_manage: bool,
 }
 
 #[derive(Default)]
@@ -178,6 +184,8 @@ pub struct PhoneLink {
     bind: SocketAddr,
     identity: Arc<LinkIdentity>,
     store: Arc<PhoneTrustStore>,
+    /// The phones' last known forwarding lists.
+    forwarding: ForwardingStore,
     window: Arc<PairingWindow>,
     server: Mutex<Option<Arc<LinkServer>>>,
     /// Serialises start/stop decisions.
@@ -199,6 +207,7 @@ impl PhoneLink {
             bind,
             identity: Arc::new(LinkIdentity::load_or_create(dir)?),
             store: Arc::new(PhoneTrustStore::load(dir)),
+            forwarding: ForwardingStore::load(dir),
             window: Arc::default(),
             server: Mutex::default(),
             lifecycle: Default::default(),
@@ -386,6 +395,19 @@ impl PhoneLink {
     /// Keep the latest state of each phone before anyone is told about it. Returns the
     /// phone whose notifications went with it.
     fn record(&self, event: &ServerEvent) -> Option<String> {
+        // Files first, so `live` is not held for the write.
+        match event {
+            ServerEvent::ForwardingApps { device_id, apps } => {
+                self.forwarding.set(device_id, apps.clone());
+            }
+            // A phone that unpaired itself leaves no list behind.
+            ServerEvent::Status(s)
+                if !s.connected && self.store.list().iter().all(|p| p.device_id != s.device_id) =>
+            {
+                self.forwarding.remove(&s.device_id);
+            }
+            _ => {}
+        }
         let mut live = self.live.lock().unwrap();
         match event {
             ServerEvent::Status(s) if !s.connected => {
@@ -416,6 +438,12 @@ impl PhoneLink {
             ServerEvent::Notifications { device_id, items } => {
                 live.phones.entry(device_id.clone()).or_default().notifs = Some(items.clone());
             }
+            ServerEvent::Access {
+                device_id,
+                can_manage,
+            } => {
+                live.phones.entry(device_id.clone()).or_default().can_manage = *can_manage;
+            }
             ServerEvent::ActionResult {
                 device_id,
                 id,
@@ -429,7 +457,8 @@ impl PhoneLink {
                     let _ = waiting.send(*result);
                 }
             }
-            ServerEvent::NotificationsLost { .. }
+            ServerEvent::ForwardingApps { .. }
+            | ServerEvent::NotificationsLost { .. }
             | ServerEvent::Linked { .. }
             | ServerEvent::Forgotten => {}
         }
@@ -746,6 +775,7 @@ impl PhoneLink {
             .find(|p| p.device_id == device_id)
             .map(|p| p.fingerprint);
         self.store.bury(device_id, now_ms());
+        self.forwarding.remove(device_id);
         if let Some(server) = self.server() {
             if server.unpair(device_id).await {
                 if let Some(fingerprint) = fingerprint {
@@ -778,6 +808,9 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
             }
         }
         ServerEvent::ActionResult { .. } => {}
+        ServerEvent::ForwardingApps { device_id, .. } | ServerEvent::Access { device_id, .. } => {
+            let _ = app.emit(SETTINGS_EVENT, settings::SettingsChanged { device_id });
+        }
         ServerEvent::NotificationsLost { device_id } => notifs::lost(app, &device_id),
         ServerEvent::Linked {
             device_id,
@@ -836,6 +869,14 @@ async fn companion_dump(app: AppHandle, serial: String) -> Option<String> {
 /// The Overview the Companion provides for this phone, if it does.
 pub(crate) fn companion_overview(app: &AppHandle, serial: &str) -> Option<PhoneOverview> {
     state(app).ok()?.companion_overview(serial)
+}
+
+/// The apps the phone does not send to this PC, for adb to leave out too. Empty for a phone
+/// that is not paired or has sent no list.
+pub(crate) fn blocked_packages(app: &AppHandle, serial: &str) -> HashSet<String> {
+    state(app)
+        .map(|l| l.blocked_packages(serial))
+        .unwrap_or_default()
 }
 
 /// While `true`, the adb poller leaves this phone's notifications alone.
