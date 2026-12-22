@@ -1,5 +1,6 @@
 package dev.anyleap.companion
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.platform.AccessGrants
+import dev.anyleap.companion.platform.DndSystem
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.ui.Screen
 import dev.anyleap.companion.ui.settle
@@ -37,7 +39,24 @@ class MainActivity : ComponentActivity() {
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
+        // Only on a fresh start: a recreated activity still holds the intent it was first given.
+        if (savedInstanceState == null) openDndSettingsIfAsked(intent)
         setContent { AnyLeapTheme { App(application as CompanionApp) } }
+    }
+
+    // The activity is already open when the notice is tapped.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openDndSettingsIfAsked(intent)
+    }
+
+    /** The extra does one thing: open the Do Not Disturb settings. Any app may send it, so it carries nothing else. */
+    private fun openDndSettingsIfAsked(intent: Intent?) {
+        if (intent?.getBooleanExtra(DndSystem.EXTRA_OPEN_SETTINGS, false) != true) return
+        // Handled once.
+        intent.removeExtra(DndSystem.EXTRA_OPEN_SETTINGS)
+        AccessGrants.openDndSettings(this)
     }
 
     // Latency is sampled only while the app is visible.

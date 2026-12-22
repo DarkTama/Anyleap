@@ -44,6 +44,7 @@ class CompanionNotificationListener : NotificationListenerService() {
         // A debugging notice that was already up counts too.
         notice.value = active?.any(::isDebugNotice) == true
         changed()
+        reportDnd()
     }
 
     override fun onListenerDisconnected() {
@@ -51,7 +52,15 @@ class CompanionNotificationListener : NotificationListenerService() {
         instance = null
         notice.value = false
         changed()
+        reportDnd()
     }
+
+    override fun onInterruptionFilterChanged(interruptionFilter: Int) {
+        Log.i(TAG, "filter changed")
+        reportDnd()
+    }
+
+    private fun reportDnd() = (application as CompanionApp).link.reportDnd()
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return

@@ -64,7 +64,10 @@ class CompanionApp : Application() {
             link.states.map { states -> states.filterValues { it is LinkState.Online }.keys }
                 .distinctUntilChanged()
                 .filter { it.isNotEmpty() }
-                .collect { forwarding.requestRefresh() }
+                .collect {
+                    forwarding.requestRefresh()
+                    link.reportDnd()
+                }
         }
     }
 }

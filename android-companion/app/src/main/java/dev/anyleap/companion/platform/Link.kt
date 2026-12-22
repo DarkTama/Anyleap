@@ -16,6 +16,7 @@ import dev.anyleap.companion.data.forget
 import dev.anyleap.companion.data.orderedHosts
 import dev.anyleap.companion.data.record
 import dev.anyleap.companion.data.rediscovered
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -122,9 +123,44 @@ class Link(
             }
         }
 
-    // Replaced by the real handler with the Do Not Disturb switch.
-    override fun onSetDnd(pcId: String, id: UInt, on: Boolean, askUser: Boolean) =
-        answer("set_dnd", pcId, id) { ActionResult.FAILED }
+    private val dndSystem by lazy { DndSystem(context) }
+
+    /** Apart from the serial queue: a request waits for the phone's filter to change. */
+    private val dndScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Every request gets exactly one answer, whatever goes wrong. The name in the notice is the
+     * one the phone stored for this PC. Neither it nor anything else about the PC is logged.
+     */
+    override fun onSetDnd(pcId: String, id: UInt, on: Boolean, askUser: Boolean) {
+        dndScope.launch {
+            val result = try {
+                val name = store.list().find { it.pcId == pcId }?.name ?: "A paired PC"
+                dndSystem.dnd.request(name, on, askUser)
+            } catch (e: CancellationException) {
+                ActionResult.FAILED
+            } catch (e: Exception) {
+                ActionResult.FAILED
+            }
+            Log.i("AnyLeapNotif", "action=set_dnd id=$id result=$result")
+            runCatching { phone.sendActionResult(pcId, id, result) }
+            reportDnd()
+        }
+    }
+
+    /**
+     * Tells the PCs the phone's Do Not Disturb state, once it is known, and drops the question to
+     * the user when it is no longer needed. Off the caller's thread.
+     */
+    fun reportDnd() {
+        dndScope.launch {
+            runCatching {
+                val filter = dndSystem.filter()
+                if (requestNoticeObsolete(filter)) dndSystem.cancelNotice()
+                dndWire(filter, dndSystem.access())?.let { phone.setDndState(it) }
+            }
+        }
+    }
 
     // Off the link thread. Neither the key nor the text is logged.
     private fun answer(name: String, pcId: String, id: UInt, action: () -> ActionResult) {

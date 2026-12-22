@@ -58,6 +58,21 @@ object AccessGrants {
         }
     }
 
+    /** Do Not Disturb settings, or the nearest page this ROM has. */
+    fun openDndSettings(context: Context) {
+        for (action in listOf(ZEN_MODE_SETTINGS, Settings.ACTION_SOUND_SETTINGS, Settings.ACTION_SETTINGS)) {
+            try {
+                context.startActivity(Intent(action))
+                return
+            } catch (e: ActivityNotFoundException) {
+                // Next one.
+            }
+        }
+    }
+
+    // Not in the SDK as a constant.
+    private const val ZEN_MODE_SETTINGS = "android.settings.ZEN_MODE_SETTINGS"
+
     fun openAppInfo(context: Context) = context.startActivity(
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
     )
