@@ -110,7 +110,8 @@ pub struct MoneyConfigWire {
     pub nicknames: Vec<SubAccountNickname>,
 }
 
-pub const DEFAULT_TRANSFER_WINDOW_MINUTES: u32 = 5;
+/// The same default the desktop's storage settings use (SPEC-33).
+pub const DEFAULT_TRANSFER_WINDOW_MINUTES: u32 = 15;
 
 impl Default for MoneyConfigWire {
     fn default() -> Self {

@@ -354,6 +354,36 @@ fn an_update_with_other_figures_is_a_second_record() {
 }
 
 #[test]
+fn the_default_matching_window_is_the_desktops() {
+    assert_eq!(MoneyConfigWire::default().transfer_window_minutes, 15);
+}
+
+#[test]
+fn a_reused_identity_never_gets_a_number_that_is_taken() {
+    let b = book();
+    let text = |amount: i64| format!("You spent IDR {amount}.00 at Groceries.");
+    let day = 86_400;
+    // Same key and `when`; the first is posted long before the second.
+    assert!(b.ingest(
+        vec![notice(BANK, "k1", &text(100), T0 * 1000, T0 * 1000)],
+        NOW
+    ));
+    let late = (T0 + 300 * day) * 1000;
+    assert!(b.ingest(vec![notice(BANK, "k1", &text(250), late, T0 * 1000)], NOW));
+    // Retention removes the first one only.
+    let later = T0 + 400 * day;
+    assert!(b.ingest(vec![spent("other", 5, T0 + 300 * day)], later));
+    assert_eq!(all(&b).items.len(), 2, "the first record is gone");
+    assert!(b.ingest(vec![notice(BANK, "k1", &text(900), late, T0 * 1000)], later));
+    let items = all(&b).items;
+    let ids: HashSet<&str> = items.iter().map(|i| tx_of(i).id.as_str()).collect();
+    let dedupes: HashSet<&str> = items.iter().map(|i| tx_of(i).dedupe_id.as_str()).collect();
+    assert_eq!(items.len(), 3);
+    assert_eq!(ids.len(), 3, "two records share an id");
+    assert_eq!(dedupes.len(), 3, "two records share an identity");
+}
+
+#[test]
 fn an_update_with_the_same_figures_is_one_record() {
     let b = book();
     let at = T0 * 1000;

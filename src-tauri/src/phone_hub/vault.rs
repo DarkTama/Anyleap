@@ -38,7 +38,7 @@ fn default_vault_version() -> u32 {
 }
 
 fn default_transfer_window() -> u32 {
-    15
+    anyleap_proto::money::wire::DEFAULT_TRANSFER_WINDOW_MINUTES
 }
 
 pub fn now_unix_secs() -> i64 {

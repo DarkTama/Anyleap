@@ -205,7 +205,24 @@ impl State {
         if is_same {
             return;
         }
-        let n = held.len() + 1;
+        // The first number no record of this identity has: the base itself, then `::2`, ...
+        let taken: HashSet<String> = held
+            .iter()
+            .filter_map(|id| match self.record_raw(id)? {
+                MoneyRecord::Tx(t) => Some(t.dedupe_id),
+                MoneyRecord::Event(e) => Some(e.dedupe_id),
+            })
+            .collect();
+        let n = (1..)
+            .find(|n| {
+                let candidate = if *n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}::{n}")
+                };
+                !taken.contains(&candidate)
+            })
+            .unwrap_or(1);
         let rule_id = match &outcome {
             ParsedMoneyOutcome::Transaction(t) => t.rule_id.clone(),
             ParsedMoneyOutcome::LiabilityEvent(e) => e.rule_id.clone(),
