@@ -2,6 +2,7 @@
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
 pub mod dnd;
+pub mod end_dnd;
 pub mod linking;
 pub mod notifs;
 pub mod pairing;

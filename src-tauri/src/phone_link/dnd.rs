@@ -150,7 +150,7 @@ pub async fn phone_link_set_dnd(
     let link = state(&app)?;
     let adb = |serial: String| {
         let app = app.clone();
-        async move { crate::commands::set_dnd_over_adb(&app, &serial, false).await }
+        async move { super::end_dnd::end_dnd_over_adb(&app, &serial).await }
     };
     link.set_dnd(&serial, on, adb, ACTION_TIMEOUT, SETTLE).await
 }
