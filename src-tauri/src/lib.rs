@@ -207,6 +207,7 @@ pub fn run() {
             phone_link::notifs::phone_link_dismiss,
             phone_link::notifs::phone_link_reply,
             phone_link::dnd::phone_link_dnd,
+            phone_link::money::phone_link_money_status,
             phone_link::dnd::phone_link_set_dnd,
             phone_link::settings::phone_link_settings,
             phone_link::settings::phone_link_set_forwarding,

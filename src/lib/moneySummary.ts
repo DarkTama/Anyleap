@@ -554,3 +554,39 @@ export function formatMoneyTimestamp(timestampMs: number, nowMs = Date.now()): s
   }
   return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()} · ${hhmm}`;
 }
+
+/** The phone's Money sync as `MoneyView` states it; `null` when there is nothing to say. */
+export interface MoneyLinkStatus {
+  state: "none" | "tooOld" | "waiting" | "synced" | "offline" | "noSources";
+  lastBatchMs: number | null;
+}
+
+export function moneyStatusLine(status: MoneyLinkStatus, nowMs = Date.now()): string | null {
+  const at = status.lastBatchMs ? formatMoneyTimestamp(status.lastBatchMs, nowMs) : null;
+  switch (status.state) {
+    case "synced":
+      return at ? `Synced from the phone · ${at}` : "Synced from the phone";
+    case "offline":
+      return at ? `Phone is offline, last synced ${at}` : "Phone is offline";
+    case "tooOld":
+      return "This phone's Companion is too old to send Money. Update it on the phone.";
+    case "noSources":
+      return "The phone has no Money sources yet. Add one in the Companion on the phone.";
+    case "waiting":
+      return "Waiting for the phone to send its Money…";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether to ask for Money tracking: only when neither this PC nor the phone has a source and
+ * there is nothing to show. A PC with rows from the phone never asks.
+ */
+export function needsMoneySetup(
+  storage: NotificationStorageSettings,
+  rowCount: number,
+  phoneHasSources: boolean,
+): boolean {
+  return !isMoneySetupActive(storage) && rowCount === 0 && !phoneHasSources;
+}

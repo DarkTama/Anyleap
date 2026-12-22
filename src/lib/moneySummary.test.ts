@@ -12,6 +12,8 @@ import {
   formatDailyChartAriaSummary,
   formatMinorAmount,
   getSubAccountDisplayLabel,
+  moneyStatusLine,
+  needsMoneySetup,
   pickPrimaryCurrency,
 } from "./moneySummary";
 import { DEFAULT_NOTIFICATION_STORAGE, type NotificationStorageSettings } from "./notificationStorage";
@@ -315,4 +317,33 @@ describe("shared summary cases", () => {
       }
     });
   }
+});
+
+describe("the phone's Money status lines", () => {
+  const now = new Date(2026, 5, 15, 12, 0).getTime();
+  it("names a synced and an offline phone with the time of the last batch", () => {
+    const at = new Date(2026, 5, 15, 11, 30).getTime();
+    expect(moneyStatusLine({ state: "synced", lastBatchMs: at }, now)).toMatch(
+      /^Synced from the phone · Today · /,
+    );
+    expect(moneyStatusLine({ state: "offline", lastBatchMs: at }, now)).toMatch(
+      /^Phone is offline, last synced Today · /,
+    );
+  });
+
+  it("says what is wrong with a phone that cannot sync, and nothing for none", () => {
+    expect(moneyStatusLine({ state: "tooOld", lastBatchMs: null }, now)).toContain("too old");
+    expect(moneyStatusLine({ state: "noSources", lastBatchMs: null }, now)).toContain(
+      "no Money sources",
+    );
+    expect(moneyStatusLine({ state: "waiting", lastBatchMs: null }, now)).toContain("Waiting");
+    expect(moneyStatusLine({ state: "none", lastBatchMs: null }, now)).toBeNull();
+  });
+
+  it("asks for setup only when neither this PC nor the phone has a source and nothing is stored", () => {
+    const on = { ...DEFAULT_NOTIFICATION_STORAGE, historyEnabled: true };
+    expect(needsMoneySetup(on, 0, false)).toBe(true);
+    expect(needsMoneySetup(on, 3, false)).toBe(false);
+    expect(needsMoneySetup(on, 0, true)).toBe(false);
+  });
 });

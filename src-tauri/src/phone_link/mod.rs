@@ -4,6 +4,7 @@
 pub mod dnd;
 pub mod end_dnd;
 pub mod linking;
+pub mod money;
 pub mod notifs;
 pub mod pairing;
 pub mod server;
@@ -45,6 +46,8 @@ const CHANGED_EVENT: &str = "phone-link-changed";
 const SETTINGS_EVENT: &str = "phone-link-settings";
 /// A paired phone reported whether Do Not Disturb is on.
 const DND_EVENT: &str = "phone-link-dnd";
+/// A phone's Money in this PC's vault changed.
+const MONEY_EVENT: &str = "phone-link-money";
 /// A frozen Companion may not answer its dump at all.
 /// While a phone is linked, adb is listed this often so a new adb connection from this PC
 /// (a USB plug, say) is claimed soon, also with the window hidden.
@@ -203,6 +206,8 @@ pub struct PhoneLink {
     next_action: AtomicU32,
     /// Unset (no beacon) unless the app, or a test, provides it.
     beacon_routes: Mutex<Option<BeaconRoutes>>,
+    /// Where phones' Money is kept; unset until the app, or a test, provides it.
+    money: money::MoneyLink,
 }
 
 impl PhoneLink {
@@ -224,6 +229,7 @@ impl PhoneLink {
             live: Mutex::default(),
             next_action: AtomicU32::new(1),
             beacon_routes: Mutex::default(),
+            money: money::MoneyLink::default(),
         }))
     }
 
@@ -329,6 +335,7 @@ impl PhoneLink {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        self.start_money_worker();
         let (mut events, notify) = (server.subscribe(), self.notify.clone());
         let link = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -337,6 +344,9 @@ impl PhoneLink {
                 match events.recv().await {
                     Ok(event) => {
                         let link = link.upgrade();
+                        if let Some(link) = &link {
+                            link.forward_money(&event);
+                        }
                         if let Some(device_id) = link.as_ref().and_then(|l| l.record(&event)) {
                             notify(ServerEvent::NotificationsLost { device_id });
                         }
@@ -349,12 +359,18 @@ impl PhoneLink {
                         notify(event);
                         if let Some((link, device_id)) = link.as_ref().zip(arrived) {
                             link.greet(&device_id).await;
+                            link.forward_money_connected(&device_id);
                         }
                         if let Some(link) = link.filter(|_| gone) {
                             link.stop_if_idle().await;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {}
+                    // Money is asked for one answer at a time: ask again at the stored cursor.
+                    Err(RecvError::Lagged(_)) => {
+                        if let Some(link) = link.upgrade() {
+                            link.forward_money_lagged();
+                        }
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -425,6 +441,11 @@ impl PhoneLink {
             }
             _ => {}
         }
+        if let ServerEvent::Status(s) = event {
+            if !s.connected {
+                self.money_lost(&s.device_id);
+            }
+        }
         let mut live = self.live.lock().unwrap();
         match event {
             ServerEvent::Status(s) if !s.connected => {
@@ -478,6 +499,9 @@ impl PhoneLink {
             | ServerEvent::Dnd { .. }
             | ServerEvent::NotificationsLost { .. }
             | ServerEvent::Linked { .. }
+            | ServerEvent::MoneyBatch { .. }
+            | ServerEvent::MoneyConfig { .. }
+            | ServerEvent::MoneyStored { .. }
             | ServerEvent::Forgotten => {}
         }
         None
@@ -555,6 +579,7 @@ impl PhoneLink {
                 device_id: device_id.to_string(),
                 hw_serial: hw_serial.to_string(),
             });
+            self.forward_money_linked(device_id);
         }
         known
     }
@@ -847,6 +872,10 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
             }
         }
         ServerEvent::Forgotten => {}
+        ServerEvent::MoneyBatch { .. } | ServerEvent::MoneyConfig { .. } => {}
+        ServerEvent::MoneyStored { device_id } => {
+            let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
+        }
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             assist_adb(app, &device_id);
@@ -960,6 +989,18 @@ pub fn init(app: &AppHandle) {
         Err(e) => return eprintln!("[phone-link] {e}"),
     };
     link.set_beacon_routes(lan_beacon_routes);
+    let vault_app = app.clone();
+    link.set_money_vault(Arc::new(move |f| {
+        let Some(state) = vault_app.try_state::<crate::phone_hub::PhoneHubState>() else {
+            return;
+        };
+        let locked = state.notification_vault.lock();
+        if let Ok(mut vault) = locked {
+            if crate::phone_hub::vault::ensure_vault_dir(&vault_app, &mut vault).is_ok() {
+                f(&mut vault);
+            }
+        }
+    }));
     tauri::async_runtime::spawn(watch_adb(app.clone()));
     app.manage(link.clone());
     tauri::async_runtime::spawn(async move {

@@ -18,17 +18,21 @@ import {
   formatMinorAmount,
   formatMoneyTimestamp,
   getSubAccountDisplayLabel,
-  isMoneySetupActive,
+  moneyStatusLine,
+  needsMoneySetup,
   pickPrimaryCurrency,
   type MoneyDirectionFilter,
   type MoneyPeriod,
 } from "@/lib/moneySummary";
 import { optionClass, selectClass } from "@/lib/styles";
 import {
+  onPhoneLinkMoney,
   onPhoneNotifications,
   phoneApplyTransactionCorrection,
   phoneGetTransactions,
+  phoneLinkMoneyStatus,
   phoneResolveLiabilityEvent,
+  type PhoneMoneyStatus,
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import type { MoneyVaultSnapshot, TxClassification } from "@/types/phone";
@@ -94,11 +98,28 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_ROWS);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
 
-  const setupActive = isMoneySetupActive(notificationStorage);
+  // What the phone's Companion says about its Money. Rows from the phone are shown whether or
+  // not this PC has Money sources of its own.
+  const [link, setLink] = useState<PhoneMoneyStatus | null>(null);
+  const [settled, setSettled] = useState(false);
+  const canLoad = notificationStorage.historyEnabled;
+
+  const loadLink = useCallback(async () => {
+    if (!hwSerial) {
+      setLink(null);
+      return;
+    }
+    try {
+      setLink(await phoneLinkMoneyStatus(hwSerial));
+    } catch {
+      setLink(null);
+    }
+  }, [hwSerial]);
 
   const loadSnapshot = useCallback(async () => {
-    if (!setupActive) {
+    if (!canLoad) {
       setSnapshot(EMPTY_SNAPSHOT);
+      setSettled(true);
       return;
     }
     setLoading(true);
@@ -112,16 +133,19 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       setError(String(e));
     } finally {
       setLoading(false);
+      setSettled(true);
     }
-  }, [setupActive, hwSerial]);
+  }, [canLoad, hwSerial]);
 
   useEffect(() => {
     void loadSnapshot();
-  }, [loadSnapshot]);
+    void loadLink();
+  }, [loadSnapshot, loadLink]);
 
   useEffect(() => {
-    if (!setupActive) return;
+    if (!canLoad) return;
     let unlisten: (() => void) | undefined;
+    let unlistenLink: (() => void) | undefined;
     let cancelled = false;
 
     void onPhoneNotifications(() => {
@@ -135,6 +159,18 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       })
       .catch(() => {});
 
+    // A batch from the phone, or the link coming or going.
+    void onPhoneLinkMoney((what) => {
+      if (cancelled) return;
+      if (what === "data") void loadSnapshot();
+      void loadLink();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenLink = fn;
+      })
+      .catch(() => {});
+
     const timer = setInterval(() => {
       void loadSnapshot();
     }, REFRESH_INTERVAL_MS);
@@ -143,8 +179,20 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       cancelled = true;
       clearInterval(timer);
       if (unlisten) unlisten();
+      if (unlistenLink) unlistenLink();
     };
-  }, [setupActive, loadSnapshot]);
+  }, [canLoad, loadSnapshot, loadLink]);
+
+  // With saving off nothing is kept, whatever the phone sends.
+  const showSetup =
+    !canLoad ||
+    (settled &&
+      needsMoneySetup(
+        notificationStorage,
+        snapshot.transactions.length + snapshot.liabilityEvents.length,
+        link?.phoneHasSources ?? false,
+      ));
+  const linkLine = link ? moneyStatusLine(link) : null;
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_ROWS);
@@ -271,7 +319,7 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     </footer>
   );
 
-  if (!setupActive) {
+  if (showSetup) {
     return (
       <div className="flex flex-1 flex-col justify-between gap-4 p-4">
         <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-ink-700 bg-ink-900 p-8 text-center">
@@ -304,6 +352,14 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     <div className="flex flex-1 flex-col gap-4 p-4">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-end gap-3">
+        {linkLine && (
+          <span
+            data-testid="money-link-status"
+            className="mr-auto text-xs text-text-muted"
+          >
+            {linkLine}
+          </span>
+        )}
         {isOffline && <span className="text-xs text-text-muted">Offline</span>}
         <div className="flex flex-wrap items-center gap-2">
           {snapshot.currencies.length > 1 && (

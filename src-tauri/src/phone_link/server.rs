@@ -4,6 +4,7 @@ use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
 use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
 use anyleap_proto::phone::{
     DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
@@ -87,11 +88,27 @@ pub enum ServerEvent {
     },
     /// A removed phone has now been told, so nothing waits for it any more.
     Forgotten,
+    /// A batch of the phone's Money, capped again on receipt.
+    MoneyBatch {
+        device_id: String,
+        batch: Box<MoneyBatch>,
+    },
+    /// The phone's Money settings, capped again on receipt.
+    MoneyConfig {
+        device_id: String,
+        cfg: Box<MoneyConfigWire>,
+    },
+    /// The phone's Money in this PC's vault changed (reported by `PhoneLink`).
+    MoneyStored {
+        device_id: String,
+    },
 }
 
 struct Peer {
     conn: quinn::Connection,
     name: String,
+    /// The protocol version the phone said it speaks.
+    proto: u32,
     /// The control stream; held while `Welcome` is written so nothing overtakes it.
     send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
 }
@@ -154,6 +171,15 @@ impl LinkServer {
 
     pub fn connected_device_ids(&self) -> Vec<String> {
         self.connected.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// The protocol version a connected phone speaks.
+    pub fn peer_proto(&self, device_id: &str) -> Option<u32> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.proto)
     }
 
     pub fn remote_ip(&self, device_id: &str) -> Option<String> {
@@ -255,7 +281,7 @@ impl LinkServer {
         first: Option<PhoneMsg>,
         fp: &str,
         remote_ip: String,
-    ) -> Result<(String, String), RefuseReason> {
+    ) -> Result<(String, String, u32), RefuseReason> {
         let Some(PhoneMsg::Hello {
             proto,
             device_id,
@@ -288,7 +314,7 @@ impl LinkServer {
             });
             eprintln!("[phone-link] paired {device_id}");
         }
-        Ok((device_id, name))
+        Ok((device_id, name, proto))
     }
 
     async fn handle(self: Arc<Self>, incoming: quinn::Incoming) {
@@ -326,7 +352,7 @@ impl LinkServer {
         };
 
         let remote_ip = conn.remote_address().ip().to_string();
-        let (device_id, name) = match self.admit(first, &fp, remote_ip) {
+        let (device_id, name, proto) = match self.admit(first, &fp, remote_ip) {
             Ok(admitted) => admitted,
             Err(reason) => {
                 let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
@@ -355,6 +381,7 @@ impl LinkServer {
             let peer = Peer {
                 conn: conn.clone(),
                 name: name.clone(),
+                proto,
                 send: send.clone(),
             };
             if let Some(older) = connected.insert(device_id.clone(), peer) {
@@ -414,6 +441,26 @@ impl LinkServer {
                         device_id: device_id.clone(),
                         id,
                         result,
+                    },
+                    PhoneMsg::MoneyBatch {
+                        epoch,
+                        from,
+                        items,
+                        up_to,
+                        more,
+                    } => ServerEvent::MoneyBatch {
+                        device_id: device_id.clone(),
+                        batch: Box::new(cap_batch(MoneyBatch {
+                            epoch,
+                            from,
+                            items,
+                            up_to,
+                            more,
+                        })),
+                    },
+                    PhoneMsg::MoneyConfig(cfg) => ServerEvent::MoneyConfig {
+                        device_id: device_id.clone(),
+                        cfg: Box::new(cap_money_config(cfg)),
                     },
                     _ => continue,
                 };

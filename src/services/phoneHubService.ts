@@ -141,6 +141,33 @@ export const phoneDeleteAppNotificationData = (
 export const phoneDeleteAllNotificationData = () =>
   invoke<DeleteResult>("phone_delete_all_notification_data");
 
+/** What the Companion's Money sync looks like for the phone behind a serial. */
+export interface PhoneMoneyStatus {
+  state: "none" | "tooOld" | "waiting" | "synced" | "offline" | "noSources";
+  phoneName: string | null;
+  lastBatchMs: number | null;
+  /** The phone has Money sources set up. */
+  phoneHasSources: boolean;
+}
+
+export const phoneLinkMoneyStatus = (serial: string) =>
+  invoke<PhoneMoneyStatus>("phone_link_money_status", { serial });
+
+/**
+ * Something about the phone's Money changed: `"data"` when its rows in this PC's vault did,
+ * `"link"` when the phone came or went. Latency samples are not a change.
+ */
+export const onPhoneLinkMoney = (cb: (what: "data" | "link") => void): Promise<UnlistenFn> =>
+  Promise.all([
+    listen("phone-link-money", () => cb("data")),
+    listen<{ rttMs?: number | null }>("phone-link-status", (e) => {
+      if (e.payload?.rttMs == null) cb("link");
+    }),
+  ]).then(([a, b]) => () => {
+    a();
+    b();
+  });
+
 export const phoneGetTransactions = (params?: {
   hwSerial?: string | null;
   currency?: string | null;

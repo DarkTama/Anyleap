@@ -150,6 +150,9 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 | **Settings ownership** | What leaves the phone is set on the Companion; how a PC stores or shows data is set on that PC. |
 | **`anyleap-proto`** | Shared Rust crate (`crates/anyleap-proto`) holding the phone link primitives: identity and fingerprint pinning, PIN gate, framing, UniFFI exports for Kotlin. Phase 0 duplicates the logic from the desktop KVM code; `src-tauri` does not depend on it yet. |
 | **Phone link ALPN `anyleap-phone/1`** | QUIC protocol identifier of the phone link, separate from `anyleap-kvm/1` so a paired phone can never reach KVM input injection or PC-to-PC handlers. |
+| **Money sync (phone → PC)** | A PC with a paired Companion of protocol 6 or newer asks `MoneySince(epoch, seq)` after `Welcome` and again after each stored batch; the phone also sends a batch unasked after each saved change. The cursor `(epoch, seq)` is saved in the same encrypted transactions file as the rows (`phoneSync`, per phone), so the two never part. A cursor that goes down, or a batch with rows or `more`, asks again; an empty batch at the cursor ends the exchange. |
+| **Phone row / twin** | A row the Companion sent is the phone's own version: the phone classified it and the PC stores it as it is (the PC's matching runs only over rows it captured itself). A PC row read from the same notification over `adb` (same `dedupe_id` after the phone's `companion-<device id>` prefix is renamed to the hardware serial, same amount, direction and currency) is its twin and gives way to the phone's row. |
+| **Pending correction** | A correction made on a PC for a phone's row. It applies on the PC at once and stays in the vault until the phone answers `Ok` or `Gone`; `Failed`, no answer or a lost link keep it for the next connection, and it is laid over every newer version the phone sends. |
 
 ### Secure Content and Screen-Wake (`SPEC-29`)
 | Term | Meaning |

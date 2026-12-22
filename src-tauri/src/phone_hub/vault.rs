@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::phone_hub::poller::PhoneHubNotification;
 use crate::phone_hub::PhoneHubState;
+use crate::phone_link::money::{self as phone_money, PhoneSyncs};
 
 pub use anyleap_proto::money::types::{
     make_dedupe_id, AppNotificationPolicy, CorrectionRule, LiabilityEvent, LiabilityEventStatus,
@@ -369,6 +370,26 @@ pub use anyleap_proto::money::retention::{
     enforce_transactions_capacity, prune_expired_transactions, TRANSACTIONS_CAPACITY,
 };
 
+/// The transactions file: the vault as it always was, plus what this PC knows about each
+/// phone's Money. Flattened, so a file without the sync state is the same bytes as before.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TxFileRef<'a> {
+    #[serde(flatten)]
+    vault: &'a TransactionsVault,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    phone_sync: &'a PhoneSyncs,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TxFile {
+    #[serde(flatten)]
+    vault: TransactionsVault,
+    #[serde(default)]
+    phone_sync: PhoneSyncs,
+}
+
 #[derive(Default)]
 pub struct VaultStore {
     base_dir: Option<PathBuf>,
@@ -377,6 +398,13 @@ pub struct VaultStore {
     config: NotificationStorageConfig,
     history: HistoryVault,
     transactions: TransactionsVault,
+    /// What each paired phone's Money has given this vault, by device id.
+    phone_sync: PhoneSyncs,
+    /// The apps a connected Companion reads for Money, by the name its history is kept under.
+    /// Memory only: it ends with the link.
+    money_covered: HashMap<String, HashSet<String>>,
+    /// Phones with a correction to send, collected until a command hands them to the link.
+    to_send: HashSet<String>,
     seen_dedupe_ids: HashSet<String>,
 }
 
@@ -398,9 +426,206 @@ impl VaultStore {
 
     pub fn save_transactions_vault(&mut self) -> Result<(), String> {
         let tx_path = self.transactions_path()?;
-        encrypt_and_write(&tx_path, &self.transactions)?;
+        self.write_transactions(&tx_path)?;
         self.rebuild_seen_dedupe_ids();
         Ok(())
+    }
+
+    /// The one place the transactions file is written: rows and phone sync state together.
+    fn write_transactions(&self, path: &Path) -> Result<(), String> {
+        encrypt_and_write(
+            path,
+            &TxFileRef {
+                vault: &self.transactions,
+                phone_sync: &self.phone_sync,
+            },
+        )
+    }
+
+    /// Drop what is in memory, so the next use reads the last good file again. For a write
+    /// that failed after the rows had already changed.
+    fn reload_after_failed_write(&mut self) {
+        self.loaded = false;
+        self.transactions = TransactionsVault::default();
+        self.phone_sync = PhoneSyncs::new();
+        self.seen_dedupe_ids.clear();
+    }
+
+    /// Save, and undo what is in memory when that fails.
+    fn save_or_reload(&mut self) -> Result<(), String> {
+        let saved = self
+            .transactions_path()
+            .and_then(|path| self.write_transactions(&path));
+        match saved {
+            Ok(()) => {
+                self.rebuild_seen_dedupe_ids();
+                Ok(())
+            }
+            Err(e) => {
+                self.reload_after_failed_write();
+                Err(e)
+            }
+        }
+    }
+
+    /// Run `f` on this PC's own rows only (the phone's rows keep what the phone made of them).
+    pub fn with_own_rows<R>(&mut self, f: impl FnOnce(&mut TransactionsVault) -> R) -> R {
+        phone_money::without_phone_rows(&mut self.transactions, &self.phone_sync, f)
+    }
+
+    /// What to ask this phone: its book and the last change stored. `None` while history is
+    /// off, when nothing is stored.
+    pub fn money_cursor(&mut self, device_id: &str) -> Result<Option<phone_money::Ask>, String> {
+        if !self.config.history_enabled {
+            return Ok(None);
+        }
+        self.ensure_loaded()?;
+        Ok(Some(
+            self.phone_sync
+                .get(device_id)
+                .map_or((None, 0), |s| (s.epoch.clone(), s.seq)),
+        ))
+    }
+
+    /// Store one batch of a phone's Money. `Ok(None)`: nothing was stored (history is off) or
+    /// nothing more is to be asked. A failed write leaves the cursor where it was.
+    pub fn store_money_batch(
+        &mut self,
+        device_id: &str,
+        names: &phone_money::Names,
+        batch: anyleap_proto::money::wire::MoneyBatch,
+        now_ms: i64,
+    ) -> Result<Option<phone_money::Ask>, String> {
+        if !self.config.history_enabled {
+            return Ok(None);
+        }
+        self.ensure_loaded()?;
+        let retention = self.config.transaction_retention;
+        let sync = self.phone_sync.entry(device_id.to_string()).or_default();
+        let stored = phone_money::store_batch(
+            &mut self.transactions,
+            sync,
+            batch,
+            names,
+            retention,
+            now_ms,
+        );
+        if stored.changed {
+            self.save_or_reload()?;
+        }
+        Ok(stored.ask)
+    }
+
+    /// Keep a phone's Money settings; its nicknames are laid over this vault's.
+    pub fn store_money_config(
+        &mut self,
+        device_id: &str,
+        cfg: anyleap_proto::money::wire::MoneyConfigWire,
+    ) -> Result<(), String> {
+        if !self.config.history_enabled {
+            return Ok(());
+        }
+        self.ensure_loaded()?;
+        let sync = self.phone_sync.entry(device_id.to_string()).or_default();
+        if phone_money::store_config(&mut self.transactions, sync, cfg) {
+            self.save_or_reload()?;
+        }
+        Ok(())
+    }
+
+    /// The corrections this phone has not confirmed yet.
+    pub fn money_pending(&mut self, device_id: &str) -> Vec<anyleap_proto::money::wire::MoneyOp> {
+        if self.ensure_loaded().is_err() {
+            return Vec::new();
+        }
+        self.phone_sync
+            .get(device_id)
+            .map(|s| s.pending.clone())
+            .unwrap_or_default()
+    }
+
+    /// The phone answered a correction.
+    pub fn finish_money_correction(
+        &mut self,
+        device_id: &str,
+        op: &anyleap_proto::money::wire::MoneyOp,
+        ended: bool,
+    ) -> Result<(), String> {
+        let Some(sync) = self.phone_sync.get_mut(device_id) else {
+            return Ok(());
+        };
+        let before = sync.pending.len();
+        phone_money::finish(sync, op, ended);
+        if sync.pending.len() == before {
+            return Ok(());
+        }
+        self.save_or_reload()
+    }
+
+    /// A correction of a row that came from a phone: applied here at once and kept for that
+    /// phone. Returns `(device id, correction)` when `id` is such a row.
+    pub fn correct_phone_row(
+        &mut self,
+        id: &str,
+        make: impl FnOnce(&str) -> anyleap_proto::money::wire::MoneyOp,
+    ) -> Result<Option<(String, anyleap_proto::money::wire::MoneyOp)>, String> {
+        self.ensure_loaded()?;
+        let Some(device) = phone_money::owner_of(&self.phone_sync, id).map(str::to_string) else {
+            return Ok(None);
+        };
+        let op = make(id);
+        phone_money::overlay(&mut self.transactions, &op);
+        if let Some(sync) = self.phone_sync.get_mut(&device) {
+            phone_money::queue(sync, op.clone());
+        }
+        self.save_or_reload()?;
+        self.to_send.insert(device.clone());
+        Ok(Some((device, op)))
+    }
+
+    /// The phones that now have a correction waiting.
+    pub fn take_to_send(&mut self) -> Vec<String> {
+        self.to_send.drain().collect()
+    }
+
+    /// Whether a phone sent this row.
+    pub fn is_phone_row(&mut self, id: &str) -> bool {
+        self.ensure_loaded().is_ok() && phone_money::owner_of(&self.phone_sync, id).is_some()
+    }
+
+    /// What this PC knows of a phone's Money (`None` before the first batch or settings).
+    pub fn money_sync_of(&mut self, device_id: &str) -> Option<phone_money::PhoneMoneySync> {
+        self.ensure_loaded().ok()?;
+        self.phone_sync.get(device_id).cloned()
+    }
+
+    /// `(last batch ms, settings known, has an enabled source)` of a phone, without copying
+    /// its row list.
+    pub fn money_overview_of(&mut self, device_id: &str) -> Option<(i64, bool, bool)> {
+        self.ensure_loaded().ok()?;
+        let sync = self.phone_sync.get(device_id)?;
+        let has_sources = sync
+            .config
+            .as_ref()
+            .is_some_and(|c| c.apps.iter().any(|a| a.sources.iter().any(|s| s.enabled)));
+        Some((sync.last_batch_ms, sync.config.is_some(), has_sources))
+    }
+
+    /// The apps a connected phone reads for Money, under the name its history is kept under;
+    /// `None` when the link is gone.
+    pub fn set_money_covered(&mut self, serial: &str, apps: Option<HashSet<String>>) {
+        match apps {
+            Some(apps) => self.money_covered.insert(serial.to_string(), apps),
+            None => self.money_covered.remove(serial),
+        };
+    }
+
+    /// Whether a connected phone reads `package` for Money, under `serial`.
+    #[cfg(test)]
+    pub fn money_covers(&self, serial: &str, package: &str) -> bool {
+        self.money_covered
+            .get(serial)
+            .is_some_and(|apps| apps.contains(package))
     }
 
     pub fn set_base_dir_if_unset(&mut self, dir: PathBuf) {
@@ -476,7 +701,7 @@ impl VaultStore {
         };
 
         let loaded_transactions = if tx_path.exists() {
-            match read_and_decrypt::<TransactionsVault>(&tx_path) {
+            match read_and_decrypt::<TxFile>(&tx_path) {
                 Ok(v) => v,
                 Err(e) => {
                     self.vault_error = Some(e.clone());
@@ -484,11 +709,15 @@ impl VaultStore {
                 }
             }
         } else {
-            TransactionsVault::default()
+            TxFile {
+                vault: TransactionsVault::default(),
+                phone_sync: PhoneSyncs::new(),
+            }
         };
 
         self.history = loaded_history;
-        self.transactions = loaded_transactions;
+        self.transactions = loaded_transactions.vault;
+        self.phone_sync = loaded_transactions.phone_sync;
         self.rebuild_seen_dedupe_ids();
         self.loaded = true;
         Ok(())
@@ -559,6 +788,12 @@ impl VaultStore {
         self.config = config;
         if !self.config.history_enabled {
             // Master opt-in off: write nothing to disk and preserve existing vaults if any.
+            // The phones' cursors start over, so turning it on again fetches everything.
+            for sync in self.phone_sync.values_mut() {
+                sync.epoch = None;
+                sync.seq = 0;
+            }
+            self.forget_cursors_on_disk();
             return Ok(self.status());
         }
 
@@ -566,7 +801,7 @@ impl VaultStore {
 
         let tx_path = self.transactions_path()?;
         if !tx_path.exists() {
-            encrypt_and_write(&tx_path, &self.transactions)?;
+            self.write_transactions(&tx_path)?;
         }
 
         let mut history_dirty =
@@ -580,8 +815,9 @@ impl VaultStore {
             now_ms,
         );
         if prev_window != self.config.transfer_match_window_minutes {
-            tx_dirty |= crate::phone_hub::money::recompute_matches(
+            tx_dirty |= phone_money::recompute_own(
                 &mut self.transactions,
+                &self.phone_sync,
                 self.config.transfer_match_window_minutes,
             );
         }
@@ -593,11 +829,40 @@ impl VaultStore {
             self.rebuild_seen_dedupe_ids();
         }
         if tx_dirty {
-            encrypt_and_write(&tx_path, &self.transactions)?;
+            self.write_transactions(&tx_path)?;
             self.rebuild_seen_dedupe_ids();
         }
 
         Ok(self.status())
+    }
+
+    /// The cursors in the saved file start over too, so a restart while history is off does not
+    /// bring them back. A file that cannot be read is left as it is: this is no reason to fail.
+    fn forget_cursors_on_disk(&self) {
+        let Ok(path) = self.transactions_path() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        let Ok(mut file) = read_and_decrypt::<TxFile>(&path) else {
+            return;
+        };
+        let mut any = false;
+        for sync in file.phone_sync.values_mut() {
+            any |= sync.epoch.is_some() || sync.seq != 0;
+            sync.epoch = None;
+            sync.seq = 0;
+        }
+        if any {
+            let _ = encrypt_and_write(
+                &path,
+                &TxFileRef {
+                    vault: &file.vault,
+                    phone_sync: &file.phone_sync,
+                },
+            );
+        }
     }
 
     /// Move everything saved under `from` to `to`; what `to` already has is dropped.
@@ -633,19 +898,61 @@ impl VaultStore {
         }
 
         let history = rekey!(self.history.entries);
-        let money =
-            rekey!(self.transactions.transactions) + rekey!(self.transactions.liability_events);
+        // A phone's own rows are not dropped when the PC already has them under `to`: they are
+        // twins, and the phone's row wins.
+        let device = from.strip_prefix(crate::phone_link::linking::SERIAL_PREFIX);
+        let sent = device
+            .and_then(|d| self.phone_sync.get(d))
+            .map(|s| s.from_phone.clone())
+            .unwrap_or_default();
+        let mut phone_rows = Vec::new();
+        if !sent.is_empty() {
+            let (txs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.transactions.transactions)
+                .into_iter()
+                .partition(|t| t.hw_serial == from && sent.contains(&t.id));
+            self.transactions.transactions = rest;
+            phone_rows.extend(
+                txs.into_iter()
+                    .map(anyleap_proto::money::wire::MoneyRecord::Tx),
+            );
+            let (evs, rest): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.transactions.liability_events)
+                    .into_iter()
+                    .partition(|e| e.hw_serial == from && sent.contains(&e.id));
+            self.transactions.liability_events = rest;
+            phone_rows.extend(
+                evs.into_iter()
+                    .map(anyleap_proto::money::wire::MoneyRecord::Event),
+            );
+            // They are merged again below; the merge adds them back as the phone's.
+            if let Some(sync) = device.and_then(|d| self.phone_sync.get_mut(d)) {
+                sync.from_phone.clear();
+            }
+        }
+        let moved_phone_rows = phone_rows.len();
+        let money = rekey!(self.transactions.transactions)
+            + rekey!(self.transactions.liability_events)
+            + moved_phone_rows;
+        if let Some(sync) = device.and_then(|d| self.phone_sync.get_mut(d)) {
+            phone_money::merge_records(
+                &mut self.transactions,
+                sync,
+                phone_rows,
+                &phone_money::Names { from, to },
+            );
+        }
         if history > 0 {
             let path = self.history_path()?;
             encrypt_and_write(&path, &self.history)?;
         }
         if money > 0 {
-            crate::phone_hub::money::recompute_matches(
+            phone_money::recompute_own(
                 &mut self.transactions,
+                &self.phone_sync,
                 self.config.transfer_match_window_minutes,
             );
             let path = self.transactions_path()?;
-            encrypt_and_write(&path, &self.transactions)?;
+            self.write_transactions(&path)?;
         }
         self.rebuild_seen_dedupe_ids();
         Ok(history + money)
@@ -708,7 +1015,12 @@ impl VaultStore {
                 history_dirty = true;
             }
 
-            if policy.money_sources.iter().any(|s| s.enabled) {
+            // A connected Companion reads the apps in its own settings; the rest stay here.
+            let phone_reads = self
+                .money_covered
+                .get(hw_serial)
+                .is_some_and(|apps| apps.contains(&item.package));
+            if policy.money_sources.iter().any(|s| s.enabled) && !phone_reads {
                 if let Some(ref rules) = loaded_rules {
                     match crate::phone_hub::money::parse_notification_for_sources(
                         rules,
@@ -763,8 +1075,9 @@ impl VaultStore {
         }
 
         if tx_dirty {
-            crate::phone_hub::money::recompute_matches(
+            phone_money::recompute_own(
                 &mut self.transactions,
+                &self.phone_sync,
                 self.config.transfer_match_window_minutes,
             );
             prune_expired_transactions(
@@ -774,7 +1087,7 @@ impl VaultStore {
             );
             enforce_transactions_capacity(&mut self.transactions);
             let tx_path = self.transactions_path()?;
-            encrypt_and_write(&tx_path, &self.transactions)?;
+            self.write_transactions(&tx_path)?;
         } else {
             let tx_pruned = prune_expired_transactions(
                 &mut self.transactions,
@@ -783,7 +1096,7 @@ impl VaultStore {
             );
             if tx_pruned {
                 let tx_path = self.transactions_path()?;
-                encrypt_and_write(&tx_path, &self.transactions)?;
+                self.write_transactions(&tx_path)?;
             }
         }
 
@@ -878,6 +1191,22 @@ impl VaultStore {
             .retain(|ev| !matches_target(&ev.package, &ev.hw_serial));
         let deleted_liability_events = ev_before - self.transactions.liability_events.len();
 
+        if deleted_transactions > 0 || deleted_liability_events > 0 {
+            let alive: HashSet<String> = self
+                .transactions
+                .transactions
+                .iter()
+                .map(|t| t.id.clone())
+                .chain(
+                    self.transactions
+                        .liability_events
+                        .iter()
+                        .map(|e| e.id.clone()),
+                )
+                .collect();
+            phone_money::forget_rows(&mut self.phone_sync, |id| !alive.contains(id));
+        }
+
         let mut rules_removed = false;
         if delete_rules {
             let rules_before = self.transactions.correction_rules.len();
@@ -893,7 +1222,7 @@ impl VaultStore {
         if (deleted_transactions > 0 || deleted_liability_events > 0 || rules_removed)
             && tx_path.exists()
         {
-            encrypt_and_write(&tx_path, &self.transactions)?;
+            self.write_transactions(&tx_path)?;
         }
 
         self.rebuild_seen_dedupe_ids();
@@ -906,6 +1235,17 @@ impl VaultStore {
     }
 
     pub fn delete_all(&mut self) -> Result<DeleteResult, String> {
+        // The cursors outlive the rows, so what was deleted does not come back.
+        if !self.loaded {
+            if let Some(file) = self
+                .transactions_path()
+                .ok()
+                .filter(|p| p.exists())
+                .and_then(|p| read_and_decrypt::<TxFile>(&p).ok())
+            {
+                self.phone_sync = file.phone_sync;
+            }
+        }
         let result = if self.loaded {
             DeleteResult {
                 deleted_notifications: self.history.entries.len(),
@@ -931,13 +1271,14 @@ impl VaultStore {
 
         self.history = HistoryVault::default();
         self.transactions = TransactionsVault::default();
+        phone_money::forget_rows(&mut self.phone_sync, |_| true);
         self.seen_dedupe_ids.clear();
         self.vault_error = None;
         self.loaded = true;
 
         if self.config.history_enabled {
             if let Ok(tx_path) = self.transactions_path() {
-                encrypt_and_write(&tx_path, &self.transactions)?;
+                self.write_transactions(&tx_path)?;
             }
         }
 
@@ -997,7 +1338,16 @@ pub fn phone_set_notification_storage_config(
         .lock()
         .map_err(crate::state::poison_error)?;
     ensure_vault_dir(&app, &mut store)?;
-    store.apply_config(config, now_unix_secs())
+    let status = store.apply_config(config, now_unix_secs())?;
+    let history_on = store.config().history_enabled;
+    drop(store);
+    // Turned on again, the phones are asked for everything the cursor no longer covers.
+    if history_on {
+        if let Some(link) = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>() {
+            link.money_resync();
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1145,6 +1495,19 @@ mod tests {
         assert_eq!(vault.transactions.len(), 2);
         assert_eq!(vault.liability_events.len(), 1);
         assert_eq!(serde_json::to_string(&vault).unwrap(), fixture);
+    }
+
+    #[test]
+    fn the_file_with_sync_state_keeps_the_pinned_bytes_when_there_is_none() {
+        // The wrapper around the vault must not change a file that has no sync state.
+        let fixture = include_str!("testdata/money_vault_pin.json");
+        let file: TxFile = serde_json::from_str(fixture).unwrap();
+        assert!(file.phone_sync.is_empty());
+        let again = TxFileRef {
+            vault: &file.vault,
+            phone_sync: &file.phone_sync,
+        };
+        assert_eq!(serde_json::to_string(&again).unwrap(), fixture);
     }
 
     fn make_notif(

@@ -577,6 +577,18 @@ struct Heard {
     dnd_script: Mutex<std::collections::VecDeque<DndStep>>,
     /// `(on, ask_user)` of each `SetDnd` asked for.
     dnd_asked: Mutex<Vec<(bool, bool)>>,
+    /// A real Money book behind the stand-in phone, when a test gives it one.
+    book: Mutex<Option<Arc<anyleap_proto::money::book::MoneyBook>>>,
+    /// Every `(epoch, seq)` this PC asked with, in order.
+    money_asks: Mutex<Vec<(Option<String>, u64)>>,
+    /// The ask (by position) that goes unanswered, once.
+    money_stall: Mutex<Option<usize>>,
+    /// Every correction asked for, with the answer given.
+    money_corrected: Mutex<Vec<(anyleap_proto::money::wire::MoneyOp, ActionResult)>>,
+    /// The `up_to` of the last batch sent.
+    money_up_to: Mutex<u64>,
+    /// What the next corrections are answered with, in order; `None` is no answer at all.
+    money_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
 }
 
 /// The stand-in phone's reaction to one `SetDnd`.
@@ -638,7 +650,31 @@ impl LinkListener for Recorder {
             phone.send_action_result(pc_id, id, result);
         }
     }
-    fn on_money_since(&self, _pc_id: String, _epoch: Option<String>, _seq: u64) {}
+    fn on_money_since(&self, pc_id: String, epoch: Option<String>, seq: u64) {
+        let h = &self.1;
+        let at = {
+            let mut asks = h.money_asks.lock().unwrap();
+            asks.push((epoch.clone(), seq));
+            asks.len() - 1
+        };
+        let (book, phone) = (
+            h.book.lock().unwrap().clone(),
+            h.phone.lock().unwrap().upgrade(),
+        );
+        let stalled = {
+            let mut stall = h.money_stall.lock().unwrap();
+            let hit = *stall == Some(at);
+            if hit {
+                *stall = None;
+            }
+            hit
+        };
+        if let (Some(book), Some(phone), false) = (book, phone, stalled) {
+            let batch = book.since(epoch, seq);
+            *h.money_up_to.lock().unwrap() = batch.up_to;
+            phone.send_money_batch(pc_id, batch);
+        }
+    }
     fn on_set_money_sources(
         &self,
         _pc_id: String,
@@ -647,7 +683,32 @@ impl LinkListener for Recorder {
         _sources: Vec<anyleap_proto::money::types::MoneySourceConfig>,
     ) {
     }
-    fn on_correct_money(&self, _pc_id: String, _id: u32, _op: anyleap_proto::money::wire::MoneyOp) {
+    fn on_correct_money(&self, pc_id: String, id: u32, op: anyleap_proto::money::wire::MoneyOp) {
+        let h = &self.1;
+        let (book, phone) = (
+            h.book.lock().unwrap().clone(),
+            h.phone.lock().unwrap().upgrade(),
+        );
+        let forced = h.money_answers.lock().unwrap().pop_front();
+        let result = match forced {
+            Some(None) => {
+                h.money_corrected
+                    .lock()
+                    .unwrap()
+                    .push((op, ActionResult::Failed));
+                return;
+            }
+            Some(Some(result)) => result,
+            None => match book.map(|b| b.correct(op.clone())) {
+                Some(Ok(_)) => ActionResult::Ok,
+                Some(Err(_)) => ActionResult::Gone,
+                None => ActionResult::Failed,
+            },
+        };
+        h.money_corrected.lock().unwrap().push((op, result));
+        if let Some(phone) = phone {
+            phone.send_action_result(pc_id, id, result);
+        }
     }
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
         self.1
@@ -2579,5 +2640,405 @@ fn the_guard_lets_the_dnd_commands_serve_a_companion_serial() {
     let args = serde_json::json!({ "serial": "companion-abc", "on": true });
     for command in ["phone_link_dnd", "phone_link_set_dnd"] {
         assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+    }
+}
+
+// --- Money, end to end ---
+
+mod money_link {
+    use super::*;
+    use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
+    use crate::phone_link::linking::companion_serial;
+    use anyleap_proto::money::book::MoneyBook;
+    use anyleap_proto::money::types::{MoneySourceConfig, MoneySourceType, TxClassification};
+    use anyleap_proto::money::wire::{MoneyAppSources, MoneyConfigWire, MoneyNoticeWire, MoneyOp};
+
+    const BANK: &str = "com.example.bank";
+    const T0: i64 = 1_700_000_000;
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn config() -> MoneyConfigWire {
+        MoneyConfigWire {
+            revision: 1,
+            apps: vec![MoneyAppSources {
+                package: BANK.into(),
+                sources: vec![MoneySourceConfig {
+                    id: "bank_1".into(),
+                    source_type: MoneySourceType::Bank,
+                    rule_template: "generic_bank".into(),
+                    enabled: true,
+                    label: None,
+                }],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn spent(n: i64) -> MoneyNoticeWire {
+        MoneyNoticeWire {
+            key: format!("0|{BANK}|{n}|null|10100"),
+            package: BANK.into(),
+            app_label: "Example Bank".into(),
+            title: "Financial Diary".into(),
+            text: format!("You spent IDR {}.00 at Groceries.", 1000 + n),
+            posted_ms: (T0 + n) * 1000,
+            when_ms: (T0 + n) * 1000,
+        }
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        let held = async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        timeout(LONG, held)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    type Vault = Arc<Mutex<VaultStore>>;
+
+    /// A vault in a temporary folder, wired to `desk`.
+    fn vault_for(desk: &Desk) -> Vault {
+        let mut store = VaultStore::new_with_dir(desk.dir.join("vault"));
+        store
+            .apply_config(
+                NotificationStorageConfig {
+                    history_enabled: true,
+                    // The made-up rows are years old.
+                    transaction_retention:
+                        anyleap_proto::money::types::TransactionRetention::Forever,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        let vault: Vault = Arc::new(Mutex::new(store));
+        let access = vault.clone();
+        desk.link.set_money_vault(Arc::new(move |f| {
+            f(&mut access.lock().unwrap());
+        }));
+        vault
+    }
+
+    /// What the phone does after each saved change: tell every PC, at the cursor it asked with.
+    fn live_update(heard: &Heard, phone: &Companion, book: &MoneyBook, pc_id: &str) {
+        let (epoch, seq) = heard.money_asks.lock().unwrap().last().cloned().unwrap();
+        let batch = book.since(epoch, seq);
+        *heard.money_up_to.lock().unwrap() = batch.up_to;
+        phone.send_money_batch(pc_id.to_string(), batch);
+    }
+
+    fn rows(vault: &Vault) -> usize {
+        vault
+            .lock()
+            .unwrap()
+            .transactions_vault()
+            .transactions
+            .len()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn money_syncs_both_ways_over_the_real_link() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        // The second question goes unanswered: the link is cut while it waits.
+        *heard.money_stall.lock().unwrap() = Some(1);
+        // Booked before the phone connects: 1,100 rows is three batches.
+        let id = new_phone();
+        let device = phone_id(&id);
+        let book = MoneyBook::open(None, companion_serial(&device)).unwrap();
+        book.set_config(config());
+        assert!(book.ingest((1..=1100).map(spent).collect(), T0 + 5000));
+        *heard.book.lock().unwrap() = Some(book.clone());
+        let (_, token, _) = desk.link.start_pairing().await.unwrap();
+        let states = States::default();
+        let phone = Companion::new(
+            id.cert.to_vec(),
+            id.key,
+            "Stand-in".into(),
+            Box::new(Recorder(states.clone(), heard.clone())),
+        );
+        *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+        let t = target(
+            &desk.link.identity.fingerprint(),
+            desk.addr.port(),
+            "127.0.0.1",
+        );
+        let p = phone.clone();
+        let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
+            .await
+            .unwrap();
+        phone.set_pcs(vec![paired.clone()]);
+        let pc_id = paired.pc_id.clone();
+        phone.set_money_config(config());
+
+        // The first batch is stored; the next question is not answered.
+        until("the stalled question", || {
+            heard.money_asks.lock().unwrap().len() >= 2 && rows(&vault) == 500
+        })
+        .await;
+        let epoch = book.since(None, 0).epoch;
+        assert_eq!(
+            heard.money_asks.lock().unwrap()[..2],
+            [(None, 0), (Some(epoch.clone()), 500)]
+        );
+        desk.link.server().unwrap().disconnect(&device);
+
+        // It reconnects, and asks from where it was, not from the start.
+        until("all rows", || rows(&vault) == 1100).await;
+        let asks = heard.money_asks.lock().unwrap().clone();
+        assert_eq!(asks[2], (Some(epoch.clone()), 500), "{asks:?}");
+        assert_eq!(asks.iter().filter(|a| **a == (None, 0)).count(), 1);
+        let sync = vault.lock().unwrap().money_sync_of(&device).unwrap();
+        assert_eq!(sync.seq, *heard.money_up_to.lock().unwrap());
+        assert_eq!(sync.epoch.as_deref(), Some(epoch.as_str()));
+
+        // The phone's settings arrived; its apps are read by the phone while the link is up.
+        until("the phone's settings", || {
+            vault
+                .lock()
+                .unwrap()
+                .money_sync_of(&device)
+                .and_then(|s| s.config)
+                .is_some()
+        })
+        .await;
+
+        // A live update, sent without being asked.
+        assert!(book.ingest(vec![spent(2000)], T0 + 6000));
+        live_update(&heard, &phone, &book, &pc_id);
+        until("the live row", || rows(&vault) == 1101).await;
+        until("the exchange ends", || {
+            let asks = heard.money_asks.lock().unwrap();
+            let sync = vault.lock().unwrap().money_sync_of(&device).unwrap();
+            asks.last().is_some_and(|a| a.1 == sync.seq)
+                && sync.seq == *heard.money_up_to.lock().unwrap()
+        })
+        .await;
+        let settled = heard.money_asks.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            heard.money_asks.lock().unwrap().len(),
+            settled,
+            "no looping"
+        );
+
+        // A correction made here goes to the phone, comes back confirmed, and ends.
+        let row = vault.lock().unwrap().transactions_vault().transactions[0]
+            .id
+            .clone();
+        let made = vault
+            .lock()
+            .unwrap()
+            .correct_phone_row(&row, |id| MoneyOp::Classify {
+                tx: id.into(),
+                class: Some(TxClassification::Ignored),
+            })
+            .unwrap();
+        assert!(made.is_some());
+        desk.link.send_corrections(&device).await;
+        let corrected = heard.money_corrected.lock().unwrap().clone();
+        assert_eq!(corrected.len(), 1);
+        assert_eq!(corrected[0].1, ActionResult::Ok);
+        assert!(vault.lock().unwrap().money_pending(&device).is_empty());
+        // Sent once: another call has nothing left to send.
+        desk.link.send_corrections(&device).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 1);
+
+        // The phone's own version comes back, and the other way round works too.
+        live_update(&heard, &phone, &book, &pc_id);
+        let class_of = |vault: &Vault| {
+            vault
+                .lock()
+                .unwrap()
+                .transactions_vault()
+                .transactions
+                .iter()
+                .find(|t| t.id == row)
+                .map(|t| t.classification)
+        };
+        until("the phone's version", || {
+            let asks = heard.money_asks.lock().unwrap().len();
+            class_of(&vault) == Some(TxClassification::Ignored) && asks >= settled
+        })
+        .await;
+        book.correct(MoneyOp::Classify {
+            tx: row.clone(),
+            class: Some(TxClassification::Transfer),
+        })
+        .unwrap();
+        live_update(&heard, &phone, &book, &pc_id);
+        until("the change made on the phone", || {
+            class_of(&vault) == Some(TxClassification::Transfer)
+        })
+        .await;
+        assert!(vault.lock().unwrap().money_pending(&device).is_empty());
+        phone.shutdown();
+    }
+
+    /// A paired, connected stand-in phone with `rows` booked rows behind it.
+    async fn connected(
+        desk: &Desk,
+        heard: &Arc<Heard>,
+        rows: i64,
+    ) -> (Arc<Companion>, String, String, Arc<MoneyBook>) {
+        let id = new_phone();
+        let device = phone_id(&id);
+        let book = MoneyBook::open(None, companion_serial(&device)).unwrap();
+        book.set_config(config());
+        assert!(book.ingest((1..=rows).map(spent).collect(), T0 + 5000));
+        *heard.book.lock().unwrap() = Some(book.clone());
+        let (_, token, _) = desk.link.start_pairing().await.unwrap();
+        let phone = Companion::new(
+            id.cert.to_vec(),
+            id.key,
+            "Stand-in".into(),
+            Box::new(Recorder(States::default(), heard.clone())),
+        );
+        *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+        let t = target(
+            &desk.link.identity.fingerprint(),
+            desk.addr.port(),
+            "127.0.0.1",
+        );
+        let p = phone.clone();
+        let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
+            .await
+            .unwrap();
+        phone.set_pcs(vec![paired.clone()]);
+        phone.set_money_config(config());
+        (phone, paired.pc_id, device, book)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_correction_is_replayed_once_on_the_next_connection() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 3).await;
+        until("the rows", || rows(&vault) == 3).await;
+
+        // The first answer is Failed: the correction stays pending.
+        heard
+            .money_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(ActionResult::Failed));
+        let row = vault.lock().unwrap().transactions_vault().transactions[0]
+            .id
+            .clone();
+        vault
+            .lock()
+            .unwrap()
+            .correct_phone_row(&row, |id| MoneyOp::Classify {
+                tx: id.into(),
+                class: Some(TxClassification::Ignored),
+            })
+            .unwrap();
+        desk.link.send_corrections(&device).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 1);
+        assert_eq!(vault.lock().unwrap().money_pending(&device).len(), 1);
+        // The same connection does not send it again.
+        desk.link.send_corrections(&device).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 1);
+
+        // A new connection replays it, once, and the phone's Ok ends it.
+        desk.link.server().unwrap().disconnect(&device);
+        until("the replay", || {
+            heard.money_corrected.lock().unwrap().len() == 2
+                && vault.lock().unwrap().money_pending(&device).is_empty()
+        })
+        .await;
+        assert_eq!(heard.money_corrected.lock().unwrap()[1].1, ActionResult::Ok);
+
+        // Nothing is left for a later connection.
+        desk.link.server().unwrap().disconnect(&device);
+        let settled = heard.money_asks.lock().unwrap().len();
+        until("the next connection", || {
+            heard.money_asks.lock().unwrap().len() > settled
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 2);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn linking_an_adb_phone_moves_the_covered_apps_to_its_name() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 1).await;
+        let own = companion_serial(&device);
+        until("the cover", || {
+            vault.lock().unwrap().money_covers(&own, BANK)
+        })
+        .await;
+        assert!(!vault.lock().unwrap().money_covers("HW1", BANK));
+
+        desk.link.link_to(&device, "HW1");
+        until("the cover under the adb name", || {
+            let v = vault.lock().unwrap();
+            v.money_covers("HW1", BANK) && !v.money_covers(&own, BANK)
+        })
+        .await;
+        phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn v5_phone_is_never_asked_for_money() {
+        let desk = desk();
+        let _vault = vault_for(&desk);
+        let (_, t, _) = desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let old = |id: &Identity, proof, proto| PhoneMsg::Hello {
+            proto,
+            device_id: phone_id(id),
+            name: "Stand-in".into(),
+            proof,
+        };
+        // Paired and connected as a version 5 phone.
+        let (r, mut five) = dial(desk.addr.port(), &id, old(&id, token(&t), 5)).await;
+        assert!(welcomed(r));
+        let mut heard = Vec::new();
+        while let Ok(Ok(Some(msg))) = timeout(
+            Duration::from_millis(800),
+            read_frame::<_, PhoneMsg>(&mut five.recv),
+        )
+        .await
+        {
+            heard.push(msg);
+        }
+        assert!(
+            !heard
+                .iter()
+                .any(|m| matches!(m, PhoneMsg::MoneySince { .. })),
+            "{heard:?}"
+        );
+        // The same phone as a version 6 one is asked at once, so the wait above is not blind.
+        let (r, mut six) = dial(desk.addr.port(), &id, old(&id, None, 6)).await;
+        assert!(welcomed(r));
+        let mut asked = false;
+        while let Ok(Ok(Some(msg))) = timeout(
+            Duration::from_secs(3),
+            read_frame::<_, PhoneMsg>(&mut six.recv),
+        )
+        .await
+        {
+            if matches!(
+                msg,
+                PhoneMsg::MoneySince {
+                    epoch: None,
+                    seq: 0
+                }
+            ) {
+                asked = true;
+                break;
+            }
+        }
+        assert!(asked);
     }
 }

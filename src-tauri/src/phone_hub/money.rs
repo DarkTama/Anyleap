@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use anyleap_proto::money::wire::MoneyOp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::phone_files::parse_dumpsys_notifications_rich;
 use crate::phone_hub::poller::PhoneHubNotification;
@@ -185,14 +186,33 @@ pub fn resolve_liability_event_in_vault(
         return Err("Notification storage is disabled".to_string());
     }
     store.ensure_loaded()?;
-    let window = store.config().transfer_match_window_minutes;
-    let event = resolve_liability(
-        store.transactions_vault_mut(),
-        event_id,
-        linked_tx_id,
+    if let Some(tx) = linked_tx_id.filter(|_| !ignore) {
+        if store.is_phone_row(tx) != store.is_phone_row(event_id) {
+            return Err("Link a bill to a transaction from the same phone".to_string());
+        }
+    }
+    let routed = store.correct_phone_row(event_id, |id| MoneyOp::Resolve {
+        event: id.to_string(),
+        tx: if ignore {
+            None
+        } else {
+            linked_tx_id.map(str::to_string)
+        },
         ignore,
-        window,
-    )?;
+    })?;
+    if routed.is_some() {
+        let event = store
+            .transactions_vault()
+            .liability_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .cloned()
+            .ok_or_else(|| "Liability event not found".to_string())?;
+        return Ok(LiabilityResolveResult { event });
+    }
+    let window = store.config().transfer_match_window_minutes;
+    let event = store
+        .with_own_rows(|vault| resolve_liability(vault, event_id, linked_tx_id, ignore, window))?;
     store.save_transactions_vault()?;
     Ok(LiabilityResolveResult { event })
 }
@@ -210,13 +230,27 @@ pub fn apply_transaction_correction_in_vault(
     check_manual_class(classification)?;
 
     store.ensure_loaded()?;
+    // A row the phone sent is the phone's to change: kept here at once, sent to the phone.
+    let routed = store.correct_phone_row(tx_id, |id| MoneyOp::Classify {
+        tx: id.to_string(),
+        class: classification,
+    })?;
+    if routed.is_some() {
+        let transaction = store
+            .transactions_vault()
+            .transactions
+            .iter()
+            .find(|t| t.id == tx_id)
+            .cloned()
+            .ok_or_else(|| "Transaction not found".to_string())?;
+        return Ok(CorrectionResult {
+            updated_count: 1,
+            transaction,
+        });
+    }
     let window = store.config().transfer_match_window_minutes;
-    let transaction = correct_transaction(
-        store.transactions_vault_mut(),
-        tx_id,
-        classification,
-        window,
-    )?;
+    let transaction =
+        store.with_own_rows(|vault| correct_transaction(vault, tx_id, classification, window))?;
     store.save_transactions_vault()?;
 
     Ok(CorrectionResult {
@@ -261,7 +295,10 @@ pub fn phone_resolve_liability_event(
         .lock()
         .map_err(crate::state::poison_error)?;
     ensure_vault_dir(&app, &mut store)?;
-    resolve_liability_event_in_vault(&mut store, &event_id, linked_tx_id.as_deref(), ignore)
+    let result =
+        resolve_liability_event_in_vault(&mut store, &event_id, linked_tx_id.as_deref(), ignore)?;
+    send_to_phones(&app, &mut store);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -278,13 +315,33 @@ pub fn phone_apply_transaction_correction(
         .lock()
         .map_err(crate::state::poison_error)?;
     ensure_vault_dir(&app, &mut store)?;
-    apply_transaction_correction_in_vault(
+    let result = apply_transaction_correction_in_vault(
         &mut store,
         &tx_id,
         classification,
         category.as_deref(),
         apply_to_similar.unwrap_or(false),
-    )
+    )?;
+    send_to_phones(&app, &mut store);
+    Ok(result)
+}
+
+/// Hand the corrections waiting for a phone to the link. The vault stays locked only to
+/// read who is waiting; sending is for the link's own task.
+fn send_to_phones(app: &AppHandle, store: &mut VaultStore) {
+    let devices = store.take_to_send();
+    if devices.is_empty() {
+        return;
+    }
+    let Some(link) = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>() else {
+        return;
+    };
+    let link = link.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        for device in devices {
+            link.send_corrections(&device).await;
+        }
+    });
 }
 
 // ============================================================================
