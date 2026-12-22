@@ -610,6 +610,15 @@ impl VaultStore {
         self.phone_sync.get(device_id).cloned()
     }
 
+    /// The phone's last Money settings, without copying its row list.
+    pub fn money_config_of(
+        &mut self,
+        device_id: &str,
+    ) -> Option<anyleap_proto::money::wire::MoneyConfigWire> {
+        self.ensure_loaded().ok()?;
+        self.phone_sync.get(device_id)?.config.clone()
+    }
+
     /// `(last batch ms, settings known, has an enabled source)` of a phone, without copying
     /// its row list.
     pub fn money_overview_of(&mut self, device_id: &str) -> Option<(i64, bool, bool, usize)> {

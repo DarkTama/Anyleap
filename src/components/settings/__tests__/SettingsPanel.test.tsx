@@ -41,7 +41,9 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneDeleteAllNotificationData: () => mockPhoneDeleteAllNotificationData(),
 }));
 const mockSetTransferFoldersConfig = vi.fn(async () => {});
+const mockMoneyCovered = vi.fn(async () => [] as string[]);
 vi.mock("@/lib/tauri", () => ({
+  phoneLinkMoneyCovered: () => mockMoneyCovered(),
   getSystemResolution: vi.fn(async () => [1920, 1080]),
   getScrollMultiplier: vi.fn(async () => null),
   setScrollFeel: vi.fn(async () => null),
@@ -698,6 +700,36 @@ describe("relabelled controls keep writing the same stored key", () => {
     await act(async () => confirm2.click());
     expect(useAppStore.getState().notificationStorage.perApp["com.example.manual2"]).toBeUndefined();
     expect(mockPhoneDeleteAppNotificationData).not.toHaveBeenCalled();
+  });
+
+  it("tells which of its apps the phone reads now, so a switch there does not look broken", async () => {
+    mockMoneyCovered.mockResolvedValue(["com.example.shop"]);
+    const source = {
+      id: "src_bank_1",
+      type: "bank" as const,
+      ruleTemplate: "generic_bank",
+      enabled: true,
+    };
+    const policy = {
+      retention: "transactions" as const,
+      retentionDays: 30 as const,
+      sensitive: true,
+      moneySources: [source],
+    };
+    useAppStore.getState().setNotificationStorage({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: true,
+      perApp: { "com.example.shop": policy, "com.example.bank": policy },
+    });
+    await mount();
+    await act(async () => {});
+    const notes = [...el.querySelectorAll('[data-testid="phone-reads-note"]')];
+    expect(notes).toHaveLength(1);
+    expect(notes[0].textContent).toContain("Your phone reads this app while it is connected");
+    expect(notes[0].closest("[data-app-policy-row]")?.getAttribute("data-app-policy-row")).toBe(
+      "com.example.shop",
+    );
+    mockMoneyCovered.mockResolvedValue([]);
   });
 
   it("migrates invalid perApp entries on load: drops empty ones and keeps ones with saved data", async () => {

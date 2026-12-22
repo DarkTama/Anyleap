@@ -587,6 +587,11 @@ struct Heard {
     money_corrected: Mutex<Vec<(anyleap_proto::money::wire::MoneyOp, ActionResult)>>,
     /// The `up_to` of the last batch sent.
     money_up_to: Mutex<u64>,
+    /// Every `SetMoneySources` asked for, in order.
+    money_sources_set: Mutex<Vec<(String, Vec<anyleap_proto::money::types::MoneySourceConfig>)>>,
+    /// What the next `SetMoneySources` are answered with, in order; `None` is no answer at all.
+    /// Empty: `Ok`.
+    money_source_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
     /// What the next corrections are answered with, in order; `None` is no answer at all.
     money_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
 }
@@ -677,11 +682,22 @@ impl LinkListener for Recorder {
     }
     fn on_set_money_sources(
         &self,
-        _pc_id: String,
-        _id: u32,
-        _package: String,
-        _sources: Vec<anyleap_proto::money::types::MoneySourceConfig>,
+        pc_id: String,
+        id: u32,
+        package: String,
+        sources: Vec<anyleap_proto::money::types::MoneySourceConfig>,
     ) {
+        let h = &self.1;
+        h.money_sources_set.lock().unwrap().push((package, sources));
+        let answer = h
+            .money_source_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Some(ActionResult::Ok));
+        if let (Some(result), Some(phone)) = (answer, h.phone.lock().unwrap().upgrade()) {
+            phone.send_action_result(pc_id, id, result);
+        }
     }
     fn on_correct_money(&self, pc_id: String, id: u32, op: anyleap_proto::money::wire::MoneyOp) {
         let h = &self.1;
@@ -2649,6 +2665,7 @@ mod money_link {
     use super::*;
     use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
     use crate::phone_link::linking::companion_serial;
+    use crate::phone_link::money_sources::CopyReport;
     use anyleap_proto::money::book::MoneyBook;
     use anyleap_proto::money::types::{MoneySourceConfig, MoneySourceType, TxClassification};
     use anyleap_proto::money::wire::{
@@ -2703,11 +2720,23 @@ mod money_link {
 
     /// A vault in a temporary folder, wired to `desk`.
     fn vault_for(desk: &Desk) -> Vault {
+        vault_with(desk, Default::default())
+    }
+
+    /// The same, with this PC's own Money sources.
+    fn vault_with(
+        desk: &Desk,
+        per_app: std::collections::HashMap<
+            String,
+            anyleap_proto::money::types::AppNotificationPolicy,
+        >,
+    ) -> Vault {
         let mut store = VaultStore::new_with_dir(desk.dir.join("vault"));
         store
             .apply_config(
                 NotificationStorageConfig {
                     history_enabled: true,
+                    per_app,
                     // The made-up rows are years old.
                     transaction_retention:
                         anyleap_proto::money::types::TransactionRetention::Forever,
@@ -2888,11 +2917,23 @@ mod money_link {
         rows: i64,
         prepare: impl FnOnce(&MoneyBook),
     ) -> (Arc<Companion>, String, String, Arc<MoneyBook>) {
+        connected_with(desk, heard, rows, config(), prepare).await
+    }
+
+    async fn connected_with(
+        desk: &Desk,
+        heard: &Arc<Heard>,
+        rows: i64,
+        cfg: MoneyConfigWire,
+        prepare: impl FnOnce(&MoneyBook),
+    ) -> (Arc<Companion>, String, String, Arc<MoneyBook>) {
         let id = new_phone();
         let device = phone_id(&id);
         let book = MoneyBook::open(None, companion_serial(&device)).unwrap();
-        book.set_config(config());
-        assert!(book.ingest((1..=rows).map(spent).collect(), T0 + 5000));
+        book.set_config(cfg.clone());
+        if rows > 0 {
+            assert!(book.ingest((1..=rows).map(spent).collect(), T0 + 5000));
+        }
         prepare(&book);
         *heard.book.lock().unwrap() = Some(book.clone());
         let (_, token, _) = desk.link.start_pairing().await.unwrap();
@@ -2913,7 +2954,7 @@ mod money_link {
             .await
             .unwrap();
         phone.set_pcs(vec![paired.clone()]);
-        phone.set_money_config(config());
+        phone.set_money_config(cfg);
         (phone, paired.pc_id, device, book)
     }
 
@@ -3129,6 +3170,249 @@ mod money_link {
         })
         .await;
         phone.shutdown();
+    }
+
+    use anyleap_proto::money::types::AppNotificationPolicy;
+
+    fn bank_source(id: &str) -> MoneySourceConfig {
+        MoneySourceConfig {
+            id: id.into(),
+            source_type: MoneySourceType::Bank,
+            rule_template: "generic_bank".into(),
+            enabled: true,
+            label: None,
+        }
+    }
+
+    const WALLET: &str = "com.example.wallet";
+    const GONE: &str = "com.example.removed";
+    const SHORT: Duration = Duration::from_millis(400);
+
+    fn policy(ids: &[&str]) -> AppNotificationPolicy {
+        AppNotificationPolicy {
+            money_sources: ids.iter().map(|id| bank_source(id)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn phone_config(apps: &[(&str, &[&str])]) -> MoneyConfigWire {
+        MoneyConfigWire {
+            revision: 1,
+            apps: apps
+                .iter()
+                .map(|(package, ids)| MoneyAppSources {
+                    package: package.to_string(),
+                    sources: ids.iter().map(|id| bank_source(id)).collect(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A phone with `with` as its Money sources, this PC's own `own`, the phone's apps and
+    /// (when `manage`) the right to change them.
+    async fn sources_phone(
+        manage: bool,
+        with: &[(&str, &[&str])],
+        own: &[(&str, &[&str])],
+    ) -> (Desk, Arc<Heard>, Arc<Companion>, String, String) {
+        let desk = desk();
+        let per_app = own
+            .iter()
+            .map(|(p, ids)| (p.to_string(), policy(ids)))
+            .collect();
+        let _vault = vault_with(&desk, per_app);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, pc_id, device, _book) =
+            connected_with(&desk, &heard, 0, phone_config(with), |_| {}).await;
+        phone.set_forwarding_apps(apps(&[(BANK, true), (WALLET, true)]));
+        phone.set_managers(if manage { vec![pc_id] } else { vec![] });
+        let serial = companion_serial(&device);
+        let shown = with.iter().filter(|(_, ids)| !ids.is_empty()).count();
+        until("the phone's list and settings", || {
+            desk.link.money_sources(&serial).is_some_and(|s| {
+                s.apps.len() == shown && s.phone_apps.len() == 2 && s.can_manage == manage
+            })
+        })
+        .await;
+        (desk, heard, phone, device, serial)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_phones_sources_show_also_while_it_is_offline_and_are_never_stored_here() {
+        let (desk, heard, phone, device, serial) =
+            sources_phone(false, &[(BANK, &["bank_1"])], &[]).await;
+        let view = desk.link.money_sources(&serial).unwrap();
+        assert_eq!(view.apps[0].package, BANK);
+        assert_eq!(view.apps[0].label, format!("Label of {BANK}"));
+        assert_eq!(view.apps[0].sources, vec![bank_source("bank_1")]);
+        assert!(view.connected && !view.can_manage && view.capture_on);
+        assert_eq!(view.phone_apps.len(), 2);
+        // A request without the right is refused by the phone and changes nothing here.
+        heard
+            .money_source_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(ActionResult::NotAllowed));
+        let err = desk
+            .link
+            .set_money_sources(&serial, BANK, vec![], SHORT)
+            .await
+            .unwrap_err();
+        assert!(err.contains("May manage settings"), "{err}");
+        assert_eq!(
+            desk.link.money_sources(&serial).unwrap().apps[0]
+                .sources
+                .len(),
+            1
+        );
+        // The phone goes away: the last known sources stay, read-only.
+        phone.shutdown();
+        until("offline", || {
+            desk.link
+                .money_sources(&serial)
+                .is_some_and(|s| !s.connected)
+        })
+        .await;
+        let offline = desk.link.money_sources(&serial).unwrap();
+        assert_eq!(offline.apps[0].sources.len(), 1);
+        assert!(!offline.can_manage);
+        let _ = device;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_request_replaces_the_sources_of_one_app_and_answers_have_their_words() {
+        let (desk, heard, _phone, _device, serial) =
+            sources_phone(true, &[(BANK, &["bank_1"])], &[]).await;
+        let two = vec![bank_source("bank_1"), bank_source("bank_2")];
+        desk.link
+            .set_money_sources(&serial, BANK, two.clone(), SHORT)
+            .await
+            .unwrap();
+        assert_eq!(
+            *heard.money_sources_set.lock().unwrap(),
+            vec![(BANK.to_string(), two)]
+        );
+        // Nothing is kept here first: the card shows what the phone sent last.
+        assert_eq!(
+            desk.link.money_sources(&serial).unwrap().apps[0]
+                .sources
+                .len(),
+            1
+        );
+        let ask = |answer: Option<ActionResult>| {
+            heard.money_source_answers.lock().unwrap().push_back(answer);
+        };
+        ask(Some(ActionResult::NotAllowed));
+        let denied = desk
+            .link
+            .set_money_sources(&serial, BANK, vec![], SHORT)
+            .await;
+        assert!(denied.unwrap_err().contains("May manage settings"));
+        ask(Some(ActionResult::Gone));
+        let gone = desk
+            .link
+            .set_money_sources(&serial, BANK, vec![], SHORT)
+            .await;
+        assert_eq!(gone.unwrap_err(), "This app is no longer on the phone");
+        ask(None);
+        let silent = desk
+            .link
+            .set_money_sources(&serial, BANK, vec![], SHORT)
+            .await;
+        assert_eq!(silent.unwrap_err(), "The phone did not answer");
+        // Two sources with one id are refused here, before anything is sent.
+        let before = heard.money_sources_set.lock().unwrap().len();
+        let twice = vec![bank_source("same"), bank_source("same")];
+        let dup = desk
+            .link
+            .set_money_sources(&serial, BANK, twice, SHORT)
+            .await;
+        assert!(dup.is_err());
+        assert_eq!(heard.money_sources_set.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn copy_takes_all_apps_in_one_go_and_names_the_ones_the_phone_lacks() {
+        let own: &[(&str, &[&str])] = &[
+            (BANK, &["src_bank_1"]),
+            (WALLET, &["src_ewallet_1"]),
+            (GONE, &["src_bank_1"]),
+        ];
+        let (desk, heard, _phone, _device, serial) = sources_phone(true, &[], own).await;
+        let report = desk.link.copy_money_sources(&serial, SHORT).await.unwrap();
+        assert_eq!(
+            report,
+            CopyReport {
+                copied: 2,
+                missing: vec![GONE.to_string()],
+                stopped: None
+            }
+        );
+        let sent: Vec<String> = heard
+            .money_sources_set
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert_eq!(sent, vec![BANK.to_string(), WALLET.to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_that_stops_halfway_says_so_and_a_second_one_adds_only_the_rest() {
+        let own: &[(&str, &[&str])] = &[(BANK, &["src_bank_1"]), (WALLET, &["src_ewallet_1"])];
+        let (desk, heard, phone, _device, serial) = sources_phone(true, &[], own).await;
+        heard
+            .money_source_answers
+            .lock()
+            .unwrap()
+            .extend([Some(ActionResult::Ok), None]);
+        let report = desk.link.copy_money_sources(&serial, SHORT).await.unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(report.stopped.as_deref(), Some("The phone did not answer"));
+        assert_eq!(heard.money_sources_set.lock().unwrap().len(), 2);
+        // The phone took the first app: its next settings say so.
+        phone.set_money_config(phone_config(&[(BANK, &["src_bank_1"])]));
+        until("the phone's new settings", || {
+            desk.link
+                .money_sources(&serial)
+                .is_some_and(|s| s.apps.len() == 1)
+        })
+        .await;
+        let again = desk.link.copy_money_sources(&serial, SHORT).await.unwrap();
+        assert_eq!(again.copied, 1);
+        assert_eq!(again.stopped, None);
+        let last = heard
+            .money_sources_set
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(last.0, WALLET);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn copy_needs_the_right_and_sends_nothing_without_it() {
+        let own: &[(&str, &[&str])] = &[(BANK, &["src_bank_1"])];
+        let (desk, heard, _phone, _device, serial) = sources_phone(false, &[], own).await;
+        let err = desk
+            .link
+            .copy_money_sources(&serial, SHORT)
+            .await
+            .unwrap_err();
+        assert!(err.contains("May manage settings"), "{err}");
+        assert!(heard.money_sources_set.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_apps_a_connected_phone_reads_are_listed_for_the_settings_page() {
+        let (desk, _heard, phone, _device, _serial) =
+            sources_phone(false, &[(BANK, &["bank_1"]), (WALLET, &[])], &[]).await;
+        assert_eq!(desk.link.money_covered(), vec![BANK.to_string()]);
+        phone.shutdown();
+        until("the phone is gone", || desk.link.money_covered().is_empty()).await;
     }
 
     #[tokio::test]

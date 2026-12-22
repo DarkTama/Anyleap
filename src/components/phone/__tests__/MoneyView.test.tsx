@@ -668,6 +668,43 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       expect(container.textContent).toContain("Waiting for the phone");
     });
 
+    it("says saving is off on this PC when the phone has sources, and offers the setting", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "waiting",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: true,
+        pending: 0,
+      });
+      const open = vi.fn();
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" onOpenSettings={open} />);
+      });
+      await flush();
+      expect(container.textContent).toContain("Saving is off on this PC");
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      const go = [...container.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Open Settings"),
+      )!;
+      await act(async () => go.click());
+      expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    it("still asks to set up Money tracking when saving is off and the phone has no sources", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "noSources",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+        pending: 0,
+      });
+      await show();
+      expect(container.textContent).toContain("Set up Money tracking");
+      expect(container.textContent).not.toContain("Saving is off on this PC");
+    });
+
     it("tells a phone that is too old, or has no sources, instead of showing nothing", async () => {
       useAppStore.getState().setNotificationStorage(enabledStorage());
       mockPhoneGetTransactions.mockResolvedValue(EMPTY);

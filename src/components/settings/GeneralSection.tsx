@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { phoneLinkMoneyCovered } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -178,6 +179,24 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       cancelled = true;
     };
   }, [onlineSerial]);
+
+  // The apps a connected phone reads for Money now: this PC leaves them to the phone.
+  const [phoneReads, setPhoneReads] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      void Promise.resolve(phoneLinkMoneyCovered?.())
+        .then((list) => {
+          if (!cancelled && Array.isArray(list)) setPhoneReads(new Set(list));
+        })
+        .catch(() => {});
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", load);
+    };
+  }, []);
 
   // Drop invalid per-app entries that have no saved vault data; keep those with saved data.
   useEffect(() => {
@@ -624,6 +643,13 @@ export function GeneralSection({ show }: { show: ShowFn }) {
             )}
           </div>
         </div>
+
+        {phoneReads.has(pkg) && policy.moneySources.some((s) => s.enabled) && (
+          <p data-testid="phone-reads-note" className="text-[11px] text-text-muted">
+            Your phone reads this app while it is connected, so this PC leaves it to the phone.
+            The sources here apply again when the phone is away.
+          </p>
+        )}
 
         {isConfigured &&
           policy.retention === "transactions" &&

@@ -164,7 +164,8 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [ ] Money dashboard (optional biometric lock) and Money sources on the phone
 - [x] `since_seq` / `ack_seq` sync into each PC's DPAPI store (PC end: money cursor and pending corrections live in the transactions file; batches taken only from a known place)
 - [x] Corrections reach the phone every time (PC end, review fixes: a choice made again is sent again, a kept correction is retried once a minute, ones carried from a twin go out when the exchange ends, bill links follow their transaction's phone id, a cut batch keeps its cursor, money commands off the main thread, "N changes wait for the phone")
-- [ ] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is Task 6)
+- [x] Managed Money sources from the PC (code, Task 6: card on Overview with add, name, on/off, remove and "Copy from this PC"; mixed-setup note; "Saving is off on this PC" wording; the settings page names the apps the phone reads)
+- [x] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is the Money sources card)
 
 ### Phase 4 — Media & sharing
 - [ ] Gallery with Photo Picker fallback

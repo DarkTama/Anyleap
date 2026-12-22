@@ -5,6 +5,7 @@ pub mod dnd;
 pub mod end_dnd;
 pub mod linking;
 pub mod money;
+pub mod money_sources;
 pub mod notifs;
 pub mod pairing;
 pub mod server;

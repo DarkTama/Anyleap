@@ -321,6 +321,33 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     </footer>
   );
 
+  // The phone has sources, but nothing is kept on this PC while saving is off.
+  if (!canLoad && link?.phoneHasSources) {
+    return (
+      <div className="flex flex-1 flex-col justify-between gap-4 p-4">
+        <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-ink-700 bg-ink-900 p-8 text-center">
+          <Wallet className="mb-3 h-9 w-9 text-gold-400" aria-hidden="true" />
+          <h2 className="text-sm font-semibold text-text-strong">Saving is off on this PC</h2>
+          <p className="mt-1.5 max-w-md text-xs text-text-muted">
+            The phone has Money sources, but this PC does not save notification data, so its
+            Money is not kept here. Turn on saving in Settings to see it on this PC.
+          </p>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="btn-tactile mt-4 inline-flex items-center gap-1.5 rounded-lg border border-gold-400 bg-gold-400 px-3.5 py-2 text-xs font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer"
+            >
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+              Open Settings → General
+            </button>
+          )}
+        </div>
+        {disclaimerFooter}
+      </div>
+    );
+  }
+
   if (showSetup) {
     return (
       <div className="flex flex-1 flex-col justify-between gap-4 p-4">

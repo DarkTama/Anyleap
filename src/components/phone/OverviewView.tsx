@@ -31,6 +31,7 @@ import {
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { CompanionDndCard } from "./CompanionDndCard";
+import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
 import { logActivity } from "@/stores/activityStore";
 import { isCompanionSerial } from "@/lib/deviceStatus";
@@ -660,6 +661,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
 
         <CompanionDndCard serial={serial} onShownChange={setDndCardShown} />
         <CompanionSettingsCard serial={serial} />
+        <CompanionMoneySourcesCard serial={serial} />
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

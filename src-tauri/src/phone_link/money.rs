@@ -711,7 +711,7 @@ impl PhoneLink {
         *self.money.vault.lock().unwrap() = Some(access);
     }
 
-    fn with_vault<R>(&self, f: impl FnOnce(&mut VaultStore) -> R) -> Option<R> {
+    pub(super) fn with_vault<R>(&self, f: impl FnOnce(&mut VaultStore) -> R) -> Option<R> {
         let access = self.money.vault.lock().unwrap().clone()?;
         let (mut f, mut out) = (Some(f), None);
         access(&mut |vault| {
@@ -825,7 +825,7 @@ impl PhoneLink {
     }
 
     /// The phone speaks a version that has Money.
-    fn has_money(&self, device_id: &str) -> bool {
+    pub(super) fn has_money(&self, device_id: &str) -> bool {
         self.server()
             .and_then(|s| s.peer_proto(device_id))
             .is_some_and(|v| v >= MONEY_PROTO)

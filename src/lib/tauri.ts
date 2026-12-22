@@ -445,6 +445,51 @@ export const phoneLinkSettings = (serial: string) =>
 export const phoneLinkSetForwarding = (serial: string, pkg: string, forwarded: boolean) =>
   invoke<void>("phone_link_set_forwarding", { serial, package: pkg, forwarded });
 
+/** One Money source on the phone: the same fields as this PC's own. */
+export interface PhoneMoneySource {
+  id: string;
+  type: "bank" | "ewallet" | "paylater" | "credit_card";
+  ruleTemplate: string;
+  enabled: boolean;
+  label?: string | null;
+}
+
+/** What the Money sources card shows, from the phone's last Money settings. */
+export interface PhoneMoneySources {
+  /** Apps with at least one source. */
+  apps: Array<{ package: string; label: string; sources: PhoneMoneySource[] }>;
+  /** Every app on the phone, to add a source to. */
+  phoneApps: Array<{ package: string; label: string }>;
+  captureOn: boolean;
+  /** This PC may change the sources. False while the phone is offline. */
+  canManage: boolean;
+  connected: boolean;
+}
+
+/** How a copy of this PC's sources to the phone went. */
+export interface MoneySourcesCopyReport {
+  /** Apps whose sources the phone took. */
+  copied: number;
+  /** Apps of this PC that the phone does not have (packages). */
+  missing: string[];
+  /** Why it stopped before the end, if it did. */
+  stopped: string | null;
+}
+
+/** `null`: not a paired phone, or it sent no Money settings (too old for Money). */
+export const phoneLinkMoneySources = (serial: string) =>
+  invoke<PhoneMoneySources | null>("phone_link_money_sources", { serial });
+/** Replace the sources of one app. Nothing changes here until the phone's next settings. */
+export const phoneLinkSetMoneySources = (
+  serial: string,
+  pkg: string,
+  sources: PhoneMoneySource[],
+) => invoke<void>("phone_link_set_money_sources", { serial, package: pkg, sources });
+export const phoneLinkCopyMoneySources = (serial: string) =>
+  invoke<MoneySourcesCopyReport>("phone_link_copy_money_sources", { serial });
+/** The apps the connected phones read for Money now. */
+export const phoneLinkMoneyCovered = () => invoke<string[]>("phone_link_money_covered");
+
 /** The phone's last reported Do Not Disturb state. */
 export interface CompanionDnd {
   on: boolean;
