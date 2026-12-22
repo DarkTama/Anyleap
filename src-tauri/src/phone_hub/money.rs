@@ -5,7 +5,7 @@ use std::path::Path;
 use anyleap_proto::money::wire::MoneyOp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 use crate::phone_files::parse_dumpsys_notifications_rich;
 use crate::phone_hub::poller::PhoneHubNotification;
@@ -187,7 +187,7 @@ pub fn resolve_liability_event_in_vault(
     }
     store.ensure_loaded()?;
     if let Some(tx) = linked_tx_id.filter(|_| !ignore) {
-        if store.is_phone_row(tx) != store.is_phone_row(event_id) {
+        if !store.same_owner(tx, event_id) {
             return Err("Link a bill to a transaction from the same phone".to_string());
         }
     }
@@ -260,70 +260,93 @@ pub fn apply_transaction_correction_in_vault(
 }
 
 #[tauri::command]
-pub fn phone_get_transactions(
+pub async fn phone_get_transactions(
     app: AppHandle,
-    state: State<'_, PhoneHubState>,
     hw_serial: Option<String>,
     currency: Option<String>,
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<MoneyVaultSnapshot, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    build_money_snapshot(
-        &mut store,
-        hw_serial.as_deref(),
-        currency.as_deref(),
-        from_ms,
-        to_ms,
-    )
+    // One batch from a phone can hold the vault for over a second: not on the main thread.
+    run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        build_money_snapshot(
+            &mut store,
+            hw_serial.as_deref(),
+            currency.as_deref(),
+            from_ms,
+            to_ms,
+        )
+    })
+    .await
+}
+
+/// A command's vault work, off the main thread.
+async fn run_blocking<R: Send + 'static>(
+    work: impl FnOnce() -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn phone_resolve_liability_event(
+pub async fn phone_resolve_liability_event(
     app: AppHandle,
-    state: State<'_, PhoneHubState>,
     event_id: String,
     linked_tx_id: Option<String>,
     ignore: bool,
 ) -> Result<LiabilityResolveResult, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    let result =
-        resolve_liability_event_in_vault(&mut store, &event_id, linked_tx_id.as_deref(), ignore)?;
-    send_to_phones(&app, &mut store);
-    Ok(result)
+    run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        let result = resolve_liability_event_in_vault(
+            &mut store,
+            &event_id,
+            linked_tx_id.as_deref(),
+            ignore,
+        )?;
+        send_to_phones(&app, &mut store);
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn phone_apply_transaction_correction(
+pub async fn phone_apply_transaction_correction(
     app: AppHandle,
-    state: State<'_, PhoneHubState>,
     tx_id: String,
     classification: Option<TxClassification>,
     category: Option<String>,
     apply_to_similar: Option<bool>,
 ) -> Result<CorrectionResult, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    let result = apply_transaction_correction_in_vault(
-        &mut store,
-        &tx_id,
-        classification,
-        category.as_deref(),
-        apply_to_similar.unwrap_or(false),
-    )?;
-    send_to_phones(&app, &mut store);
-    Ok(result)
+    run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        let result = apply_transaction_correction_in_vault(
+            &mut store,
+            &tx_id,
+            classification,
+            category.as_deref(),
+            apply_to_similar.unwrap_or(false),
+        )?;
+        send_to_phones(&app, &mut store);
+        Ok(result)
+    })
+    .await
 }
 
 /// Hand the corrections waiting for a phone to the link. The vault stays locked only to

@@ -800,6 +800,44 @@ mod on_disk {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_bill_is_not_linked_to_another_phones_transaction() {
+        use crate::phone_hub::money::resolve_liability_event_in_vault as resolve;
+        let dir = folder("two_phones");
+        let mut store = store_in(&dir, true);
+        let bill = batch(
+            "e",
+            1,
+            false,
+            vec![
+                MoneyRecord::Event(event("ev1", "companion-dev1::e::1")),
+                MoneyRecord::Tx(tx("n1", "companion-dev1::k::1", 1001)),
+            ],
+        );
+        put(&mut store, bill);
+        let theirs = batch(
+            "f",
+            1,
+            false,
+            vec![MoneyRecord::Tx(tx("n2", "companion-dev2::k::2", 1002))],
+        );
+        let other = Names {
+            from: "companion-dev2",
+            to: "HW2",
+        };
+        store
+            .store_money_batch("dev2", &other, theirs, NOW_MS)
+            .unwrap();
+        // Another phone's row: refused, and nothing is queued for either phone.
+        let err = resolve(&mut store, "ev1", Some("n2"), false).unwrap_err();
+        assert!(err.contains("same phone"), "{err}");
+        assert!(store.take_to_send().is_empty());
+        // The phone's own row works.
+        resolve(&mut store, "ev1", Some("n1"), false).unwrap();
+        assert_eq!(store.take_to_send(), vec!["dev1".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn queue_pending(store: &mut VaultStore) {
         let made = store
             .correct_phone_row("n1", |id| MoneyOp::Classify {
@@ -968,6 +1006,65 @@ mod on_disk {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A first sync of 3,000 rows into a vault that already has 3,000 rows, in batches of
+    /// 500: once with all-new rows and once with the PC's own twins of every one. Run with
+    /// `cargo test --release -- --ignored time_a_first_sync --nocapture`. Counts and
+    /// milliseconds only.
+    #[test]
+    #[ignore]
+    fn time_a_first_sync_of_3000_rows_into_3000_rows() {
+        for twins in [false, true] {
+            let dir = folder(if twins { "first_twins" } else { "first_new" });
+            let mut store = VaultStore::new_with_dir(dir.clone());
+            store
+                .apply_config(
+                    NotificationStorageConfig {
+                        history_enabled: true,
+                        transaction_retention: TransactionRetention::Forever,
+                        ..Default::default()
+                    },
+                    T0,
+                )
+                .unwrap();
+            for i in 0..3000i64 {
+                let mut t = tx(&format!("own{i}"), &format!("HW1::k{i}::{i}"), 1000 + i);
+                t.timestamp_ms = (T0 + i) * 1000;
+                store.transactions_vault_mut().transactions.push(t);
+            }
+            store.save_transactions_vault().unwrap();
+            let total = std::time::Instant::now();
+            for round in 0..6i64 {
+                let records: Vec<MoneyRecord> = (0..500i64)
+                    .map(|i| {
+                        let n = round * 500 + i;
+                        let key = if twins { n } else { 10_000 + n };
+                        MoneyRecord::Tx(tx(
+                            &format!("ph{n}"),
+                            &format!("companion-dev1::k{key}::{key}"),
+                            1000 + n,
+                        ))
+                    })
+                    .collect();
+                let up_to = (round as u64 + 1) * 500;
+                let b = built_from(round as u64 * 500, batch("e", up_to, round < 5, records));
+                let started = std::time::Instant::now();
+                store
+                    .store_money_batch("dev1", &names(), b, NOW_MS)
+                    .unwrap();
+                eprintln!(
+                    "twins={twins} batch {round}: {} rows in the vault, {} ms",
+                    store.transactions_vault().transactions.len(),
+                    started.elapsed().as_millis()
+                );
+            }
+            eprintln!(
+                "twins={twins}: 3000 rows in {} ms",
+                total.elapsed().as_millis()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Run by hand in a release build: `cargo test --release --lib time_a_full_batch -- --ignored
     /// --nocapture`. Counts and milliseconds only.
     #[test]
@@ -1060,4 +1157,103 @@ mod on_disk {
         time("twins", twins, 2000);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn a_bill_link_is_kept_on_the_pc_until_its_transaction_is_the_phones() {
+    let (mut vault, mut sync) = linked_pair();
+    // The bill comes first, the transaction it is linked to is still the PC's own row.
+    let ev = event("new_ev", "companion-dev1::e::1");
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, false, vec![MoneyRecord::Event(ev)]),
+    );
+    let link = |tx: &str| MoneyOp::Resolve {
+        event: "new_ev".into(),
+        tx: Some(tx.into()),
+        ignore: false,
+    };
+    assert_eq!(sync.pending, vec![link("old_tx")]);
+    // The exchange has ended and the phone does not know "old_tx": nothing is sent.
+    assert!(sendable(&sync).is_empty());
+    // The user's link stays on the PC and is laid over a newer version of the bill.
+    let newer = event("new_ev", "companion-dev1::e::1");
+    store(
+        &mut vault,
+        &mut sync,
+        built_from(1, batch("e", 2, false, vec![MoneyRecord::Event(newer)])),
+    );
+    let linked = vault
+        .liability_events
+        .iter()
+        .find(|e| e.id == "new_ev")
+        .unwrap();
+    assert_eq!(linked.linked_tx_id.as_deref(), Some("old_tx"));
+    assert!(sendable(&sync).is_empty());
+}
+
+#[test]
+fn a_bill_link_follows_its_transaction_when_the_bill_comes_first() {
+    let (mut vault, mut sync) = linked_pair();
+    let ev = event("new_ev", "companion-dev1::e::1");
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, true, vec![MoneyRecord::Event(ev)]),
+    );
+    let t = tx("new_tx", "companion-dev1::k::1", 5000);
+    store(
+        &mut vault,
+        &mut sync,
+        built_from(1, batch("e", 2, false, vec![MoneyRecord::Tx(t)])),
+    );
+    let want = MoneyOp::Resolve {
+        event: "new_ev".into(),
+        tx: Some("new_tx".into()),
+        ignore: false,
+    };
+    assert_eq!(sync.pending, vec![want.clone()]);
+    assert_eq!(sendable(&sync), vec![want]);
+    let linked = vault
+        .liability_events
+        .iter()
+        .find(|e| e.id == "new_ev")
+        .unwrap();
+    assert_eq!(linked.linked_tx_id.as_deref(), Some("new_tx"));
+}
+
+#[test]
+fn a_bill_link_follows_its_transaction_when_the_transaction_comes_first() {
+    let (mut vault, mut sync) = linked_pair();
+    let t = tx("new_tx", "companion-dev1::k::1", 5000);
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, true, vec![MoneyRecord::Tx(t)]),
+    );
+    let ev = event("new_ev", "companion-dev1::e::1");
+    store(
+        &mut vault,
+        &mut sync,
+        built_from(1, batch("e", 2, false, vec![MoneyRecord::Event(ev)])),
+    );
+    let want = MoneyOp::Resolve {
+        event: "new_ev".into(),
+        tx: Some("new_tx".into()),
+        ignore: false,
+    };
+    assert_eq!(sendable(&sync), vec![want]);
+}
+
+/// A PC with its own transaction and a bill the user linked to it by hand.
+fn linked_pair() -> (TransactionsVault, PhoneMoneySync) {
+    let mut old_ev = event("old_ev", "HW1::e::1");
+    old_ev.linked_tx_id = Some("old_tx".into());
+    old_ev.status = LiabilityEventStatus::Linked;
+    old_ev.manual_locked = true;
+    let mut vault = TransactionsVault::default();
+    vault.transactions.push(tx("old_tx", "HW1::k::1", 5000));
+    vault.liability_events.push(old_ev);
+    (vault, PhoneMoneySync::default())
 }

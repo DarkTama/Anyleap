@@ -618,6 +618,29 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       expect(line?.textContent).toMatch(/^Phone is offline, last synced /);
     });
 
+    it.each([
+      [1, "1 change waits for the phone"],
+      [3, "3 changes wait for the phone"],
+      [0, null],
+    ])("shows %i pending changes for a phone that did not take them yet", async (pending, text) => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "offline",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now() - 3_600_000,
+        phoneHasSources: true,
+        pending,
+      });
+      await show();
+      const line = container.querySelector('[data-testid="money-pending"]');
+      expect(line?.textContent ?? null).toBe(text);
+    });
+
     it("never asks a PC with synced rows to set up Money tracking", async () => {
       // This PC has no sources of its own; the rows are the phone's.
       useAppStore.getState().setNotificationStorage(syncedStorage());

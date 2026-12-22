@@ -12,6 +12,7 @@ import {
   formatDailyChartAriaSummary,
   formatMinorAmount,
   getSubAccountDisplayLabel,
+  moneyPendingLine,
   moneyStatusLine,
   needsMoneySetup,
   pickPrimaryCurrency,
@@ -338,6 +339,14 @@ describe("the phone's Money status lines", () => {
     );
     expect(moneyStatusLine({ state: "waiting", lastBatchMs: null }, now)).toContain("Waiting");
     expect(moneyStatusLine({ state: "none", lastBatchMs: null }, now)).toBeNull();
+  });
+
+  it("counts the changes that wait for the phone, with the right plural", () => {
+    expect(moneyPendingLine(0)).toBeNull();
+    expect(moneyPendingLine(undefined)).toBeNull();
+    expect(moneyPendingLine(1)).toBe("1 change waits for the phone");
+    expect(moneyPendingLine(2)).toBe("2 changes wait for the phone");
+    expect(moneyPendingLine(12)).toBe("12 changes wait for the phone");
   });
 
   it("asks for setup only when neither this PC nor the phone has a source and nothing is stored", () => {

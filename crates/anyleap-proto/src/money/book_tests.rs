@@ -837,3 +837,26 @@ fn a_row_carries_its_sub_account_and_the_class_the_user_chose() {
     assert_eq!(row.manual_class, Some(TxClassification::Transfer));
     assert!(row.corrected);
 }
+
+#[test]
+fn a_batch_that_is_cut_short_stops_its_cursor_at_the_last_item_kept() {
+    let b = book();
+    b.ingest(
+        (0..MAX_BATCH_ITEMS as i64 + 5)
+            .map(|i| spent(&format!("k{i}"), 100 + i, T0 + i))
+            .collect(),
+        NOW,
+    );
+    // A sender that does not keep to the limit: the receiver cuts, and must not move its
+    // cursor past what it kept.
+    let long = b.since_limited(None, 0, MAX_BATCH_ITEMS + 5, usize::MAX);
+    assert_eq!(long.items.len(), MAX_BATCH_ITEMS + 5);
+    assert!(!long.more);
+    let cut = cap_batch(long);
+    assert_eq!(cut.items.len(), MAX_BATCH_ITEMS);
+    assert_eq!(cut.up_to, cut.items.last().unwrap().seq);
+    assert!(cut.more);
+    // A batch within the limits is left alone.
+    let fine = all(&book());
+    assert_eq!(cap_batch(fine.clone()), fine);
+}

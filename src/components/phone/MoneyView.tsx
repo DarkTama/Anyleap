@@ -18,6 +18,7 @@ import {
   formatMinorAmount,
   formatMoneyTimestamp,
   getSubAccountDisplayLabel,
+  moneyPendingLine,
   moneyStatusLine,
   needsMoneySetup,
   pickPrimaryCurrency,
@@ -193,6 +194,7 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
         link?.phoneHasSources ?? false,
       ));
   const linkLine = link ? moneyStatusLine(link) : null;
+  const pendingLine = moneyPendingLine(link?.pending);
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_ROWS);
@@ -358,6 +360,11 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
             className="mr-auto text-xs text-text-muted"
           >
             {linkLine}
+          </span>
+        )}
+        {pendingLine && (
+          <span data-testid="money-pending" className="text-xs text-status-warning">
+            {pendingLine}
           </span>
         )}
         {isOffline && <span className="text-xs text-text-muted">Offline</span>}

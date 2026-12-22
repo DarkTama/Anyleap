@@ -347,7 +347,15 @@ pub fn cap_money_config(mut cfg: MoneyConfigWire) -> MoneyConfigWire {
 /// Applies the limits to a batch from the other side (a PC never sends one, but a receiver
 /// does not trust the sender): too many items, or text over the usual limits, are cut.
 pub fn cap_batch(mut batch: MoneyBatch) -> MoneyBatch {
-    batch.items.truncate(MAX_BATCH_ITEMS);
+    // Cut items must not be skipped by the cursor: it stops at the last one kept, and the
+    // receiver asks again.
+    if batch.items.len() > MAX_BATCH_ITEMS {
+        batch.items.truncate(MAX_BATCH_ITEMS);
+        if let Some(last) = batch.items.last() {
+            batch.up_to = last.seq;
+            batch.more = true;
+        }
+    }
     truncate_chars(&mut batch.epoch, MAX_TITLE_CHARS);
     batch
 }

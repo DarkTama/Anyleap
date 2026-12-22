@@ -131,6 +131,24 @@ pub fn ends(result: ActionResult) -> bool {
     matches!(result, ActionResult::Ok | ActionResult::Gone)
 }
 
+/// The corrections the phone can be told about: every id in them is one it knows. A bill
+/// linked to a transaction that is still only this PC's stays here, laid over the phone's
+/// versions of the bill, until that transaction has come from the phone too.
+pub fn sendable(sync: &PhoneMoneySync) -> Vec<MoneyOp> {
+    let known = |id: &String| sync.from_phone.contains(id);
+    sync.pending
+        .iter()
+        .filter(|op| match op {
+            MoneyOp::Classify { tx, .. } => known(tx),
+            MoneyOp::Resolve { event, tx, ignore } => {
+                known(event) && (*ignore || tx.as_ref().is_none_or(known))
+            }
+            MoneyOp::Nickname { .. } => true,
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn queue(sync: &mut PhoneMoneySync, op: MoneyOp) {
     sync.pending.retain(|p| !same_target(p, &op));
     sync.pending.push(op);
@@ -222,7 +240,11 @@ pub fn overlay(vault: &mut TransactionsVault, op: &MoneyOp) {
 
 /// The correction a hand edit on an old PC row becomes for the phone's twin of that row.
 fn carried_tx(old: &StoredTransaction, new_id: &str) -> Option<MoneyOp> {
-    (old.manual_classification.is_some()).then(|| MoneyOp::Classify {
+    // A bill link makes its transaction a debt payment by itself; the link is what is carried.
+    // Classifying it on the phone as well would take the link off again.
+    let by_a_link = old.manual_classification == Some(TxClassification::DebtPayment)
+        && old.linked_liability_event_id.is_some();
+    (old.manual_classification.is_some() && !by_a_link).then(|| MoneyOp::Classify {
         tx: new_id.to_string(),
         class: old.manual_classification,
     })
@@ -380,6 +402,14 @@ pub fn merge_records(
         carried.extend(carried_event(&old, &id, &tx_renamed));
     }
     rewrite_links(vault, sync, &tx_renamed, &ev_renamed, &pair_renamed);
+    // A link made earlier names the PC's row; the phone knows it by the id it sent.
+    for op in &mut sync.pending {
+        if let MoneyOp::Resolve { tx: Some(tx), .. } = op {
+            if let Some(new) = tx_renamed.get(tx.as_str()) {
+                *tx = new.clone();
+            }
+        }
+    }
     for op in carried {
         queue(sync, op);
     }
@@ -616,6 +646,9 @@ pub fn forget_rows(syncs: &mut PhoneSyncs, gone: impl Fn(&str) -> bool) {
 /// The first protocol version that has Money.
 const MONEY_PROTO: u32 = 6;
 
+/// How long a correction the phone did not take waits before the next try.
+const MONEY_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Runs a closure on this PC's vault. The app locks `PhoneHubState`'s vault; a test brings
 /// its own.
 pub type VaultAccess = Arc<dyn Fn(&mut dyn FnMut(&mut VaultStore)) + Send + Sync>;
@@ -637,6 +670,10 @@ pub(super) struct MoneyLink {
     corrections: tokio::sync::Mutex<()>,
     /// The name each connected phone's covered apps were set under.
     keys: Mutex<HashMap<String, String>>,
+    /// How long a kept correction waits before the next try; tests shorten it.
+    retry_after: Mutex<Option<std::time::Duration>>,
+    /// The phones a retry timer runs for.
+    retrying: Mutex<HashSet<String>>,
     /// What went out on each phone's current connection: it is not sent again on it.
     sent: Mutex<HashMap<String, Vec<MoneyOp>>>,
 }
@@ -652,6 +689,20 @@ pub struct PhoneMoneyStatus {
     pub last_batch_ms: Option<i64>,
     /// The phone has Money sources set up.
     pub phone_has_sources: bool,
+    /// Corrections made here that the phone has not taken yet.
+    pub pending: usize,
+}
+
+impl PhoneMoneyStatus {
+    fn none() -> Self {
+        PhoneMoneyStatus {
+            state: "none",
+            phone_name: None,
+            last_batch_ms: None,
+            phone_has_sources: false,
+            pending: 0,
+        }
+    }
 }
 
 impl PhoneLink {
@@ -681,6 +732,16 @@ impl PhoneLink {
             .await
             .ok()
             .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_money_retry(&self, after: std::time::Duration) {
+        *self.money.retry_after.lock().unwrap() = Some(after);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn money_retrying(&self, device_id: &str) -> bool {
+        self.money.retrying.lock().unwrap().contains(device_id)
     }
 
     pub(super) fn start_money_worker(self: &Arc<Self>) {
@@ -752,7 +813,10 @@ impl PhoneLink {
                     self.ask_money(&device_id).await;
                 }
             }
-            Job::Relink(device_id) => self.refresh_money_cover(&device_id).await,
+            Job::Relink(device_id) => {
+                self.refresh_money_cover(&device_id).await;
+                self.send_later(&device_id);
+            }
         }
     }
 
@@ -814,8 +878,10 @@ impl PhoneLink {
                 (self.notify)(ServerEvent::MoneyStored {
                     device_id: device_id.to_string(),
                 });
-                if let Some(ask) = ask {
-                    self.send_since(device_id, ask).await;
+                match ask {
+                    Some(ask) => self.send_since(device_id, ask).await,
+                    // The exchange is over: what the rows brought with them can go now.
+                    None => self.send_later(device_id),
                 }
             }
             // The cursor stayed where it was: asked again on the next connection.
@@ -884,9 +950,57 @@ impl PhoneLink {
         }
     }
 
-    /// Send the corrections the phone has not confirmed. Each goes out once per call; `Ok`
-    /// and `Gone` end a correction, anything else keeps it for the next connection.
+    /// Send the pending corrections on the link's own task, so the worker is not held up by
+    /// the phone's answers.
+    fn send_later(self: &Arc<Self>, device_id: &str) {
+        let (link, device_id) = (Arc::clone(self), device_id.to_string());
+        tokio::spawn(async move { link.send_corrections(&device_id).await });
+    }
+
+    /// Send the corrections the phone has not confirmed, and keep trying while it does not
+    /// take them. `Ok` and `Gone` end a correction.
     pub(crate) async fn send_corrections(self: &Arc<Self>, device_id: &str) {
+        self.send_round(device_id).await;
+        self.keep_trying(device_id);
+    }
+
+    /// Try again, at most once a minute, while corrections wait and the phone is connected.
+    /// Nothing runs while nothing waits.
+    fn keep_trying(self: &Arc<Self>, device_id: &str) {
+        if !self
+            .money
+            .retrying
+            .lock()
+            .unwrap()
+            .insert(device_id.to_string())
+        {
+            return;
+        }
+        let (link, device_id) = (Arc::downgrade(self), device_id.to_string());
+        tokio::spawn(async move {
+            loop {
+                let Some(me) = link.upgrade() else { return };
+                let d = device_id.clone();
+                let waiting = me
+                    .vault_blocking(move |v| v.money_pending(&d))
+                    .await
+                    .is_some_and(|p| !p.is_empty());
+                let wait = me.money.retry_after.lock().unwrap().unwrap_or(MONEY_RETRY);
+                if !waiting || !me.has_money(&device_id) {
+                    me.money.retrying.lock().unwrap().remove(&device_id);
+                    return;
+                }
+                drop(me);
+                tokio::time::sleep(wait).await;
+                let Some(me) = link.upgrade() else { return };
+                // Everything still waiting may be tried again.
+                me.money.sent.lock().unwrap().remove(&device_id);
+                me.send_round(&device_id).await;
+            }
+        });
+    }
+
+    async fn send_round(self: &Arc<Self>, device_id: &str) {
         let _one_at_a_time = self.money.corrections.lock().await;
         if !self.has_money(device_id) {
             return;
@@ -915,6 +1029,13 @@ impl PhoneLink {
                 .await;
             match answer {
                 Ok(Some(result)) => {
+                    if ends(result) {
+                        // Done: the same choice made again later is a new correction.
+                        let mut sent = self.money.sent.lock().unwrap();
+                        if let Some(mine) = sent.get_mut(device_id) {
+                            mine.retain(|o| o != &op);
+                        }
+                    }
                     let d = device_id.to_string();
                     self.vault_blocking(move |v| {
                         v.finish_money_correction(&d, &op, ends(result)).ok()
@@ -933,12 +1054,7 @@ impl PhoneLink {
 
     /// What `MoneyView` says about the phone whose rows carry `serial`.
     pub(crate) fn money_status(&self, serial: &str) -> PhoneMoneyStatus {
-        let none = PhoneMoneyStatus {
-            state: "none",
-            phone_name: None,
-            last_batch_ms: None,
-            phone_has_sources: false,
-        };
+        let none = PhoneMoneyStatus::none();
         let connected = self.phones();
         let Some(PhoneStatus { phone, connected }) = connected.into_iter().find(|p| {
             self.identity_for(&p.phone.device_id) == serial
@@ -947,10 +1063,10 @@ impl PhoneLink {
         }) else {
             return none;
         };
-        let (last_batch, has_config, has_sources) = self
+        let (last_batch, has_config, has_sources, pending) = self
             .with_vault(|v| v.money_overview_of(&phone.device_id))
             .flatten()
-            .unwrap_or((0, false, false));
+            .unwrap_or((0, false, false, 0));
         let synced_at = Some(last_batch).filter(|&t| t > 0);
         let state = if connected && !self.has_money(&phone.device_id) {
             "tooOld"
@@ -972,6 +1088,7 @@ impl PhoneLink {
             phone_name: Some(phone.name),
             last_batch_ms: synced_at,
             phone_has_sources: has_sources,
+            pending,
         }
     }
 
@@ -982,16 +1099,13 @@ impl PhoneLink {
 }
 
 #[tauri::command]
-pub fn phone_link_money_status(app: tauri::AppHandle, serial: String) -> PhoneMoneyStatus {
-    super::state(&app).map_or(
-        PhoneMoneyStatus {
-            state: "none",
-            phone_name: None,
-            last_batch_ms: None,
-            phone_has_sources: false,
-        },
-        |l| l.money_status(&serial),
-    )
+pub async fn phone_link_money_status(app: tauri::AppHandle, serial: String) -> PhoneMoneyStatus {
+    // It takes the vault lock, which one batch can hold for over a second.
+    tauri::async_runtime::spawn_blocking(move || {
+        super::state(&app).map_or(PhoneMoneyStatus::none(), |l| l.money_status(&serial))
+    })
+    .await
+    .unwrap_or_else(|_| PhoneMoneyStatus::none())
 }
 
 #[cfg(test)]

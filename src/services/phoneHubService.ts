@@ -148,6 +148,8 @@ export interface PhoneMoneyStatus {
   lastBatchMs: number | null;
   /** The phone has Money sources set up. */
   phoneHasSources: boolean;
+  /** Corrections made on this PC that the phone has not taken yet. */
+  pending: number;
 }
 
 export const phoneLinkMoneyStatus = (serial: string) =>

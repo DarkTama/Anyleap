@@ -579,6 +579,14 @@ export function moneyStatusLine(status: MoneyLinkStatus, nowMs = Date.now()): st
   }
 }
 
+/** What waits for a phone that did not take it yet; `null` when nothing does. */
+export function moneyPendingLine(pending: number | undefined): string | null {
+  if (!pending) return null;
+  return pending === 1
+    ? "1 change waits for the phone"
+    : `${pending} changes wait for the phone`;
+}
+
 /**
  * Whether to ask for Money tracking: only when neither this PC nor the phone has a source and
  * there is nothing to show. A PC with rows from the phone never asks.

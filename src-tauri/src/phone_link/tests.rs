@@ -2651,11 +2651,13 @@ mod money_link {
     use crate::phone_link::linking::companion_serial;
     use anyleap_proto::money::book::MoneyBook;
     use anyleap_proto::money::types::{MoneySourceConfig, MoneySourceType, TxClassification};
-    use anyleap_proto::money::wire::{MoneyAppSources, MoneyConfigWire, MoneyNoticeWire, MoneyOp};
+    use anyleap_proto::money::wire::{
+        MoneyAppSources, MoneyConfigWire, MoneyNoticeWire, MoneyOp, MoneyRecord,
+    };
 
     const BANK: &str = "com.example.bank";
     const T0: i64 = 1_700_000_000;
-    const LONG: Duration = Duration::from_secs(60);
+    const LONG: Duration = Duration::from_secs(20);
 
     fn config() -> MoneyConfigWire {
         MoneyConfigWire {
@@ -2884,12 +2886,14 @@ mod money_link {
         desk: &Desk,
         heard: &Arc<Heard>,
         rows: i64,
+        prepare: impl FnOnce(&MoneyBook),
     ) -> (Arc<Companion>, String, String, Arc<MoneyBook>) {
         let id = new_phone();
         let device = phone_id(&id);
         let book = MoneyBook::open(None, companion_serial(&device)).unwrap();
         book.set_config(config());
         assert!(book.ingest((1..=rows).map(spent).collect(), T0 + 5000));
+        prepare(&book);
         *heard.book.lock().unwrap() = Some(book.clone());
         let (_, token, _) = desk.link.start_pairing().await.unwrap();
         let phone = Companion::new(
@@ -2918,7 +2922,7 @@ mod money_link {
         let desk = desk();
         let vault = vault_for(&desk);
         let heard: Arc<Heard> = Arc::default();
-        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 3).await;
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 3, |_| {}).await;
         until("the rows", || rows(&vault) == 3).await;
 
         // The first answer is Failed: the correction stays pending.
@@ -2966,12 +2970,151 @@ mod money_link {
         phone.shutdown();
     }
 
+    fn make(vault: &Vault, row: &str, class: TxClassification) {
+        vault
+            .lock()
+            .unwrap()
+            .correct_phone_row(row, |id| MoneyOp::Classify {
+                tx: id.into(),
+                class: Some(class),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_same_choice_made_again_is_sent_again() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 3, |_| {}).await;
+        until("the rows", || rows(&vault) == 3).await;
+        let row = vault.lock().unwrap().transactions_vault().transactions[0]
+            .id
+            .clone();
+        // Transfer, Normal, Transfer on one row in one connection: all three reach the phone.
+        for class in [
+            TxClassification::Transfer,
+            TxClassification::Normal,
+            TxClassification::Transfer,
+        ] {
+            make(&vault, &row, class);
+            desk.link.send_corrections(&device).await;
+        }
+        let sent = heard.money_corrected.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(vault.lock().unwrap().money_pending(&device).is_empty());
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_correction_is_retried_without_a_reconnect() {
+        let desk = desk();
+        desk.link.set_money_retry(Duration::from_millis(150));
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 3, |_| {}).await;
+        until("the rows", || rows(&vault) == 3).await;
+        let row = vault.lock().unwrap().transactions_vault().transactions[0]
+            .id
+            .clone();
+        heard
+            .money_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(ActionResult::Failed));
+        make(&vault, &row, TxClassification::Transfer);
+        desk.link.send_corrections(&device).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 1);
+        // No reconnect: the timer tries again and the phone's Ok ends it.
+        until("the retry", || {
+            heard.money_corrected.lock().unwrap().len() == 2
+                && vault.lock().unwrap().money_pending(&device).is_empty()
+        })
+        .await;
+        // Nothing is pending any more: no more attempts, and no timer left running.
+        until("the timer stops", || !desk.link.money_retrying(&device)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(heard.money_corrected.lock().unwrap().len(), 2);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_status_counts_the_changes_that_wait_for_the_phone() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 2, |_| {}).await;
+        until("the rows", || rows(&vault) == 2).await;
+        let serial = companion_serial(&device);
+        assert_eq!(desk.link.money_status(&serial).pending, 0);
+        heard
+            .money_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(ActionResult::Failed));
+        let row = vault.lock().unwrap().transactions_vault().transactions[0]
+            .id
+            .clone();
+        make(&vault, &row, TxClassification::Transfer);
+        desk.link.send_corrections(&device).await;
+        assert_eq!(desk.link.money_status(&serial).pending, 1);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_correction_carried_from_a_twin_is_sent_in_the_same_connection() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        // This PC read the same notification over adb and the user marked it by hand.
+        let own = vault.clone();
+        let (phone, _pc_id, _device, _book) = connected(&desk, &heard, 2, move |book| {
+            let item = book.since(None, 0).items.remove(0);
+            let MoneyRecord::Tx(mut twin) = item.record else {
+                panic!("a transaction")
+            };
+            twin.id = "pc_old".into();
+            twin.manual_classification = Some(TxClassification::Ignored);
+            twin.classification = TxClassification::Ignored;
+            own.lock()
+                .unwrap()
+                .transactions_vault_mut()
+                .transactions
+                .push(twin);
+        })
+        .await;
+        until("the rows", || rows(&vault) == 2).await;
+        // The phone's version replaced the PC's, and the PC's choice reached the phone without
+        // a reconnect.
+        until("the carried correction", || {
+            heard.money_corrected.lock().unwrap().len() == 1
+        })
+        .await;
+        let (op, result) = heard.money_corrected.lock().unwrap()[0].clone();
+        assert!(matches!(
+            op,
+            MoneyOp::Classify {
+                class: Some(TxClassification::Ignored),
+                ..
+            }
+        ));
+        assert_eq!(result, ActionResult::Ok);
+        assert!(vault
+            .lock()
+            .unwrap()
+            .transactions_vault()
+            .transactions
+            .iter()
+            .all(|t| t.id != "pc_old"));
+        phone.shutdown();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn linking_an_adb_phone_moves_the_covered_apps_to_its_name() {
         let desk = desk();
         let vault = vault_for(&desk);
         let heard: Arc<Heard> = Arc::default();
-        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 1).await;
+        let (phone, _pc_id, device, _book) = connected(&desk, &heard, 1, |_| {}).await;
         let own = companion_serial(&device);
         until("the cover", || {
             vault.lock().unwrap().money_covers(&own, BANK)
