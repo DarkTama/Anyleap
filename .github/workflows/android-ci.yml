@@ -75,7 +75,7 @@ jobs:
               MoneyRow MoneyRowKind MoneySummary DayTotals CategoryShare StoredTransaction LiabilityEvent \
               MoneySourceConfig TransactionRetention TxClassification \
               onMoneySince onSetMoneySources onCorrectMoney sendMoneyBatch setMoneyConfig \
-              ingest toBytes since summary rows correct config setConfig setSources; do
+              ingest toBytes since summary rows correct config setConfig setSources LEFT_OUT; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

@@ -381,6 +381,7 @@ impl MoneyBook {
         };
         MoneyBatch {
             epoch: st.file.epoch.clone(),
+            from,
             items,
             up_to,
             more,

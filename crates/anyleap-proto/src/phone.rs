@@ -115,6 +115,9 @@ pub enum PhoneMsg {
     /// stored `items`; `more` says to ask again at once.
     MoneyBatch {
         epoch: String,
+        /// The seq the batch was built from; 0 when the book starts over.
+        #[serde(default)]
+        from: u64,
         items: Vec<MoneyItem>,
         up_to: u64,
         more: bool,
@@ -549,6 +552,7 @@ mod tests {
                 "money_batch",
                 PhoneMsg::MoneyBatch {
                     epoch: "e1".into(),
+                    from: 4,
                     items: vec![],
                     up_to: 9,
                     more: true,

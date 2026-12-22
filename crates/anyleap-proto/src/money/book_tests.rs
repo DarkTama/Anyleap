@@ -273,6 +273,7 @@ async fn a_full_batch_fits_a_frame() {
     assert_eq!(batch.items.len(), MAX_BATCH_ITEMS);
     let msg = PhoneMsg::MoneyBatch {
         epoch: batch.epoch,
+        from: batch.from,
         items: batch.items,
         up_to: batch.up_to,
         more: batch.more,
@@ -728,4 +729,111 @@ fn summary_matches_the_shared_cases() {
         };
         assert_eq!(got, c.expect, "case {}", c.name);
     }
+}
+
+#[test]
+fn a_batch_says_where_it_was_built_from() {
+    let b = book();
+    b.ingest(vec![spent("k1", 100, T0), spent("k2", 200, T0 + 1)], NOW);
+    let first = b.since(None, 0);
+    assert_eq!(first.from, 0, "a PC with nothing starts at 0");
+    // Built for the cursor the PC holds.
+    let up = b.since(Some(first.epoch.clone()), 1);
+    assert_eq!(up.from, 1);
+    // Another book, or a PC that is ahead of this one, starts over: 0.
+    assert_eq!(b.since(Some("other".into()), 2).from, 0);
+    assert_eq!(b.since(Some(first.epoch.clone()), 99).from, 0);
+    // A limited batch is built from the same place as its first row.
+    let limited = b.since_limited(Some(first.epoch.clone()), 0, 1, MAX_BATCH_BYTES);
+    assert_eq!((limited.from, limited.more), (0, true));
+    let rest = b.since_limited(Some(first.epoch), limited.up_to, 1, MAX_BATCH_BYTES);
+    assert_eq!(rest.from, limited.up_to);
+}
+
+#[test]
+fn left_out_rows_show_under_their_own_filter_and_no_other() {
+    let b = book();
+    b.ingest(vec![spent("k1", 100, T0), spent("k2", 200, T0 + 1)], NOW);
+    let id = tx_of(&all(&b).items[0]).id.clone();
+    assert!(b
+        .correct(MoneyOp::Classify {
+            tx: id.clone(),
+            class: Some(TxClassification::Ignored)
+        })
+        .unwrap());
+    let rows = |direction| {
+        b.rows(
+            MoneyFilter {
+                period: MoneyPeriod::Month,
+                direction,
+                currency: None,
+                source: None,
+                now_ms: NOW * 1000,
+                utc_offset_min: 0,
+            },
+            0,
+            100,
+        )
+    };
+    let ids = |direction| {
+        rows(direction)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(MoneyDirectionFilter::LeftOut), vec![id.clone()]);
+    for other in [
+        MoneyDirectionFilter::All,
+        MoneyDirectionFilter::In,
+        MoneyDirectionFilter::Out,
+        MoneyDirectionFilter::Transfers,
+        MoneyDirectionFilter::DebtPayment,
+        MoneyDirectionFilter::NeedsReview,
+    ] {
+        assert!(!ids(other).contains(&id), "{other:?}");
+    }
+    // Back to automatic: it leaves the filter and returns to the list.
+    assert!(b
+        .correct(MoneyOp::Classify {
+            tx: id.clone(),
+            class: None
+        })
+        .unwrap());
+    assert!(ids(MoneyDirectionFilter::LeftOut).is_empty());
+    assert!(ids(MoneyDirectionFilter::All).contains(&id));
+}
+
+#[test]
+fn a_row_carries_its_sub_account_and_the_class_the_user_chose() {
+    let b = book();
+    b.ingest(vec![spent("k1", 100, T0)], NOW);
+    let mut tx = tx_of(&all(&b).items[0]).clone();
+    let filter = MoneyFilter {
+        period: MoneyPeriod::Month,
+        direction: MoneyDirectionFilter::All,
+        currency: None,
+        source: None,
+        now_ms: NOW * 1000,
+        utc_offset_min: 0,
+    };
+    let one = |tx: &StoredTransaction| {
+        let vault = TransactionsVault {
+            transactions: vec![tx.clone()],
+            ..Default::default()
+        };
+        list_rows(&vault, &MoneyConfigWire::default(), &filter, 0, 10).remove(0)
+    };
+    let plain = one(&tx);
+    assert_eq!(
+        (plain.sub_account.as_deref(), plain.manual_class),
+        (None, None)
+    );
+    assert!(!plain.corrected);
+    tx.sub_account = Some("sa_1".into());
+    tx.manual_classification = Some(TxClassification::Transfer);
+    tx.classification = TxClassification::Transfer;
+    let row = one(&tx);
+    assert_eq!(row.sub_account.as_deref(), Some("sa_1"));
+    assert_eq!(row.manual_class, Some(TxClassification::Transfer));
+    assert!(row.corrected);
 }

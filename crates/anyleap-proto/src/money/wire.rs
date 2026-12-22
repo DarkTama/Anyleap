@@ -44,11 +44,14 @@ pub struct MoneyItem {
 }
 
 /// Phone -> PC, the answer to `MoneySince`. Storing it durably makes `up_to` the PC's new
-/// cursor; `more` says to ask again at once.
+/// cursor; `more` says to ask again at once. `from` is the seq the batch was built from: 0 when
+/// the book starts over (another epoch, or a PC that is ahead), so a PC can tell a batch built
+/// before it cleared its cursor from one built for the cursor it holds.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct MoneyBatch {
     pub epoch: String,
+    pub from: u64,
     pub items: Vec<MoneyItem>,
     pub up_to: u64,
     pub more: bool,
@@ -185,6 +188,8 @@ pub enum MoneyDirectionFilter {
     Transfers,
     DebtPayment,
     NeedsReview,
+    /// Transactions the user left out (class `Ignored`); no other filter shows them.
+    LeftOut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +229,8 @@ pub struct MoneyRow {
     pub sub_account_nickname: Option<String>,
     /// 1-based position among the book's sub-accounts, for "Card #n" when there is no nickname.
     pub sub_account_number: Option<u32>,
+    /// The key of the card or account, the one `MoneyOp::Nickname` names.
+    pub sub_account: Option<String>,
     /// Plus for money in, minus for money out; the paid amount of a bill event, if known.
     pub signed_minor: i64,
     pub scale: u8,
@@ -233,6 +240,8 @@ pub struct MoneyRow {
     pub needs_review: bool,
     /// The user (or a rule of theirs) changed the class or the category.
     pub corrected: bool,
+    /// The class the user chose; `None` for an automatic one.
+    pub manual_class: Option<TxClassification>,
     /// Set on a statement-due record, which has no amount of its own.
     pub statement_due_minor: Option<i64>,
 }

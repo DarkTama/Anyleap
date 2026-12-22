@@ -870,6 +870,7 @@ impl PhoneLink {
         };
         let msg = PhoneMsg::MoneyBatch {
             epoch: batch.epoch,
+            from: batch.from,
             items: batch.items,
             up_to: batch.up_to,
             more: batch.more,
@@ -1376,6 +1377,7 @@ mod tests {
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
         let batch = MoneyBatch {
             epoch: "e".into(),
+            from: 3,
             items: vec![],
             up_to: 5,
             more: false,
@@ -1385,6 +1387,7 @@ mod tests {
             rt.block_on(next(&mut ra)),
             PhoneMsg::MoneyBatch {
                 epoch: "e".into(),
+                from: 3,
                 items: vec![],
                 up_to: 5,
                 more: false

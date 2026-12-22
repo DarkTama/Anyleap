@@ -208,6 +208,7 @@ impl<'a> RowContext<'a> {
             source_type: tx.source_type,
             sub_account_nickname: nick,
             sub_account_number: number,
+            sub_account: tx.sub_account.clone(),
             signed_minor: direction_sign(tx.direction) * tx.amount_minor,
             scale: tx.scale,
             currency: tx.currency.clone(),
@@ -215,6 +216,7 @@ impl<'a> RowContext<'a> {
             classification: tx.classification,
             needs_review: tx.classification == TxClassification::PossibleTransfer,
             corrected: tx.manual_classification.is_some() || tx.manual_category.is_some(),
+            manual_class: tx.manual_classification,
             statement_due_minor: tx.statement_due_minor,
         }
     }
@@ -231,6 +233,7 @@ impl<'a> RowContext<'a> {
             source_type: ev.source_type,
             sub_account_nickname: nick,
             sub_account_number: number,
+            sub_account: ev.sub_account.clone(),
             signed_minor: -ev.resolved_amount_minor.unwrap_or(0),
             scale: ev.scale.unwrap_or(2),
             currency: ev.resolved_currency.clone().unwrap_or_default(),
@@ -238,6 +241,7 @@ impl<'a> RowContext<'a> {
             classification: TxClassification::Normal,
             needs_review: ev.status == LiabilityEventStatus::UnmatchedNeedsReview,
             corrected: ev.manual_locked,
+            manual_class: None,
             statement_due_minor: None,
         }
     }
@@ -406,15 +410,17 @@ pub fn list_rows(
     };
     let mut rows: Vec<MoneyRow> = Vec::new();
     for tx in visible_txs(vault) {
+        // Left-out rows show under their own filter and under no other.
+        let left_out = tx.classification == TxClassification::Ignored;
         if tx.timestamp_ms < start
-            || tx.classification == TxClassification::Ignored
+            || left_out != (filter.direction == MoneyDirectionFilter::LeftOut)
             || filter.currency.as_deref().is_some_and(|c| tx.currency != c)
             || !source_ok(&tx.package, &tx.source_id)
         {
             continue;
         }
         let keep = match filter.direction {
-            MoneyDirectionFilter::All => true,
+            MoneyDirectionFilter::All | MoneyDirectionFilter::LeftOut => true,
             MoneyDirectionFilter::In => tx.direction == TxDirection::In,
             MoneyDirectionFilter::Out => tx.direction == TxDirection::Out,
             MoneyDirectionFilter::Transfers => tx.classification == TxClassification::Transfer,

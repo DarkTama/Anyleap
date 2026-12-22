@@ -74,7 +74,7 @@ class MoneyCaptureTest {
         override fun toBytes() = "book-$top".toByteArray()
         override fun since(epoch: String?, seq: ULong): MoneyBatch {
             sinceCalls += epoch to seq
-            return MoneyBatch("e1", emptyList(), top, false)
+            return MoneyBatch("e1", 0uL, emptyList(), top, false)
         }
         override fun correct(op: MoneyOp): Boolean = correct.invoke().also { if (it) top++ }
         override fun config() = cfg

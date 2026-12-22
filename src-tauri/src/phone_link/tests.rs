@@ -1210,6 +1210,7 @@ async fn money_messages_do_not_disturb_the_desktop_yet() {
         paired.pc_id.clone(),
         anyleap_proto::money::wire::MoneyBatch {
             epoch: "e".into(),
+            from: 0,
             items: vec![],
             up_to: 0,
             more: false,
