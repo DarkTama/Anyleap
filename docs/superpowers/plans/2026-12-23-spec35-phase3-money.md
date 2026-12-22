@@ -40,6 +40,11 @@
 7. **Corrections made on a PC while the phone is away** apply on the PC at once and are kept as pending until the phone has confirmed them.
 8. **Copying the PC's Money sources to the phone** is one button on the PC, shown only with "may manage settings" and only while the phone has no sources.
 9. **Biometric lock** uses the platform `BiometricPrompt` with device credential fallback; no new dependency. It guards the screen, not capture or sync.
+10. **Live updates.** The phone keeps, in memory, the last `(epoch, seq)` each connected PC asked with, and after every saved change sends that PC `since(...)` unasked. The PC treats every `MoneyBatch` alike: it stores the items, sets the cursor to `up_to` **also when that is lower**, and asks again if `more` is set, the batch had items, or the cursor went down. An empty batch at the cursor ends the exchange. A doubled or late batch is therefore harmless.
+11. **The phone saves before it tells.** Ingest, corrections, settings, saving and answering run in one serial queue. A PC never gets a `seq` that is not on the phone's disk; after a failed save nothing is sent.
+12. **Who parses, per app.** The PC leaves the apps in the phone's last `MoneyConfig` to the phone while the Companion link is up, and keeps parsing apps the phone has no sources for. Setting up the phone app by app never leaves a gap.
+13. **Answers to `CorrectMoney`:** `Ok` and `Gone` (the phone does not have that record) end the pending correction, `Failed` keeps it for the next connection. While one is pending it is laid over whatever version the phone sends.
+14. **Deleting on the PC** removes the rows and the pending corrections but keeps the cursor, so they do not return with the next batch. Turning history off on the PC clears the cursor; turning it on again fetches everything from the phone.
 
 ## Review Focus
 
@@ -123,6 +128,7 @@ MoneyBook::rows(&self, filter: MoneyFilter, offset: u32, limit: u32) -> Vec<Mone
 **Files:** Create `data/MoneyStore.kt`, `platform/MoneyCapture.kt`, `MoneyStoreTest.kt`, `MoneyCaptureTest.kt`. Modify `CompanionNotificationListener.kt`, `Link.kt`, `KeystoreKeyWrapper.kt` (alias as a parameter).
 
 - Capture reads the raw notification before the forwarding filter (Review Focus 5) and also the active ones when the listener connects.
+- `onMoneySince`, `onCorrectMoney` and `onSetMoneySources` are answered from the book (decisions 10, 11, 13); only the last one needs "may manage settings".
 - Save with `writeAtomically`, sealed under its own alias `anyleap_money`. An unreadable file is renamed to `money.bin.bad-<time>`; Money then says so and starts a new book.
 - `ponytail:` the whole book is rewritten per change, as on the PC; move to an append log if a save takes over 200 ms on the phone.
 
