@@ -45,6 +45,9 @@
 12. **Who parses, per app.** The PC leaves the apps in the phone's last `MoneyConfig` to the phone while the Companion link is up, and keeps parsing apps the phone has no sources for. Setting up the phone app by app never leaves a gap.
 13. **Answers to `CorrectMoney`:** `Ok` and `Gone` (the phone does not have that record) end the pending correction, `Failed` keeps it for the next connection. While one is pending it is laid over whatever version the phone sends.
 14. **Deleting on the PC** removes the rows and the pending corrections but keeps the cursor, so they do not return with the next batch. Turning history off on the PC clears the cursor; turning it on again fetches everything from the phone.
+15. **A batch says where it starts.** `MoneyBatch.from` is the `seq` it was built from (0 after another epoch or when the PC is ahead). The PC takes a batch only if `from` is at or below its own cursor; otherwise it drops it and asks again. So a batch built before the PC cleared its cursor can never carry the cursor past rows the PC no longer has.
+16. **"Leave out" can be undone.** The phone's list has a filter for left-out transactions, and a row can be set back to automatic.
+17. **Money stands on its own.** Its screens open without a paired PC, because the phone captures without one.
 
 ## Review Focus
 
