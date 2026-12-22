@@ -68,7 +68,7 @@ pub struct NotifInput {
     pub posted_ms: i64,
 }
 
-/// How the phone answered a `Dismiss` or `Reply`.
+/// How the phone answered a `Dismiss`, `Reply`, `SetForwarding` or `SetDnd`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
@@ -77,6 +77,8 @@ pub enum ActionResult {
     Gone,
     NotAllowed,
     Failed,
+    /// Only ever the answer to `SetDnd`: Do Not Disturb is still on and only the user can end it.
+    NeedsUser,
 }
 
 fn trimmed(s: &str) -> String {

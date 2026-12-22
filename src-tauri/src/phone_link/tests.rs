@@ -605,6 +605,7 @@ impl LinkListener for Recorder {
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
         self.1.acted(pc_id, id, key, text);
     }
+    fn on_set_dnd(&self, _: String, _: u32, _: bool, _: bool) {}
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
         self.1
             .forwarding

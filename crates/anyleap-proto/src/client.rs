@@ -1,6 +1,7 @@
 //! The phone side of the link (runs inside the Companion through UniFFI).
 
 use crate::beacon::{PcBeacon, BEACON_PORT};
+use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
@@ -110,6 +111,8 @@ pub trait LinkListener: Send + Sync {
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String);
     /// This PC asks to turn forwarding of an app on or off: answer with `send_action_result`.
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool);
+    /// This PC asks to turn Do Not Disturb on or off: answer with `send_action_result`.
+    fn on_set_dnd(&self, pc_id: String, id: u32, on: bool, ask_user: bool);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -157,6 +160,7 @@ struct Session {
 struct Outbox {
     overview: watch::Sender<Option<PhoneOverviewWire>>,
     debug: watch::Sender<Option<DebugStateWire>>,
+    dnd: watch::Sender<Option<DndWire>>,
     notifications: watch::Sender<Option<Vec<NotifWire>>>,
     forwarding: watch::Sender<Option<Vec<ForwardingAppWire>>>,
     /// The PCs that may change settings; `None` until the app says.
@@ -365,6 +369,7 @@ impl Dialer {
     async fn feed(self: Arc<Self>, pc_id: String, session: Session) {
         let mut overview = self.outbox.overview.subscribe();
         let mut debug = self.outbox.debug.subscribe();
+        let mut dnd = self.outbox.dnd.subscribe();
         let mut notifications = self.outbox.notifications.subscribe();
         let mut forwarding = self.outbox.forwarding.subscribe();
         let mut managers = self.outbox.managers.subscribe();
@@ -375,6 +380,7 @@ impl Dialer {
         managers.mark_changed();
         overview.mark_changed();
         debug.mark_changed();
+        dnd.mark_changed();
         notifications.mark_changed();
         reporting.mark_changed();
         let mut ticks = tokio::time::interval(RTT_INTERVAL);
@@ -385,6 +391,7 @@ impl Dialer {
                     .clone()
                     .map(|ov| PhoneMsg::Overview { ov }),
                 Ok(()) = debug.changed() => (*debug.borrow_and_update()).map(PhoneMsg::DebugState),
+                Ok(()) = dnd.changed() => (*dnd.borrow_and_update()).map(PhoneMsg::Dnd),
                 Ok(()) = notifications.changed() => notifications
                     .borrow_and_update()
                     .clone()
@@ -516,6 +523,9 @@ impl Dialer {
                                         forwarded,
                                     )
                                 }
+                            }
+                            Ok(Some(PhoneMsg::SetDnd { id, on, ask_user })) => {
+                                self.listener.on_set_dnd(pc_id.clone(), id, on, ask_user)
                             }
                             Ok(Some(_)) => {}
                             _ => break,
@@ -733,6 +743,19 @@ impl PhoneLink {
         self.dialer.outbox.overview.send_replace(Some(ov));
     }
 
+    /// Whether Do Not Disturb is on. Like `set_forwarding_apps`: an unchanged state is not
+    /// sent again to a PC that has it.
+    pub fn set_dnd_state(&self, state: DndWire) {
+        let state = Some(state);
+        self.dialer.outbox.dnd.send_if_modified(|current| {
+            let changed = *current != state;
+            if changed {
+                *current = state;
+            }
+            changed
+        });
+    }
+
     /// Like `send_overview`.
     pub fn send_debug_state(&self, state: DebugStateWire) {
         self.dialer.outbox.debug.send_replace(Some(state));
@@ -852,6 +875,7 @@ impl Drop for PhoneLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dnd::DndWire;
     use crate::phone::{QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
 
@@ -860,6 +884,7 @@ mod tests {
         Dismiss(String, u32, String),
         Reply(String, u32, String, usize),
         SetForwarding(String, u32, String, bool),
+        SetDnd(String, u32, bool, bool),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -876,6 +901,9 @@ mod tests {
             let _ = self
                 .0
                 .send(Asked::Reply(pc_id, id, key, text.chars().count()));
+        }
+        fn on_set_dnd(&self, pc_id: String, id: u32, on: bool, ask_user: bool) {
+            let _ = self.0.send(Asked::SetDnd(pc_id, id, on, ask_user));
         }
         fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
             let _ = self
@@ -1033,6 +1061,58 @@ mod tests {
         rt.block_on(next(&mut recv));
         link.set_forwarding_apps(vec![one_app("p.one", true)]);
         assert!(rt.block_on(silent(&mut recv)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn dnd_is_sent_on_connect_and_change_only() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        let state = |on| DndWire { on, can_set: true };
+        link.set_dnd_state(state(false));
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _send, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::Dnd(state(false)));
+        link.set_dnd_state(state(false));
+        assert!(rt.block_on(silent(&mut recv)));
+        link.set_dnd_state(state(true));
+        assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::Dnd(state(true)));
+        // A new session is told the current state again.
+        conn.close(0u32.into(), b"test");
+        link.nudge();
+        let (_conn, _send, mut recv) = rt.block_on(async {
+            tokio::select! {
+                c = welcome(&ea) => c,
+                _ = async { loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    link.nudge();
+                } } => unreachable!(),
+            }
+        });
+        assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::Dnd(state(true)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn set_dnd_reaches_listener() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, mut send, _recv) = rt.block_on(welcome(&ea));
+        rt.block_on(async {
+            let ask = PhoneMsg::SetDnd {
+                id: 3,
+                on: false,
+                ask_user: true,
+            };
+            write_frame(&mut send, &ask).await.unwrap();
+        });
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Asked::SetDnd("a".into(), 3, false, true)
+        );
         link.shutdown();
     }
 

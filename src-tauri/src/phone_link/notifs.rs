@@ -27,7 +27,8 @@ fn outcome(result: ActionResult) -> Result<(), String> {
         ActionResult::Ok => return Ok(()),
         ActionResult::Gone => "This notification is no longer on the phone",
         ActionResult::NotAllowed => "The phone did not allow this action",
-        ActionResult::Failed => NO_ANSWER,
+        // Only Do Not Disturb answers `NeedsUser`; here it can only be a misbehaving phone.
+        ActionResult::Failed | ActionResult::NeedsUser => NO_ANSWER,
     }
     .to_string())
 }

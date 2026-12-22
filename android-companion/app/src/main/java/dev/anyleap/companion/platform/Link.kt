@@ -122,6 +122,10 @@ class Link(
             }
         }
 
+    // Replaced by the real handler with the Do Not Disturb switch.
+    override fun onSetDnd(pcId: String, id: UInt, on: Boolean, askUser: Boolean) =
+        answer("set_dnd", pcId, id) { ActionResult.FAILED }
+
     // Off the link thread. Neither the key nor the text is logged.
     private fun answer(name: String, pcId: String, id: UInt, action: () -> ActionResult) {
         scope.launch {

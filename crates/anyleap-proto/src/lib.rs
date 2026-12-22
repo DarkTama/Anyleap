@@ -1,6 +1,7 @@
 //! Phone link primitives shared by AnyLeap Desktop and AnyLeap Companion (SPEC-35 Phase 0).
 pub mod beacon;
 pub mod client;
+pub mod dnd;
 pub mod framing;
 pub mod notif;
 pub mod phone;

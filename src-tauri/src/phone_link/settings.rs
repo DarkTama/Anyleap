@@ -115,7 +115,7 @@ impl PhoneLink {
                 "Turn on May manage settings for this PC on the phone first"
             }
             ActionResult::Gone => "This app is no longer on the phone",
-            ActionResult::Failed => NO_ANSWER,
+            ActionResult::Failed | ActionResult::NeedsUser => NO_ANSWER,
         }
         .to_string())
     }

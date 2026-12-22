@@ -1,10 +1,11 @@
 //! Phone link wire messages and the pairing QR payload (SPEC-35 Phase 1a).
 
+use crate::dnd::DndWire;
 use crate::notif::{ActionResult, NotifWire};
 use crate::settings::ForwardingAppWire;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 4;
+pub const PHONE_PROTO_VERSION: u32 = 5;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -92,6 +93,15 @@ pub enum PhoneMsg {
         id: u32,
         package: String,
         forwarded: bool,
+    },
+    /// Phone -> PC (v5): whether Do Not Disturb is on.
+    Dnd(DndWire),
+    /// PC -> phone (v5): answered by `ActionResult` with this id. `ask_user`: if the phone
+    /// cannot end it, tell the user how.
+    SetDnd {
+        id: u32,
+        on: bool,
+        ask_user: bool,
     },
 }
 
@@ -256,6 +266,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dnd::DndWire;
     use crate::framing::{read_frame_skip_unknown, write_frame};
     use crate::notif::ChatLineWire;
 
@@ -491,6 +502,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(V3Msg::Unpair {}));
+    }
+
+    fn dnd_kinds() -> Vec<(&'static str, PhoneMsg)> {
+        vec![
+            (
+                "dnd",
+                PhoneMsg::Dnd(DndWire {
+                    on: true,
+                    can_set: false,
+                }),
+            ),
+            (
+                "set_dnd",
+                PhoneMsg::SetDnd {
+                    id: 5,
+                    on: false,
+                    ask_user: true,
+                },
+            ),
+            (
+                "action_result",
+                PhoneMsg::ActionResult {
+                    id: 5,
+                    result: ActionResult::NeedsUser,
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn dnd_kinds_round_trip_frames() {
+        for (kind, msg) in dnd_kinds() {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            let got = read_frame_skip_unknown::<_, PhoneMsg>(&mut buf.as_slice())
+                .await
+                .unwrap();
+            assert_eq!(got, Some(msg));
+        }
+        let json = serde_json::to_string(&dnd_kinds()[2].1).unwrap();
+        assert!(json.contains(r#""result":"needs_user""#), "{json}");
+        // Flat like `debug_state`.
+        let json = serde_json::to_string(&dnd_kinds()[0].1).unwrap();
+        assert!(
+            json.contains(r#""on":true"#) && json.contains(r#""can_set":false"#),
+            "{json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_reader_skips_dnd_kinds() {
+        /// A version 4 build has neither `dnd` nor `set_dnd`.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V4Msg {
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in dnd_kinds().into_iter().take(2) {
+            write_frame(&mut buf, &msg).await.unwrap();
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let got = read_frame_skip_unknown::<_, V4Msg>(&mut buf.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(V4Msg::Unpair {}));
     }
 
     #[test]
