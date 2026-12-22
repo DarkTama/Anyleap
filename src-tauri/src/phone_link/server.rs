@@ -2,6 +2,7 @@
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
+use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
 use anyleap_proto::phone::{
@@ -64,6 +65,11 @@ pub enum ServerEvent {
     ForwardingApps {
         device_id: String,
         apps: Vec<ForwardingAppWire>,
+    },
+    /// Whether the phone is in Do Not Disturb.
+    Dnd {
+        device_id: String,
+        state: DndWire,
     },
     /// Whether this PC may change the phone's settings.
     Access {
@@ -395,6 +401,10 @@ impl LinkServer {
                     PhoneMsg::ForwardingApps { apps } => ServerEvent::ForwardingApps {
                         device_id: device_id.clone(),
                         apps: cap_apps(apps),
+                    },
+                    PhoneMsg::Dnd(state) => ServerEvent::Dnd {
+                        device_id: device_id.clone(),
+                        state,
                     },
                     PhoneMsg::Access { can_manage } => ServerEvent::Access {
                         device_id: device_id.clone(),

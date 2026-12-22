@@ -1,6 +1,7 @@
 //! Desktop side of the phone link (SPEC-35 Phase 1a). Separate from KVM: own identity,
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
+pub mod dnd;
 pub mod linking;
 pub mod notifs;
 pub mod pairing;
@@ -16,6 +17,7 @@ use crate::phone_hub::overview::PhoneOverview;
 use crate::phone_hub::poller::PhoneOverviewEvent;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
+use anyleap_proto::dnd::DndWire;
 use anyleap_proto::notif::{ActionResult, NotifWire};
 use anyleap_proto::phone::{
     AdbTransport, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT,
@@ -40,6 +42,8 @@ const STATUS_EVENT: &str = "phone-link-status";
 const CHANGED_EVENT: &str = "phone-link-changed";
 /// A paired phone's forwarding list or this PC's right to change it arrived.
 const SETTINGS_EVENT: &str = "phone-link-settings";
+/// A paired phone reported whether Do Not Disturb is on.
+const DND_EVENT: &str = "phone-link-dnd";
 /// A frozen Companion may not answer its dump at all.
 /// While a phone is linked, adb is listed this often so a new adb connection from this PC
 /// (a USB plug, say) is claimed soon, also with the window hidden.
@@ -186,6 +190,9 @@ pub struct PhoneLink {
     store: Arc<PhoneTrustStore>,
     /// The phones' last known forwarding lists.
     forwarding: ForwardingStore,
+    /// The last Do Not Disturb state each phone reported. Kept in memory only, and watched so
+    /// a state that arrived before a caller started to wait is still seen.
+    dnd: tokio::sync::watch::Sender<HashMap<String, DndWire>>,
     window: Arc<PairingWindow>,
     server: Mutex<Option<Arc<LinkServer>>>,
     /// Serialises start/stop decisions.
@@ -208,6 +215,7 @@ impl PhoneLink {
             identity: Arc::new(LinkIdentity::load_or_create(dir)?),
             store: Arc::new(PhoneTrustStore::load(dir)),
             forwarding: ForwardingStore::load(dir),
+            dnd: tokio::sync::watch::channel(HashMap::new()).0,
             window: Arc::default(),
             server: Mutex::default(),
             lifecycle: Default::default(),
@@ -400,11 +408,19 @@ impl PhoneLink {
             ServerEvent::ForwardingApps { device_id, apps } => {
                 self.forwarding.set(device_id, apps.clone());
             }
+            ServerEvent::Dnd { device_id, state } => {
+                self.dnd.send_modify(|m| {
+                    m.insert(device_id.clone(), *state);
+                });
+            }
             // A phone that unpaired itself leaves no list behind.
             ServerEvent::Status(s)
                 if !s.connected && self.store.list().iter().all(|p| p.device_id != s.device_id) =>
             {
                 self.forwarding.remove(&s.device_id);
+                self.dnd.send_modify(|m| {
+                    m.remove(&s.device_id);
+                });
             }
             _ => {}
         }
@@ -458,6 +474,7 @@ impl PhoneLink {
                 }
             }
             ServerEvent::ForwardingApps { .. }
+            | ServerEvent::Dnd { .. }
             | ServerEvent::NotificationsLost { .. }
             | ServerEvent::Linked { .. }
             | ServerEvent::Forgotten => {}
@@ -776,6 +793,9 @@ impl PhoneLink {
             .map(|p| p.fingerprint);
         self.store.bury(device_id, now_ms());
         self.forwarding.remove(device_id);
+        self.dnd.send_modify(|m| {
+            m.remove(device_id);
+        });
         if let Some(server) = self.server() {
             if server.unpair(device_id).await {
                 if let Some(fingerprint) = fingerprint {
@@ -810,6 +830,9 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
         ServerEvent::ActionResult { .. } => {}
         ServerEvent::ForwardingApps { device_id, .. } | ServerEvent::Access { device_id, .. } => {
             let _ = app.emit(SETTINGS_EVENT, settings::SettingsChanged { device_id });
+        }
+        ServerEvent::Dnd { device_id, .. } => {
+            let _ = app.emit(DND_EVENT, settings::SettingsChanged { device_id });
         }
         ServerEvent::NotificationsLost { device_id } => notifs::lost(app, &device_id),
         ServerEvent::Linked {

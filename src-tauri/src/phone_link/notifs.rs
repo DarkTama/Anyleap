@@ -52,6 +52,22 @@ impl super::PhoneLink {
         request: impl FnOnce(u32) -> PhoneMsg,
         wait: Duration,
     ) -> Result<ActionResult, String> {
+        // An answer that never came counts as a failure here; callers that must tell the
+        // two apart use `ask_answered`.
+        Ok(self
+            .ask_answered(device_id, request, wait)
+            .await?
+            .unwrap_or(ActionResult::Failed))
+    }
+
+    /// `ask_result` that says when there was no answer: `None` after the wait or when the
+    /// link was lost.
+    pub(super) async fn ask_answered(
+        &self,
+        device_id: &str,
+        request: impl FnOnce(u32) -> PhoneMsg,
+        wait: Duration,
+    ) -> Result<Option<ActionResult>, String> {
         let server = self.server().ok_or(NOT_CONNECTED)?;
         let id = self.next_action.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
@@ -69,8 +85,8 @@ impl super::PhoneLink {
             phone.pending.remove(&id);
         }
         Ok(match result {
-            Ok(Ok(result)) => result,
-            _ => ActionResult::Failed,
+            Ok(Ok(result)) => Some(result),
+            _ => None,
         })
     }
 

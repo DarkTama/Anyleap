@@ -10,6 +10,7 @@ use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
     LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
 };
+use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::notif::{ActionResult, ChatLineWire, NotifWire};
 use anyleap_proto::phone::{
@@ -572,6 +573,19 @@ struct Heard {
     phone: Mutex<std::sync::Weak<Companion>>,
     /// `(id, package, forwarded)` of each forwarding change asked for.
     forwarding: Mutex<Vec<(u32, String, bool)>>,
+    /// What each `SetDnd` is answered with, in order.
+    dnd_script: Mutex<std::collections::VecDeque<DndStep>>,
+    /// `(on, ask_user)` of each `SetDnd` asked for.
+    dnd_asked: Mutex<Vec<(bool, bool)>>,
+}
+
+/// The stand-in phone's reaction to one `SetDnd`.
+#[derive(Clone, Copy, Default)]
+struct DndStep {
+    /// `None`: no answer at all.
+    answer: Option<ActionResult>,
+    /// Reported before the answer.
+    report: Option<DndWire>,
 }
 
 impl Heard {
@@ -605,7 +619,25 @@ impl LinkListener for Recorder {
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
         self.1.acted(pc_id, id, key, text);
     }
-    fn on_set_dnd(&self, _: String, _: u32, _: bool, _: bool) {}
+    fn on_set_dnd(&self, pc_id: String, id: u32, on: bool, ask_user: bool) {
+        self.1.dnd_asked.lock().unwrap().push((on, ask_user));
+        let step = self
+            .1
+            .dnd_script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default();
+        let Some(phone) = self.1.phone.lock().unwrap().upgrade() else {
+            return;
+        };
+        if let Some(state) = step.report {
+            phone.set_dnd_state(state);
+        }
+        if let Some(result) = step.answer {
+            phone.send_action_result(pc_id, id, result);
+        }
+    }
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
         self.1
             .forwarding
@@ -2086,4 +2118,356 @@ fn the_guard_lets_the_settings_commands_serve_a_companion_serial() {
     }
     // An adb command is still refused for the same serial.
     assert!(companion_guard("get_phone_toggles", &args).is_err());
+}
+
+// --- SPEC-35 Phase 2b: Do Not Disturb on the desktop ---
+
+use super::dnd::DndOutcome;
+
+const ALLOW_ACCESS: &str = "Allow notification access in AnyLeap on the phone first.";
+const NOT_ON: &str = "The phone did not turn Do Not Disturb on. Check its Do Not Disturb settings.";
+const SILENT: Duration = Duration::from_millis(300);
+
+fn dnd_on() -> DndWire {
+    DndWire {
+        on: true,
+        can_set: true,
+    }
+}
+
+fn dnd_off() -> DndWire {
+    DndWire {
+        on: false,
+        can_set: true,
+    }
+}
+
+fn step(answer: Option<ActionResult>) -> DndStep {
+    DndStep {
+        answer,
+        report: None,
+    }
+}
+
+/// A linked phone whose Do Not Disturb is on, answering `SetDnd` as `script` says. The
+/// serial is the one adb knows it by once `link_adb` ran, else the Companion's own.
+async fn dnding(script: Vec<DndStep>) -> (Desk, Arc<Companion>, Arc<Heard>, String) {
+    let heard: Arc<Heard> = Arc::default();
+    heard.dnd_script.lock().unwrap().extend(script);
+    let (desk, phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
+    *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+    let serial = format!("companion-{}", desk.link.phones()[0].phone.device_id);
+    phone.set_dnd_state(dnd_on());
+    until("state", || desk.link.dnd(&serial).is_some()).await;
+    (desk, phone, heard, serial)
+}
+
+/// Two phones on adb; the first is this Companion's phone.
+fn link_adb(desk: &Desk) -> String {
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    desk.link
+        .store
+        .update(&id, |p| p.hw_serial = Some("HW1".into()));
+    let entry = |serial: &str, hw: &str, state: &str| DeviceInfo {
+        serial: serial.into(),
+        hw_serial: Some(hw.into()),
+        state: state.into(),
+        ..Default::default()
+    };
+    desk.link.merge_devices(vec![
+        entry("OTHER", "HW2", "device"),
+        entry("USB1", "HW1", "device"),
+    ]);
+    id
+}
+
+type AdbCalls = Arc<Mutex<Vec<String>>>;
+
+/// An injected adb command: records the serial it was given, optionally ends DND on the
+/// stand-in phone, and returns `result`.
+fn adb_off(
+    calls: &AdbCalls,
+    ends: Option<Arc<Companion>>,
+    result: Result<(), String>,
+) -> impl Fn(String) -> std::future::Ready<Result<(), String>> {
+    let calls = calls.clone();
+    move |serial| {
+        calls.lock().unwrap().push(serial);
+        if let Some(phone) = &ends {
+            phone.set_dnd_state(dnd_off());
+        }
+        std::future::ready(result.clone())
+    }
+}
+
+#[tokio::test]
+async fn own_dnd_off_is_done() {
+    let (desk, _phone, heard, serial) = dnding(vec![step(Some(ActionResult::Ok))]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(&serial, false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::Done));
+    // No adb for this phone, so the first request already carries the ask.
+    assert_eq!(*heard.dnd_asked.lock().unwrap(), [(false, true)]);
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn user_dnd_without_adb_asks_on_phone() {
+    let (desk, _phone, heard, serial) = dnding(vec![step(Some(ActionResult::NeedsUser))]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(&serial, false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::AskedOnPhone));
+    assert_eq!(*heard.dnd_asked.lock().unwrap(), [(false, true)]);
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn user_dnd_with_adb_uses_the_linked_serial() {
+    let (desk, phone, heard, _serial) = dnding(vec![step(Some(ActionResult::NeedsUser))]).await;
+    let id = link_adb(&desk);
+    assert_eq!(desk.link.adb_serial_of(&id), Some("USB1".to_string()));
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(
+            "USB1",
+            false,
+            adb_off(&calls, Some(phone), Ok(())),
+            WAIT,
+            WAIT,
+        )
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::Done));
+    // Only the entry linked by hardware serial, and the phone was asked once, not to ask.
+    assert_eq!(*calls.lock().unwrap(), ["USB1".to_string()]);
+    assert_eq!(*heard.dnd_asked.lock().unwrap(), [(false, false)]);
+}
+
+#[tokio::test]
+async fn adb_serial_is_only_a_live_entry_linked_by_hardware_serial() {
+    let (desk, _phone, _heard, _serial) = dnding(vec![]).await;
+    let id = link_adb(&desk);
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "USB1".into(),
+        hw_serial: Some("HW1".into()),
+        state: "offline".into(),
+        ..Default::default()
+    }]);
+    assert_eq!(desk.link.adb_serial_of(&id), None);
+    desk.link.merge_devices(vec![DeviceInfo {
+        serial: "ONLY".into(),
+        hw_serial: Some("HW2".into()),
+        state: "device".into(),
+        ..Default::default()
+    }]);
+    // The one adb phone there is is not this one.
+    assert_eq!(desk.link.adb_serial_of(&id), None);
+}
+
+#[tokio::test]
+async fn state_arriving_before_the_wait_is_seen() {
+    let (desk, phone, _heard, _serial) = dnding(vec![step(Some(ActionResult::NeedsUser))]).await;
+    link_adb(&desk);
+    let adb = move |_serial: String| {
+        let phone = phone.clone();
+        async move {
+            phone.set_dnd_state(dnd_off());
+            // The report is long here before the caller starts to wait for it.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        }
+    };
+    let started = Instant::now();
+    let outcome = desk.link.set_dnd("USB1", false, adb, WAIT, WAIT).await;
+    assert_eq!(outcome, Ok(DndOutcome::Done));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn adb_without_effect_falls_back_to_asking() {
+    let script = vec![
+        step(Some(ActionResult::NeedsUser)),
+        step(Some(ActionResult::NeedsUser)),
+    ];
+    let (desk, _phone, heard, _serial) = dnding(script).await;
+    link_adb(&desk);
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd("USB1", false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::AskedOnPhone));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *heard.dnd_asked.lock().unwrap(),
+        [(false, false), (false, true)]
+    );
+}
+
+#[tokio::test]
+async fn failing_adb_falls_back_to_asking_too() {
+    let script = vec![
+        step(Some(ActionResult::NeedsUser)),
+        step(Some(ActionResult::NeedsUser)),
+    ];
+    let (desk, _phone, heard, _serial) = dnding(script).await;
+    link_adb(&desk);
+    let calls = AdbCalls::default();
+    let adb = adb_off(&calls, None, Err("no permission".into()));
+    let outcome = desk.link.set_dnd("USB1", false, adb, WAIT, WAIT).await;
+    assert_eq!(outcome, Ok(DndOutcome::AskedOnPhone));
+    assert_eq!(
+        *heard.dnd_asked.lock().unwrap(),
+        [(false, false), (false, true)]
+    );
+}
+
+#[tokio::test]
+async fn adb_is_never_used_when_the_phone_ended_it() {
+    let (desk, _phone, _heard, _serial) = dnding(vec![step(Some(ActionResult::Ok))]).await;
+    link_adb(&desk);
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd("USB1", false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::Done));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fallback_answered_not_needing_the_user_is_done() {
+    let script = vec![
+        step(Some(ActionResult::NeedsUser)),
+        step(Some(ActionResult::Ok)),
+    ];
+    let (desk, _phone, _heard, _serial) = dnding(script).await;
+    link_adb(&desk);
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd("USB1", false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::Done));
+}
+
+#[tokio::test]
+async fn link_loss_fails_at_once() {
+    let (desk, phone, heard, serial) = dnding(vec![step(None)]).await;
+    let link = desk.link.clone();
+    let calls = AdbCalls::default();
+    let adb = adb_off(&calls, None, Ok(()));
+    let pending = tokio::spawn(async move {
+        link.set_dnd(&serial, false, adb, Duration::from_secs(60), SILENT)
+            .await
+    });
+    until("request", || !heard.dnd_asked.lock().unwrap().is_empty()).await;
+    phone.shutdown();
+    let result = timeout(WAIT, pending)
+        .await
+        .expect("still waiting")
+        .unwrap();
+    assert_eq!(result, Err("The phone did not answer".to_string()));
+    // Nothing is asked again on its own.
+    assert_eq!(heard.dnd_asked.lock().unwrap().len(), 1);
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn turning_on_without_effect_says_so() {
+    let script = vec![step(Some(ActionResult::Failed)), step(None)];
+    let (desk, _phone, _heard, serial) = dnding(script).await;
+    let calls = AdbCalls::default();
+    // An answered `Failed` is not a missing answer.
+    let failed = desk
+        .link
+        .set_dnd(&serial, true, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(failed, Err(NOT_ON.to_string()));
+    let silent = desk
+        .link
+        .set_dnd(&serial, true, adb_off(&calls, None, Ok(())), SILENT, SILENT)
+        .await;
+    assert_eq!(silent, Err("The phone did not answer".to_string()));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn off_that_failed_is_not_the_turn_on_text() {
+    let (desk, _phone, _heard, serial) = dnding(vec![step(Some(ActionResult::Failed))]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(&serial, false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Err("The phone did not answer".to_string()));
+}
+
+#[tokio::test]
+async fn missing_access_is_readable() {
+    let (desk, _phone, _heard, serial) = dnding(vec![step(Some(ActionResult::NotAllowed))]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(&serial, true, adb_off(&calls, None, Ok(())), WAIT, SILENT)
+        .await;
+    assert_eq!(outcome, Err(ALLOW_ACCESS.to_string()));
+}
+
+#[tokio::test]
+async fn an_absent_phone_is_not_asked() {
+    let (desk, _phone, _heard, _serial) = dnding(vec![]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(
+            "companion-nobody",
+            true,
+            adb_off(&calls, None, Ok(())),
+            WAIT,
+            SILENT,
+        )
+        .await;
+    assert_eq!(outcome, Err("The phone is not connected".to_string()));
+}
+
+#[tokio::test]
+async fn state_is_kept_offline_and_dropped_on_unpair() {
+    let (desk, phone, _heard, serial) = dnding(vec![]).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let shown = |desk: &Desk| {
+        desk.link
+            .dnd(&serial)
+            .map(|d| (d.on, d.can_set, d.connected))
+    };
+    assert_eq!(shown(&desk), Some((true, true, true)));
+    let event = ServerEvent::Dnd {
+        device_id: id.clone(),
+        state: dnd_on(),
+    };
+    until("event", || desk.other.lock().unwrap().contains(&event)).await;
+
+    phone.shutdown();
+    until("offline", || shown(&desk) == Some((true, true, false))).await;
+
+    // A restart forgets it, and so does an unpair.
+    let again = PhoneLink::new(&desk.dir, free_port(), |_| {}).unwrap();
+    assert!(again.dnd(&serial).is_none());
+    desk.link.unpair(&id).await.unwrap();
+    assert!(desk.link.dnd(&serial).is_none());
+}
+
+#[test]
+fn the_guard_lets_the_dnd_commands_serve_a_companion_serial() {
+    use super::linking::companion_guard;
+    let args = serde_json::json!({ "serial": "companion-abc", "on": true });
+    for command in ["phone_link_dnd", "phone_link_set_dnd"] {
+        assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+    }
 }

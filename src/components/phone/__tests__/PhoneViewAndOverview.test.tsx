@@ -37,6 +37,7 @@ const mockGetPhoneToggles = vi.fn((..._args: unknown[]) =>
   Promise.resolve({ wifi: true, bluetooth: false, dnd: false }),
 );
 const mockSetPhoneToggle = vi.fn((..._args: unknown[]) => Promise.resolve());
+const mockPhoneLinkDnd = vi.fn<(...args: unknown[]) => Promise<unknown>>(() => Promise.resolve(null));
 const mockPushToDevice = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockListDeviceDir = vi.fn<(...args: unknown[]) => Promise<DeviceEntry[]>>(() =>
   Promise.resolve([]),
@@ -109,6 +110,7 @@ vi.mock("@/services/phoneHubService", () => ({
 vi.mock("@/lib/tauri", () => ({
   getPhoneToggles: (...args: unknown[]) => mockGetPhoneToggles(...args),
   setPhoneToggle: (...args: unknown[]) => mockSetPhoneToggle(...args),
+  phoneLinkDnd: (...args: unknown[]) => mockPhoneLinkDnd(...args),
   startMirror: vi.fn(() => Promise.resolve()),
   stopMirror: vi.fn(() => Promise.resolve()),
   pushToDevice: (...args: unknown[]) => mockPushToDevice(...args),
@@ -136,6 +138,8 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     mockPhoneGetNotificationHistory.mockResolvedValue([]);
     mockGetPhoneToggles.mockClear();
     mockSetPhoneToggle.mockClear();
+    mockPhoneLinkDnd.mockReset();
+    mockPhoneLinkDnd.mockResolvedValue(null);
     mockPushToDevice.mockClear();
     mockListDeviceDir.mockReset();
     mockListDeviceDir.mockResolvedValue([]);
@@ -411,6 +415,40 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       "wifi",
       false,
     );
+  });
+
+  describe("Do Not Disturb switch", () => {
+    const dndSwitches = () =>
+      container.querySelectorAll('button[role="switch"][aria-label="Do Not Disturb"]');
+    const renderOverview = async () => {
+      await act(async () => {
+        root.render(<OverviewView serial="192.168.1.50:5555" isWireless={true} />);
+      });
+      await act(async () => void (await Promise.resolve()));
+    };
+
+    it("keeps the adb switch when the phone link has no state", async () => {
+      await renderOverview();
+      expect(dndSwitches()).toHaveLength(1);
+      expect(container.textContent).toContain("Quick actions");
+    });
+
+    it("keeps the adb switch while the linked phone is offline", async () => {
+      mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: true, connected: false });
+      await renderOverview();
+      // The card is drawn (offline text) but the adb switch is still the way to act.
+      expect(container.textContent).toContain("Phone is offline");
+      expect(dndSwitches()).toHaveLength(2);
+    });
+
+    it("shows one switch, the card's, while the linked phone is connected", async () => {
+      mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: true, connected: true });
+      await renderOverview();
+      expect(dndSwitches()).toHaveLength(1);
+      expect(container.querySelector('[aria-labelledby="ov-companion-dnd"]')).not.toBeNull();
+      // The other quick switches stay.
+      expect(container.querySelector('button[role="switch"][aria-label="Wi-Fi"]')).not.toBeNull();
+    });
   });
 
   it("handles OS drag-drop once in PhoneView: uploads to phoneUploadDir off Files and currentPath on Files", async () => {

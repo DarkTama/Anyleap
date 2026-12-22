@@ -53,7 +53,7 @@ impl PhoneLink {
     /// The paired phone behind any of its serials, connected or not. Once adb is linked, its
     /// device entry has taken over the Companion's own `companion-` serial, so that one is
     /// looked up by id.
-    fn phone_for(&self, serial: &str) -> Option<CompanionInfo> {
+    pub(super) fn phone_for(&self, serial: &str) -> Option<CompanionInfo> {
         self.companion_for(serial).or_else(|| {
             let id = serial.strip_prefix(SERIAL_PREFIX)?;
             self.companion_phones()

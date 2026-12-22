@@ -444,4 +444,19 @@ export const phoneLinkSettings = (serial: string) =>
   invoke<CompanionSettings | null>("phone_link_settings", { serial });
 export const phoneLinkSetForwarding = (serial: string, pkg: string, forwarded: boolean) =>
   invoke<void>("phone_link_set_forwarding", { serial, package: pkg, forwarded });
+
+/** The phone's last reported Do Not Disturb state. */
+export interface CompanionDnd {
+  on: boolean;
+  /** The phone lets AnyLeap switch it (notification access granted). */
+  canSet: boolean;
+  connected: boolean;
+}
+
+/** `null`: not a paired phone, or it has not reported yet. */
+export const phoneLinkDnd = (serial: string) =>
+  invoke<CompanionDnd | null>("phone_link_dnd", { serial });
+/** `asked_on_phone`: Android only lets the user end it; the phone was asked to show the setting. */
+export const phoneLinkSetDnd = (serial: string, on: boolean) =>
+  invoke<"done" | "asked_on_phone">("phone_link_set_dnd", { serial, on });
 // --- end SPEC-35 ---

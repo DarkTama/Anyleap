@@ -30,6 +30,7 @@ import {
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { CompanionDndCard } from "./CompanionDndCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
 import { logActivity } from "@/stores/activityStore";
 import { isCompanionSerial } from "@/lib/deviceStatus";
@@ -149,6 +150,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
 
   // SPEC-35: without adb there is nothing to mirror, toggle or poll.
   const noAdb = isCompanionSerial(serial);
+  const [dndCardShown, setDndCardShown] = useState(false);
 
   const sessions = useAppStore((s) => s.sessions);
   const activeSession = sessions.find((s) => s.serial === serial);
@@ -271,10 +273,11 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
   const ramPct =
     ram && ram.totalBytes > 0 ? (ram.usedBytes / ram.totalBytes) * 100 : 0;
 
+  // While the phone link is up its own card switches Do Not Disturb; one switch is enough.
   const switchItems: Array<{ key: PhoneToggleKey; label: string }> = [
     { key: "wifi", label: "Wi-Fi" },
     { key: "bluetooth", label: "Bluetooth" },
-    { key: "dnd", label: "Do Not Disturb" },
+    ...(dndCardShown ? [] : [{ key: "dnd" as const, label: "Do Not Disturb" }]),
   ];
 
   return (
@@ -654,6 +657,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
           </section>
         </div>
 
+        <CompanionDndCard serial={serial} onShownChange={setDndCardShown} />
         <CompanionSettingsCard serial={serial} />
 
         {/* Footer */}

@@ -5461,6 +5461,37 @@ pub async fn get_phone_toggles(app: AppHandle, serial: String) -> Result<PhoneTo
     })
 }
 
+/// Turn Do Not Disturb on or off over adb, the same call the Quick actions switch makes.
+pub(crate) async fn set_dnd_over_adb(
+    app: &AppHandle,
+    serial: &str,
+    on: bool,
+) -> Result<(), String> {
+    let out = adb_cmd(app)
+        .await?
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "notification",
+            "set_dnd",
+            if on { "on" } else { "off" },
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to set dnd toggle".to_string()
+        } else {
+            err
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn set_phone_toggle(
     app: AppHandle,
@@ -5470,6 +5501,9 @@ pub async fn set_phone_toggle(
 ) -> Result<(), String> {
     if toggle == "wifi" && !on && is_wifi_serial(&serial) {
         return Err("Turning Wi-Fi off would disconnect this wireless session".into());
+    }
+    if toggle == "dnd" {
+        return set_dnd_over_adb(&app, &serial, on).await;
     }
     let args: Vec<&str> = match toggle.as_str() {
         "wifi" => vec![
@@ -5487,15 +5521,6 @@ pub async fn set_phone_toggle(
             "svc",
             "bluetooth",
             if on { "enable" } else { "disable" },
-        ],
-        "dnd" => vec![
-            "-s",
-            &serial,
-            "shell",
-            "cmd",
-            "notification",
-            "set_dnd",
-            if on { "on" } else { "off" },
         ],
         other => return Err(format!("Unknown toggle: {}", other)),
     };
