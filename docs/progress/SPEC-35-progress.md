@@ -26,7 +26,7 @@
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
 | 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, DND | queued | — | |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done except DND; nothing checked on a phone yet. Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`. |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
 | 5 | Cutover and final PR | queued | — | |
@@ -127,14 +127,29 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) Drop and restore the link (phone Wi-Fi off/on) with a single-line chat open: no twin bubble, conversations stay, a half-typed reply is kept
 - [ ] (unverified) Reconnect does not raise toasts for notifications already shown
 
+### Phase 2b — Manual checklist (maintainer; no worker uses the phone in 2b)
+The checks below were not run. Code and unit tests only.
+
+- [ ] (unverified) Turning an app off on the phone clears its notifications from the PC at once; it stays off after both the app and the PC restart
+- [ ] (unverified) Turning it on again brings its waiting notifications back; ones the PC had already shown raise no toast
+- [ ] (unverified) The app list is complete: launcher apps, and an app without a launcher icon once it posts a notification
+- [ ] (unverified) With `adb` connected and the Companion stopped, the PC shows no notification of an app that is off
+- [ ] (unverified) "May manage settings" off: the PC card is read-only; on: the PC can change the list, and the change shows on the phone and on a second PC
+- [ ] (unverified) Turning the switch off while the PC card is open makes it read-only at once
+- [ ] (unverified) After unpairing and pairing again the switch is off
+- [ ] (unverified) Notification access off on the phone: the PC still shows notifications over `adb`
+- [ ] (unverified) Starting the Companion again raises no toasts for notifications already on the phone
+
 ### Phase 2 — Notifications
 Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 3 done (unverified with a phone): dismiss and reply from the PC. Own chat lines are marked on the wire (`from_me`), so a PC reply merges only with them. A paired phone keeps one Messages store across link loss. A reply draft survives the chat becoming unanswerable. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
 
+Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` (all of it done in code, unverified with a phone). Every app is forwarded until it is turned off; the choice is one list for all PCs. The desktop keeps the last list it was sent and applies it to both `adb` notification roads. Until Phase 3 an app that is off also gives Money on the PC no new transactions. Known limit: if the desktop's stored list cannot be read, the `adb` roads are unfiltered for that phone until it connects again.
+
 - [x] Real-time push and Messages (code; on-device checks in the Phase 2a manual checklist)
 - [x] Inline reply and two-way dismiss (code; on-device checks in the Phase 2a manual checklist)
-- [ ] DND toggle
-- [ ] Notification forwarding filter on the phone
-- [ ] "May manage settings" switch per PC (arrives with the first manageable setting; not built in 1b-2)
+- [ ] DND toggle: waits for an on-phone proof. Android documents that apps targeting SDK 35+ only turn their own rule on and off, not global Do Not Disturb, "with some exceptions, such as companion device managers"
+- [x] Notification forwarding filter on the phone (code; on-device checks in the Phase 2b manual checklist)
+- [x] "May manage settings" switch per PC (code; on-device checks in the Phase 2b manual checklist)
 
 ### Phase 3 — Money
 - [ ] Parser moved into `anyleap-proto`
