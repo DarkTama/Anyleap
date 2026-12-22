@@ -2,6 +2,7 @@ package dev.anyleap.companion.ui.home
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -24,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -36,6 +39,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -45,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.DebugVerdict
+import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.Latency
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
@@ -59,6 +66,7 @@ import dev.anyleap.companion.ui.Chip
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.Muted
+import dev.anyleap.companion.ui.apps.forwardingSummary
 import dev.anyleap.companion.ui.theme.InkGold
 import dev.anyleap.companion.ui.theme.rgb
 import kotlinx.coroutines.flow.StateFlow
@@ -73,6 +81,8 @@ fun HomeScreen(
     removals: PairedPcStore,
     link: Link,
     debugState: StateFlow<DebugView>,
+    forwardingStore: ForwardingStore,
+    onOpenApps: () -> Unit,
     onPairAnother: () -> Unit,
 ) {
     val pcs by store.changes.collectAsStateWithLifecycle()
@@ -80,6 +90,7 @@ fun HomeScreen(
     val states by link.states.collectAsStateWithLifecycle()
     val signals by link.signals.collectAsStateWithLifecycle()
     val debug by debugState.collectAsStateWithLifecycle()
+    val blocked by forwardingStore.blocked.collectAsStateWithLifecycle()
     // Hides this occurrence only: the next unknown connection shows again.
     var dismissed by rememberSaveable { mutableStateOf<Long?>(null) }
     val context = LocalContext.current
@@ -120,10 +131,14 @@ fun HomeScreen(
                     debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence),
                     onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
                     onUnpair = { unpairing = pc },
+                    onMayManage = { on -> scope.launch { link.setMayManage(pc.pcId, on) } },
                 )
             }
             items(pending, key = { "removing-${it.pcId}" }) { pc ->
                 InkCard { Muted(pendingRemovalText(pc.name)) }
+            }
+            if (pcs.isNotEmpty()) {
+                item(key = "forwarding") { ForwardingCard(forwardingSummary(blocked), blocked == null, onOpenApps) }
             }
         }
     }
@@ -162,6 +177,7 @@ private fun PcCard(
     debuggingOff: Boolean,
     onOpenSettings: () -> Unit,
     onUnpair: () -> Unit,
+    onMayManage: (Boolean) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     InkCard {
@@ -186,6 +202,19 @@ private fun PcCard(
                     DropdownMenuItem(text = { Text("Unpair") }, onClick = { menu = false; onUnpair() })
                 }
             }
+        }
+        // Usable while the PC is offline: it decides what the PC may do when it is back.
+        Row(
+            Modifier.fillMaxWidth().toggleable(pc.mayManage, role = Role.Switch, onValueChange = onMayManage)
+                .semantics { contentDescription = "${pc.name} may manage settings" },
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("May manage settings", style = MaterialTheme.typography.titleSmall)
+                Muted("Lets this PC change AnyLeap settings on this phone.")
+            }
+            Switch(pc.mayManage, onCheckedChange = null)
         }
         if (presence != null) {
             Text(
@@ -214,6 +243,24 @@ private fun PcCard(
                 }
             }
             TextButton(onOpenSettings) { Text("Open Developer options") }
+        }
+    }
+}
+
+@Composable
+private fun ForwardingCard(summary: String, unreadable: Boolean, onOpen: () -> Unit) {
+    InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = onOpen)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Notifications sent to PCs", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    summary,
+                    color = if (unreadable) rgb(InkGold.WARNING) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            // The back arrow turned round: it points into the list.
+            LineIcon(R.drawable.ic_back, Modifier.rotate(180f))
         }
     }
 }

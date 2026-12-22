@@ -22,6 +22,7 @@ import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.ui.Screen
 import dev.anyleap.companion.ui.settle
+import dev.anyleap.companion.ui.apps.ForwardedAppsScreen
 import dev.anyleap.companion.ui.home.HomeScreen
 import dev.anyleap.companion.ui.onboarding.OnboardingScreen
 import dev.anyleap.companion.ui.onboarding.onboardingRows
@@ -78,7 +79,12 @@ class MainActivity : ComponentActivity() {
                 LinkService.start(app)
                 screen = Screen.Home
             })
-            Screen.Home -> HomeScreen(app.pcStore, app.unpairStore, app.link, app.debug, onPairAnother = { screen = Screen.Pair })
+            Screen.Home -> HomeScreen(
+                app.pcStore, app.unpairStore, app.link, app.debug, app.forwardingStore,
+                onOpenApps = { screen = Screen.Apps },
+                onPairAnother = { screen = Screen.Pair },
+            )
+            Screen.Apps -> ForwardedAppsScreen(app.forwardingStore, app.forwarding, onBack = { screen = Screen.Home })
             Screen.Pair -> {
                 val back = if (!hasHome) null else ({ screen = Screen.Home })
                 if (back != null) BackHandler(onBack = back)

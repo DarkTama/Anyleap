@@ -3,6 +3,7 @@ package dev.anyleap.companion.platform
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import dev.anyleap.companion.data.ForwardingStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,8 +35,13 @@ private fun launcherApps(context: Context): List<Pair<String, String>> {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     // The `<queries>` entry for launcher apps is what makes these visible.
-    val found = runCatching { pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0)) }.getOrNull()
-        ?: return emptyList()
+    val found = runCatching {
+        if (Build.VERSION.SDK_INT >= 33) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            pm.queryIntentActivities(intent, 0)
+        }
+    }.getOrNull() ?: return emptyList()
     return found.map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
 }
 

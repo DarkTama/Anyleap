@@ -13,4 +13,10 @@ class ScreenTest {
         assertEquals(Screen.Home, settle(Screen.Home, hasPcs = true))
         assertEquals(Screen.Onboarding, settle(Screen.Onboarding, hasPcs = false))
     }
+
+    @Test
+    fun the_app_screen_goes_back_to_pairing_when_the_last_pc_is_gone() {
+        assertEquals(Screen.Pair, settle(Screen.Apps, hasPcs = false))
+        assertEquals(Screen.Apps, settle(Screen.Apps, hasPcs = true))
+    }
 }
