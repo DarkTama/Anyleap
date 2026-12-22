@@ -26,7 +26,7 @@
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
 | 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; nothing checked on a phone yet. Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
 | 5 | Cutover and final PR | queued | — | |
@@ -118,9 +118,9 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 
 - [ ] (unverified) A new notification appears on the PC within 2 s with the phone's screen on, and within 2 s with the screen off (record both times)
 - [ ] (unverified) App names show for chat and money notifications (labels come from the phone)
-- [ ] (unverified) Clearing a notification on the phone removes it on the PC
+- [x] Clearing a notification on the phone removes it on the PC (maintainer, 2026-12-23)
 - [ ] (unverified) "Dismiss on phone" from the PC removes it on the phone; a notification the phone keeps pinned offers no dismiss
-- [ ] (unverified) Reply from the PC to a one-to-one chat and to a group: it arrives in the chat app and shows once on the PC, also after the app updates its notification; the user's own lines show as "You"
+- [ ] A reply from the PC arrives in the chat app: yes, one chat (maintainer, 2026-12-23). Unverified: reply from the PC to a one-to-one chat and to a group: it arrives in the chat app and shows once on the PC, also after the app updates its notification; the user's own lines show as "You"
 - [ ] (unverified) After a PC reply, the app's updated notification raises no extra desktop toast
 - [ ] (unverified) Chat lines carry the right sender names in a group
 - [ ] (unverified) While the Companion is connected the desktop does not poll notifications over `adb`; with `adb` also connected and history on, there are no duplicate history entries
@@ -130,7 +130,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 ### Phase 2b — Manual checklist (maintainer; no worker uses the phone in 2b)
 The checks below were not run. Code and unit tests only.
 
-- [ ] (unverified) Turning an app off on the phone clears its notifications from the PC at once; it stays off after both the app and the PC restart
+- [ ] Turning an app off on the phone clears its notifications from the PC at once: yes (maintainer, 2026-12-23); unverified: it stays off after both the app and the PC restart
 - [ ] (unverified) Turning it on again brings its waiting notifications back; ones the PC had already shown raise no toast
 - [ ] (unverified) The app list is complete: launcher apps, and an app without a launcher icon once it posts a notification
 - [ ] (unverified) With `adb` connected and the Companion stopped, the PC shows no notification of an app that is off
@@ -140,9 +140,11 @@ The checks below were not run. Code and unit tests only.
 - [ ] (unverified) Notification access off on the phone: the PC still shows notifications over `adb`
 - [ ] (unverified) Starting the Companion again raises no toasts for notifications already on the phone
 - [ ] (unverified) Do Not Disturb on and off from the PC card; no extra access is asked for on the phone
-- [ ] (unverified) Do Not Disturb turned on by hand on the phone, `adb` connected: off from the PC ends it (record whether `cmd notification set_dnd off` has that effect on this ROM)
+- [ ] Do Not Disturb running from a phone schedule, `adb` connected: off from the PC does **not** end it (test phone, 2026-12-23, 3 tries). The phone answered "needs the user" each time and `adb` changed nothing. Cause: in Android 16 `cmd notification set_dnd off` counts as the user's own switch and ends only Do Not Disturb turned on by hand, not an active schedule; the phone's own history shows "no changes" for each try
+- [ ] (unverified) Do Not Disturb turned on by hand on the phone, `adb` connected: off from the PC ends it
 - [ ] (unverified) The same without `adb`: the PC says it asked on the phone; the notification is visible while Do Not Disturb is on, its tap opens a Do Not Disturb page on this ROM, and it goes away once Do Not Disturb is off
 - [ ] (unverified) The PC card follows Do Not Disturb changed on the phone
+- [ ] After an app update the link comes back without opening the Companion: no (test phone, 2026-12-23); only a phone restart starts it. Fix pending
 - [ ] (unverified) How Do Not Disturb started from the PC shows in the phone's settings, and that it can be turned off there
 
 ### Phase 2 — Notifications
