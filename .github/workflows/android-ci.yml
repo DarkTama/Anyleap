@@ -69,7 +69,7 @@ jobs:
               sendOverview sendDebugState setRttReporting setPendingUnpairs onRtt onAdbPresence onWatch \
               AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire \
               notifFromInput NotifInput NotifWire ChatLineWire ActionResult setNotifications sendActionResult \
-              onDismiss onReply; do
+              ForwardingAppWire setForwardingApps setManagers onSetForwarding onDismiss onReply; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

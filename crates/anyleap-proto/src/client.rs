@@ -7,8 +7,9 @@ use crate::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
     RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
+use crate::settings::{cap_apps, ForwardingAppWire, MAX_PACKAGE_BYTES};
 use crate::tls::{client_config, fingerprint, peer_fingerprint, Identity};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -107,6 +108,8 @@ pub trait LinkListener: Send + Sync {
     fn on_dismiss(&self, pc_id: String, id: u32, key: String);
     /// This PC asks to send an inline reply: answer with `send_action_result`.
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String);
+    /// This PC asks to turn forwarding of an app on or off: answer with `send_action_result`.
+    fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -155,6 +158,9 @@ struct Outbox {
     overview: watch::Sender<Option<PhoneOverviewWire>>,
     debug: watch::Sender<Option<DebugStateWire>>,
     notifications: watch::Sender<Option<Vec<NotifWire>>>,
+    forwarding: watch::Sender<Option<Vec<ForwardingAppWire>>>,
+    /// The PCs that may change settings; `None` until the app says.
+    managers: watch::Sender<Option<HashSet<String>>>,
     rtt_reporting: watch::Sender<bool>,
 }
 
@@ -204,6 +210,12 @@ async fn send_unpair(session: &Session) -> bool {
     .await;
     session.conn.close(0u32.into(), b"unpaired");
     matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))))
+}
+
+/// A failed write means a dead link, which the read loop notices.
+async fn send_result(session: &Session, id: u32, result: ActionResult) {
+    let msg = PhoneMsg::ActionResult { id, result };
+    let _ = write_frame(&mut *session.send.lock().await, &msg).await;
 }
 
 struct Welcomed {
@@ -354,7 +366,13 @@ impl Dialer {
         let mut overview = self.outbox.overview.subscribe();
         let mut debug = self.outbox.debug.subscribe();
         let mut notifications = self.outbox.notifications.subscribe();
+        let mut forwarding = self.outbox.forwarding.subscribe();
+        let mut managers = self.outbox.managers.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
+        // What this session was last told, so an unchanged right is not repeated.
+        let mut told_access = None;
+        forwarding.mark_changed();
+        managers.mark_changed();
         overview.mark_changed();
         debug.mark_changed();
         notifications.mark_changed();
@@ -371,6 +389,22 @@ impl Dialer {
                     .borrow_and_update()
                     .clone()
                     .map(|items| PhoneMsg::Notifications { items }),
+                Ok(()) = forwarding.changed() => forwarding
+                    .borrow_and_update()
+                    .clone()
+                    .map(|apps| PhoneMsg::ForwardingApps { apps }),
+                Ok(()) = managers.changed() => {
+                    let can_manage = managers
+                        .borrow_and_update()
+                        .as_ref()
+                        .map(|m| m.contains(&pc_id));
+                    if can_manage.is_some() && can_manage != told_access {
+                        told_access = can_manage;
+                        can_manage.map(|can_manage| PhoneMsg::Access { can_manage })
+                    } else {
+                        None
+                    }
+                }
                 Ok(()) = reporting.changed() => {
                     reporting.borrow_and_update();
                     ticks.reset_immediately();
@@ -466,6 +500,22 @@ impl Dialer {
                             Ok(Some(PhoneMsg::Reply { id, key, mut text })) => {
                                 truncate_chars(&mut text, MAX_REPLY_CHARS);
                                 self.listener.on_reply(pc_id.clone(), id, key, text)
+                            }
+                            Ok(Some(PhoneMsg::SetForwarding {
+                                id,
+                                package,
+                                forwarded,
+                            })) => {
+                                if package.len() > MAX_PACKAGE_BYTES {
+                                    send_result(&session, id, ActionResult::NotAllowed).await;
+                                } else {
+                                    self.listener.on_set_forwarding(
+                                        pc_id.clone(),
+                                        id,
+                                        package,
+                                        forwarded,
+                                    )
+                                }
                             }
                             Ok(Some(_)) => {}
                             _ => break,
@@ -704,6 +754,32 @@ impl PhoneLink {
             });
     }
 
+    /// Every app and whether it is forwarded, capped. Like `set_notifications`: an unchanged
+    /// list is not sent again to a PC that has it.
+    pub fn set_forwarding_apps(&self, apps: Vec<ForwardingAppWire>) {
+        let apps = Some(cap_apps(apps));
+        self.dialer.outbox.forwarding.send_if_modified(|current| {
+            let changed = *current != apps;
+            if changed {
+                *current = apps;
+            }
+            changed
+        });
+    }
+
+    /// The PCs that may change settings. Each online PC is told its own right; before the
+    /// first call nothing is sent.
+    pub fn set_managers(&self, pc_ids: Vec<String>) {
+        let managers = Some(pc_ids.into_iter().collect::<HashSet<_>>());
+        self.dialer.outbox.managers.send_if_modified(|current| {
+            let changed = *current != managers;
+            if changed {
+                *current = managers;
+            }
+            changed
+        });
+    }
+
     /// Answer `on_dismiss` or `on_reply`. Dropped if that PC is no longer connected.
     /// Never blocks.
     pub fn send_action_result(&self, pc_id: String, id: u32, result: ActionResult) {
@@ -716,11 +792,7 @@ impl PhoneLink {
         let (Some(handle), Some(session)) = (self.handle(), session) else {
             return;
         };
-        handle.spawn(async move {
-            let msg = PhoneMsg::ActionResult { id, result };
-            // A failed write means a dead link, which the read loop notices.
-            let _ = write_frame(&mut *session.send.lock().await, &msg).await;
-        });
+        handle.spawn(async move { send_result(&session, id, result).await });
     }
 
     /// Turn `on_rtt` on while the UI is visible. Sends no traffic of its own.
@@ -781,11 +853,13 @@ impl Drop for PhoneLink {
 mod tests {
     use super::*;
     use crate::phone::{QrPayload, PHONE_LINK_PORT};
+    use crate::settings::ForwardingAppWire;
 
     #[derive(Debug, PartialEq)]
     enum Asked {
         Dismiss(String, u32, String),
         Reply(String, u32, String, usize),
+        SetForwarding(String, u32, String, bool),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -803,6 +877,200 @@ mod tests {
                 .0
                 .send(Asked::Reply(pc_id, id, key, text.chars().count()));
         }
+        fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
+            let _ = self
+                .0
+                .send(Asked::SetForwarding(pc_id, id, package, forwarded));
+        }
+    }
+
+    fn pc_endpoint(rt: &tokio::runtime::Runtime) -> (Identity, quinn::Endpoint) {
+        let pc = Identity::generate().unwrap();
+        let _guard = rt.enter();
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let endpoint =
+            quinn::Endpoint::server(crate::tls::server_config(&pc).unwrap(), any).unwrap();
+        (pc, endpoint)
+    }
+
+    fn target_of(id: &str, pc: &Identity, endpoint: &quinn::Endpoint) -> PcTarget {
+        PcTarget {
+            pc_id: id.into(),
+            name: id.into(),
+            hosts: vec!["127.0.0.1".into()],
+            port: endpoint.local_addr().unwrap().port(),
+            fingerprint: fingerprint(&pc.cert),
+        }
+    }
+
+    fn new_link() -> (Arc<PhoneLink>, std::sync::mpsc::Receiver<Asked>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let phone = Identity::generate().unwrap();
+        let link = PhoneLink::new(
+            phone.cert.to_vec(),
+            phone.key,
+            "Phone".into(),
+            Box::new(Actions(tx)),
+        );
+        (link, rx)
+    }
+
+    fn one_app(package: &str, forwarded: bool) -> ForwardingAppWire {
+        ForwardingAppWire {
+            package: package.into(),
+            label: "App".into(),
+            forwarded,
+        }
+    }
+
+    /// `true` when nothing arrives within a short time.
+    async fn silent(recv: &mut quinn::RecvStream) -> bool {
+        timeout(
+            Duration::from_millis(600),
+            read_frame_skip_unknown::<_, PhoneMsg>(recv),
+        )
+        .await
+        .is_err()
+    }
+
+    #[test]
+    fn access_is_per_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_managers(vec!["a".into()]);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        assert_eq!(
+            rt.block_on(next(&mut ra)),
+            PhoneMsg::Access { can_manage: true }
+        );
+        assert_eq!(
+            rt.block_on(next(&mut rb)),
+            PhoneMsg::Access { can_manage: false }
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn nothing_is_sent_before_set_managers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert!(rt.block_on(silent(&mut ra)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn access_change_reaches_only_the_changed_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_managers(vec!["a".into()]);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        rt.block_on(next(&mut ra));
+        rt.block_on(next(&mut rb));
+        link.set_managers(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            rt.block_on(next(&mut rb)),
+            PhoneMsg::Access { can_manage: true }
+        );
+        assert!(rt.block_on(silent(&mut ra)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn apps_and_access_are_resent_on_reconnect() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_forwarding_apps(vec![one_app("p.one", false)]);
+        link.set_managers(vec!["a".into()]);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let expect = |recv: &mut quinn::RecvStream| {
+            let got = [rt.block_on(next(recv)), rt.block_on(next(recv))];
+            assert!(
+                got.contains(&PhoneMsg::Access { can_manage: true }),
+                "{got:?}"
+            );
+            assert!(
+                got.contains(&PhoneMsg::ForwardingApps {
+                    apps: vec![one_app("p.one", false)]
+                }),
+                "{got:?}"
+            );
+        };
+        let (conn, _send, mut recv) = rt.block_on(welcome(&ea));
+        expect(&mut recv);
+        conn.close(0u32.into(), b"test");
+        link.nudge();
+        let (_conn, _send, mut recv) = rt.block_on(async {
+            tokio::select! {
+                c = welcome(&ea) => c,
+                _ = async { loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    link.nudge();
+                } } => unreachable!(),
+            }
+        });
+        expect(&mut recv);
+        link.shutdown();
+    }
+
+    #[test]
+    fn unchanged_apps_are_not_resent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_forwarding_apps(vec![one_app("p.one", true)]);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, _s, mut recv) = rt.block_on(welcome(&ea));
+        rt.block_on(next(&mut recv));
+        link.set_forwarding_apps(vec![one_app("p.one", true)]);
+        assert!(rt.block_on(silent(&mut recv)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn set_forwarding_reaches_listener() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, mut send, mut recv) = rt.block_on(welcome(&ea));
+        rt.block_on(async {
+            let long = PhoneMsg::SetForwarding {
+                id: 8,
+                package: "p".repeat(257),
+                forwarded: false,
+            };
+            write_frame(&mut send, &long).await.unwrap();
+            let ok = PhoneMsg::SetForwarding {
+                id: 9,
+                package: "p.one".into(),
+                forwarded: false,
+            };
+            write_frame(&mut send, &ok).await.unwrap();
+        });
+        // The over-long package is answered without the listener ever hearing of it.
+        assert_eq!(
+            rt.block_on(next(&mut recv)),
+            PhoneMsg::ActionResult {
+                id: 8,
+                result: ActionResult::NotAllowed
+            }
+        );
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Asked::SetForwarding("a".into(), 9, "p.one".into(), false)
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
     }
 
     /// Accepts one phone connection and welcomes it.

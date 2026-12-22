@@ -1,9 +1,10 @@
 //! Phone link wire messages and the pairing QR payload (SPEC-35 Phase 1a).
 
 use crate::notif::{ActionResult, NotifWire};
+use crate::settings::ForwardingAppWire;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 3;
+pub const PHONE_PROTO_VERSION: u32 = 4;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -76,6 +77,21 @@ pub enum PhoneMsg {
     ActionResult {
         id: u32,
         result: ActionResult,
+    },
+    /// Phone -> PC (v4): every app the phone knows and whether it is forwarded, replacing the
+    /// previous list.
+    ForwardingApps {
+        apps: Vec<ForwardingAppWire>,
+    },
+    /// Phone -> PC (v4): whether this PC may change the phone's settings.
+    Access {
+        can_manage: bool,
+    },
+    /// PC -> phone (v4): answered by `ActionResult` with this id.
+    SetForwarding {
+        id: u32,
+        package: String,
+        forwarded: bool,
     },
 }
 
@@ -418,6 +434,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(V2Msg::Unpair {}));
+    }
+
+    fn settings_kinds() -> Vec<(&'static str, PhoneMsg)> {
+        vec![
+            (
+                "forwarding_apps",
+                PhoneMsg::ForwardingApps {
+                    apps: vec![ForwardingAppWire {
+                        package: "com.example.chat".into(),
+                        label: "Chat".into(),
+                        forwarded: false,
+                    }],
+                },
+            ),
+            ("access", PhoneMsg::Access { can_manage: true }),
+            (
+                "set_forwarding",
+                PhoneMsg::SetForwarding {
+                    id: 4,
+                    package: "com.example.chat".into(),
+                    forwarded: true,
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn settings_kinds_round_trip_frames() {
+        for (kind, msg) in settings_kinds() {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            let got = read_frame_skip_unknown::<_, PhoneMsg>(&mut buf.as_slice())
+                .await
+                .unwrap();
+            assert_eq!(got, Some(msg));
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_reader_skips_settings_kinds() {
+        /// A version 3 build has none of the settings kinds.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V3Msg {
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in settings_kinds() {
+            write_frame(&mut buf, &msg).await.unwrap();
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let got = read_frame_skip_unknown::<_, V3Msg>(&mut buf.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(V3Msg::Unpair {}));
     }
 
     #[test]

@@ -602,6 +602,7 @@ impl LinkListener for Recorder {
     fn on_reply(&self, pc_id: String, id: u32, key: String, text: String) {
         self.1.acted(pc_id, id, key, text);
     }
+    fn on_set_forwarding(&self, _: String, _: u32, _: String, _: bool) {}
 }
 
 fn companion() -> (Arc<Companion>, States) {

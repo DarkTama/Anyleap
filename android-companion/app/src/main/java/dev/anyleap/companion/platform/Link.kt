@@ -101,6 +101,10 @@ class Link(
     override fun onReply(pcId: String, id: UInt, key: String, text: String) =
         answer("reply", pcId, id) { reply(context, key, text) }
 
+    // Replaced by the real handler with the forwarding filter.
+    override fun onSetForwarding(pcId: String, id: UInt, `package`: String, forwarded: Boolean) =
+        answer("set_forwarding", pcId, id) { ActionResult.NOT_ALLOWED }
+
     // Off the link thread. Neither the key nor the text is logged.
     private fun answer(name: String, pcId: String, id: UInt, action: () -> ActionResult) {
         scope.launch {
