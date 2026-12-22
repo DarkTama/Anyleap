@@ -5,12 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use crate::phone_hub::poller::PhoneHubNotification;
 use crate::phone_hub::PhoneHubState;
+
+pub use anyleap_proto::money::types::{
+    make_dedupe_id, AppNotificationPolicy, CorrectionRule, LiabilityEvent, LiabilityEventStatus,
+    LiabilityEventType, MoneySourceConfig, MoneySourceType, RetentionPolicy, StoredTransaction,
+    TransactionRetention, TransactionsVault, TransferHint, TxClassification, TxDirection,
+    VAULT_VERSION,
+};
 
 pub const HISTORY_VAULT_FILENAME: &str = "phone_hub_history.v1.dpapi";
 pub const TRANSACTIONS_VAULT_FILENAME: &str = "phone_hub_transactions.v1.dpapi";
@@ -18,7 +24,6 @@ pub const VAULT_ENTROPY: &[u8] = b"AnyLeap.PhoneHub.Vault.v1";
 pub const VAULT_DECRYPT_FAILED_PREFIX: &str = "VAULT_DECRYPT_FAILED:";
 pub const HISTORY_CAPACITY: usize = 5_000;
 pub const TRANSACTIONS_CAPACITY: usize = 50_000;
-pub const VAULT_VERSION: u32 = 1;
 const SECS_PER_DAY: i64 = 86_400;
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -32,26 +37,8 @@ fn default_vault_version() -> u32 {
     VAULT_VERSION
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_retention_days() -> u32 {
-    30
-}
-
 fn default_transfer_window() -> u32 {
     15
-}
-
-fn default_scale() -> u8 {
-    2
-}
-
-fn random_rule_salt() -> [u8; 32] {
-    let mut salt = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut salt);
-    salt
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -66,115 +53,6 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RetentionPolicy {
-    #[default]
-    None,
-    History,
-    Transactions,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TransactionRetention {
-    #[default]
-    #[serde(rename = "1y")]
-    OneYear,
-    #[serde(rename = "2y")]
-    TwoYears,
-    Forever,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MoneySourceType {
-    Bank,
-    Ewallet,
-    Paylater,
-    CreditCard,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TxDirection {
-    In,
-    Out,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TxClassification {
-    #[default]
-    Normal,
-    Transfer,
-    PossibleTransfer,
-    DebtPayment,
-    RepaymentReceived,
-    Ignored,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferHint {
-    VirtualAccount,
-    TopUp,
-    Payment,
-    Bill,
-    Repayment,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LiabilityEventType {
-    BillPaid,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LiabilityEventStatus {
-    Linked,
-    UnmatchedNeedsReview,
-    Ignored,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MoneySourceConfig {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub source_type: MoneySourceType,
-    pub rule_template: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AppNotificationPolicy {
-    #[serde(default)]
-    pub retention: RetentionPolicy,
-    #[serde(default = "default_retention_days")]
-    pub retention_days: u32,
-    #[serde(default)]
-    pub money_sources: Vec<MoneySourceConfig>,
-    #[serde(default)]
-    pub sensitive: bool,
-}
-
-impl Default for AppNotificationPolicy {
-    fn default() -> Self {
-        Self {
-            retention: RetentionPolicy::None,
-            retention_days: default_retention_days(),
-            money_sources: Vec::new(),
-            sensitive: false,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -228,98 +106,6 @@ pub struct StoredNotification {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredTransaction {
-    pub id: String,
-    pub dedupe_id: String,
-    pub hw_serial: String,
-    pub package: String,
-    #[serde(default)]
-    pub source_id: String,
-    pub app_label: String,
-    pub source_type: MoneySourceType,
-    #[serde(default)]
-    pub sub_account: Option<String>,
-    pub direction: TxDirection,
-    pub amount_minor: i64,
-    #[serde(default = "default_scale")]
-    pub scale: u8,
-    pub currency: String,
-    #[serde(default)]
-    pub category: String,
-    #[serde(default)]
-    pub classification: TxClassification,
-    #[serde(default)]
-    pub manual_classification: Option<TxClassification>,
-    #[serde(default)]
-    pub manual_category: Option<String>,
-    #[serde(default)]
-    pub transfer_pair_id: Option<String>,
-    #[serde(default)]
-    pub linked_liability_event_id: Option<String>,
-    #[serde(default)]
-    pub linked_liability_source_id: Option<String>,
-    #[serde(default)]
-    pub linked_sub_account: Option<String>,
-    #[serde(default)]
-    pub transfer_hint: Option<TransferHint>,
-    #[serde(default)]
-    pub similarity_hash: Option<String>,
-    #[serde(default)]
-    pub statement_due_minor: Option<i64>,
-    #[serde(default)]
-    pub statement_due_unix: Option<i64>,
-    pub timestamp_ms: i64,
-    #[serde(default)]
-    pub rule_id: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LiabilityEvent {
-    pub id: String,
-    pub dedupe_id: String,
-    pub hw_serial: String,
-    pub package: String,
-    pub source_id: String,
-    pub app_label: String,
-    pub source_type: MoneySourceType,
-    pub event_type: LiabilityEventType,
-    #[serde(default)]
-    pub sub_account: Option<String>,
-    pub status: LiabilityEventStatus,
-    #[serde(default)]
-    pub linked_tx_id: Option<String>,
-    #[serde(default)]
-    pub resolved_amount_minor: Option<i64>,
-    #[serde(default)]
-    pub resolved_currency: Option<String>,
-    #[serde(default)]
-    pub scale: Option<u8>,
-    #[serde(default)]
-    pub manual_locked: bool,
-    #[serde(default)]
-    pub duplicate_of: Option<String>,
-    pub timestamp_ms: i64,
-    #[serde(default)]
-    pub rule_id: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CorrectionRule {
-    pub id: String,
-    pub package: String,
-    pub direction: TxDirection,
-    pub similarity_hash: String,
-    #[serde(default)]
-    pub classification: Option<TxClassification>,
-    #[serde(default)]
-    pub category: Option<String>,
-    pub created_unix: i64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct HistoryVault {
     #[serde(default = "default_vault_version")]
     pub version: u32,
@@ -332,36 +118,6 @@ impl Default for HistoryVault {
         Self {
             version: VAULT_VERSION,
             entries: Vec::new(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TransactionsVault {
-    #[serde(default = "default_vault_version")]
-    pub version: u32,
-    #[serde(default = "random_rule_salt")]
-    pub rule_salt: [u8; 32],
-    #[serde(default)]
-    pub transactions: Vec<StoredTransaction>,
-    #[serde(default)]
-    pub liability_events: Vec<LiabilityEvent>,
-    #[serde(default)]
-    pub sub_account_nicknames: HashMap<String, String>,
-    #[serde(default)]
-    pub correction_rules: Vec<CorrectionRule>,
-}
-
-impl Default for TransactionsVault {
-    fn default() -> Self {
-        Self {
-            version: VAULT_VERSION,
-            rule_salt: random_rule_salt(),
-            transactions: Vec::new(),
-            liability_events: Vec::new(),
-            sub_account_nicknames: HashMap::new(),
-            correction_rules: Vec::new(),
         }
     }
 }
@@ -558,10 +314,6 @@ fn read_and_decrypt<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, Stri
     serde_json::from_slice(&plaintext).map_err(|e| {
         format!("{VAULT_DECRYPT_FAILED_PREFIX} Unable to parse decrypted vault JSON ({e})")
     })
-}
-
-pub fn make_dedupe_id(hw_serial: &str, key: &str, posted_unix: i64) -> String {
-    format!("{hw_serial}::{key}::{posted_unix}")
 }
 
 fn normalize_retention_days(days: u32) -> i64 {
@@ -1416,6 +1168,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn transactions_vault_json_round_trips_byte_for_byte() {
+        // Made-up data only. The stored format must not change when the engine moves.
+        let fixture = include_str!("testdata/money_vault_pin.json");
+        let vault: TransactionsVault = serde_json::from_str(fixture).unwrap();
+        assert_eq!(vault.transactions.len(), 2);
+        assert_eq!(vault.liability_events.len(), 1);
+        assert_eq!(serde_json::to_string(&vault).unwrap(), fixture);
     }
 
     fn make_notif(

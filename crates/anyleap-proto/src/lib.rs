@@ -3,6 +3,7 @@ pub mod beacon;
 pub mod client;
 pub mod dnd;
 pub mod framing;
+pub mod money;
 pub mod notif;
 pub mod phone;
 pub mod pin;

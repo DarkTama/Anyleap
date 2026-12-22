@@ -180,7 +180,7 @@ All claims below were verified directly in the repository:
 ### 5.4 Transaction Parser, Rule Format, `sub_account` Keys & Amount-less Liability Events (Phase 3)
 
 1. **External JSON rule format (`TransactionRulePack` v1):**
-   - Built-in generic rules and rule templates live in a bundled JSON asset (`src-tauri/resources/transaction_rules.default.json`), **not** hardcoded bank/brand names in Rust.
+   - Built-in generic rules and rule templates live in a bundled JSON asset (`crates/anyleap-proto/resources/transaction_rules.default.json`, shared with the phone), **not** hardcoded bank/brand names in Rust.
    - Optional user overrides/extensions live in `<app_local_data_dir>/transaction_rules.user.json` (loaded and merged ahead of defaults; invalid rules are skipped with a non-sensitive diagnostic warning naming only the rule `id`).
    - **Per-notification, per-source evaluation:**
      - Only apps where `retention != "none"` and at least one `source` in `moneySources` has `enabled == true` enter the parser.
