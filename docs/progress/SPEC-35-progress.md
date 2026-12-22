@@ -147,7 +147,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 
 - [x] Real-time push and Messages (code; on-device checks in the Phase 2a manual checklist)
 - [x] Inline reply and two-way dismiss (code; on-device checks in the Phase 2a manual checklist)
-- [ ] DND toggle: waits for an on-phone proof. Android documents that apps targeting SDK 35+ only turn their own rule on and off, not global Do Not Disturb, "with some exceptions, such as companion device managers"
+- [ ] DND toggle. Finding (Android 16 platform source, read 2026-12-23; not yet checked on the test phone's ROM): `setInterruptionFilter` from an app targeting SDK 35+ turns only that app's own rule on and off. Do Not Disturb the user turned on stays on. The only exemptions are a watch or automotive-projection companion association, which AnyLeap is not. An enabled notification listener already has policy access, so no extra grant is needed
 - [x] Notification forwarding filter on the phone (code; on-device checks in the Phase 2b manual checklist)
 - [x] "May manage settings" switch per PC (code; on-device checks in the Phase 2b manual checklist)
 
