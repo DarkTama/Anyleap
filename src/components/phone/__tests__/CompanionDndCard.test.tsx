@@ -112,6 +112,13 @@ describe("CompanionDndCard (SPEC-35 Phase 2b)", () => {
     expect(shown).toHaveBeenLastCalledWith(false);
   });
 
+  it("does not count as shown while the phone cannot set it", async () => {
+    dnd = { on: false, canSet: false, connected: true };
+    await render();
+    expect(shown).toHaveBeenLastCalledWith(false);
+    expect(shown).not.toHaveBeenCalledWith(true);
+  });
+
   it("sends the request for the opposite of the reported state and waits for the phone", async () => {
     await render();
     await toggle();

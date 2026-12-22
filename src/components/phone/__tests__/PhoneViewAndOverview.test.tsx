@@ -441,6 +441,15 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       expect(dndSwitches()).toHaveLength(2);
     });
 
+    it("keeps the adb switch while the card cannot act", async () => {
+      mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: false, connected: true });
+      await renderOverview();
+      expect(container.textContent).toContain(
+        "Allow notification access in AnyLeap on the phone first.",
+      );
+      expect(dndSwitches()).toHaveLength(2);
+    });
+
     it("shows one switch, the card's, while the linked phone is connected", async () => {
       mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: true, connected: true });
       await renderOverview();

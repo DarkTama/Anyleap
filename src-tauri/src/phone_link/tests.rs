@@ -2406,7 +2406,75 @@ async fn off_that_failed_is_not_the_turn_on_text() {
         .link
         .set_dnd(&serial, false, adb_off(&calls, None, Ok(())), WAIT, SILENT)
         .await;
+    assert_eq!(
+        outcome,
+        Err(
+            "The phone did not turn Do Not Disturb off. Check its Do Not Disturb settings."
+                .to_string()
+        )
+    );
+}
+
+#[tokio::test]
+async fn silence_when_turning_off_is_still_no_answer() {
+    let (desk, _phone, _heard, serial) = dnding(vec![step(None)]).await;
+    let calls = AdbCalls::default();
+    let outcome = desk
+        .link
+        .set_dnd(
+            &serial,
+            false,
+            adb_off(&calls, None, Ok(())),
+            SILENT,
+            SILENT,
+        )
+        .await;
     assert_eq!(outcome, Err("The phone did not answer".to_string()));
+}
+
+#[tokio::test]
+async fn off_that_failed_on_the_second_request_says_so() {
+    let script = vec![
+        step(Some(ActionResult::NeedsUser)),
+        step(Some(ActionResult::Failed)),
+    ];
+    let (desk, _phone, _heard, _serial) = dnding(script).await;
+    link_adb(&desk);
+    let calls = AdbCalls::default();
+    let adb = adb_off(&calls, None, Err("no permission".into()));
+    let outcome = desk.link.set_dnd("USB1", false, adb, WAIT, WAIT).await;
+    assert_eq!(
+        outcome,
+        Err(
+            "The phone did not turn Do Not Disturb off. Check its Do Not Disturb settings."
+                .to_string()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_hanging_adb_command_still_ends_in_asking_the_user() {
+    let script = vec![
+        step(Some(ActionResult::NeedsUser)),
+        step(Some(ActionResult::NeedsUser)),
+    ];
+    let (desk, _phone, heard, _serial) = dnding(script).await;
+    link_adb(&desk);
+    let outcome = desk
+        .link
+        .set_dnd(
+            "USB1",
+            false,
+            |_serial| std::future::pending::<Result<(), String>>(),
+            Duration::from_millis(600),
+            WAIT,
+        )
+        .await;
+    assert_eq!(outcome, Ok(DndOutcome::AskedOnPhone));
+    assert_eq!(
+        *heard.dnd_asked.lock().unwrap(),
+        [(false, false), (false, true)]
+    );
 }
 
 #[tokio::test]

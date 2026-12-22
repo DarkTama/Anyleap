@@ -13,6 +13,8 @@ use tauri::AppHandle;
 const ALLOW_ACCESS: &str = "Allow notification access in AnyLeap on the phone first.";
 const NOT_TURNED_ON: &str =
     "The phone did not turn Do Not Disturb on. Check its Do Not Disturb settings.";
+const NOT_TURNED_OFF: &str =
+    "The phone did not turn Do Not Disturb off. Check its Do Not Disturb settings.";
 /// How long the phone has to report that adb ended Do Not Disturb.
 const SETTLE: Duration = Duration::from_secs(3);
 
@@ -107,7 +109,9 @@ impl PhoneLink {
         match answer {
             Some(ActionResult::Ok) => return Ok(DndOutcome::Done),
             Some(ActionResult::NotAllowed) => return Err(ALLOW_ACCESS.to_string()),
-            Some(ActionResult::Failed) if on => return Err(NOT_TURNED_ON.to_string()),
+            Some(ActionResult::Failed) => {
+                return Err(if on { NOT_TURNED_ON } else { NOT_TURNED_OFF }.to_string())
+            }
             Some(ActionResult::NeedsUser) if !on => {}
             // No answer, or one that makes no sense for this request.
             _ => return Err(NO_ANSWER.to_string()),
@@ -116,8 +120,9 @@ impl PhoneLink {
             return Ok(DndOutcome::AskedOnPhone);
         }
         if let Some(adb) = adb {
-            // A failing command only means the user is asked instead.
-            if adb_off(adb).await.is_ok() && self.dnd_reported_off(&device_id, settle).await {
+            // A failing or hanging command only means the user is asked instead.
+            let ended = matches!(tokio::time::timeout(wait, adb_off(adb)).await, Ok(Ok(())));
+            if ended && self.dnd_reported_off(&device_id, settle).await {
                 return Ok(DndOutcome::Done);
             }
         }
@@ -125,6 +130,7 @@ impl PhoneLink {
             Some(ActionResult::Ok) => Ok(DndOutcome::Done),
             Some(ActionResult::NeedsUser) => Ok(DndOutcome::AskedOnPhone),
             Some(ActionResult::NotAllowed) => Err(ALLOW_ACCESS.to_string()),
+            Some(ActionResult::Failed) => Err(NOT_TURNED_OFF.to_string()),
             _ => Err(NO_ANSWER.to_string()),
         }
     }

@@ -9,7 +9,7 @@ const ASKED_LINE =
 
 interface CompanionDndCardProps {
   serial: string;
-  /** True while the card is drawn for a connected phone (the adb switch is then redundant). */
+  /** True while the card can switch it (connected, access granted): the adb switch is then redundant. */
   onShownChange?: (shown: boolean) => void;
 }
 
@@ -66,11 +66,11 @@ export function CompanionDndCard({ serial, onShownChange }: CompanionDndCardProp
     return () => clearTimeout(t);
   }, [asked]);
 
-  const connected = dnd?.connected === true;
+  const actionable = dnd?.connected === true && dnd.canSet;
   useEffect(() => {
-    onShownChange?.(connected);
+    onShownChange?.(actionable);
     return () => onShownChange?.(false);
-  }, [connected, onShownChange]);
+  }, [actionable, onShownChange]);
 
   const change = useCallback(async () => {
     if (!dnd) return;

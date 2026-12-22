@@ -273,7 +273,8 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
   const ramPct =
     ram && ram.totalBytes > 0 ? (ram.usedBytes / ram.totalBytes) * 100 : 0;
 
-  // While the phone link is up its own card switches Do Not Disturb; one switch is enough.
+  // While the phone link can switch Do Not Disturb its card does; one switch is enough. Without
+  // the link, or without notification access on the phone, the adb switch stays.
   const switchItems: Array<{ key: PhoneToggleKey; label: string }> = [
     { key: "wifi", label: "Wi-Fi" },
     { key: "bluetooth", label: "Bluetooth" },
