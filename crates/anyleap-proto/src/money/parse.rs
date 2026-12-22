@@ -18,7 +18,12 @@ pub struct MoneyNotice<'a> {
     pub app_label: &'a str,
     pub title: &'a str,
     pub text: &'a str,
+    /// When the notification was posted: the record's time, used for ordering and display.
     pub posted_unix: i64,
+    /// The time the record's identity is built on: the notification's own `when`, or the
+    /// post time if it has none. Both roads (adb, phone) use the same rule, so one
+    /// notification gets one identity.
+    pub identity_unix: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +409,7 @@ pub fn parse_notice(
         now_unix
     };
     let timestamp_ms = timestamp_secs.saturating_mul(1000);
-    let dedupe_id = make_dedupe_id(hw_serial, item.key, item.posted_unix);
+    let dedupe_id = make_dedupe_id(hw_serial, item.key, item.identity_unix);
 
     for cand in candidates {
         let target = rule_target_text(item, cand.rule.def.target_field);
@@ -433,7 +438,7 @@ pub fn parse_notice(
                     "le",
                     hw_serial,
                     item.key,
-                    item.posted_unix,
+                    item.identity_unix,
                     &cand.rule.def.id,
                 );
                 return Some(ParsedMoneyOutcome::LiabilityEvent(LiabilityEvent {
@@ -493,7 +498,7 @@ pub fn parse_notice(
                         "tx",
                         hw_serial,
                         item.key,
-                        item.posted_unix,
+                        item.identity_unix,
                         &cand.rule.def.id,
                     );
                     return Some(ParsedMoneyOutcome::Transaction(StoredTransaction {
@@ -576,7 +581,7 @@ pub fn parse_notice(
                     "tx",
                     hw_serial,
                     item.key,
-                    item.posted_unix,
+                    item.identity_unix,
                     &cand.rule.def.id,
                 );
                 return Some(ParsedMoneyOutcome::Transaction(StoredTransaction {

@@ -23,8 +23,8 @@ pub const TRANSACTIONS_VAULT_FILENAME: &str = "phone_hub_transactions.v1.dpapi";
 pub const VAULT_ENTROPY: &[u8] = b"AnyLeap.PhoneHub.Vault.v1";
 pub const VAULT_DECRYPT_FAILED_PREFIX: &str = "VAULT_DECRYPT_FAILED:";
 pub const HISTORY_CAPACITY: usize = 5_000;
-pub const TRANSACTIONS_CAPACITY: usize = 50_000;
 const SECS_PER_DAY: i64 = 86_400;
+#[cfg(test)]
 const MS_PER_DAY: i64 = 86_400_000;
 
 static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -365,46 +365,9 @@ pub fn enforce_history_capacity(vault: &mut HistoryVault) -> bool {
     true
 }
 
-pub fn prune_expired_transactions(
-    vault: &mut TransactionsVault,
-    retention: TransactionRetention,
-    now_ms: i64,
-) -> bool {
-    let days = match retention {
-        TransactionRetention::OneYear => 365_i64,
-        TransactionRetention::TwoYears => 730_i64,
-        TransactionRetention::Forever => return false,
-    };
-    let cutoff_ms = now_ms.saturating_sub(days.saturating_mul(MS_PER_DAY));
-    let tx_before = vault.transactions.len();
-    let ev_before = vault.liability_events.len();
-
-    vault.transactions.retain(|tx| tx.timestamp_ms >= cutoff_ms);
-    vault
-        .liability_events
-        .retain(|ev| ev.timestamp_ms >= cutoff_ms);
-
-    vault.transactions.len() != tx_before || vault.liability_events.len() != ev_before
-}
-
-pub fn enforce_transactions_capacity(vault: &mut TransactionsVault) -> bool {
-    if vault.transactions.len() <= TRANSACTIONS_CAPACITY {
-        return false;
-    }
-    // Keep newest transactions; if over cap, prefer evicting non-manually-locked oldest rows.
-    vault.transactions.sort_by(|a, b| {
-        let a_locked = a.manual_classification.is_some() || a.manual_category.is_some();
-        let b_locked = b.manual_classification.is_some() || b.manual_category.is_some();
-        b_locked
-            .cmp(&a_locked)
-            .then_with(|| b.timestamp_ms.cmp(&a.timestamp_ms))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    // Wait: sorting by locked first could keep an ancient locked tx over a recent unlocked one only when
-    // strictly above 50k rows, matching SPEC-33 §8.3 ("oldest non-rule-protected transaction evicted first").
-    vault.transactions.truncate(TRANSACTIONS_CAPACITY);
-    true
-}
+pub use anyleap_proto::money::retention::{
+    enforce_transactions_capacity, prune_expired_transactions, TRANSACTIONS_CAPACITY,
+};
 
 #[derive(Default)]
 pub struct VaultStore {
@@ -715,8 +678,12 @@ impl VaultStore {
         let mut history_dirty = false;
         let mut tx_dirty = false;
         for item in items {
-            let dedupe_id = make_dedupe_id(hw_serial, &item.key, item.posted_unix);
-            if self.seen_dedupe_ids.contains(&dedupe_id) {
+            let dedupe_id = make_dedupe_id(hw_serial, &item.key, item.identity_unix);
+            // The same notification, as a Companion stored it before it sent its `when`.
+            let by_post_time = make_dedupe_id(hw_serial, &item.key, item.posted_unix);
+            if self.seen_dedupe_ids.contains(&dedupe_id)
+                || self.seen_dedupe_ids.contains(&by_post_time)
+            {
                 continue;
             }
             let Some(policy) = self.config.per_app.get(&item.package) else {
@@ -1194,6 +1161,7 @@ mod tests {
             title: title.to_string(),
             text: text.to_string(),
             posted_unix,
+            identity_unix: posted_unix,
             dismissable: false,
         }
     }
@@ -1441,6 +1409,30 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].text, "Hey again");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_notification_stored_by_post_time_is_not_stored_again_by_when() {
+        let dir = temp_test_dir("upgrade_identity");
+        let mut store = VaultStore::new_with_dir(dir.clone());
+        let now = 1_700_000_000_i64;
+        let mut per_app = HashMap::new();
+        per_app.insert("com.example.chat".to_string(), history_policy(30));
+        let cfg = NotificationStorageConfig {
+            history_enabled: true,
+            per_app,
+            ..Default::default()
+        };
+        store.apply_config(cfg, now).unwrap();
+        // Before: identified by the post time. After: the phone sends its `when` too.
+        let before = make_notif("com.example.chat", "k1", "Alex", "hi", now);
+        let mut after = before.clone();
+        after.identity_unix = now - 90;
+        store.ingest_notifications("HW1", &[before], now).unwrap();
+        store.ingest_notifications("HW1", &[after], now).unwrap();
+        assert_eq!(store.history_vault().entries.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

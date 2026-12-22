@@ -200,6 +200,21 @@ pub fn recompute_matches(vault: &mut TransactionsVault, window_minutes: u32) -> 
         in_id: String,
     }
 
+    // Only money in of the same amount can pair, so look those up instead of comparing every
+    // pair (a book of 50,000 rows took seconds per new notification).
+    let mut ins_by_amount: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (in_idx, in_tx) in vault.transactions.iter().enumerate() {
+        if in_tx.direction == TxDirection::In
+            && in_tx.amount_minor > 0
+            && (is_asset_source(in_tx.source_type) || is_liability_source(in_tx.source_type))
+        {
+            ins_by_amount
+                .entry(in_tx.amount_minor)
+                .or_default()
+                .push(in_idx);
+        }
+    }
+
     let mut pass1_cands: Vec<Pass1Cand> = Vec::new();
     for (out_idx, out_tx) in vault.transactions.iter().enumerate() {
         if matched_tx_ids.contains(&out_tx.id)
@@ -209,13 +224,13 @@ pub fn recompute_matches(vault: &mut TransactionsVault, window_minutes: u32) -> 
         {
             continue;
         }
-        for (in_idx, in_tx) in vault.transactions.iter().enumerate() {
-            if out_idx == in_idx
-                || matched_tx_ids.contains(&in_tx.id)
-                || in_tx.direction != TxDirection::In
-                || (!is_asset_source(in_tx.source_type) && !is_liability_source(in_tx.source_type))
-                || in_tx.amount_minor <= 0
-            {
+        for &in_idx in ins_by_amount
+            .get(&out_tx.amount_minor)
+            .into_iter()
+            .flatten()
+        {
+            let in_tx = &vault.transactions[in_idx];
+            if out_idx == in_idx || matched_tx_ids.contains(&in_tx.id) {
                 continue;
             }
             if (out_tx.package.as_str(), out_tx.source_id.as_str())
@@ -223,10 +238,7 @@ pub fn recompute_matches(vault: &mut TransactionsVault, window_minutes: u32) -> 
             {
                 continue;
             }
-            if out_tx.currency != in_tx.currency
-                || out_tx.amount_minor != in_tx.amount_minor
-                || out_tx.scale != in_tx.scale
-            {
+            if out_tx.currency != in_tx.currency || out_tx.scale != in_tx.scale {
                 continue;
             }
             let dt = (out_tx.timestamp_ms - in_tx.timestamp_ms).abs();

@@ -638,6 +638,17 @@ impl LinkListener for Recorder {
             phone.send_action_result(pc_id, id, result);
         }
     }
+    fn on_money_since(&self, _pc_id: String, _epoch: Option<String>, _seq: u64) {}
+    fn on_set_money_sources(
+        &self,
+        _pc_id: String,
+        _id: u32,
+        _package: String,
+        _sources: Vec<anyleap_proto::money::types::MoneySourceConfig>,
+    ) {
+    }
+    fn on_correct_money(&self, _pc_id: String, _id: u32, _op: anyleap_proto::money::wire::MoneyOp) {
+    }
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool) {
         self.1
             .forwarding
@@ -1186,6 +1197,35 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
 }
 
 #[tokio::test]
+async fn money_messages_do_not_disturb_the_desktop_yet() {
+    let (desk, phone, _states, paired) = paired_desk_hearing(Arc::default()).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let serial = super::linking::companion_serial(&id);
+    // The phone sends its Money settings and a batch; the desktop reads and drops them.
+    phone.set_money_config(anyleap_proto::money::wire::MoneyConfigWire {
+        revision: 1,
+        ..Default::default()
+    });
+    phone.send_money_batch(
+        paired.pc_id.clone(),
+        anyleap_proto::money::wire::MoneyBatch {
+            epoch: "e".into(),
+            items: vec![],
+            up_to: 0,
+            more: false,
+        },
+    );
+    phone.send_overview(PhoneOverviewWire {
+        model: Some("M".into()),
+        ..Default::default()
+    });
+    eventually("overview after money messages", || {
+        desk.link.companion_overview(&serial).is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn companion_overview_suppresses_adb_overview() {
     let heard: Arc<Heard> = Arc::default();
     let (desk, phone, _states, _paired) = paired_desk_hearing(heard.clone()).await;
@@ -1494,6 +1534,7 @@ fn note(key: &str, posted_ms: i64) -> NotifWire {
         title: "T".into(),
         text: "B".into(),
         posted_ms,
+        when_ms: 0,
         shortcut: None,
         conversation_title: None,
         is_group: false,

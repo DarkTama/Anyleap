@@ -158,6 +158,7 @@ mod tests {
             title: "T".into(),
             text: "B".into(),
             posted_ms: 1,
+            when_ms: 0,
             shortcut: None,
             conversation_title: None,
             is_group: false,

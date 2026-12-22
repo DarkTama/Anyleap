@@ -90,5 +90,7 @@ fun readNotification(sbn: StatusBarNotification, labelOf: (String) -> String?): 
             ChatLineWire(sender, extraText(it.text), it.timestamp, fromMe)
         },
         postedMs = sbn.postTime,
+        // 0 when the app set none; the PC builds the history identity on it, like over adb.
+        whenMs = notification.`when`,
     )
 }

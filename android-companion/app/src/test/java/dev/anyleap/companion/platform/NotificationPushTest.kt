@@ -10,7 +10,7 @@ class NotificationPushTest {
     private val none = { error("the notifications must not be read") }
 
     private fun notif() = NotifWire(
-        key = "k", `package` = "p", appLabel = null, title = "t", text = "x", postedMs = 1,
+        key = "k", `package` = "p", appLabel = null, title = "t", text = "x", postedMs = 1, whenMs = 0,
         shortcut = null, conversationTitle = null, isGroup = false, isMessaging = false,
         messages = emptyList(), canReply = false, clearable = true,
     )

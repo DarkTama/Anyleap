@@ -16,6 +16,7 @@ import {
 } from "./moneySummary";
 import { DEFAULT_NOTIFICATION_STORAGE, type NotificationStorageSettings } from "./notificationStorage";
 import type { LiabilityEvent, MoneyVaultSnapshot, StoredTransaction } from "@/types/phone";
+import sharedCases from "./testdata/money_summary_cases.json";
 
 function makeTx(overrides: Partial<StoredTransaction> = {}): StoredTransaction {
   return {
@@ -232,4 +233,86 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
     expect(getSubAccountDisplayLabel("sa_1", snap.subAccountNicknames, ["sa_1", "sa_2"])).toBe("Everyday Card");
     expect(getSubAccountDisplayLabel("sa_2", snap.subAccountNicknames, ["sa_1", "sa_2"])).toBe("Card #2");
   });
+});
+
+// The phone's Money book (crates/anyleap-proto) computes the same figures from the same cases.
+describe("shared summary cases", () => {
+  type Dir = "all" | "in" | "out" | "transfers" | "debt_payment" | "needs_review";
+  const local = (wall: string): number => {
+    const [d, t] = wall.split(" ");
+    const [y, m, day] = d.split("-").map(Number);
+    const [h, mi] = t.split(":").map(Number);
+    return new Date(y, m - 1, day, h, mi).getTime();
+  };
+
+  for (const c of sharedCases.cases) {
+    it(c.name, () => {
+      const nowMs = local(c.now);
+      const transactions = c.transactions.map((t) =>
+        makeTx({
+          id: t.id,
+          direction: t.dir as "in" | "out",
+          amountMinor: t.amount,
+          currency: t.currency,
+          classification: t.class as StoredTransaction["classification"],
+          category: t.category,
+          manualCategory: t.manualCategory,
+          timestampMs: local(t.at),
+        }),
+      );
+      const liabilityEvents = c.events
+        .map((e) =>
+          makeBillPaid({
+            subAccount: null,
+            id: e.id,
+            status: e.status as LiabilityEvent["status"],
+            duplicateOf: e.duplicateOf,
+            timestampMs: local(e.at),
+          }),
+        )
+        .filter((e) => !e.duplicateOf);
+      const currencies = [
+        ...new Set(
+          transactions.filter((t) => t.classification !== "ignored").map((t) => t.currency),
+        ),
+      ].sort();
+      const snapshot: MoneyVaultSnapshot = {
+        transactions,
+        liabilityEvents,
+        subAccountNicknames: {},
+        currencies,
+        ruleWarnings: [],
+      };
+      const period = c.period as "today" | "week" | "month";
+      const currency = pickPrimaryCurrency(snapshot, c.currency);
+      const totals = computePeriodTotals(transactions, currency, period, nowMs);
+      const daily = computeDailyInOutSeries(transactions, currency, nowMs, 7);
+      const rows = (dir: Dir) =>
+        buildUnifiedFeedRows(snapshot, currency, period, dir, "all", nowMs).map((r) => r.id);
+      const expected = c.expect;
+
+      expect(currency).toBe(expected.currency);
+      expect([totals.inMinor, totals.inCount]).toEqual(expected.totals.in);
+      expect([totals.outMinor, totals.outCount]).toEqual(expected.totals.out);
+      expect([totals.netMinor, totals.netCount]).toEqual(expected.totals.net);
+      expect(countReviewItems(transactions, liabilityEvents, currency)).toBe(expected.review);
+      expect(
+        findLargeIncomes(transactions, currency, period, c.largeIncome as Record<string, number>, nowMs).map((t) => t.id),
+      ).toEqual(expected.largeIncomeIds);
+      expect(daily.map((d) => [d.dateKey, d.inMinor, d.outMinor])).toEqual(
+        expected.daily.map(([k, i, o]) => [k, i, o]),
+      );
+      expect(
+        computeCategoryBreakdown(transactions, currency, period, nowMs).map((x) => [
+          x.category,
+          x.totalMinor,
+          x.count,
+          x.sharePct,
+        ]),
+      ).toEqual(expected.categories);
+      for (const [dir, ids] of Object.entries(expected.rows)) {
+        expect(rows(dir as Dir), dir).toEqual(ids);
+      }
+    });
+  }
 });

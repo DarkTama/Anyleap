@@ -65,6 +65,7 @@ pub fn parse_notification_for_sources(
         title: &item.title,
         text: &item.text,
         posted_unix: item.posted_unix,
+        identity_unix: item.identity_unix,
     };
     parse_notice(
         loaded,
@@ -388,6 +389,7 @@ pub fn run_capture_harness_from_dumpsys(
                 title: rec.base.title,
                 text: rec.base.text,
                 posted_unix: rec.base.posted_unix,
+                identity_unix: rec.base.posted_unix,
                 dismissable: false,
             };
 
@@ -536,6 +538,7 @@ mod tests {
             title: title.to_string(),
             text: text.to_string(),
             posted_unix,
+            identity_unix: posted_unix,
             dismissable: false,
         }
     }
@@ -630,6 +633,7 @@ NotificationRecord(0x3333: pkg=com.example.bank user=UserHandle{0} id=3 tag=null
                 title: r.base.title,
                 text: r.base.text,
                 posted_unix: r.base.posted_unix,
+                identity_unix: r.base.posted_unix,
                 dismissable: false,
             })
             .collect();

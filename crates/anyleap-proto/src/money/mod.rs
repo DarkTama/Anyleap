@@ -1,10 +1,14 @@
 //! The Money engine shared by the desktop and the phone (SPEC-35 Phase 3): rules, notification
 //! parsing, transfer matching and the stored data types. No I/O, no clock, no platform code.
 
+pub mod book;
 pub mod matching;
 pub mod parse;
+pub mod retention;
 pub mod rules;
+pub mod summary;
 pub mod types;
+pub mod wire;
 
 use sha2::{Digest, Sha256};
 
@@ -25,5 +29,7 @@ pub(crate) fn sha256_hex_parts(parts: &[&[u8]]) -> String {
     }
     hex_encode(&hasher.finalize())
 }
+#[cfg(test)]
+mod book_tests;
 #[cfg(test)]
 mod tests;

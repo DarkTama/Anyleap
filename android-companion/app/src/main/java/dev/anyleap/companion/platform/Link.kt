@@ -35,6 +35,8 @@ import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.LinkState
+import uniffi.anyleap_proto.MoneyOp
+import uniffi.anyleap_proto.MoneySourceConfig
 import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
@@ -147,6 +149,20 @@ class Link(
             reportDnd()
         }
     }
+
+    // Money on the phone arrives in a later step: a PC that asks is told it did not work, and the
+    // sync request is not answered (an empty answer would say "up to date").
+    override fun onMoneySince(pcId: String, epoch: String?, seq: ULong) = Unit
+
+    override fun onSetMoneySources(
+        pcId: String,
+        id: UInt,
+        `package`: String,
+        sources: List<MoneySourceConfig>,
+    ) = answer("set_money_sources", pcId, id) { ActionResult.FAILED }
+
+    override fun onCorrectMoney(pcId: String, id: UInt, op: MoneyOp) =
+        answer("correct_money", pcId, id) { ActionResult.FAILED }
 
     /**
      * Tells the PCs the phone's Do Not Disturb state, once it is known, and drops the question to

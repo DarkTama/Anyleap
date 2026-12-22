@@ -11,7 +11,7 @@ use crate::phone_hub::poller::{
 use crate::phone_hub::PhoneHubState;
 use anyleap_proto::notif::{ActionResult, NotifWire, MAX_REPLY_CHARS};
 use anyleap_proto::phone::PhoneMsg;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -199,6 +199,16 @@ pub async fn phone_link_reply(
     Ok(())
 }
 
+/// The time a stored history entry is identified by, as adb reads it: the notification's own
+/// `when`, else its post time. Ordering, toasts and "newest" keep using `posted_ms`.
+pub(crate) fn identity_unix(n: &NotifWire) -> i64 {
+    if n.when_ms > 0 {
+        n.when_ms / 1000
+    } else {
+        n.posted_ms / 1000
+    }
+}
+
 /// The records the dumpsys parser would give for the same notifications.
 pub(crate) fn to_records(items: &[NotifWire]) -> Vec<ParsedNotificationRecord> {
     items
@@ -252,6 +262,10 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
         return;
     };
     let identity = link.identity_for(device_id);
+    let identities: HashMap<&str, i64> = items
+        .iter()
+        .map(|n| (n.key.as_str(), identity_unix(n)))
+        .collect();
     publish_notifications(
         app,
         &state,
@@ -259,7 +273,13 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
         &companion_serial(device_id),
         &identity,
         &to_records(&items),
-        |r| label(app, &state, &identity, r),
+        |r| {
+            let when = identities
+                .get(r.base.key.as_str())
+                .copied()
+                .unwrap_or(r.base.posted_unix);
+            (label(app, &state, &identity, r), when)
+        },
     );
     // What can be answered may have changed without a new message.
     messages_updated(app, serial, "");
@@ -386,6 +406,7 @@ mod tests {
             title: "Sam".into(),
             text: "second".into(),
             posted_ms: 1_700_000_200_999,
+            when_ms: 0,
             shortcut: Some("conv_sam".into()),
             conversation_title: Some("Crew".into()),
             is_group: true,
@@ -407,5 +428,109 @@ mod tests {
             ..wire
         };
         assert!(to_records(&[clearable])[0].base.dismissable);
+    }
+
+    /// One notification, read over adb and by the Companion, is one history entry, also when
+    /// its `when` and its post time lie in different seconds.
+    #[cfg(windows)]
+    #[test]
+    fn one_notification_over_adb_and_the_wire_is_one_history_entry() {
+        use crate::phone_hub::poller::PhoneHubNotification;
+        use crate::phone_hub::vault::{
+            AppNotificationPolicy, NotificationStorageConfig, RetentionPolicy, VaultStore,
+        };
+
+        let dumpsys = r#"Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x0123abcd: pkg=com.example.chat user=UserHandle{0} id=7 tag=null importance=4 key=0|com.example.chat|7|null|10100: Notification(channel=dm shortcut=conv_sam flags=AUTO_CANCEL category=msg vis=PRIVATE))
+      key=0|com.example.chat|7|null|10100
+      notification=
+            when=1700000200000
+            extras={
+                android.title=String (Sam)
+                android.text=String (hello there)
+            }
+      mCreationTimeMs=1700000100999
+"#;
+        let adb = parse_dumpsys_notifications_rich(dumpsys);
+        assert_eq!(adb.len(), 1);
+        assert_eq!(adb[0].base.posted_unix, 1_700_000_200);
+
+        // The phone read the same notification, posted (again) in another second.
+        let wire = NotifWire {
+            key: "0|com.example.chat|7|null|10100".into(),
+            package: "com.example.chat".into(),
+            app_label: None,
+            title: "Sam".into(),
+            text: "hello there".into(),
+            posted_ms: 1_700_000_301_500,
+            when_ms: 1_700_000_200_000,
+            shortcut: None,
+            conversation_title: None,
+            is_group: false,
+            is_messaging: false,
+            messages: vec![],
+            can_reply: false,
+            clearable: true,
+        };
+        assert_eq!(identity_unix(&wire), 1_700_000_200);
+        // Ordering keeps the post time.
+        assert_eq!(
+            to_records(std::slice::from_ref(&wire))[0].base.posted_unix,
+            1_700_000_301
+        );
+        // No `when`: the post time is the identity.
+        let no_when = NotifWire {
+            when_ms: 0,
+            ..wire.clone()
+        };
+        assert_eq!(identity_unix(&no_when), 1_700_000_301);
+
+        let item = |posted_unix: i64, identity_unix: i64| PhoneHubNotification {
+            key: wire.key.clone(),
+            package: wire.package.clone(),
+            app_label: "Chat".into(),
+            title: "Sam".into(),
+            text: "hello there".into(),
+            posted_unix,
+            identity_unix,
+            dismissable: false,
+        };
+        let dir = std::env::temp_dir().join(format!("anyleap_twin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = VaultStore::new_with_dir(dir.clone());
+        let mut per_app = std::collections::HashMap::new();
+        per_app.insert(
+            "com.example.chat".to_string(),
+            AppNotificationPolicy {
+                retention: RetentionPolicy::History,
+                retention_days: 30,
+                money_sources: Vec::new(),
+                sensitive: false,
+            },
+        );
+        let cfg = NotificationStorageConfig {
+            history_enabled: true,
+            per_app,
+            ..Default::default()
+        };
+        store.apply_config(cfg, 1_700_000_400).unwrap();
+        store
+            .ingest_notifications(
+                "HW1",
+                &[item(adb[0].base.posted_unix, adb[0].base.posted_unix)],
+                1_700_000_400,
+            )
+            .unwrap();
+        store
+            .ingest_notifications(
+                "HW1",
+                &[item(1_700_000_301, identity_unix(&wire))],
+                1_700_000_401,
+            )
+            .unwrap();
+        assert_eq!(store.history_vault().entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

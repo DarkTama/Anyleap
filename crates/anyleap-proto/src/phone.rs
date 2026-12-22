@@ -1,11 +1,13 @@
 //! Phone link wire messages and the pairing QR payload (SPEC-35 Phase 1a).
 
 use crate::dnd::DndWire;
+use crate::money::types::MoneySourceConfig;
+use crate::money::wire::{MoneyConfigWire, MoneyItem, MoneyOp};
 use crate::notif::{ActionResult, NotifWire};
 use crate::settings::ForwardingAppWire;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 5;
+pub const PHONE_PROTO_VERSION: u32 = 6;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -102,6 +104,34 @@ pub enum PhoneMsg {
         id: u32,
         on: bool,
         ask_user: bool,
+    },
+    /// PC -> phone (v6): "I have stored everything of this `epoch` up to `seq`" and, at the
+    /// same time, "send me what comes after". There is no separate acknowledgement.
+    MoneySince {
+        epoch: Option<String>,
+        seq: u64,
+    },
+    /// Phone -> PC (v6): the answer to `MoneySince`. `up_to` is the cursor once the PC has
+    /// stored `items`; `more` says to ask again at once.
+    MoneyBatch {
+        epoch: String,
+        items: Vec<MoneyItem>,
+        up_to: u64,
+        more: bool,
+    },
+    /// Phone -> PC (v6): the phone's Money settings, after `Welcome` and after each change.
+    MoneyConfig(MoneyConfigWire),
+    /// PC -> phone (v6): replace the sources of one app. Needs "may manage settings";
+    /// answered by `ActionResult` with this id.
+    SetMoneySources {
+        id: u32,
+        package: String,
+        sources: Vec<MoneySourceConfig>,
+    },
+    /// PC -> phone (v6): a correction, with the phone's own ids. Answered by `ActionResult`.
+    CorrectMoney {
+        id: u32,
+        op: MoneyOp,
     },
 }
 
@@ -371,6 +401,7 @@ mod tests {
             title: "T".into(),
             text: "B".into(),
             posted_ms: 1,
+            when_ms: 0,
             shortcut: Some("s".into()),
             conversation_title: None,
             is_group: false,
@@ -502,6 +533,102 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(V3Msg::Unpair {}));
+    }
+
+    fn money_kinds() -> Vec<(&'static str, PhoneMsg)> {
+        use crate::money::types::{MoneySourceType, TxClassification};
+        vec![
+            (
+                "money_since",
+                PhoneMsg::MoneySince {
+                    epoch: Some("e1".into()),
+                    seq: 7,
+                },
+            ),
+            (
+                "money_batch",
+                PhoneMsg::MoneyBatch {
+                    epoch: "e1".into(),
+                    items: vec![],
+                    up_to: 9,
+                    more: true,
+                },
+            ),
+            (
+                "money_config",
+                PhoneMsg::MoneyConfig(MoneyConfigWire {
+                    revision: 3,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "set_money_sources",
+                PhoneMsg::SetMoneySources {
+                    id: 8,
+                    package: "com.example.bank".into(),
+                    sources: vec![MoneySourceConfig {
+                        id: "bank_1".into(),
+                        source_type: MoneySourceType::Bank,
+                        rule_template: "generic_bank".into(),
+                        enabled: true,
+                        label: None,
+                    }],
+                },
+            ),
+            (
+                "correct_money",
+                PhoneMsg::CorrectMoney {
+                    id: 9,
+                    op: MoneyOp::Classify {
+                        tx: "tx_1".into(),
+                        class: Some(TxClassification::Transfer),
+                    },
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn money_kinds_round_trip_frames() {
+        for (kind, msg) in money_kinds() {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            let got = read_frame_skip_unknown::<_, PhoneMsg>(&mut buf.as_slice())
+                .await
+                .unwrap();
+            assert_eq!(got, Some(msg));
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_peer_ignores_money_messages() {
+        /// A version 5 build has no Money kinds.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V5Msg {
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in money_kinds() {
+            write_frame(&mut buf, &msg).await.unwrap();
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let got = read_frame_skip_unknown::<_, V5Msg>(&mut buf.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(V5Msg::Unpair {}));
+    }
+
+    #[test]
+    fn the_wire_form_of_a_notification_without_when_still_parses() {
+        // What a v3-v5 peer sends: no `when_ms`.
+        let old = r#"{"key":"k","package":"p","app_label":null,"title":"","text":"","posted_ms":5,
+            "shortcut":null,"conversation_title":null,"is_group":false,"is_messaging":false,
+            "messages":[],"can_reply":false,"clearable":true}"#;
+        let n: NotifWire = serde_json::from_str(old).unwrap();
+        assert_eq!(n.when_ms, 0);
     }
 
     fn dnd_kinds() -> Vec<(&'static str, PhoneMsg)> {

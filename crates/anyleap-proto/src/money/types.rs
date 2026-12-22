@@ -1,5 +1,6 @@
 //! The Money data types and their stored shape (SPEC-35). Serde names are part of the stored
-//! format and of the wire: do not change them.
+//! format and of the wire: do not change them. The types the phone and the wire exchange also
+//! cross UniFFI (feature `ffi`), so Kotlin and the stored file share one definition.
 
 use std::collections::HashMap;
 
@@ -45,6 +46,7 @@ pub enum RetentionPolicy {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TransactionRetention {
     #[default]
     #[serde(rename = "1y")]
@@ -56,6 +58,7 @@ pub enum TransactionRetention {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum MoneySourceType {
     Bank,
     Ewallet,
@@ -65,6 +68,7 @@ pub enum MoneySourceType {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TxDirection {
     In,
     Out,
@@ -72,6 +76,7 @@ pub enum TxDirection {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TxClassification {
     #[default]
     Normal,
@@ -84,6 +89,7 @@ pub enum TxClassification {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TransferHint {
     VirtualAccount,
     TopUp,
@@ -94,12 +100,14 @@ pub enum TransferHint {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum LiabilityEventType {
     BillPaid,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum LiabilityEventStatus {
     Linked,
     UnmatchedNeedsReview,
@@ -108,6 +116,7 @@ pub enum LiabilityEventStatus {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct MoneySourceConfig {
     pub id: String,
     #[serde(rename = "type")]
@@ -134,6 +143,7 @@ pub struct AppNotificationPolicy {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct StoredTransaction {
     pub id: String,
     pub dedupe_id: String,
@@ -181,6 +191,7 @@ pub struct StoredTransaction {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct LiabilityEvent {
     pub id: String,
     pub dedupe_id: String,

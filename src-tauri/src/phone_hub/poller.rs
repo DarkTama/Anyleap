@@ -48,6 +48,10 @@ pub struct PhoneHubNotification {
     pub title: String,
     pub text: String,
     pub posted_unix: i64,
+    /// The time a stored history entry or Money record is identified by: the notification's own
+    /// `when`, else its post time. `posted_unix` stays what is shown and ordered by.
+    #[serde(skip)]
+    pub identity_unix: i64,
     pub dismissable: bool,
 }
 
@@ -367,13 +371,15 @@ async fn poll_notifications_once(app: &AppHandle, serial: &str) -> Result<(), bo
 
     let key = message_key(app, serial);
     publish_notifications(app, &state, serial, &key, &identity, &records, |rec| {
-        resolve_app_label_for_identity(
+        let label = resolve_app_label_for_identity(
             app,
             &state,
             &identity,
             &rec.base.package,
             rec.base.app_label.as_deref(),
-        )
+        );
+        // `when=` already is the time adb reads.
+        (label, rec.base.posted_unix)
     });
     Ok(())
 }
@@ -392,12 +398,12 @@ pub(crate) fn publish_notifications(
     message_key: &str,
     identity: &str,
     records: &[ParsedNotificationRecord],
-    label_of: impl Fn(&ParsedNotificationRecord) -> String,
+    label_and_identity_of: impl Fn(&ParsedNotificationRecord) -> (String, i64),
 ) {
     let mut labels_map: HashMap<String, String> = HashMap::new();
     let mut items = Vec::with_capacity(records.len());
     for rec in records {
-        let label = label_of(rec);
+        let (label, identity_unix) = label_and_identity_of(rec);
         labels_map.insert(rec.base.package.clone(), label.clone());
         items.push(PhoneHubNotification {
             key: rec.base.key.clone(),
@@ -406,6 +412,7 @@ pub(crate) fn publish_notifications(
             title: rec.base.title.clone(),
             text: rec.base.text.clone(),
             posted_unix: rec.base.posted_unix,
+            identity_unix,
             dismissable: rec.base.dismissable,
         });
     }

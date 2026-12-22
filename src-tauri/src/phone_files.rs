@@ -1174,6 +1174,7 @@ pub async fn get_device_notifications(
                 title: n.title.clone(),
                 text: n.text.clone(),
                 posted_unix: n.posted_unix,
+                identity_unix: n.posted_unix,
                 dismissable: false,
             })
             .collect();

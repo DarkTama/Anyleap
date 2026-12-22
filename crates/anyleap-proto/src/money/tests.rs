@@ -42,6 +42,7 @@ fn parse_notification_for_sources(
         title: &item.title,
         text: &item.text,
         posted_unix: item.posted_unix,
+        identity_unix: item.posted_unix,
     };
     parse_notice(
         loaded,

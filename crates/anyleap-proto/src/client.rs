@@ -3,6 +3,10 @@
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use crate::money::types::MoneySourceConfig;
+use crate::money::wire::{
+    cap_money_config, cap_op, cap_sources, MoneyBatch, MoneyConfigWire, MoneyOp,
+};
 use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
     AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
@@ -27,6 +31,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_REPLY: usize = 16 * 1024;
 /// How often `on_rtt` repeats while reporting is on.
 const RTT_INTERVAL: Duration = Duration::from_secs(5);
+/// A PC's book id is a short random string; anything longer is not one.
+const MAX_EPOCH_CHARS: usize = 64;
 const SERVER_NAME: &str = "anyleap-phone";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +119,20 @@ pub trait LinkListener: Send + Sync {
     fn on_set_forwarding(&self, pc_id: String, id: u32, package: String, forwarded: bool);
     /// This PC asks to turn Do Not Disturb on or off: answer with `send_action_result`.
     fn on_set_dnd(&self, pc_id: String, id: u32, on: bool, ask_user: bool);
+    /// This PC has stored everything of `epoch` up to `seq` and wants what follows: answer
+    /// with `send_money_batch` (`MoneyBook::since`), also when there is nothing new.
+    fn on_money_since(&self, pc_id: String, epoch: Option<String>, seq: u64);
+    /// This PC asks to replace the Money sources of an app. It was checked for size, not for
+    /// the right to do it: answer with `send_action_result`.
+    fn on_set_money_sources(
+        &self,
+        pc_id: String,
+        id: u32,
+        package: String,
+        sources: Vec<MoneySourceConfig>,
+    );
+    /// This PC asks for a correction in the Money book: answer with `send_action_result`.
+    fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -163,6 +183,7 @@ struct Outbox {
     dnd: watch::Sender<Option<DndWire>>,
     notifications: watch::Sender<Option<Vec<NotifWire>>>,
     forwarding: watch::Sender<Option<Vec<ForwardingAppWire>>>,
+    money_config: watch::Sender<Option<MoneyConfigWire>>,
     /// The PCs that may change settings; `None` until the app says.
     managers: watch::Sender<Option<HashSet<String>>>,
     rtt_reporting: watch::Sender<bool>,
@@ -372,11 +393,13 @@ impl Dialer {
         let mut dnd = self.outbox.dnd.subscribe();
         let mut notifications = self.outbox.notifications.subscribe();
         let mut forwarding = self.outbox.forwarding.subscribe();
+        let mut money_config = self.outbox.money_config.subscribe();
         let mut managers = self.outbox.managers.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
         // What this session was last told, so an unchanged right is not repeated.
         let mut told_access = None;
         forwarding.mark_changed();
+        money_config.mark_changed();
         managers.mark_changed();
         overview.mark_changed();
         debug.mark_changed();
@@ -400,6 +423,10 @@ impl Dialer {
                     .borrow_and_update()
                     .clone()
                     .map(|apps| PhoneMsg::ForwardingApps { apps }),
+                Ok(()) = money_config.changed() => money_config
+                    .borrow_and_update()
+                    .clone()
+                    .map(PhoneMsg::MoneyConfig),
                 Ok(()) = managers.changed() => {
                     let can_manage = managers
                         .borrow_and_update()
@@ -527,6 +554,32 @@ impl Dialer {
                             Ok(Some(PhoneMsg::SetDnd { id, on, ask_user })) => {
                                 self.listener.on_set_dnd(pc_id.clone(), id, on, ask_user)
                             }
+                            Ok(Some(PhoneMsg::MoneySince { mut epoch, seq })) => {
+                                if let Some(e) = &mut epoch {
+                                    truncate_chars(e, MAX_EPOCH_CHARS);
+                                }
+                                self.listener.on_money_since(pc_id.clone(), epoch, seq)
+                            }
+                            Ok(Some(PhoneMsg::SetMoneySources {
+                                id,
+                                package,
+                                sources,
+                            })) => {
+                                if package.is_empty() || package.len() > MAX_PACKAGE_BYTES {
+                                    send_result(&session, id, ActionResult::NotAllowed).await;
+                                } else {
+                                    self.listener.on_set_money_sources(
+                                        pc_id.clone(),
+                                        id,
+                                        package,
+                                        cap_sources(sources),
+                                    )
+                                }
+                            }
+                            Ok(Some(PhoneMsg::CorrectMoney { id, op })) => match cap_op(op) {
+                                Some(op) => self.listener.on_correct_money(pc_id.clone(), id, op),
+                                None => send_result(&session, id, ActionResult::NotAllowed).await,
+                            },
                             Ok(Some(_)) => {}
                             _ => break,
                         }
@@ -790,6 +843,42 @@ impl PhoneLink {
         });
     }
 
+    /// The phone's Money settings, capped. Like `set_notifications`: an unchanged set is not
+    /// sent again to a PC that has it.
+    pub fn set_money_config(&self, cfg: MoneyConfigWire) {
+        let cfg = Some(cap_money_config(cfg));
+        self.dialer.outbox.money_config.send_if_modified(|current| {
+            let changed = *current != cfg;
+            if changed {
+                *current = cfg;
+            }
+            changed
+        });
+    }
+
+    /// Answer `on_money_since`. Dropped if that PC is no longer connected; it asks again
+    /// when it reconnects. Never blocks.
+    pub fn send_money_batch(&self, pc_id: String, batch: MoneyBatch) {
+        let session = self
+            .pcs
+            .lock()
+            .unwrap()
+            .get(&pc_id)
+            .and_then(|l| l.session.lock().unwrap().clone());
+        let (Some(handle), Some(session)) = (self.handle(), session) else {
+            return;
+        };
+        let msg = PhoneMsg::MoneyBatch {
+            epoch: batch.epoch,
+            items: batch.items,
+            up_to: batch.up_to,
+            more: batch.more,
+        };
+        handle.spawn(async move {
+            let _ = write_frame(&mut *session.send.lock().await, &msg).await;
+        });
+    }
+
     /// The PCs that may change settings. Each online PC is told its own right; before the
     /// first call nothing is sent.
     pub fn set_managers(&self, pc_ids: Vec<String>) {
@@ -885,6 +974,9 @@ mod tests {
         Reply(String, u32, String, usize),
         SetForwarding(String, u32, String, bool),
         SetDnd(String, u32, bool, bool),
+        MoneySince(String, Option<String>, u64),
+        SetMoneySources(String, u32, String, usize),
+        CorrectMoney(String, u32, MoneyOp),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -909,6 +1001,23 @@ mod tests {
             let _ = self
                 .0
                 .send(Asked::SetForwarding(pc_id, id, package, forwarded));
+        }
+        fn on_money_since(&self, pc_id: String, epoch: Option<String>, seq: u64) {
+            let _ = self.0.send(Asked::MoneySince(pc_id, epoch, seq));
+        }
+        fn on_set_money_sources(
+            &self,
+            pc_id: String,
+            id: u32,
+            package: String,
+            sources: Vec<MoneySourceConfig>,
+        ) {
+            let _ = self
+                .0
+                .send(Asked::SetMoneySources(pc_id, id, package, sources.len()));
+        }
+        fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp) {
+            let _ = self.0.send(Asked::CorrectMoney(pc_id, id, op));
         }
     }
 
@@ -1153,6 +1262,138 @@ mod tests {
         link.shutdown();
     }
 
+    fn source(id: &str) -> MoneySourceConfig {
+        use crate::money::types::MoneySourceType;
+        MoneySourceConfig {
+            id: id.into(),
+            source_type: MoneySourceType::Bank,
+            rule_template: "generic_bank".into(),
+            enabled: true,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn money_asks_reach_the_listener_within_limits() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, mut send, mut recv) = rt.block_on(welcome(&ea));
+        rt.block_on(async {
+            for msg in [
+                PhoneMsg::MoneySince {
+                    epoch: Some("e".into()),
+                    seq: 4,
+                },
+                PhoneMsg::SetMoneySources {
+                    id: 1,
+                    package: "p.one".into(),
+                    sources: (0..30).map(|i| source(&format!("s{i}"))).collect(),
+                },
+                PhoneMsg::SetMoneySources {
+                    id: 2,
+                    package: "p".repeat(257),
+                    sources: vec![],
+                },
+                PhoneMsg::CorrectMoney {
+                    id: 3,
+                    op: MoneyOp::Classify {
+                        tx: "t".repeat(513),
+                        class: None,
+                    },
+                },
+                PhoneMsg::CorrectMoney {
+                    id: 4,
+                    op: MoneyOp::Nickname {
+                        sub_account: "sa_1".into(),
+                        name: None,
+                    },
+                },
+            ] {
+                write_frame(&mut send, &msg).await.unwrap();
+            }
+        });
+        let get = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(get(), Asked::MoneySince("a".into(), Some("e".into()), 4));
+        // Sources from the PC are cut to the limit.
+        assert_eq!(
+            get(),
+            Asked::SetMoneySources("a".into(), 1, "p.one".into(), 20)
+        );
+        // An over-long package and an over-long id never reach the listener.
+        for id in [2, 3] {
+            assert_eq!(
+                rt.block_on(next(&mut recv)),
+                PhoneMsg::ActionResult {
+                    id,
+                    result: ActionResult::NotAllowed
+                }
+            );
+        }
+        assert_eq!(
+            get(),
+            Asked::CorrectMoney(
+                "a".into(),
+                4,
+                MoneyOp::Nickname {
+                    sub_account: "sa_1".into(),
+                    name: None
+                }
+            )
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    #[test]
+    fn money_config_is_sent_on_connect_and_change_only() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        let cfg = |revision| MoneyConfigWire {
+            revision,
+            ..Default::default()
+        };
+        link.set_money_config(cfg(1));
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_conn, _send, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::MoneyConfig(cfg(1)));
+        link.set_money_config(cfg(1));
+        assert!(rt.block_on(silent(&mut recv)));
+        link.set_money_config(cfg(2));
+        assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::MoneyConfig(cfg(2)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_money_batch_goes_to_the_pc_that_asked() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        let batch = MoneyBatch {
+            epoch: "e".into(),
+            items: vec![],
+            up_to: 5,
+            more: false,
+        };
+        link.send_money_batch("a".into(), batch);
+        assert_eq!(
+            rt.block_on(next(&mut ra)),
+            PhoneMsg::MoneyBatch {
+                epoch: "e".into(),
+                items: vec![],
+                up_to: 5,
+                more: false
+            }
+        );
+        assert!(rt.block_on(silent(&mut rb)));
+        link.shutdown();
+    }
+
     /// Accepts one phone connection and welcomes it.
     async fn welcome(
         endpoint: &quinn::Endpoint,
@@ -1201,6 +1442,7 @@ mod tests {
             title: "T".into(),
             text: "B".repeat(5000),
             posted_ms: 1,
+            when_ms: 0,
             shortcut: None,
             conversation_title: None,
             is_group: false,

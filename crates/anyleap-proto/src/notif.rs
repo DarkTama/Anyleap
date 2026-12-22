@@ -33,6 +33,10 @@ pub struct NotifWire {
     pub title: String,
     pub text: String,
     pub posted_ms: i64,
+    /// `Notification.when`, 0 if it has none or a v3-v5 phone did not send it. The PC builds
+    /// the history identity on it, like the adb road does.
+    #[serde(default)]
+    pub when_ms: i64,
     pub shortcut: Option<String>,
     pub conversation_title: Option<String>,
     pub is_group: bool,
@@ -66,6 +70,8 @@ pub struct NotifInput {
     pub has_messaging_user: bool,
     pub messages: Vec<ChatLineWire>,
     pub posted_ms: i64,
+    /// `Notification.when`, 0 if it has none.
+    pub when_ms: i64,
 }
 
 /// How the phone answered a `Dismiss`, `Reply`, `SetForwarding` or `SetDnd`.
@@ -150,6 +156,7 @@ pub fn notif_from_input(input: NotifInput) -> Option<NotifWire> {
         title,
         text: body,
         posted_ms: input.posted_ms,
+        when_ms: input.when_ms.max(0),
         shortcut,
         conversation_title,
         is_group: input.is_group,
@@ -268,6 +275,7 @@ mod tests {
             has_messaging_user: false,
             messages: Vec::new(),
             posted_ms: 1_700_000_000_500,
+            when_ms: 0,
         }
     }
 
@@ -385,6 +393,7 @@ mod tests {
             .map(|n| NotifWire {
                 key: format!("k{n}"),
                 posted_ms: n,
+                when_ms: 0,
                 ..base.clone()
             })
             .collect();
@@ -420,6 +429,7 @@ mod tests {
             .map(|n| NotifWire {
                 key: format!("k{n}"),
                 posted_ms: n,
+                when_ms: 0,
                 messages: vec![line("A", &"é".repeat(4096), n); 25],
                 ..base.clone()
             })
