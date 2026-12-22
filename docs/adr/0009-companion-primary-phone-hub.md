@@ -10,7 +10,7 @@ Phone Hub works by polling the phone over `adb`. It depends on Wireless Debuggin
 
 ## Decision
 
-1. **Companion-primary:** Phone Hub runs through AnyLeap Companion. `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio and installing the Companion. It may also end Do Not Disturb the user turned on, only while it is already connected: Android does not let the Companion do that. (Exception added 2026-12-23.)
+1. **Companion-primary:** Phone Hub runs through AnyLeap Companion. `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio and installing the Companion. It may also end Do Not Disturb the user turned on or a schedule that is running (for that window only; the schedule stays on), and only while it is already connected: Android does not let the Companion do that. (Exception added 2026-12-23.)
 2. **The phone dials the PCs.** PCs announce themselves on the LAN. Rejected: PCs dialing the phone (a listening socket on the phone, changing IP, battery) and a cloud relay (server, cost, data leaving the LAN).
 3. **The phone owns the settings** about what leaves it, with one per-PC "may manage settings" switch, off by default.
 4. **The phone is the Money source of truth;** PCs sync from it.

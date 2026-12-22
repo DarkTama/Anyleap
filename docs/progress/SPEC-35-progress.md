@@ -140,11 +140,11 @@ The checks below were not run. Code and unit tests only.
 - [ ] (unverified) Notification access off on the phone: the PC still shows notifications over `adb`
 - [ ] (unverified) Starting the Companion again raises no toasts for notifications already on the phone
 - [ ] (unverified) Do Not Disturb on and off from the PC card; no extra access is asked for on the phone
-- [ ] Do Not Disturb running from a phone schedule, `adb` connected: off from the PC does **not** end it (test phone, 2026-12-23, 3 tries). The phone answered "needs the user" each time and `adb` changed nothing. Cause: in Android 16 `cmd notification set_dnd off` counts as the user's own switch and ends only Do Not Disturb turned on by hand, not an active schedule; the phone's own history shows "no changes" for each try. An emulator with stock Android 16 shows that a rule-state call from the `adb` shell ends it until the schedule's window is over, while the schedule itself stays on for the next day; being built, vendor ROMs unproven
+- [ ] Do Not Disturb running from a phone schedule, `adb` connected: off from the PC does **not** end it (test phone, 2026-12-23, 3 tries). The phone answered "needs the user" each time and `adb` changed nothing. Cause: in Android 16 `cmd notification set_dnd off` counts as the user's own switch and ends only Do Not Disturb turned on by hand, not an active schedule; the phone's own history shows "no changes" for each try. An emulator with stock Android 16 shows that a rule-state call from the `adb` shell ends it until the schedule's window is over, while the schedule itself stays on for the next day. Built in `0aa9f08` (a helper class in the Companion's APK, started over `adb`) and shown to work on that emulator; **to be tried again on the test phone**
 - [ ] (unverified) Do Not Disturb turned on by hand on the phone, `adb` connected: off from the PC ends it
 - [ ] (unverified) The same without `adb`: the PC says it asked on the phone; the notification is visible while Do Not Disturb is on, its tap opens a Do Not Disturb page on this ROM, and it goes away once Do Not Disturb is off
 - [ ] (unverified) The PC card follows Do Not Disturb changed on the phone
-- [ ] (unverified) After an app update the link comes back without opening the Companion. It did not on the test phone on 2026-12-23; fixed in code since (`9d3b78b`)
+- [ ] (unverified) After an app update the link comes back without opening the Companion. It did not on the test phone on 2026-12-23; fixed since (`9d3b78b`) and seen to work on an emulator
 - [ ] (unverified) How Do Not Disturb started from the PC shows in the phone's settings, and that it can be turned off there
 
 ### Phase 2 — Notifications
@@ -178,7 +178,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [ ] Prove on the test phone (gates cutover): the `ForegroundService` survives overnight
 - [ ] Prove on the test phone: identity edge cases (never on `adb`; Companion reinstall) give no second entry or split history
 - [ ] Companion install over `adb` from the desktop
-- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `set_dnd_over_adb`, which the Do Not Disturb card uses to end what the user turned on (only while `adb` is already connected)
+- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `phone_link/end_dnd.rs`, which the Do Not Disturb card uses to end what the user turned on or a running schedule (only while `adb` is already connected)
 - [ ] Remove the integration-branch CI push triggers
 - [ ] Docs sync (README, CONTEXT, PLAN/BACKLOG, QUEUE)
 - [ ] Final PR to `main`
