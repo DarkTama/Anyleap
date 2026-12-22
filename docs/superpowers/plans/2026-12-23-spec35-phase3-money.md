@@ -31,6 +31,8 @@
    - turns a manual correction on the old row (`manual_classification`, `manual_category`, `manual_locked` with its link) into a pending correction for the phone. **A maintainer's edit is never dropped without a trace;**
    - moves the nickname of the old `sub_account` to the new one.
    `CorrectMoney` always carries phone ids.
+   **Time in the identity.** The two roads read different times today: `adb` takes the notification's own `when=` (falling back to `mCreationTimeMs`), the Companion sends `sbn.postTime`. The identity therefore uses `when`, or the post time if `when` is 0, on both roads. The post time stays for ordering and display. The same change goes into notification history (`NotifWire.when_ms`, v6), which has the same twin problem.
+   **Reused identity.** An app may update one notification with the same key and `when` but another transaction. If the parsed amount, direction or currency differs from the stored record, the phone's book keeps both, the later one with a `::2` (`::3`, …) suffix; an update with the same figures is the same record.
 4a. **Each book keeps its own salt.** `sub_account` and `similarity_hash` values are therefore only comparable inside one book. Nicknames for phone rows belong to the phone and travel in `MoneyConfig`; setting one from a PC is a `MoneyOp`.
 4b. **The phone classifies its rows; the PC stores them as they are.** The PC's `recompute_matches` runs only over rows it captured itself, never over phone rows, else the two dashboards would differ.
 5. **Rows removed by retention are not sent as deletions.** The PC applies its own retention.
@@ -97,7 +99,7 @@ MoneyBook::rows(&self, filter: MoneyFilter, offset: u32, limit: u32) -> Vec<Mone
 - A batch holds at most 500 items and 4 MiB. `seq` starts at 1 and never goes back.
 - `summary` gives the same figures as `src/lib/moneySummary.ts`; the shared cases live in one JSON file used by both test suites.
 
-- [ ] **Step 1: Failing tests.** `every_change_gets_a_newer_seq`, `pairing_resends_both_sides`, `since_zero_returns_all_in_order`, `an_interrupted_sync_resumes_without_gap_or_double`, `another_epoch_starts_from_zero`, `a_broken_file_is_an_error_not_an_empty_book`, `ingest_of_the_same_notice_changes_nothing`, `non_transactions_leave_no_trace`, `v5_peer_ignores_money_messages`, `summary_matches_the_shared_cases`.
+- [ ] **Step 1: Failing tests.** `every_change_gets_a_newer_seq`, `pairing_resends_both_sides`, `since_zero_returns_all_in_order`, `an_interrupted_sync_resumes_without_gap_or_double`, `another_epoch_starts_from_zero`, `a_broken_file_is_an_error_not_an_empty_book`, `the_identity_uses_when_and_falls_back_to_the_post_time`, `an_update_with_other_figures_is_a_second_record`, `an_update_with_the_same_figures_is_one_record`, `ingest_of_the_same_notice_changes_nothing`, `non_transactions_leave_no_trace`, `v5_peer_ignores_money_messages`, `summary_matches_the_shared_cases`.
 - [ ] **Step 2: Implement, run, commit** `feat(companion): add the money book and its sync to the phone protocol (SPEC-35)`.
 
 ### Task 3: The PC receives and corrects
@@ -112,7 +114,7 @@ MoneyBook::rows(&self, filter: MoneyFilter, offset: u32, limit: u32) -> Vec<Mone
 - The setup screen of `MoneyView` depends on this PC's own sources. A PC with synced rows must never show "Set up Money tracking"; it asks for the phone's configuration instead.
 - All tests use temporary folders. The build is not installed on the maintainer's laptop: it would rewrite the real vault. That waits for the maintainer.
 
-- [ ] **Step 0: Establish the twin key.** From the code of both roads (`parse_dumpsys_notifications_rich` and `phone_link/notifs.rs`), write down how `key` and `posted_unix` are formed. If they can differ for one notification, stop and report before going on.
+- [ ] **Step 0: Check the twin key.** Decision 4 fixes the time; confirm in both parsers that `key` is formed the same way too. If not, stop and report.
 - [ ] **Step 1: Failing tests.** `rows_and_cursor_are_saved_together`, `an_adb_row_and_its_phone_twin_are_one_row` (built through both real parsers), `a_correction_on_the_old_row_becomes_pending`, `links_to_the_old_id_are_rewritten`, `phone_rows_are_not_reclassified_on_the_pc`, `old_pc_rows_survive_a_new_epoch`, `history_off_on_the_pc_stores_nothing`, `pending_corrections_replay_once`, `companion_money_is_not_parsed_twice`, plus Vitest for the three status lines.
 - [ ] **Step 2: Implement, run all gates, commit** `feat(companion): sync money from the phone to the PC (SPEC-35)`.
 
