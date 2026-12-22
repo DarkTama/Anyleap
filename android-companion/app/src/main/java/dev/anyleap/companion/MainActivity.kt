@@ -40,7 +40,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
         // Only on a fresh start: a recreated activity still holds the intent it was first given.
-        if (savedInstanceState == null) openDndSettingsIfAsked(intent)
+        // Nor when reopened from Recents, which delivers the first intent again.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            openDndSettingsIfAsked(intent)
+        }
         setContent { AnyLeapTheme { App(application as CompanionApp) } }
     }
 
@@ -53,9 +56,10 @@ class MainActivity : ComponentActivity() {
 
     /** The extra does one thing: open the Do Not Disturb settings. Any app may send it, so it carries nothing else. */
     private fun openDndSettingsIfAsked(intent: Intent?) {
-        if (intent?.getBooleanExtra(DndSystem.EXTRA_OPEN_SETTINGS, false) != true) return
+        // Another app's extras can fail to unpack.
+        if (runCatching { intent?.getBooleanExtra(DndSystem.EXTRA_OPEN_SETTINGS, false) }.getOrNull() != true) return
         // Handled once.
-        intent.removeExtra(DndSystem.EXTRA_OPEN_SETTINGS)
+        intent!!.removeExtra(DndSystem.EXTRA_OPEN_SETTINGS)
         AccessGrants.openDndSettings(this)
     }
 

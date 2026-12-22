@@ -150,10 +150,10 @@ class Link(
 
     /**
      * Tells the PCs the phone's Do Not Disturb state, once it is known, and drops the question to
-     * the user when it is no longer needed. Off the caller's thread.
+     * the user when it is no longer needed. In the serial queue, so the newest read is sent last.
      */
     fun reportDnd() {
-        dndScope.launch {
+        scope.launch {
             runCatching {
                 val filter = dndSystem.filter()
                 if (requestNoticeObsolete(filter)) dndSystem.cancelNotice()
