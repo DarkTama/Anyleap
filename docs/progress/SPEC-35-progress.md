@@ -119,7 +119,7 @@ Setup: the desktop from `feat/spec35-companion` and the Companion built from the
 - [ ] (unverified) A new notification appears on the PC within 2 s with the phone's screen on, and within 2 s with the screen off (record both times)
 - [ ] (unverified) App names show for chat and money notifications (labels come from the phone)
 - [x] Clearing a notification on the phone removes it on the PC (maintainer, 2026-12-23)
-- [ ] (unverified) "Dismiss on phone" from the PC removes it on the phone; a notification the phone keeps pinned offers no dismiss
+- [ ] "Dismiss on phone" from the PC removes it on the phone: yes (maintainer, 2026-12-23); unverified: a notification the phone keeps pinned offers no dismiss
 - [ ] A reply from the PC arrives in the chat app: yes, one chat (maintainer, 2026-12-23). Unverified: reply from the PC to a one-to-one chat and to a group: it arrives in the chat app and shows once on the PC, also after the app updates its notification; the user's own lines show as "You"
 - [ ] (unverified) After a PC reply, the app's updated notification raises no extra desktop toast
 - [ ] (unverified) Chat lines carry the right sender names in a group
