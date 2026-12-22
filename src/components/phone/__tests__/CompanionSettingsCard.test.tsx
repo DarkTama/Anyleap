@@ -222,6 +222,51 @@ describe("CompanionSettingsCard (SPEC-35 Phase 2b)", () => {
     expect(bank?.textContent).toContain(line);
   });
 
+  it("ignores a late answer for the phone that was shown before", async () => {
+    let answerA: (s: CompanionSettings | null) => void = () => {};
+    const forA = new Promise<CompanionSettings | null>((resolve) => (answerA = resolve));
+    const listB = { apps: [app("com.example.mail", true)], canManage: false, connected: true };
+    load.mockImplementationOnce(() => forA).mockImplementationOnce(async () => listB);
+    await act(async () => root.render(<CompanionSettingsCard serial="companion-a" />));
+    await act(async () => root.render(<CompanionSettingsCard serial="companion-b" />));
+    await tick();
+    expect(text()).toContain("All apps");
+    await act(async () =>
+      answerA({ apps: [app("com.example.game", false)], canManage: true, connected: true }),
+    );
+    await tick();
+    expect(text()).not.toContain("All apps except");
+    expect(button("Change")).toBeUndefined();
+  });
+
+  it("ignores an older reload that answers after a newer one", async () => {
+    let first: (s: CompanionSettings | null) => void = () => {};
+    const slow = new Promise<CompanionSettings | null>((resolve) => (first = resolve));
+    load.mockImplementationOnce(() => slow);
+    await render();
+    settings = { ...settings!, apps: [app("com.example.mail", true)] };
+    await act(async () => emitSettings());
+    await tick();
+    await act(async () => first({ ...settings!, apps: [app("com.example.game", false)] }));
+    await tick();
+    expect(text()).not.toContain("All apps except");
+  });
+
+  it("drops the error of a change made for the phone shown before", async () => {
+    settings = { ...settings!, canManage: true };
+    let fail: (e: string) => void = () => {};
+    change.mockImplementationOnce(() => new Promise<void>((_, reject) => (fail = reject)));
+    await act(async () => root.render(<CompanionSettingsCard serial="companion-a" />));
+    await tick();
+    await click("Change");
+    await click("Send App game to PCs");
+    await act(async () => root.render(<CompanionSettingsCard serial="companion-b" />));
+    await tick();
+    await act(async () => fail("Turn on May manage settings for this PC on the phone first"));
+    await tick();
+    expect(container.querySelector("[role=alert]")).toBeNull();
+  });
+
   it("offers a search box only with more than 8 apps", async () => {
     await render();
     await click("View apps");

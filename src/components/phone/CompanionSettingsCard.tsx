@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { phoneLinkSetForwarding, phoneLinkSettings, type CompanionSettings } from "@/lib/tauri";
 import { getAppPolicy, type NotificationStorageSettings } from "@/lib/notificationStorage";
@@ -28,19 +28,28 @@ export function CompanionSettingsCard({ serial }: CompanionSettingsCardProps) {
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
 
+  // Only the newest reload for the phone now shown may write; an older or other answer is late.
+  const newest = useRef(0);
+  const currentSerial = useRef(serial);
+
   const reload = useCallback(async () => {
+    const mine = ++newest.current;
+    let next: CompanionSettings | null = null;
     try {
-      setSettings((await phoneLinkSettings(serial)) ?? null);
+      next = (await phoneLinkSettings(serial)) ?? null;
     } catch {
-      setSettings(null);
+      // No card without an answer.
     }
+    if (mine === newest.current) setSettings(next);
   }, [serial]);
 
   useEffect(() => {
+    currentSerial.current = serial;
     setSettings(null);
     setOpen(false);
     setQuery("");
     setError(null);
+    setBusy(new Set());
     void reload();
     let gone = false;
     const unlisten: Array<() => void> = [];
@@ -54,7 +63,7 @@ export function CompanionSettingsCard({ serial }: CompanionSettingsCardProps) {
       gone = true;
       unlisten.forEach((un) => un());
     };
-  }, [reload]);
+  }, [reload, serial]);
 
   const change = useCallback(
     async (pkg: string, forwarded: boolean) => {
@@ -64,13 +73,15 @@ export function CompanionSettingsCard({ serial }: CompanionSettingsCardProps) {
         // The phone's new list updates the card; nothing is assumed here.
         await phoneLinkSetForwarding(serial, pkg, forwarded);
       } catch (e) {
-        setError(String(e));
+        if (currentSerial.current === serial) setError(String(e));
       } finally {
-        setBusy((b) => {
-          const next = new Set(b);
-          next.delete(pkg);
-          return next;
-        });
+        if (currentSerial.current === serial) {
+          setBusy((b) => {
+            const next = new Set(b);
+            next.delete(pkg);
+            return next;
+          });
+        }
       }
     },
     [serial],
