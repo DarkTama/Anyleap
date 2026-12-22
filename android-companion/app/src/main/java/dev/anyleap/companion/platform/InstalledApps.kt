@@ -30,6 +30,28 @@ fun appList(
         .sortedWith(compareBy({ it.label.lowercase() }, { it.`package` }))
 }
 
+/**
+ * The list to send now, or null when it is as the PCs have it. The system is asked for the
+ * launcher apps only when [stale] or when something unlisted turns up; a changed choice alone only
+ * flips flags. Needs no notification listener: [seen] is just empty without one.
+ */
+fun nextAppList(
+    current: List<ForwardingAppWire>,
+    stale: Boolean,
+    seen: Map<String, String?>,
+    blocked: Set<String>,
+    launcher: () -> List<Pair<String, String>>,
+    self: String,
+): List<ForwardingAppWire>? {
+    val listed = current.mapTo(HashSet()) { it.`package` }
+    val next = if (stale || seen.keys.any { it !in listed } || blocked.any { it !in listed }) {
+        appList(launcher(), seen, blocked, self)
+    } else {
+        current.map { it.copy(forwarded = it.`package` !in blocked) }
+    }
+    return next.takeIf { it != current }
+}
+
 @Suppress("DEPRECATION")
 private fun launcherApps(context: Context): List<Pair<String, String>> {
     val pm = context.packageManager
@@ -69,20 +91,16 @@ class Forwarding(
 
     /** Not for the main thread. */
     fun sync() {
-        val snapshot = CompanionNotificationListener.snapshot(store::isForwarded)
-        // Unreadable choices forward nothing: the empty set is what the PCs get.
-        snapshot?.let { link.setNotifications(it.items) }
-        val blocked = store.blocked.value ?: return
-        val current = mutableApps.value
-        val listed = current.mapTo(HashSet()) { it.`package` }
-        val next = if (stale || snapshot?.seen?.keys?.any { it !in listed } == true || blocked.any { it !in listed }) {
-            stale = false
-            appList(launcherApps(context), snapshot?.seen.orEmpty(), blocked, context.packageName)
-        } else {
-            // Only a choice changed: no need to ask the system again.
-            current.map { it.copy(forwarded = it.`package` !in blocked) }
-        }
-        if (next != current) {
+        val blocked = store.blocked.value
+        val snapshot = CompanionNotificationListener.snapshot(store::isForwarded, blocked != null)
+        snapshot.items?.let { link.setNotifications(it) }
+        // Without readable choices there is no list either.
+        if (blocked == null) return
+        // Cleared before the read: a refresh requested meanwhile is kept for the next round.
+        val wasStale = stale
+        stale = false
+        val next = nextAppList(mutableApps.value, wasStale, snapshot.seen, blocked, { launcherApps(context) }, context.packageName)
+        if (next != null) {
             mutableApps.value = next
             link.setForwardingApps(next)
         }

@@ -13,12 +13,31 @@ import uniffi.anyleap_proto.notifFromInput
 
 private const val TAG = "AnyLeapNotif"
 
-/** The notifications to send, and every app that has one up (name and label, if visible). */
-class Snapshot(val items: List<NotifWire>, val seen: Map<String, String?>)
+/**
+ * What to send to the PCs, or null for nothing. A PC takes any set, even an empty one, as "this
+ * phone's notifications": before the listener has connected in this process there is no such
+ * set. Once it has, losing it, or not knowing the user's choices, means the empty set.
+ */
+fun notificationsToSend(
+    everConnected: Boolean,
+    bound: Boolean,
+    choicesReadable: Boolean,
+    read: () -> List<NotifWire>?,
+): List<NotifWire>? = when {
+    !everConnected -> null
+    !bound || !choicesReadable -> emptyList()
+    else -> read()
+}
+
+/** What to send ([items], null for nothing), and every app that has a notification up (name and label, if visible). */
+class Snapshot(val items: List<NotifWire>?, val seen: Map<String, String?>)
+
+private class Read(val items: List<NotifWire>, val seen: Map<String, String?>)
 
 /** Watches the active notifications for the paired PCs. Logs ids, times and counts, never content. */
 class CompanionNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
+        everConnected = true
         instance = this
         val active = activeNotifications
         Log.i(TAG, "connected active=${active?.size ?: -1}")
@@ -64,17 +83,20 @@ class CompanionNotificationListener : NotificationListenerService() {
     }
 
     /** Null if the system did not hand the notifications out. */
-    private fun read(isForwarded: (String) -> Boolean): Snapshot? {
+    private fun read(isForwarded: (String) -> Boolean): Read? {
         val active = runCatching { activeNotifications }.getOrNull() ?: return null
         val others = active.filter { it.packageName != packageName }
         val items = others.filter { isForwarded(it.packageName) }.mapNotNull {
             // Another app's extras can fail to unpack: that one is left out.
             runCatching { notifFromInput(readNotification(it, labels)) }.getOrNull()
         }
-        return Snapshot(items, others.associate { it.packageName to labels(it.packageName) })
+        return Read(items, others.associate { it.packageName to labels(it.packageName) })
     }
 
     companion object {
+        /** Set at the first connection of this process and never cleared. */
+        @Volatile private var everConnected = false
+
         /** The bound listener, if any. */
         @Volatile var instance: CompanionNotificationListener? = null
             private set
@@ -86,16 +108,19 @@ class CompanionNotificationListener : NotificationListenerService() {
 
         private fun changed() = mutableChanges.update { it + 1 }
 
-        /** Asks the collector for a new snapshot, as when the user's choices change. */
+        /** Asks the collector to run again, as when the user's choices change. */
         fun requestSnapshot() = changed()
 
         /**
          * What the PCs should now have, from the apps [isForwarded] lets through, or null to leave
          * it as it is. Not for the main thread.
          */
-        fun snapshot(isForwarded: (String) -> Boolean): Snapshot? {
-            val listener = instance ?: return Snapshot(emptyList(), emptyMap())
-            return listener.read(isForwarded)?.also { Log.i(TAG, "snapshot count=${it.items.size}") }
+        fun snapshot(isForwarded: (String) -> Boolean, choicesReadable: Boolean): Snapshot {
+            val listener = instance
+            val read = listener?.read(isForwarded)
+            val items = notificationsToSend(everConnected, listener != null, choicesReadable) { read?.items }
+            items?.let { Log.i(TAG, "snapshot count=${it.size}") }
+            return Snapshot(items, read?.seen.orEmpty())
         }
     }
 }
