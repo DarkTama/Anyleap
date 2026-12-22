@@ -140,12 +140,13 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 ### Android Companion (`SPEC-35`, `ADR-0008`, `ADR-0009`)
 | Term | Meaning |
 |---|---|
-| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio and installing it. Not built yet; the `adb` Phone Hub remains until cutover. |
+| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio, installing it, and ending Do Not Disturb the user turned on while `adb` is already connected. Not built yet; the `adb` Phone Hub remains until cutover. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
 | **Short code** | The first 12 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX`), compared on both screens when pairing. |
 | **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a QR token and a 6-digit PIN, both valid 120 s; one pairing per window (the first successful pairing closes it). |
 | **Manage switch** ("may manage settings") | Per-PC permission, set on the phone and off by default, letting that PC change Companion settings. |
 | **Forwarding filter** ("Notifications sent to PCs") | The phone's one list, for all PCs, of apps whose notifications stay on the phone. Every app is sent until turned off. The desktop applies the last known list to `adb` notifications too. |
+| **On-phone request** | The Companion's notification "<PC> asks to turn off Do Not Disturb". Android lets only the user end Do Not Disturb they turned on, so a PC without `adb` can only ask; the notification opens the phone's setting. |
 | **Settings ownership** | What leaves the phone is set on the Companion; how a PC stores or shows data is set on that PC. |
 | **`anyleap-proto`** | Shared Rust crate (`crates/anyleap-proto`) holding the phone link primitives: identity and fingerprint pinning, PIN gate, framing, UniFFI exports for Kotlin. Phase 0 duplicates the logic from the desktop KVM code; `src-tauri` does not depend on it yet. |
 | **Phone link ALPN `anyleap-phone/1`** | QUIC protocol identifier of the phone link, separate from `anyleap-kvm/1` so a paired phone can never reach KVM input injection or PC-to-PC handlers. |

@@ -13,7 +13,7 @@ Phone Hub today polls the phone over `adb`. That needs Wireless Debugging, which
 
 ### Design principle: Companion-primary
 - Once **AnyLeap Companion** ships, **Phone Hub runs entirely through it**, and the `adb` Phone Hub path is removed at cutover.
-- `adb`/`scrcpy` stays only for what needs it: **Mirror, Flex, Audio only, Camera Studio**, and installing the Companion from the desktop.
+- `adb`/`scrcpy` stays only for what needs it: **Mirror, Flex, Audio only, Camera Studio**, and installing the Companion from the desktop. It may also end Do Not Disturb the user turned on, only while it is already connected: Android does not let the Companion do that.
 - Success: the phone is always there on the PC without Wireless Debugging; one phone is always exactly one device entry; the user can see on the phone and on the PC when a PC is also using `adb` on it.
 
 **Non-goals:** a phone file manager or all-files access; two build flavors; Wi-Fi/Bluetooth toggles; internet relay or cloud; iOS; launching phone apps without `adb`; ADB-free camera or view-only mirror (v2).

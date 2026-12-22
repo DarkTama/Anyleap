@@ -26,7 +26,7 @@
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
 | 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done except DND; nothing checked on a phone yet. Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`. |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; nothing checked on a phone yet. Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
 | 3 | Money on the phone and per-PC sync | queued | — | |
 | 4 | Media and sharing | queued | — | |
 | 5 | Cutover and final PR | queued | — | |
@@ -139,6 +139,11 @@ The checks below were not run. Code and unit tests only.
 - [ ] (unverified) After unpairing and pairing again the switch is off
 - [ ] (unverified) Notification access off on the phone: the PC still shows notifications over `adb`
 - [ ] (unverified) Starting the Companion again raises no toasts for notifications already on the phone
+- [ ] (unverified) Do Not Disturb on and off from the PC card; no extra access is asked for on the phone
+- [ ] (unverified) Do Not Disturb turned on by hand on the phone, `adb` connected: off from the PC ends it (record whether `cmd notification set_dnd off` has that effect on this ROM)
+- [ ] (unverified) The same without `adb`: the PC says it asked on the phone; the notification is visible while Do Not Disturb is on, its tap opens a Do Not Disturb page on this ROM, and it goes away once Do Not Disturb is off
+- [ ] (unverified) The PC card follows Do Not Disturb changed on the phone
+- [ ] (unverified) How Do Not Disturb started from the PC shows in the phone's settings, and that it can be turned off there
 
 ### Phase 2 — Notifications
 Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 3 done (unverified with a phone): dismiss and reply from the PC. Own chat lines are marked on the wire (`from_me`), so a PC reply merges only with them. A paired phone keeps one Messages store across link loss. A reply draft survives the chat becoming unanswerable. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
@@ -147,7 +152,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 
 - [x] Real-time push and Messages (code; on-device checks in the Phase 2a manual checklist)
 - [x] Inline reply and two-way dismiss (code; on-device checks in the Phase 2a manual checklist)
-- [ ] DND toggle. Finding (Android 16 platform source, read 2026-12-23; not yet checked on the test phone's ROM): `setInterruptionFilter` from an app targeting SDK 35+ turns only that app's own rule on and off. Do Not Disturb the user turned on stays on. The only exemptions are a watch or automotive-projection companion association, which AnyLeap is not. An enabled notification listener already has policy access, so no extra grant is needed
+- [x] DND toggle (code; on-device checks in the Phase 2b manual checklist). Do Not Disturb the user turned on is ended over `adb` when it is already connected, otherwise the phone shows a notification that opens the setting. Finding (Android 16 platform source, read 2026-12-23; not yet checked on the test phone's ROM): `setInterruptionFilter` from an app targeting SDK 35+ turns only that app's own rule on and off. Do Not Disturb the user turned on stays on. The only exemptions are a watch or automotive-projection companion association, which AnyLeap is not. An enabled notification listener already has policy access, so no extra grant is needed
 - [x] Notification forwarding filter on the phone (code; on-device checks in the Phase 2b manual checklist)
 - [x] "May manage settings" switch per PC (code; on-device checks in the Phase 2b manual checklist)
 
@@ -171,7 +176,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [ ] Prove on the test phone (gates cutover): the `ForegroundService` survives overnight
 - [ ] Prove on the test phone: identity edge cases (never on `adb`; Companion reinstall) give no second entry or split history
 - [ ] Companion install over `adb` from the desktop
-- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles
+- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `set_dnd_over_adb`, which the Do Not Disturb card uses to end what the user turned on (only while `adb` is already connected)
 - [ ] Remove the integration-branch CI push triggers
 - [ ] Docs sync (README, CONTEXT, PLAN/BACKLOG, QUEUE)
 - [ ] Final PR to `main`
