@@ -47,10 +47,11 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
-        <!-- Not exported: only the system delivers the boot broadcast here. -->
+        <!-- Not exported: only the system delivers the boot and update broadcasts here. -->
         <receiver android:name=".platform.BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 
