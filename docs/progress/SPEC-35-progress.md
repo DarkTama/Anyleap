@@ -27,7 +27,7 @@
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
 | 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
 | 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
-| 3 | Money on the phone and per-PC sync | queued | — | |
+| 3 | Money on the phone and per-PC sync | planned | — | Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
 | 4 | Media and sharing | queued | — | |
 | 5 | Cutover and final PR | queued | — | |
 | v2 | ADB-free camera and view-only mirror | queued | — | |
@@ -144,7 +144,7 @@ The checks below were not run. Code and unit tests only.
 - [ ] (unverified) Do Not Disturb turned on by hand on the phone, `adb` connected: off from the PC ends it
 - [ ] (unverified) The same without `adb`: the PC says it asked on the phone; the notification is visible while Do Not Disturb is on, its tap opens a Do Not Disturb page on this ROM, and it goes away once Do Not Disturb is off
 - [ ] (unverified) The PC card follows Do Not Disturb changed on the phone
-- [ ] After an app update the link comes back without opening the Companion: no (test phone, 2026-12-23); only a phone restart starts it. Fix pending
+- [ ] (unverified) After an app update the link comes back without opening the Companion. It did not on the test phone on 2026-12-23; fixed in code since (`9d3b78b`)
 - [ ] (unverified) How Do Not Disturb started from the PC shows in the phone's settings, and that it can be turned off there
 
 ### Phase 2 — Notifications
