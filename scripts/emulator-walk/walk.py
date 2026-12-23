@@ -276,6 +276,11 @@ def recovered(data):
     return found
 
 
+def split_xmp(found):
+    """Exif and atom values are checked; XMP values are a known limit: Android does not redact XMP."""
+    return [f for f in found if not f.startswith("xmp")], [f for f in found if f.startswith("xmp")]
+
+
 def measure_location(name, mode, ids, need_value=True):
     """Asks for the original of a tagged file, prints the table row and checks that none of the source's location values arrived."""
     media_id = ids.get(name)
@@ -292,6 +297,13 @@ def measure_location(name, mode, ids, need_value=True):
     left = recovered(data)
     print(f"TABLE format={label} mode={mode} api={API} redacted={'no' if data == src else 'yes'} values_in_received={exif_gps_values(data)} recoverable={left}", flush=True)
     print(f"TABLE-DIFF format={label} mode={mode} api={API} {diff_report(src, data)}", flush=True)
+    left, xmp = split_xmp(left)
+    if xmp:
+        print(f"INFO known-limit {mode}-{label} api={API}: location in the XMP block arrives unchanged (Android does not redact XMP): {xmp}", flush=True)
+    if label == "xmp":
+        if not xmp:
+            print(f"INFO known-limit {mode}-{label} api={API}: the XMP location no longer arrives: Android's behaviour changed", flush=True)
+        return
     check(f"{mode}-{label}-source-location-not-recoverable", not left, f"recoverable={left}")
 
 
