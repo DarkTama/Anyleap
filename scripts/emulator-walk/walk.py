@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""The emulator walk. Usage: walk.py <apk> <dev-dir> <dev-log> <media-dir>
+"""The emulator walk, one part per emulator.
 
-Each check prints one line, `PASS name` or `FAIL name reason`; the exit code is 1 if any FAIL.
-Extended one part at a time: parts are functions called from main().
+Usage: walk.py <apk> <dev-dir> <dev-log> <media-dir> <part>
+Parts: photos, chosen, files, share, many.
+
+Each check prints one line: `PASS name`, `FAIL name reason`, `SKIP name why` (by design, not a
+failure) or `SKIP name NOT PROVEN: why` (the starting state could not be shown: counts as a failure).
+The exit code is 1 if anything failed or was not proven.
 """
-import hashlib
 import io
 import json
 import os
@@ -16,13 +19,13 @@ from PIL import Image
 
 from lib import *
 
-APK, DEV_DIR, DEV_LOG, MEDIA = sys.argv[1:5]
+APK, DEV_DIR, DEV_LOG, MEDIA, PART = sys.argv[1:6]
+SENDER_APK = os.environ.get("WALK_SENDER_APK", "")
 API = int(shell("getprop ro.build.version.sdk").strip() or 0)
 dev = Dev(DEV_DIR, DEV_LOG)
 BIG = {f: os.path.getsize(f"{MEDIA}/big/{f}") for f in os.listdir(f"{MEDIA}/big") if f.endswith(".jpg")}
 SHA = {l.split()[0]: l.split()[1] for l in open(f"{MEDIA}/big/sha.txt")}
-IDS = {}  # file name -> media id, filled from the first list
-LAST_LIST = []
+READ_PERMS = ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE")
 
 
 def out_path(n, name):
@@ -42,7 +45,21 @@ def got(line):
     return int(m.group(1)) if m else -1
 
 
-def setup():
+def is_bytes(line):
+    return "answer=Bytes" in line and "copy=true" in line and "got=0" not in line
+
+
+def has_gps(data):
+    return bool(Image.open(io.BytesIO(data)).getexif().get_ifd(0x8825))
+
+
+def pixels(img):
+    return img.convert("RGB").tobytes()
+
+
+# ---- set-up ---------------------------------------------------------------------------------
+
+def setup(extra_media=False):
     for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
         shell(f"settings put global {k} 0")
     shell("input keyevent 82")
@@ -54,12 +71,18 @@ def setup():
     adb("push", f"{MEDIA}/big", "/sdcard/Pictures/walk", timeout=120)
     for f in BIG:
         shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/walk/{f}")
-    end = time.time() + 60
+    wait_indexed(len(BIG), 60)
+
+
+def wait_indexed(want, timeout):
+    end = time.time() + timeout
+    count = 0
     while time.time() < end:
-        rows = shell("content query --uri content://media/external/images/media --projection _id")
-        if rows.count("Row:") >= len(BIG):
+        count = shell("content query --uri content://media/external/images/media --projection _id", timeout=120).count("Row:")
+        if count >= want:
             break
-        time.sleep(2)
+        time.sleep(3)
+    return count
 
 
 def pair():
@@ -69,11 +92,8 @@ def pair():
     typed_addr = typed_pin = False
     while time.time() < end and not dev.connected():
         nodes = dump()
-        if find(nodes, "Paired with"):
-            tap(find(nodes, "Done"))
-            break
         cont = find(nodes, "Continue")
-        if cont and visible_enabled(cont):
+        if cont:
             tap(cont)
         elif (b := find(nodes, "Don't allow")) or (b := find(nodes, "While using the app")):
             tap(b)
@@ -103,25 +123,29 @@ def pair():
     if not ok:
         print("DEBUG screen:", labels(), flush=True)
         shot("pairing-stuck")
+        return False
+    # The app now shows "Paired with ..." until Done is tapped.
+    if visible("Paired with", 20):
+        tap_label("Done", timeout=10, exact=True)
+    return visible("Your PCs", 20)
+
+
+def prepare():
+    setup()
+    ok = check("pairing", pair(), "the phone never showed as connected or Home never came up")
+    if ok:
+        shot("home")
     return ok
 
 
-def visible_enabled(node):
-    return True  # a disabled Continue does nothing when tapped; the loop taps again
-
-
-def choose(label):
-    """On the Photos screen: picks an option; grants through the system dialog if it appears."""
-    if not tap_label(label, timeout=15, exact=True):
-        print("DEBUG photos screen:", labels(), flush=True)
-        return False
-    for _ in range(3):
-        end = time.time() + 6
-        while time.time() < end:
-            if tap_rid("permission_allow_all_button", timeout=1) or tap_rid("permission_allow_button", timeout=1):
-                break
-        time.sleep(1)
-    return True
+def reconnect(dropped=False, timeout=120):
+    """Brings the app up and waits for the PC to show the phone connected. [dropped]: the app was stopped, so wait for the PC to notice first."""
+    if dropped:
+        dev.wait(lambda: not dev.connected(), 20)
+    start_app()
+    ok = dev.wait(dev.connected, timeout)
+    time.sleep(4)
+    return ok
 
 
 def open_photos():
@@ -142,60 +166,77 @@ def open_photos():
     return ok
 
 
-def part_pairing_and_off():
-    check("pairing", pair(), "the phone never showed as connected")
-    shot("home")
+def choose(label):
+    """On the Photos screen: picks an option; grants through the system dialog if it appears."""
+    if not tap_label(label, timeout=15, exact=True):
+        print("DEBUG photos screen:", labels(), flush=True)
+        return False
+    for _ in range(3):
+        end = time.time() + 6
+        while time.time() < end:
+            if tap_rid("permission_allow_all_button", timeout=1) or tap_rid("permission_allow_button", timeout=1):
+                break
+        time.sleep(1)
+    return True
+
+
+def select_all():
+    """Sets All through the screen and proves it: the PC must list at least the made-up pictures. Returns the rows, or None."""
+    if not (open_photos() and choose("All photos and videos")):
+        unproven("all-select", "could not select All through the Photos screen")
+        return None
+    time.sleep(3)
+    shot("photos-all")
+    line, rows = listing()
+    if not ("answer=List" in line and len(rows) >= len(BIG)):
+        perms = shell(f"dumpsys package {PKG}").count("granted=true")
+        unproven("all-select", f"{line} granted_entries={perms} screen={labels()}")
+        return None
+    return rows
+
+
+def ids_by_name(rows):
+    by_size = {r[2]: r[0] for r in rows}
+    return {f: by_size.get(size) for f, size in BIG.items()}
+
+
+def check_original_pair(ids, tag):
+    """Original of a plain picture (hash) and of the GPS picture (no location, same pixels)."""
+    line, _ = dev.ask(f"orig|{ids['walk_a1.jpg']}")
+    check(f"{tag}-original-hash", is_bytes(line) and f"sha={SHA['walk_a1.jpg'][:16]}" in line, line)
+    line, n = dev.ask(f"orig|{ids['walk_gps.jpg']}")
+    ok, why = False, line
+    if is_bytes(line):
+        data = open(out_path(n, "{n}.bin"), "rb").read()
+        src = Image.open(f"{MEDIA}/big/walk_gps.jpg")
+        same = pixels(Image.open(io.BytesIO(data))) == pixels(src)
+        ok = same and not has_gps(data) and bool(src.getexif().get_ifd(0x8825))
+        why = f"pixels_same={same} gps_in_result={has_gps(data)}"
+    check(f"{tag}-original-location-removed", ok, why)
+
+
+# ---- parts ----------------------------------------------------------------------------------
+
+def part_photos():
+    if not prepare():
+        return
     line, _ = dev.ask("list|")
     check("off-list-refused", "answer=NotAllowed" in line, line)
     line, _ = dev.ask("thumb|img:1|128")
     check("off-thumb-refused", "answer=NotAllowed" in line, line)
     line, _ = dev.ask("orig|img:1")
     check("off-original-refused", "answer=NotAllowed" in line, line)
-
-
-def part_all():
-    if not (open_photos() and choose("All photos and videos")):
-        check("all-select", False, "could not select All")
+    rows = select_all()
+    if rows is None:
         return
-    time.sleep(3)
-    shot("photos-all")
-    line, rows = listing()
-    check("all-list", "answer=List" in line and len(rows) >= len(BIG), line)
-    by_size = {r[2]: r[0] for r in rows}
-    for f, size in BIG.items():
-        IDS[f] = by_size.get(size)
-    check("all-ids-found", all(IDS.values()), str(IDS))
-    first = IDS.get("walk_a1.jpg")
-    line, _ = dev.ask(f"thumb|{first}|128")
-    check("all-thumb", "answer=Bytes" in line and "copy=true" in line and "got=0" not in line, line)
-    line, n = dev.ask(f"orig|{first}")
-    check("all-original-hash", "answer=Bytes" in line and f"sha={SHA['walk_a1.jpg'][:16]}" in line, line)
-    line, n = dev.ask(f"orig|{IDS.get('walk_gps.jpg')}")
-    ok = False
-    why = line
-    if "answer=Bytes" in line:
-        data = open(out_path(n, "{n}.bin"), "rb").read()
-        got_img = Image.open(io.BytesIO(data))
-        src_img = Image.open(f"{MEDIA}/big/walk_gps.jpg")
-        same = got_img.convert("RGB").tobytes() == src_img.convert("RGB").tobytes()
-        no_gps = not got_img.getexif().get_ifd(0x8825)
-        src_gps = bool(src_img.getexif().get_ifd(0x8825))
-        ok, why = same and no_gps and src_gps, f"pixels_same={same} gps_removed={no_gps} source_had_gps={src_gps}"
-    check("all-original-location-removed", ok, why)
-
-
-def reconnect(timeout=120):
-    start_app()
-    return dev.wait(dev.connected, timeout)
-
-
-def all_rows():
-    line, rows = listing()
-    return line, rows
-
-
-def part_modes():
-    """Mode change while connected, Limited, and access revoked while the PC reads."""
+    check("all-list", True)
+    total = len(rows)
+    ids = ids_by_name(rows)
+    check("all-ids-found", all(ids.values()), str(ids))
+    line, _ = dev.ask(f"thumb|{ids['walk_a1.jpg']}|128")
+    check("all-thumb", is_bytes(line), line)
+    check_original_pair(ids, "all")
+    # Mode change while connected: Off, then All again.
     open_photos()
     choose("Off")
     time.sleep(3)
@@ -203,84 +244,85 @@ def part_modes():
     check("mode-off-while-connected", "answer=NotAllowed" in line, line)
     choose("All photos and videos")
     time.sleep(3)
-    line, rows = all_rows()
-    check("mode-all-again", "answer=List" in line and len(rows) >= len(BIG), line)
-    total = len(rows)
+    line, rows = listing()
+    check("mode-all-again", "answer=List" in line and len(rows) == total, f"{line} expected={total}")
+    # Limited: images and videos revoked, only the selection permission kept.
     if API >= 34:
-        for p in ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO"):
+        for p in READ_PERMS[:2]:
             shell(f"pm revoke {PKG} android.permission.{p}")
         shell(f"pm grant {PKG} android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
         time.sleep(3)
-        check("limited-reconnect", reconnect(), "no connection after the change")
-        time.sleep(3)
-        open_photos()
-        shot("photos-limited")
-        line, rows = all_rows()
-        check("limited-list-is-only-the-selection", "answer=List" in line and len(rows) < total, f"{line} total_before={total}")
-        for p in ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO"):
+        if not reconnect(dropped=True):
+            unproven("limited-list-is-only-the-selection", "no connection after the permission change")
+        else:
+            open_photos()
+            shot("photos-limited")
+            line, rows = listing()
+            check("limited-list-is-only-the-selection", "answer=List" in line and len(rows) < total, f"{line} total_before={total}")
+        for p in READ_PERMS[:2]:
             shell(f"pm grant {PKG} android.permission.{p}")
+        reconnect(dropped=True)
     else:
         skip("limited", f"API {API} has no partial photo access")
-    time.sleep(2)
-    reconnect()
-    line, rows = all_rows()
-    first = rows[0][0] if rows else "img:1"
+    # Access revoked while the PC reads: nothing may be served after the revoke.
+    line, rows = listing()
+    if not ("answer=List" in line and len(rows) == total):
+        unproven("revoked-while-reading-serves-nothing", f"All was not back before the test: {line}")
+        return
+    first = rows[0][0]
     answers = []
     for i in range(8):
         if i == 3:
-            for p in ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE"):
+            for p in READ_PERMS:
                 shell(f"pm revoke {PKG} android.permission.{p}")
-        line, _ = dev.ask(f"thumb|{first}|128", timeout=20)
+        line, _ = dev.ask(f"thumb|{first}|128", timeout=20, retries=0)
         answers.append("Bytes" if "answer=Bytes" in line else "no")
-    check("revoked-while-reading-serves-nothing", "Bytes" not in answers[4:], str(answers))
-    for p in ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE"):
-        shell(f"pm grant {PKG} android.permission.{p}")
-    reconnect()
+    check("revoked-before-the-revoke-served", answers[:3] == ["Bytes"] * 3, str(answers))
+    check("revoked-while-reading-serves-nothing", "Bytes" not in answers[3:], str(answers))
 
 
 def pick_all():
-    """Photo picker: selects every picture it shows and confirms. Returns the picker's package."""
+    """Photo picker: selects every picture it shows and confirms. Returns the picker's package and how many it showed."""
     tap_label("Add photos", timeout=15)
-    time.sleep(4)
+    time.sleep(5)
     picker = re.sub(r".*\{\S+ \S+ (\S+?)/.*", r"\1", focus()).strip()
     shot("picker")
     thumbs = [n for n in dump() if "icon_thumbnail" in n.rid or n.desc.lower().startswith("photo")]
     for n in thumbs[:6]:
         tap(n)
         time.sleep(0.5)
-    if not (tap_rid("button_add", timeout=3) or tap_label("Add", timeout=5)):
+    shot("picker-selected")
+    if not (tap_label("Done", timeout=5, exact=True) or tap_rid("button_add", timeout=3) or tap_label("Add", timeout=5)):
         print("DEBUG picker screen:", labels(), flush=True)
-    time.sleep(3)
+    time.sleep(4)
     return picker, len(thumbs)
 
 
 def part_chosen():
-    open_photos()
-    choose("Only ones I choose")
+    if not prepare():
+        return
+    if not (open_photos() and choose("Only ones I choose")):
+        unproven("chosen-select", "could not select the picker option")
+        return
     picker, shown = pick_all()
     print(f"INFO picker={picker} thumbnails_shown={shown}", flush=True)
-    check("chosen-picker-appeared", shown > 0, f"picker={picker}")
+    check("chosen-picker-appeared", shown >= len(BIG), f"picker={picker} shown={shown}")
     shot("photos-chosen")
-    line, rows = all_rows()
-    check("chosen-list", "answer=List" in line and len(rows) >= 1, line)
+    line, rows = listing()
+    if not ("answer=List" in line and len(rows) >= len(BIG)):
+        unproven("chosen-list", f"{line} picked_shown={shown}")
+        return
+    check("chosen-list", True)
     n_before = len(rows)
-    if rows:
-        line, n = dev.ask(f"orig|{rows[0][0]}")
-        check("chosen-original", "answer=Bytes" in line and "copy=true" in line and "got=0" not in line, line)
-        line, _ = dev.ask(f"thumb|{rows[0][0]}|128")
-        check("chosen-thumb", "answer=Bytes" in line, line)
-        gps = [r for r in rows if r[2] == BIG["walk_gps.jpg"]]
-        if gps:
-            line, n = dev.ask(f"orig|{gps[0][0]}")
-            data = open(out_path(n, "{n}.bin"), "rb").read() if "answer=Bytes" in line else b""
-            img = Image.open(io.BytesIO(data)) if data else None
-            check("chosen-original-location-removed", bool(img) and not img.getexif().get_ifd(0x8825), line)
-        else:
-            skip("chosen-original-location-removed", "the picker did not offer the tagged picture or its size changed")
+    ids = ids_by_name(rows)
+    check("chosen-ids-found", all(ids.values()), str(ids))
+    line, _ = dev.ask(f"thumb|{ids['walk_a1.jpg']}|128")
+    check("chosen-thumb", is_bytes(line), line)
+    check_original_pair(ids, "chosen")
     stop_app()
-    check("chosen-restart-reconnect", reconnect(), "no connection after restart")
-    time.sleep(3)
-    line, rows = all_rows()
+    ok = reconnect(dropped=True)
+    check("chosen-restart-reconnect", ok, "no connection after restart")
+    line, rows = listing()
     check("chosen-after-app-restart", "answer=List" in line and len(rows) == n_before, f"{line} before={n_before}")
     adb("reboot")
     time.sleep(30)
@@ -291,9 +333,9 @@ def part_chosen():
         time.sleep(4)
     shell("input keyevent 82")
     time.sleep(5)
-    check("chosen-reboot-reconnect", reconnect(180), "no connection after reboot")
-    time.sleep(3)
-    line, rows = all_rows()
+    ok = reconnect(dropped=True, timeout=180)
+    check("chosen-reboot-reconnect", ok, "no connection after reboot")
+    line, rows = listing()
     check("chosen-after-reboot", "answer=List" in line and len(rows) == n_before, f"{line} before={n_before}")
 
 
@@ -307,28 +349,28 @@ def make_files():
 
 
 def downloads(prefix):
-    out = shell("ls -a /sdcard/Download")
-    return [l.strip() for l in out.splitlines() if prefix in l]
+    return [l.strip() for l in shell("ls -a /sdcard/Download").splitlines() if prefix in l]
 
 
 def part_files():
+    if not prepare():
+        return
     d = make_files()
     mime = "text/plain"
-    a, _ = dev.ask(f"send|{d}/small.txt|walksame.txt|{mime}|11|0|2|0")
-    b, _ = dev.ask(f"send|{d}/small.txt|walksame.txt|{mime}|11|1|2|0")
+    a, _ = dev.ask(f"send|{d}/small.txt|walksame.txt|{mime}|11|0|2|0", retries=0)
+    b, _ = dev.ask(f"send|{d}/small.txt|walksame.txt|{mime}|11|1|2|0", retries=0)
     time.sleep(3)
     check("files-two-with-one-name", "Saved" in a and "Saved" in b and len(downloads("walksame")) == 2, f"{a} | {b} | entries={len(downloads('walksame'))}")
     long_name = "L" * 300 + ".txt"
-    line, _ = dev.ask(f"send|{d}/small.txt|{long_name}|{mime}|12|0|1|0")
+    line, _ = dev.ask(f"send|{d}/small.txt|{long_name}|{mime}|12|0|1|0", retries=0)
     time.sleep(3)
     names = downloads("LLLL")
     check("files-300-character-name", "Saved" in line and len(names) == 1 and len(names[0]) <= 255, f"{line} entries={len(names)} len={[len(n) for n in names]}")
-    line, _ = dev.ask(f"send|{d}/medium.bin|walkcut.bin|application/octet-stream|13|0|1|1000000")
+    line, _ = dev.ask(f"send|{d}/medium.bin|walkcut.bin|application/octet-stream|13|0|1|1000000", retries=0)
     time.sleep(8)
     check("files-cut-halfway-leaves-nothing", "cut after" in line and not downloads("walkcut"), f"{line} entries={len(downloads('walkcut'))}")
-    # Killed halfway: start the big file, crash the app, leftover must go at the next start.
-    path = os.path.join(DEV_DIR, "ask")
-    open(path, "w").write(f"send|{d}/big.bin|walkkill.bin|application/octet-stream|14|0|1|0\n")
+    # Killed halfway: start the big file, crash the app, the leftover must go at the next start.
+    n_big = dev.ask_nowait(f"send|{d}/big.bin|walkkill.bin|application/octet-stream|14|0|1|0")
     pending = False
     for _ in range(20):
         time.sleep(1)
@@ -338,73 +380,97 @@ def part_files():
     shell(f"am crash {PKG}")
     left = len(downloads("walkkill"))
     check("files-killed-halfway-had-a-pending-entry", pending and left >= 1, f"pending_seen={pending} entries_after_kill={left}")
-    time.sleep(5)
-    check("files-after-kill-reconnect", reconnect(), "no connection after the kill")
+    print("INFO big send:", dev.result(n_big, 60)[:160], flush=True)
+    ok = reconnect(dropped=True)
+    check("files-after-kill-reconnect", ok, "no connection after the kill")
+    line, _ = dev.ask(f"send|{d}/small.txt|walkafter.txt|{mime}|15|0|1|0", retries=0)
     time.sleep(3)
-    line, _ = dev.ask(f"send|{d}/small.txt|walkafter.txt|{mime}|15|0|1|0")
-    time.sleep(3)
+    print("INFO app log:", logcat_counts("AnyLeapFiles")[-12:], flush=True)
     check("files-leftover-removed", not downloads("walkkill") and "Saved" in line, f"{line} leftovers={len(downloads('walkkill'))}")
     notes = shell("dumpsys notification --noredact").count("Files from")
     check("files-notice-posted", notes >= 1, f"notices={notes}")
     shell("rm -f /sdcard/Download/*walk* /sdcard/Download/LLLL*")
 
 
-def part_icons():
+def part_share():
+    if not prepare():
+        return
+    # Icons.
     dev.wait(lambda: re.search(r"DEV apps=\d+ launcher=[1-9]", dev.text()) is not None, 60)
     line, _ = dev.ask("icon|first|96")
-    check("icon-launcher-app-gives-png", "answer=Bytes" in line and "mime=image/png" in line and "got=0" not in line, line)
+    check("icon-launcher-app-gives-png", is_bytes(line) and "mime=image/png" in line, line)
     line, _ = dev.ask("icon|com.android.providers.media.module|96")
     check("icon-other-package-refused", "answer=NotAllowed" in line, line)
-
-
-def part_share():
-    line, rows = all_rows()
-    if not rows:
-        check("share-media-uri-with-access", False, "no rows to share")
+    rows = select_all()
+    if rows is None:
         return
     n = int(rows[0][0].split(":")[1])
-    got_before = int((re.search(r"files=(\d+)", dev.last_status()) or [0, 0])[1])
-    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM content://media/external/images/media/{n} -n {PKG}/.ui.share.ShareActivity")
+    uri = f"content://media/external/images/media/{n}"
+
+    def files_now():
+        return int((re.search(r"files=(\d+)", dev.last_status()) or [0, 0])[1])
+
+    def sent_after(start, timeout=40):
+        return dev.wait(lambda: files_now() > start, timeout)
+
+    # An app with access (the shell).
+    start = files_now()
+    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} -n {PKG}/.ui.share.ShareActivity")
     time.sleep(2)
     shot("share")
-    sent = dev.wait(lambda: int((re.search(r"files=(\d+)", dev.last_status()) or [0, 0])[1]) > got_before, 40)
-    check("share-media-uri-from-app-with-access", sent, f"files_before={got_before} screen={labels()}")
-    skip("share-media-uri-from-app-without-access", "the image has no second app to send from; checked in unit tests only")
+    check("share-media-uri-from-app-with-access", sent_after(start), f"files_before={start} screen={labels()}")
+    # A second test app without access.
+    if not SENDER_APK:
+        unproven("share-media-uri-from-app-without-access", "no test sender app was built")
+        return
+    out = adb("install", "-r", "-t", SENDER_APK, timeout=120)
+    if "Success" not in out:
+        unproven("share-media-uri-from-app-without-access", f"sender install: {out.strip()[-120:]}")
+        return
+    start = files_now()
+    shell(f"am start -n test.walk.sender/.S --es u {uri}")
+    time.sleep(4)
+    shot("share-without-access")
+    screen = " | ".join(labels())
+    refused = "not allowed to share" in screen
+    time.sleep(8)
+    if API >= 35:
+        check("share-media-uri-from-app-without-access-refused", refused and files_now() == start, f"refused_text={refused} files_before={start} after={files_now()}")
+        shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
+        time.sleep(2)
+        start = files_now()
+        shell(f"am start -n test.walk.sender/.S --es u {uri}")
+        check("share-media-uri-from-app-given-access-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    else:
+        skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")
 
 
 def part_many():
-    d = os.path.join(MEDIA, "small")
-    adb("push", d, "/sdcard/Pictures/walk2k", timeout=600)
+    if not prepare():
+        return
+    rows = select_all()
+    if rows is None:
+        return
+    mode = "All, images and videos granted through the Photos screen"
+    adb("push", os.path.join(MEDIA, "small"), "/sdcard/Pictures/walk2k", timeout=600)
     shell("content call --uri content://media --method scan_volume --arg external_primary", timeout=300)
-    end = time.time() + 240
-    count = 0
-    while time.time() < end:
-        out = shell("content query --uri content://media/external/images/media --projection _id", timeout=120)
-        count = out.count("Row:")
-        if count >= 2000:
-            break
-        time.sleep(5)
+    count = wait_indexed(2000 + len(BIG), 240)
+    print(f"INFO many mode={mode} indexed={count}", flush=True)
+    if count < 2000:
+        unproven("many-2000-list", f"only {count} pictures were indexed")
+        return
     reconnect()
     before = pss_kb()
     line, n = dev.ask("list|", timeout=180)
     after = pss_kb()
     size = os.path.getsize(out_path(n, "list-{n}.json")) if "answer=List" in line else 0
     ms = re.search(r"ms=(\d+)", line)
-    ok = "answer=List" in line and got(line) >= 2000
-    check("many-2000-list", ok, f"{line} indexed={count}")
+    check("many-2000-list", "answer=List" in line and got(line) >= 2000, f"{line} indexed={count}")
     print(f"INFO many items={got(line)} list_ms={ms[1] if ms else '?'} json_bytes={size} app_pss_kb_before={before} after={after}", flush=True)
 
 
 def main():
-    setup()
-    part_pairing_and_off()
-    part_all()
-    part_modes()
-    part_icons()
-    part_share()
-    part_files()
-    part_chosen()
-    part_many()
+    {"photos": part_photos, "chosen": part_chosen, "files": part_files, "share": part_share, "many": part_many}[PART]()
     finish()
 
 

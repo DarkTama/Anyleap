@@ -93,14 +93,26 @@ class Downloads(private val context: Context, private val pcName: (String) -> St
             put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = runCatching { resolver.insert(base, values) }.getOrNull() ?: return failedBegin(pcId, head)
-        val pfd = runCatching { resolver.openFileDescriptor(uri, "w") }.getOrNull()
+        // Only the kind of failure is logged, never a name.
+        val uri = try {
+            resolver.insert(base, values)
+        } catch (e: Exception) {
+            Log.w("AnyLeapFiles", "begin: insert failed ${e.javaClass.simpleName}")
+            null
+        } ?: return failedBegin(pcId, head)
+        val pfd = try {
+            resolver.openFileDescriptor(uri, "w")
+        } catch (e: Exception) {
+            Log.w("AnyLeapFiles", "begin: open failed ${e.javaClass.simpleName}")
+            null
+        }
         if (pfd == null) {
             runCatching { resolver.delete(uri, null, null) }
             return failedBegin(pcId, head)
         }
         if (!open.add(request, Open(uri, head.batch.toLong(), head.count.toInt(), pcId))) {
             // The PC gave up while the entry was being made: nothing may stay.
+            Log.i("AnyLeapFiles", "begin: request already gone")
             runCatching { pfd.close() }
             runCatching { resolver.delete(uri, null, null) }
             return null

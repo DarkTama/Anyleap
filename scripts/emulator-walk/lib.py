@@ -41,7 +41,14 @@ def check(name, ok, reason=""):
 
 
 def skip(name, why):
+    """Not applicable by design (for example an Android version without the feature). Not a failure."""
     print(f"SKIP {name} {why}", flush=True)
+
+
+def unproven(name, why):
+    """The starting state of a check could not be proven: counts as not proven and fails the job."""
+    FAILS.append(name)
+    print(f"SKIP {name} NOT PROVEN: {why}", flush=True)
 
 
 class Node:
@@ -176,7 +183,8 @@ class Dev:
             time.sleep(1)
         return False
 
-    def ask(self, line, timeout=90):
+    def ask_nowait(self, line):
+        """Writes one ask line and returns its number. The stand-in numbers lines in the order it reads them."""
         path = os.path.join(self.dir, "ask")
         self.wait(lambda: not os.path.exists(path), 10)
         n = self.n
@@ -184,16 +192,27 @@ class Dev:
         with open(path + ".tmp", "w") as f:
             f.write(line + "\n")
         os.replace(path + ".tmp", path)
+        return n
+
+    def result(self, n, timeout):
         marker = f"DEV ask#{n} "
         found = []
 
         def seen():
-            hit = [l for l in self.text().splitlines() if l.startswith(marker)]
-            found[:] = hit
-            return bool(hit)
+            found[:] = [l for l in self.text().splitlines() if l.startswith(marker)]
+            return bool(found)
 
         self.wait(seen, timeout)
-        return (found[0] if found else ""), n
+        return found[0] if found else ""
+
+    def ask(self, line, timeout=90, retries=1):
+        """One ask, matched to its answer by number. An answer that says the link failed is asked again once."""
+        n = self.ask_nowait(line)
+        got = self.result(n, timeout)
+        if retries and (not got or " error=" in got):
+            time.sleep(10)
+            return self.ask(line, timeout, retries - 1)
+        return got, n
 
     def pair_window(self):
         open(os.path.join(self.dir, "pair"), "w").close()
@@ -205,6 +224,12 @@ class Dev:
     def first_pin(self):
         m = re.search(r"DEV port=\d+ pin=(\d{6})", self.text())
         return m.group(1) if m else None
+
+
+def logcat_counts(tag):
+    """Lines of this app's own log tag (counts and kinds only, never names)."""
+    out = adb("logcat", "-d", "-s", f"{tag}:*")
+    return [l.split(tag, 1)[-1].strip() for l in out.splitlines() if tag in l][-30:]
 
 
 def finish():

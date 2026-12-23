@@ -1,7 +1,8 @@
 name: companion-emulator
 
-# The Companion walked on an emulator against the stand-in PC (`dev_server`). Made-up data only:
-# the logs and artifacts of this workflow are public.
+# The Companion walked on emulators against the stand-in PC (`dev_server`): one build job, then
+# one fresh emulator per part and Android version. Made-up data only: the logs and artifacts of
+# this workflow are public.
 on:
   push:
     branches:
@@ -19,14 +20,10 @@ permissions:
   contents: read
 
 jobs:
-  walk:
-    name: Walk on API ${{ matrix.api }}
+  build:
+    name: Build the APK and the stand-in PC
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [36]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,6 +58,9 @@ jobs:
           ./gradlew assembleDebug --no-daemon
         working-directory: android-companion
 
+      - name: Build the test sender app
+        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk
+
       # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
       - name: Build the stand-in PC
         run: |
@@ -75,15 +75,44 @@ jobs:
             src-tauri/binaries/placeholder.png
           cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --locked --message-format=json > build.json
           python3 - <<'PY'
-          import json
+          import json, shutil
           for line in open("build.json"):
               m = json.loads(line)
               if m.get("reason") == "compiler-artifact" and m.get("executable"):
                   print("artifact", m["target"]["name"], m["target"]["kind"], m.get("profile", {}).get("test"))
                   if m["target"]["name"].startswith("anyleap") and m.get("profile", {}).get("test"):
-                      open("dev-server-path", "w").write(m["executable"])
+                      shutil.copy(m["executable"], "walk-build/dev-server")
           PY
-          test -s dev-server-path
+          test -s walk-build/dev-server
+          cp android-companion/app/build/outputs/apk/debug/app-debug.apk walk-build/app-debug.apk
+
+      - name: Hand over the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: walk-build
+          path: walk-build/
+          if-no-files-found: error
+          retention-days: 3
+
+  walk:
+    name: ${{ matrix.part }} on API ${{ matrix.api }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [36, 34, 30]
+        part: [photos, chosen, files, share, many]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch the build
+        uses: actions/download-artifact@v4
+        with:
+          name: walk-build
+          path: walk-build
 
       - name: Allow KVM for the runner user
         run: |
@@ -110,7 +139,6 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           nohup emulator -avd walk -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > emulator.log 2>&1 &
           sleep 20
-          tail -5 emulator.log
           timeout 180 adb wait-for-device || { tail -40 emulator.log; exit 1; }
           for i in $(seq 1 120); do
             [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
@@ -123,13 +151,15 @@ jobs:
       - name: Walk
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          chmod +x walk-build/dev-server
           pip install --quiet pillow
-          bash scripts/emulator-walk/run.sh android-companion/app/build/outputs/apk/debug/app-debug.apk "$(cat dev-server-path)"
+          export WALK_SENDER_APK="$PWD/walk-build/sender.apk"
+          bash scripts/emulator-walk/run.sh walk-build/app-debug.apk walk-build/dev-server ${{ matrix.part }}
 
       - name: Upload screenshots and the stand-in PC log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: walk-api-${{ matrix.api }}
+          name: walk-${{ matrix.part }}-api-${{ matrix.api }}
           path: walk-out/
           if-no-files-found: ignore
