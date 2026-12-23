@@ -12,13 +12,13 @@ use anyleap_proto::phone::{
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_config};
-use anyleap_proto::transfer::Slots;
+use anyleap_proto::transfer::{self, may_open, FromPc, Slots, TransferAnswer};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,6 +106,11 @@ pub enum ServerEvent {
     },
 }
 
+/// How long a request waits for a free transfer slot, for the stream to open, for the answer.
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+const OPEN_WAIT: Duration = Duration::from_secs(10);
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
 struct Peer {
     conn: quinn::Connection,
     name: String,
@@ -180,6 +185,52 @@ impl LinkServer {
             .unwrap()
             .get(device_id)
             .map(|p| p.slots.clone())
+    }
+
+    /// Opens a stream towards a connected phone that speaks transfer streams. It takes one of
+    /// the connection's eight slots first (waiting for one, but not for ever) and the permit
+    /// must be kept until the stream is over. Nothing is written to the stream.
+    pub async fn open_stream(
+        &self,
+        device_id: &str,
+    ) -> Result<(OwnedSemaphorePermit, quinn::SendStream, quinn::RecvStream), String> {
+        let (conn, proto, slots) = {
+            let connected = self.connected.lock().unwrap();
+            let peer = connected
+                .get(device_id)
+                .ok_or("The phone is not connected")?;
+            (peer.conn.clone(), peer.proto, peer.slots.clone())
+        };
+        if !may_open(proto) {
+            return Err("The phone needs a newer AnyLeap".to_string());
+        }
+        let permit = timeout(SLOT_WAIT, slots.take())
+            .await
+            .map_err(|_| "The phone is busy with other transfers".to_string())?;
+        let (send, recv) = timeout(OPEN_WAIT, conn.open_bi())
+            .await
+            .map_err(|_| "The phone did not answer".to_string())?
+            .map_err(|_| "The phone is not connected".to_string())?;
+        Ok((permit, send, recv))
+    }
+
+    /// A request to the phone: its head, then its answer frame. For answers that announce bytes
+    /// the bytes follow on the returned stream; the permit is kept until it is dropped.
+    pub async fn request(
+        &self,
+        device_id: &str,
+        head: FromPc,
+    ) -> Result<(TransferAnswer, quinn::RecvStream, OwnedSemaphorePermit), String> {
+        let (permit, mut send, mut recv) = self.open_stream(device_id).await?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| "The phone is not connected".to_string())?;
+        let _ = send.set_priority(-1);
+        let _ = send.finish();
+        match timeout(REQUEST_WAIT, transfer::read_answer(&mut recv)).await {
+            Ok(Some(answer)) => Ok((answer, recv, permit)),
+            _ => Err("The phone did not answer".to_string()),
+        }
     }
 
     pub fn local_port(&self) -> u16 {

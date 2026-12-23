@@ -188,7 +188,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [x] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is the Money sources card)
 - [x] Reading vault commands off the main thread (status, saved devices, saved packages, history, like the money commands). Known limit: the writing vault commands (`phone_set_notification_storage_config`, `phone_set_notification_hidden`, `phone_delete_app_notification_data`, `phone_delete_all_notification_data`) still take the vault lock on the main thread; a long phone batch can make them wait
 - Known limit: on the PC's Money sources card, a third change for the same app made after two were taken but before the phone announced the second one builds on the first and undoes the second. The window is the time the phone needs to save and announce
-- [ ] Open: if admitting a phone fails inside the PC (panic, shutdown), the phone is told it is not paired and forgets the PC; it must only lose the connection (with Phase 4 Task 3)
+- [x] If admitting a phone fails inside the PC (panic, shutdown), the PC closes the connection without an answer; the phone loses the connection and keeps its pairing (Phase 4 Task 3)
 
 ### Phase 4 — Media & sharing
 Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
@@ -210,6 +210,9 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] Share to PC (phone side): the phone's share sheet takes files and text (`ShareActivity`, exported, content uris of other apps only, at most 100 files, text up to 1 MiB); one connected PC gets it after a 2 s countdown that names the PC and offers Cancel, several PCs are chosen from a list; transfers run in the process (`Transfers`, `TransferEngine`: two per PC, retry while the screen lives, cancel, notification without file names) and survive swiping the app away. Emulator walk with made-up files: 3 files and a 500 MB file with matching hashes, unknown size, link cut, cancel, retry, no PC then a PC; a uri without a grant and wrong extras send nothing. The PC side that stores the files is Task 3 (`dev_server.rs` has a test-only receiver).
 - [x] Clipboard phone → PC (phone side): Quick Settings tile (`ClipboardTile`, `ClipboardActivity` not exported) reads the clipboard only when its screen has focus, passes on the sensitive flag, never shows the text; on a locked phone the unlock comes first. The API 34 `PendingIntent` branch is tested on the emulator (API 36); the older branch is not.
 - [ ] PC → phone into Download
+- [x] PC side of sharing (Phase 4 Task 3, unverified with a phone): the PC takes files and text from a phone over `phone_link/transfers.rs` (hidden partial file, no replacing, answer only after the file is in place, free-space check, crash leftovers removed at the first receive per folder, one notice and one Activity entry per batch with real counts); text goes to the clipboard without echo suppression, sensitive text is marked to stay out of clipboard history and the sync loop.
+- [x] PC side of PC → phone (Phase 4 Task 3): `phone_link_send_files`, `phone_link_cancel_transfer`, event `phone-link-transfer`, two files at a time, slots shared with incoming streams, none to a phone below version 7; drop and "Send files" in the Phone view. The phone answers `NotAllowed` until its own task lands.  Phone side (receiving into Download) still open
+- [x] PC side of Clipboard phone → PC (Phase 4 Task 3, see above).
 - [ ] Apps list
 
 ### Phase 5 — Cutover

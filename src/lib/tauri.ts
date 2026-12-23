@@ -505,3 +505,45 @@ export const phoneLinkDnd = (serial: string) =>
 export const phoneLinkSetDnd = (serial: string, on: boolean) =>
   invoke<"done" | "asked_on_phone">("phone_link_set_dnd", { serial, on });
 // --- end SPEC-35 ---
+
+/** Sending files to a phone over the Companion (SPEC-35 Phase 4). */
+export interface OutgoingFile {
+  id: number;
+  name: string;
+  /** Set when the file was not sent at all, for example `folder`. */
+  refused: string | null;
+}
+export interface PhoneTransferEvent {
+  id: number;
+  deviceId: string;
+  outgoing: boolean;
+  batch: number;
+  index: number;
+  count: number;
+  name: string | null;
+  size: number | null;
+  state: "waiting" | "running" | "saved" | "failed" | "cancelled";
+  done: number;
+  why: "notAllowed" | "gone" | "noSpace" | "failed" | null;
+}
+/** What a phone sent to this PC: one notice per batch, or per text. */
+export interface PhoneReceived {
+  deviceId: string;
+  phoneName: string;
+  kind: "files" | "text";
+  saved: number;
+  total: number;
+  folder: string | null;
+  first: string | null;
+  fallback: string | null;
+}
+export const phoneLinkCanSendFiles = (serial: string) =>
+  invoke<boolean>("phone_link_can_send_files", { serial });
+export const phoneLinkSendFiles = (serial: string, paths: string[]) =>
+  invoke<OutgoingFile[]>("phone_link_send_files", { serial, paths });
+export const phoneLinkCancelTransfer = (id: number) =>
+  invoke<boolean>("phone_link_cancel_transfer", { id });
+export const onPhoneLinkTransfer = (cb: (e: PhoneTransferEvent) => void) =>
+  listen<PhoneTransferEvent>("phone-link-transfer", (e) => cb(e.payload));
+export const onPhoneLinkReceived = (cb: (e: PhoneReceived) => void) =>
+  listen<PhoneReceived>("phone-link-received", (e) => cb(e.payload));

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { pushToDevice } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { isCompanionSerial, isWifiSerial } from "@/lib/deviceStatus";
@@ -35,6 +36,8 @@ import {
   usePhoneHubStore,
 } from "@/stores/phoneHubStore";
 import { logActivity } from "@/stores/activityStore";
+import { routeDrop } from "@/lib/companionSend";
+import { CompanionTransfers, useCompanionSend } from "./CompanionTransfers";
 import type { PhoneHubNotification } from "@/types/phone";
 import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
@@ -228,20 +231,32 @@ export function PhoneView({
   const dropToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const dropDestination = subTab === "files" ? filesCurrentPath : phoneUploadDir;
+  // Files to the phone over the Companion, when it is connected and new enough.
+  const companionSend = useCompanionSend(isOffline ? null : activeSerial);
+  const sendRef = useRef(companionSend.send);
+  sendRef.current = companionSend.send;
   const dropTargetRef = useRef<{
     serial: string | null;
     destDir: string;
     isFilesTab: boolean;
+    canSend: boolean;
   }>({
     serial: noAdb ? null : activeSerial,
     destDir: dropDestination,
     isFilesTab: subTab === "files",
+    canSend: companionSend.canSend,
   });
   dropTargetRef.current = {
-    serial: noAdb ? null : activeSerial,
+    serial: noAdb || isOffline ? null : activeSerial,
     destDir: dropDestination,
     isFilesTab: subTab === "files",
+    canSend: companionSend.canSend,
   };
+  const dropRoad = routeDrop({
+    isFilesTab: subTab === "files",
+    canSend: companionSend.canSend,
+    adbSerial: noAdb || isOffline ? null : activeSerial,
+  });
 
   useEffect(() => {
     setFilesCurrentPath("/storage/emulated/0");
@@ -264,7 +279,12 @@ export function PhoneView({
         .onDragDropEvent((event) => {
           if (cancelled) return;
           const target = dropTargetRef.current;
-          if (!target.serial) {
+          const road = routeDrop({
+            isFilesTab: target.isFilesTab,
+            canSend: target.canSend,
+            adbSerial: target.serial,
+          });
+          if (road === "none") {
             setDragOver(false);
             return;
           }
@@ -276,7 +296,12 @@ export function PhoneView({
             setDragOver(false);
             const paths = event.payload.paths;
             if (!paths || paths.length === 0) return;
+            if (road === "companion") {
+              void sendRef.current(paths);
+              return;
+            }
             const { serial, destDir, isFilesTab } = target;
+            if (!serial) return;
             setDropUploading(`Uploading ${paths.length} item(s) to ${destDir}…`);
             void pushToDevice(serial, paths, destDir)
               .then(() => {
@@ -486,6 +511,22 @@ export function PhoneView({
                     </option>
                   ))}
             </select>
+            {companionSend.canSend && (
+              <button
+                type="button"
+                onClick={() =>
+                  void openDialog({ multiple: true, directory: false })
+                    .then((picked) => {
+                      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+                      return companionSend.send(paths);
+                    })
+                    .catch(() => {})
+                }
+                className="btn-tactile rounded-md border border-gold-400 px-2.5 py-1 text-[11px] font-medium text-gold-400 hover:bg-ink-800 cursor-pointer"
+              >
+                Send files
+              </button>
+            )}
             <span className="inline-flex items-center gap-1.5 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 font-mono text-[11px] leading-[14px] text-text">
               {isOffline ? (
                 <>
@@ -511,6 +552,14 @@ export function PhoneView({
             </span>
           </div>
         </header>
+
+        <CompanionTransfers
+          rows={companionSend.rows}
+          error={companionSend.error}
+          phoneName={activeDevice?.companion?.name ?? activeDevice?.model ?? "the phone"}
+          onCancel={companionSend.cancelAll}
+          onDismiss={companionSend.dismiss}
+        />
 
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           {subTab === "notifications" ? (
@@ -586,10 +635,10 @@ export function PhoneView({
         >
           <UploadCloud className="h-10 w-10 text-gold-400" />
           <p className="text-sm font-semibold text-text-strong">
-            Drop files to upload to phone
+            {dropRoad === "companion" ? "Drop files to send to the phone" : "Drop files to upload to phone"}
           </p>
           <p className="rounded-md border border-ink-700 bg-ink-900 px-2.5 py-1 font-mono text-xs text-gold-400">
-            Destination: {dropDestination}
+            {dropRoad === "companion" ? "They land in the phone's Download folder" : `Destination: ${dropDestination}`}
           </p>
         </div>
       )}

@@ -30,7 +30,9 @@ import {
   getPhoneToggles,
   setPhoneToggle,
   setScrollFeel,
+  onPhoneLinkReceived,
 } from "@/lib/tauri";
+import { receivedNotice } from "@/lib/companionSend";
 import { MSG_NEEDS_REPAIR, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
@@ -460,6 +462,24 @@ function App() {
         setToast({ text: e.payload.text });
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(null), 6000);
+      }),
+      onPhoneLinkReceived((e) => {
+        const note = receivedNotice(e);
+        logActivity({ kind: note.kind, title: note.title });
+        const target = e.first ?? e.folder;
+        setToast({
+          text: note.toast,
+          ...(e.kind === "files" && target
+            ? {
+                actionLabel: "Open folder",
+                onAction: () => {
+                  void revealItemInDir(target).catch((err) => setError(String(err)));
+                },
+              }
+            : {}),
+        });
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(null), 8000);
       }),
     ];
     const onWindowOpenSettings = (ev: Event) => {

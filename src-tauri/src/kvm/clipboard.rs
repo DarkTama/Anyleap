@@ -275,6 +275,85 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Text a phone shared. Unlike `set_clipboard_text` it ignores the computer-to-computer
+/// switches and sets no echo suppression: it is passed on like a text copied on this PC.
+/// Sensitive text carries the formats that keep it out of clipboard history and the cloud
+/// clipboard, and out of the sync loop (`clip_is_excluded`).
+pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::*;
+        use windows::Win32::System::Memory::*;
+
+        let put = |format: u32, bytes: &[u8]| -> bool {
+            let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else {
+                return false;
+            };
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            let _ = GlobalUnlock(h);
+            SetClipboardData(format, Some(HANDLE(h.0))).is_ok()
+        };
+        let utf16: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ok = with_clipboard_retry(|| {
+            let _ = EmptyClipboard();
+            if !put(13, &utf16) {
+                return None;
+            }
+            if sensitive {
+                // The documented formats: no clipboard monitor, no history, no cloud.
+                let zero = 0u32.to_le_bytes();
+                for name in [
+                    w!("ExcludeClipboardContentFromMonitorProcessing"),
+                    w!("CanIncludeInClipboardHistory"),
+                    w!("CanUploadToCloudClipboard"),
+                ] {
+                    let id = RegisterClipboardFormatW(name);
+                    if id == 0 || !put(id, &zero) {
+                        return None;
+                    }
+                }
+            }
+            Some(())
+        });
+        if ok.is_none() {
+            return Err("Failed to open clipboard".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (text, sensitive);
+    Ok(())
+}
+
+/// Whether the clipboard now carries the format that asks monitors, history and the cloud
+/// clipboard to leave its content alone.
+#[cfg(windows)]
+fn clip_is_excluded() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+    unsafe {
+        let id = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        id != 0 && IsClipboardFormatAvailable(id).is_ok()
+    }
+}
+
+/// The offer decision of the sync loop: a connected peer, and content that did not ask to be
+/// left alone.
+pub fn should_offer_content(peer_connected: bool, excluded: bool) -> bool {
+    should_offer_clip(peer_connected) && !excluded
+}
+
 pub fn set_clipboard_image(data: &[u8]) -> Result<(), String> {
     if !should_apply_inbound(
         InboundClipboardKind::Image,
@@ -438,9 +517,9 @@ pub fn start_clipboard_sync(
                     last_seq = cur_seq;
 
                     if !should_suppress_echo() {
-                        if !should_offer_clip(peer_connected()) {
+                        if !should_offer_content(peer_connected(), clip_is_excluded()) {
                             super::debug_log::note(|| {
-                                "CLIP_OFFER_SKIPPED reason=no_peer".to_string()
+                                "CLIP_OFFER_SKIPPED reason=no_peer_or_excluded".to_string()
                             });
                             continue;
                         }
@@ -599,6 +678,14 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn content_that_asks_to_be_left_alone_is_not_offered() {
+        assert!(should_offer_content(true, false));
+        assert!(!should_offer_content(true, true));
+        assert!(!should_offer_content(false, false));
+        assert!(!should_offer_content(false, true));
     }
 
     #[test]

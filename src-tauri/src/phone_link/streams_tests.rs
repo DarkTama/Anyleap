@@ -16,10 +16,10 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(700);
 
-struct Rig {
-    server: Arc<LinkServer>,
-    window: Arc<PairingWindow>,
-    dir: PathBuf,
+pub(super) struct Rig {
+    pub(super) server: Arc<LinkServer>,
+    pub(super) window: Arc<PairingWindow>,
+    pub(super) dir: PathBuf,
 }
 
 impl Drop for Rig {
@@ -29,7 +29,7 @@ impl Drop for Rig {
     }
 }
 
-async fn rig() -> Rig {
+pub(super) async fn rig() -> Rig {
     let dir = std::env::temp_dir().join(format!("anyleap-streams-{}", uuid::Uuid::new_v4()));
     let window = Arc::new(PairingWindow::default());
     let server = LinkServer::start(
@@ -47,15 +47,15 @@ async fn rig() -> Rig {
     }
 }
 
-struct Phone {
+pub(super) struct Phone {
     _endpoint: quinn::Endpoint,
-    conn: quinn::Connection,
+    pub(super) conn: quinn::Connection,
     _control: (quinn::SendStream, quinn::RecvStream),
-    device_id: String,
+    pub(super) device_id: String,
 }
 
 /// A phone that speaks `proto`, welcomed through a QR token.
-async fn phone(rig: &Rig, proto: u32) -> Phone {
+pub(super) async fn phone(rig: &Rig, proto: u32) -> Phone {
     let id = Identity::generate().unwrap();
     let device_id = fingerprint(&id.cert)[..16].to_string();
     let (_, token, _) = rig.window.open();
@@ -103,7 +103,10 @@ fn text() -> FromPhone {
 }
 
 /// Opens a stream and writes `head` on it.
-async fn open(phone: &Phone, head: &FromPhone) -> (quinn::SendStream, quinn::RecvStream) {
+pub(super) async fn open(
+    phone: &Phone,
+    head: &FromPhone,
+) -> (quinn::SendStream, quinn::RecvStream) {
     let (mut send, recv) = phone.conn.open_bi().await.unwrap();
     write_frame(&mut send, head).await.unwrap();
     (send, recv)

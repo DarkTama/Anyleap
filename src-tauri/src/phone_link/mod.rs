@@ -18,6 +18,10 @@ pub mod streams;
 mod streams_tests;
 #[cfg(test)]
 mod tests;
+mod transfer_names;
+pub mod transfers;
+#[cfg(test)]
+mod transfers_tests;
 
 use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
@@ -216,6 +220,8 @@ pub struct PhoneLink {
     money: money::MoneyLink,
     /// Who takes the streams phones open; survives a restart of the server.
     streams: streams::StreamHook,
+    /// Files and text sent in either direction.
+    transfers: Arc<transfers::TransferHub>,
 }
 
 impl PhoneLink {
@@ -239,6 +245,7 @@ impl PhoneLink {
             beacon_routes: Mutex::default(),
             money: money::MoneyLink::default(),
             streams: streams::StreamHook::default(),
+            transfers: Arc::default(),
         }))
     }
 
@@ -1004,6 +1011,7 @@ pub fn init(app: &AppHandle) {
         Err(e) => return eprintln!("[phone-link] {e}"),
     };
     link.set_beacon_routes(lan_beacon_routes);
+    link.start_transfers(transfers::app_env(app));
     let vault_app = app.clone();
     link.set_money_vault(Arc::new(move |f| {
         let Some(state) = vault_app.try_state::<crate::phone_hub::PhoneHubState>() else {

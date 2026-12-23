@@ -117,6 +117,10 @@ vi.mock("@/lib/tauri", () => ({
   listDeviceDir: (...args: unknown[]) => mockListDeviceDir(...args),
   pullDeviceFile: vi.fn(() => Promise.resolve({ savedPath: "C:\\Downloads\\AnyLeap\\f.txt", fallbackFrom: null })),
   deleteDevicePath: vi.fn(() => Promise.resolve()),
+  phoneLinkCanSendFiles: vi.fn(() => Promise.resolve(false)),
+  phoneLinkSendFiles: vi.fn(() => Promise.resolve([])),
+  phoneLinkCancelTransfer: vi.fn(() => Promise.resolve()),
+  onPhoneLinkTransfer: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 import { PhoneView } from "../PhoneView";
