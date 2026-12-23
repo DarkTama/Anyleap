@@ -5,6 +5,7 @@
 mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
+pub mod install;
 pub mod linking;
 pub mod media;
 #[cfg(test)]
