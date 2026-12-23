@@ -1,33 +1,34 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import {
-  onPhoneLinkTransfer,
   phoneLinkCancelTransfer,
   phoneLinkCanSendFiles,
   phoneLinkSendFiles,
 } from "@/lib/tauri";
 import {
-  applyTransfer,
   isOver,
   progressLine,
   resultLine,
-  rowsFor,
   whyText,
   type SendRow,
 } from "@/lib/companionSend";
+import { useCompanionSendStore } from "@/stores/companionSendStore";
 
 const REFRESH = ["phone-link-status", "phone-link-changed"];
 
-/** Whether files can go to this phone over the Companion now, and what is being sent. */
-export function useCompanionSend(serial: string | null) {
+/** Whether files can go to this phone over the Companion now, and what is being sent to it.
+ * The rows live in a store fed at app level, so they survive leaving this view. */
+export function useCompanionSend(serial: string | null, deviceId: string | null) {
   const [canSend, setCanSend] = useState(false);
-  const [rows, setRows] = useState<SendRow[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const allRows = useCompanionSendStore((s) => s.rows);
+  const error = useCompanionSendStore((s) => (deviceId ? (s.errors[deviceId] ?? null) : null));
+  const rows = useMemo(
+    () => (deviceId ? allRows.filter((r) => r.deviceId === deviceId) : []),
+    [allRows, deviceId],
+  );
 
   useEffect(() => {
-    setRows([]);
-    setError(null);
     setCanSend(false);
     if (!serial) return;
     let gone = false;
@@ -42,9 +43,6 @@ export function useCompanionSend(serial: string | null) {
         .then((un) => (gone ? un() : unlisten.push(un)))
         .catch(() => {});
     }
-    onPhoneLinkTransfer((e) => setRows((r) => applyTransfer(r, e)))
-      .then((un) => (gone ? un() : unlisten.push(un)))
-      .catch(() => {});
     return () => {
       gone = true;
       unlisten.forEach((un) => un());
@@ -53,28 +51,27 @@ export function useCompanionSend(serial: string | null) {
 
   const send = useCallback(
     async (paths: string[]) => {
-      if (!serial || paths.length === 0) return;
-      setError(null);
+      if (!serial || !deviceId || paths.length === 0) return;
+      const store = useCompanionSendStore.getState();
       try {
-        const files = await phoneLinkSendFiles(serial, paths);
-        const fresh = rowsFor(files);
-        setRows((old) => [...old.filter(isOver), ...fresh]);
+        store.answered(deviceId, await phoneLinkSendFiles(serial, paths));
       } catch (e) {
-        setError(String(e));
+        store.fail(deviceId, String(e));
       }
     },
-    [serial],
+    [serial, deviceId],
   );
 
-  const cancel = useCallback((id: number) => void phoneLinkCancelTransfer(id).catch(() => {}), []);
   const cancelAll = useCallback(
-    () => rows.filter((r) => !isOver(r)).forEach((r) => cancel(r.id)),
-    [rows, cancel],
+    () =>
+      rows
+        .filter((r) => !isOver(r) && r.id > 0)
+        .forEach((r) => void phoneLinkCancelTransfer(r.id).catch(() => {})),
+    [rows],
   );
   const dismiss = useCallback(() => {
-    setRows((r) => r.filter((x) => !isOver(x)));
-    setError(null);
-  }, []);
+    if (deviceId) useCompanionSendStore.getState().dismiss(deviceId);
+  }, [deviceId]);
 
   return { canSend, rows, error, send, cancelAll, dismiss };
 }

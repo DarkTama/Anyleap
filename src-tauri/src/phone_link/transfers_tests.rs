@@ -813,3 +813,94 @@ async fn eight_slots_are_shared_by_both_directions() {
         Some(TransferAnswer::Saved)
     );
 }
+
+#[tokio::test]
+async fn a_batch_of_files_that_each_take_longer_than_the_quiet_time_gets_one_notice() {
+    let (b, phone) = bench(7).await;
+    // Three files in flight together; the first ends while the others are still running, and
+    // more than the quiet time (500 ms) goes by before they end.
+    let mut open = Vec::new();
+    for i in 0..3u32 {
+        let (mut send, recv) = phone.conn.open_bi().await.unwrap();
+        write_frame(
+            &mut send,
+            &file(20, i, 3, &format!("slow{i}.bin"), Some(10)),
+        )
+        .await
+        .unwrap();
+        send.write_all(b"12345").await.unwrap();
+        open.push((send, recv));
+    }
+    until("all three started", || {
+        b.seen
+            .states(false)
+            .iter()
+            .filter(|s| **s == "waiting")
+            .count()
+            == 3
+    })
+    .await;
+    let finish = |(mut send, mut recv): (quinn::SendStream, quinn::RecvStream)| async move {
+        send.write_all(b"67890").await.unwrap();
+        send.finish().unwrap();
+        transfer::read_answer(&mut recv).await
+    };
+    assert_eq!(finish(open.remove(0)).await, Some(TransferAnswer::Saved));
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(
+        b.seen.received.lock().unwrap().is_empty(),
+        "no notice while a file of the batch still runs"
+    );
+    for one in open {
+        assert_eq!(finish(one).await, Some(TransferAnswer::Saved));
+    }
+    until("the notice", || !b.seen.received.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let notices = b.seen.received.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "one notice per batch");
+    assert_eq!((notices[0].saved, notices[0].total), (3, 3));
+}
+
+/// A scanner may hold a new file for a moment: the move waits it out.
+#[cfg(windows)]
+#[test]
+fn a_new_file_held_for_a_moment_is_still_put_in_place() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Folder::new();
+    let from = dir.0.join(".anyleap-part-held.part");
+    std::fs::write(&from, b"big").unwrap();
+    // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE: a move is a sharing violation.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&from)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let to = place(&from, &dir.0, "final.bin").expect("the move waits for the hold to end");
+    release.join().unwrap();
+    assert_eq!(std::fs::read(to).unwrap(), b"big");
+    assert_eq!(dir.names(), ["final.bin"]);
+}
+
+#[test]
+fn leftovers_go_at_start_once_per_run_and_a_missing_folder_is_never_made() {
+    let dir = Folder::new();
+    let ours = dir.0.join(".anyleap-part-old.part");
+    let theirs = dir.0.join("keep.part");
+    std::fs::write(&ours, b"old").unwrap();
+    std::fs::write(&theirs, b"keep").unwrap();
+    clean_once(&dir.0);
+    assert!(!ours.exists(), "the crash leftover is removed");
+    assert!(theirs.exists(), "only this feature's own pattern goes");
+    // A partial file of this run is never taken for a leftover by a later call.
+    std::fs::write(&ours, b"in flight").unwrap();
+    clean_once(&dir.0);
+    assert!(ours.exists());
+    // A folder that is not there is not made for this.
+    let missing = dir.0.join("nope");
+    clean_once(&missing);
+    assert!(!missing.exists());
+}

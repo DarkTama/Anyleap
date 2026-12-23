@@ -509,6 +509,7 @@ export const phoneLinkSetDnd = (serial: string, on: boolean) =>
 /** Sending files to a phone over the Companion (SPEC-35 Phase 4). */
 export interface OutgoingFile {
   id: number;
+  batch: number;
   name: string;
   /** Set when the file was not sent at all, for example `folder`. */
   refused: string | null;

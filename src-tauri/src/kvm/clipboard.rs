@@ -275,14 +275,62 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The formats that ask monitors, clipboard history and the cloud clipboard to leave the
+/// content alone. Password managers set them too, so they say nothing about where the text
+/// came from, and the sync loop does not read them.
+const PUBLIC_FORMATS: [&str; 3] = [
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+];
+/// Our own format: only sensitive text from a phone carries it, so the sync loop can tell it
+/// from a text a password manager copied on this PC (that one is still shared as before).
+const PRIVATE_FORMAT: &str = "AnyLeap.PhoneSensitiveText";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClipPart {
+    Text,
+    Named(&'static str),
+}
+
+/// What goes on the clipboard, in the order it is set: the formats first, the text last, so
+/// the text is never there without them.
+fn clip_plan(sensitive: bool) -> Vec<ClipPart> {
+    let mut plan = Vec::new();
+    if sensitive {
+        plan.push(ClipPart::Named(PRIVATE_FORMAT));
+        plan.extend(PUBLIC_FORMATS.map(ClipPart::Named));
+    }
+    plan.push(ClipPart::Text);
+    plan
+}
+
+/// Sets every part, emptying the clipboard first and again when one cannot be set: what was
+/// set so far is never left behind without the rest.
+fn fill_clipboard(
+    plan: &[ClipPart],
+    mut put: impl FnMut(&ClipPart) -> bool,
+    mut empty: impl FnMut(),
+) -> Option<()> {
+    empty();
+    for part in plan {
+        if !put(part) {
+            empty();
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// Text a phone shared. Unlike `set_clipboard_text` it ignores the computer-to-computer
 /// switches and sets no echo suppression: it is passed on like a text copied on this PC.
-/// Sensitive text carries the formats that keep it out of clipboard history and the cloud
-/// clipboard, and out of the sync loop (`clip_is_excluded`).
+/// Sensitive text carries the public formats that keep it out of clipboard history and the
+/// cloud clipboard, and our private one that keeps it out of the sync loop
+/// (`clip_is_phone_private`).
 pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
-        use windows::core::w;
+        use windows::core::PCWSTR;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::DataExchange::*;
         use windows::Win32::System::Memory::*;
@@ -304,26 +352,28 @@ pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), 
             .chain(std::iter::once(0))
             .flat_map(u16::to_le_bytes)
             .collect();
+        let plan = clip_plan(sensitive);
         let ok = with_clipboard_retry(|| {
-            let _ = EmptyClipboard();
-            if !put(13, &utf16) {
-                return None;
-            }
-            if sensitive {
-                // The documented formats: no clipboard monitor, no history, no cloud.
-                let zero = 0u32.to_le_bytes();
-                for name in [
-                    w!("ExcludeClipboardContentFromMonitorProcessing"),
-                    w!("CanIncludeInClipboardHistory"),
-                    w!("CanUploadToCloudClipboard"),
-                ] {
-                    let id = RegisterClipboardFormatW(name);
-                    if id == 0 || !put(id, &zero) {
-                        return None;
+            fill_clipboard(
+                &plan,
+                |part| match part {
+                    ClipPart::Text => put(13, &utf16),
+                    ClipPart::Named(name) => {
+                        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                        let id = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
+                        // The public formats are a DWORD 0; ours only has to be there.
+                        let value: &[u8] = if *name == PRIVATE_FORMAT {
+                            &[1]
+                        } else {
+                            &[0, 0, 0, 0]
+                        };
+                        id != 0 && put(id, value)
                     }
-                }
-            }
-            Some(())
+                },
+                || {
+                    let _ = EmptyClipboard();
+                },
+            )
         });
         if ok.is_none() {
             return Err("Failed to open clipboard".to_string());
@@ -334,16 +384,17 @@ pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), 
     Ok(())
 }
 
-/// Whether the clipboard now carries the format that asks monitors, history and the cloud
-/// clipboard to leave its content alone.
+/// Whether the clipboard carries our private format: text a phone marked sensitive, which is
+/// not passed on to the other computer. The public formats are not looked at.
 #[cfg(windows)]
-fn clip_is_excluded() -> bool {
-    use windows::core::w;
+fn clip_is_phone_private() -> bool {
+    use windows::core::PCWSTR;
     use windows::Win32::System::DataExchange::{
         IsClipboardFormatAvailable, RegisterClipboardFormatW,
     };
+    let wide: Vec<u16> = PRIVATE_FORMAT.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let id = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let id = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
         id != 0 && IsClipboardFormatAvailable(id).is_ok()
     }
 }
@@ -517,7 +568,7 @@ pub fn start_clipboard_sync(
                     last_seq = cur_seq;
 
                     if !should_suppress_echo() {
-                        if !should_offer_content(peer_connected(), clip_is_excluded()) {
+                        if !should_offer_content(peer_connected(), clip_is_phone_private()) {
                             super::debug_log::note(|| {
                                 "CLIP_OFFER_SKIPPED reason=no_peer_or_excluded".to_string()
                             });
@@ -678,6 +729,59 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn the_formats_are_set_before_the_text_and_only_a_phone_text_carries_ours() {
+        use super::ClipPart::*;
+        assert_eq!(clip_plan(false), [Text]);
+        let plan = clip_plan(true);
+        assert_eq!(plan.last(), Some(&Text));
+        assert!(plan.contains(&Named(PRIVATE_FORMAT)));
+        for public in PUBLIC_FORMATS {
+            assert!(plan.contains(&Named(public)), "{public}");
+            // A password manager sets these too: they must not be what the sync loop reads.
+            assert_ne!(public, PRIVATE_FORMAT);
+        }
+    }
+
+    #[test]
+    fn a_format_that_cannot_be_set_leaves_the_clipboard_empty_and_no_text() {
+        use super::ClipPart::*;
+        let plan = clip_plan(true);
+        for fail_at in 0..plan.len() {
+            let (mut set, mut empties) = (Vec::new(), 0);
+            let mut n = 0;
+            let done = fill_clipboard(
+                &plan,
+                |part| {
+                    n += 1;
+                    if n - 1 == fail_at {
+                        return false;
+                    }
+                    set.push(format!("{part:?}"));
+                    true
+                },
+                || empties += 1,
+            );
+            assert_eq!(done, None);
+            assert!(empties >= 2, "emptied before and after the failure");
+            // The text is the last part: a failure anywhere leaves it unset.
+            assert!(!set.contains(&format!("{:?}", Text)));
+        }
+        let mut puts = 0;
+        assert_eq!(
+            fill_clipboard(
+                &plan,
+                |_| {
+                    puts += 1;
+                    true
+                },
+                || {}
+            ),
+            Some(())
+        );
+        assert_eq!(puts, plan.len());
     }
 
     #[test]

@@ -77,6 +77,8 @@ pub struct Received {
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingFile {
     pub id: u64,
+    /// The batch this file belongs to; its events carry the same number.
+    pub batch: u64,
     pub name: String,
     /// Set when the file was not sent at all (a folder).
     pub refused: Option<&'static str>,
@@ -114,6 +116,8 @@ struct Acc {
     folder: Option<String>,
     fallback: Option<String>,
     round: u64,
+    /// Files of the batch that are being received now.
+    running: u32,
 }
 
 pub struct TransferHub {
@@ -123,8 +127,6 @@ pub struct TransferHub {
     batches: Mutex<HashMap<(String, u64), Acc>>,
     quiet: Mutex<Duration>,
     stall: Mutex<Duration>,
-    /// Folders whose crash leftovers were removed in this run.
-    cleaned: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
 }
 
 impl Default for TransferHub {
@@ -136,7 +138,6 @@ impl Default for TransferHub {
             batches: Mutex::default(),
             quiet: Mutex::new(QUIET),
             stall: Mutex::new(STALL),
-            cleaned: Arc::default(),
         }
     }
 }
@@ -179,8 +180,32 @@ pub fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// Folders whose crash leftovers were removed in this run.
+fn cleaned() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static CLEANED: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    CLEANED.get_or_init(Mutex::default)
+}
+
+/// Removes the crash leftovers of a folder once per run, if the folder exists (it is never
+/// made for this). The check and the later creation of a partial file there share one lock,
+/// so a partial file of this run is never taken for a leftover.
+pub fn clean_once(dir: &Path) {
+    let mut done = cleaned().lock().unwrap();
+    if dir.is_dir() && done.insert(dir.to_path_buf()) {
+        clean_partials(dir);
+    }
+}
+
+/// At app start, and when the receive folder setting arrives: the configured folder's
+/// leftovers go, on a thread of their own so nothing waits for the disk.
+pub fn clean_configured_folder() {
+    let dir = crate::transfer_paths::resolve_configured_receive_dir();
+    std::thread::spawn(move || clean_once(&dir));
+}
+
 /// A new hidden partial file in `dir`, and its path.
-fn create_partial(dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+pub(super) fn create_partial(dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     let path = dir.join(format!(
         "{PART_PREFIX}{}{PART_SUFFIX}",
         uuid::Uuid::new_v4()
@@ -232,13 +257,36 @@ pub(super) fn place(from: &Path, dir: &Path, name: &str) -> std::io::Result<Path
     clear_hidden(from);
     for n in 0..10_000 {
         let to = dir.join(numbered(name, n));
-        match move_no_replace(from, &to) {
+        match move_waiting(from, &to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::other("no free name"))
+}
+
+/// How long the move of a finished file waits for a program that holds it for a moment (a
+/// scanner, an indexer) to let go: about six seconds in all. A file that took minutes to
+/// arrive is worth the wait.
+const HELD_WAITS_MS: [u64; 8] = [15, 30, 60, 120, 250, 500, 1000, 4000];
+
+/// "Access denied" and "sharing violation": what a held file answers.
+fn is_held(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+fn move_waiting(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut waits = HELD_WAITS_MS.iter();
+    loop {
+        match move_no_replace(from, to) {
+            Err(e) if is_held(&e) => match waits.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
+            other => return other,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -299,10 +347,6 @@ impl TransferHub {
     pub fn set_timing(&self, quiet: Duration, stall: Duration) {
         *self.quiet.lock().unwrap() = quiet;
         *self.stall.lock().unwrap() = stall;
-    }
-
-    fn clone_cleaned(&self) -> Arc<Mutex<std::collections::HashSet<PathBuf>>> {
-        Arc::clone(&self.cleaned)
     }
 
     fn begin(&self) -> (u64, Cancel) {
@@ -389,6 +433,7 @@ impl TransferHub {
         mut recv: quinn::RecvStream,
     ) {
         let (id, cancel) = self.begin();
+        self.started(&device_id, batch, count);
         let event = |state: &TransferState| {
             let (state, done, why) = tell(state);
             (env.event)(TransferEvent {
@@ -411,7 +456,7 @@ impl TransferHub {
             .await;
         event(&landed.0);
         self.end(id);
-        self.count_in(&env, &device_id, batch, count, &landed);
+        self.count_in(&env, &device_id, batch, &landed);
     }
 
     /// Receives one file into the receive folder. Returns the final state and where it went.
@@ -441,16 +486,10 @@ impl TransferHub {
             .map(|bad| fallback_notice_message(bad, &dir.path));
         let folder = dir.path.clone();
         let target = dir.path.clone();
-        let hub = self.clone_cleaned();
         let created = tokio::task::spawn_blocking(move || {
             // Once per folder and run, before this run's first partial file exists there.
-            let mut cleaned = hub.lock().unwrap();
-            if cleaned.insert(target.clone()) {
-                clean_partials(&target);
-            }
-            let made = create_partial(&target);
-            drop(cleaned);
-            made
+            clean_once(&target);
+            create_partial(&target)
         })
         .await;
         let Ok(Ok((file, partial))) = created else {
@@ -492,28 +531,41 @@ impl TransferHub {
         (state, Some(landed))
     }
 
-    /// One more file of a batch is over. The notice comes after `quiet` without another one;
-    /// what it says is what was really saved.
-    fn count_in(
-        self: &Arc<Self>,
-        env: &Env,
-        device_id: &str,
-        batch: u64,
-        count: u32,
-        done: &(TransferState, Option<Landed>),
-    ) {
-        let key = (device_id.to_string(), batch);
-        let round = {
-            let mut batches = self.batches.lock().unwrap();
-            let acc = batches.entry(key.clone()).or_insert(Acc {
+    /// A file of a batch begins: the batch is open while any of its files runs.
+    fn started(&self, device_id: &str, batch: u64, count: u32) {
+        let mut batches = self.batches.lock().unwrap();
+        let acc = batches
+            .entry((device_id.to_string(), batch))
+            .or_insert(Acc {
                 total: count,
                 saved: 0,
                 first: None,
                 folder: None,
                 fallback: None,
                 round: 0,
+                running: 0,
             });
-            acc.total = acc.total.max(count);
+        acc.total = acc.total.max(count);
+        acc.running += 1;
+        acc.round += 1;
+    }
+
+    /// A file of a batch is over. The notice comes when none of its files runs and `quiet` has
+    /// gone by without another; what it says is what was really saved.
+    fn count_in(
+        self: &Arc<Self>,
+        env: &Env,
+        device_id: &str,
+        batch: u64,
+        done: &(TransferState, Option<Landed>),
+    ) {
+        let key = (device_id.to_string(), batch);
+        let round = {
+            let mut batches = self.batches.lock().unwrap();
+            let Some(acc) = batches.get_mut(&key) else {
+                return;
+            };
+            acc.running = acc.running.saturating_sub(1);
             if done.0 == TransferState::Saved {
                 acc.saved += 1;
             }
@@ -533,8 +585,11 @@ impl TransferHub {
             tokio::time::sleep(quiet).await;
             let acc = {
                 let mut batches = hub.batches.lock().unwrap();
-                // Another file finished since: that one's timer speaks.
-                if batches.get(&key).is_none_or(|a| a.round != round) {
+                // A file began or ended since: its own timer speaks, once none runs.
+                if batches
+                    .get(&key)
+                    .is_none_or(|a| a.round != round || a.running > 0)
+                {
                     return;
                 }
                 batches.remove(&key)
@@ -667,6 +722,7 @@ impl TransferHub {
         let Some(env) = self.env() else {
             return Err("Sharing is not ready yet".to_string());
         };
+        let batch = crate::phone_link::store::now_ms() as u64;
         let mut files = Vec::new();
         let mut out = Vec::new();
         for path in paths {
@@ -677,6 +733,7 @@ impl TransferHub {
             if path.is_dir() {
                 out.push(OutgoingFile {
                     id: 0,
+                    batch,
                     name,
                     refused: Some("folder"),
                 });
@@ -684,13 +741,13 @@ impl TransferHub {
                 files.push((path, name));
             }
         }
-        let batch = crate::phone_link::store::now_ms() as u64;
         let count = files.len() as u32;
         let slots = Arc::new(Semaphore::new(AT_ONCE));
         for (index, (path, name)) in files.into_iter().enumerate() {
             let (id, cancel) = self.begin();
             out.push(OutgoingFile {
                 id,
+                batch,
                 name: name.clone(),
                 refused: None,
             });

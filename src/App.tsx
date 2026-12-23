@@ -31,8 +31,10 @@ import {
   setPhoneToggle,
   setScrollFeel,
   onPhoneLinkReceived,
+  onPhoneLinkTransfer,
 } from "@/lib/tauri";
-import { receivedNotice } from "@/lib/companionSend";
+import { announceReceived } from "@/lib/companionSend";
+import { useCompanionSendStore } from "@/stores/companionSendStore";
 import { MSG_NEEDS_REPAIR, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
@@ -464,23 +466,35 @@ function App() {
         toastTimerRef.current = setTimeout(() => setToast(null), 6000);
       }),
       onPhoneLinkReceived((e) => {
-        const note = receivedNotice(e);
-        logActivity({ kind: note.kind, title: note.title });
-        const target = e.first ?? e.folder;
-        setToast({
-          text: note.toast,
-          ...(e.kind === "files" && target
-            ? {
-                actionLabel: "Open folder",
-                onAction: () => {
-                  void revealItemInDir(target).catch((err) => setError(String(err)));
-                },
-              }
-            : {}),
+        void announceReceived(e, {
+          windowInSight: async () => {
+            const win = getCurrentWindow();
+            return (await win.isVisible()) && (await win.isFocused());
+          },
+          notify: async (title, body) => {
+            let granted = await isPermissionGranted().catch(() => false);
+            if (!granted) granted = (await requestPermission().catch(() => "denied")) === "granted";
+            if (granted) sendNotification({ title, body: body || undefined });
+          },
+          log: (kind, title) => logActivity({ kind, title, deviceId: e.deviceId }),
+          toast: (text, open) => {
+            setToast({
+              text,
+              ...(open
+                ? {
+                    actionLabel: "Open folder",
+                    onAction: () => {
+                      void revealItemInDir(open).catch((err) => setError(String(err)));
+                    },
+                  }
+                : {}),
+            });
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = setTimeout(() => setToast(null), 8000);
+          },
         });
-        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = setTimeout(() => setToast(null), 8000);
       }),
+      onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
     ];
     const onWindowOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenSettingsPayload>).detail;

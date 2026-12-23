@@ -22,7 +22,7 @@ pub fn companion_serial(device_id: &str) -> String {
 }
 
 /// Commands that answer for a `companion-` serial without running adb.
-const SERVES_COMPANION: [&str; 18] = [
+const SERVES_COMPANION: [&str; 20] = [
     "phone_get_overview",
     "phone_hub_watch",
     "phone_hub_unwatch",
@@ -41,6 +41,8 @@ const SERVES_COMPANION: [&str; 18] = [
     "phone_link_money_sources",
     "phone_link_set_money_sources",
     "phone_link_copy_money_sources",
+    "phone_link_send_files",
+    "phone_link_can_send_files",
 ];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.
@@ -446,6 +448,17 @@ mod tests {
             companion_guard("phone_get_overview", &json!({"serial": "companion-a"})),
             Ok(())
         );
+    }
+
+    /// A phone reached only over the Companion has a `companion-` serial: sending files to it
+    /// has to get past the guard, or the button is never offered.
+    #[test]
+    fn companion_serial_guard_lets_the_sharing_commands_through() {
+        use serde_json::json;
+        for command in ["phone_link_send_files", "phone_link_can_send_files"] {
+            let args = json!({"serial": "companion-a"});
+            assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
     }
 
     #[test]

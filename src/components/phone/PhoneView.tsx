@@ -232,7 +232,10 @@ export function PhoneView({
 
   const dropDestination = subTab === "files" ? filesCurrentPath : phoneUploadDir;
   // Files to the phone over the Companion, when it is connected and new enough.
-  const companionSend = useCompanionSend(isOffline ? null : activeSerial);
+  const companionSend = useCompanionSend(
+    isOffline ? null : activeSerial,
+    activeDevice?.companion?.deviceId ?? null,
+  );
   const sendRef = useRef(companionSend.send);
   sendRef.current = companionSend.send;
   const dropTargetRef = useRef<{

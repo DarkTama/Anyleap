@@ -1,4 +1,4 @@
-import type { OutgoingFile, PhoneTransferEvent } from "@/lib/tauri";
+import type { OutgoingFile, PhoneReceived, PhoneTransferEvent } from "@/lib/tauri";
 
 /** Where a file dropped on the Phone tab goes. */
 export type DropRoad = "companion" | "adb" | "adb-folder" | "none";
@@ -19,6 +19,8 @@ export function routeDrop(opts: {
 
 export interface SendRow {
   id: number;
+  deviceId: string;
+  batch: number;
   name: string;
   state: PhoneTransferEvent["state"];
   done: number;
@@ -28,22 +30,30 @@ export interface SendRow {
 
 export const isOver = (r: SendRow) => r.state === "saved" || r.state === "failed" || r.state === "cancelled";
 
-/** Rows for a command's answer: a refused folder is over at once. */
-export function rowsFor(files: OutgoingFile[]): SendRow[] {
-  return files.map((f, i) =>
-    f.refused
-      ? { id: -(i + 1), name: f.name, state: "failed", done: 0, size: null, why: "folder" }
-      : { id: f.id, name: f.name, state: "waiting", done: 0, size: null, why: null },
-  );
+/** The row an event stands for: every outgoing event carries what a row needs. */
+export function rowFromEvent(e: PhoneTransferEvent): SendRow {
+  return {
+    id: e.id,
+    deviceId: e.deviceId,
+    batch: e.batch,
+    name: e.name ?? "",
+    state: e.state,
+    done: e.done,
+    size: e.size,
+    why: e.why,
+  };
 }
 
-/** An event changes the row of its file, if this view knows it. Events for the other direction are ignored. */
+/** An event changes the row of its file, or makes it when this view has not heard of it yet.
+ * Events for the other direction are ignored. */
 export function applyTransfer(rows: SendRow[], e: PhoneTransferEvent): SendRow[] {
   if (!e.outgoing) return rows;
+  if (!rows.some((r) => r.id === e.id)) return [...rows, rowFromEvent(e)];
   return rows.map((r) =>
     r.id === e.id
       ? {
           ...r,
+          name: r.name || e.name || "",
           state: isOver(r) ? r.state : e.state,
           done: e.state === "running" ? e.done : r.done,
           size: e.size ?? r.size,
@@ -51,6 +61,60 @@ export function applyTransfer(rows: SendRow[], e: PhoneTransferEvent): SendRow[]
         }
       : r,
   );
+}
+
+/** What the command answered: a refused folder is over at once; a file the events already
+ * told about keeps its row. */
+export function mergeAnswer(
+  rows: SendRow[],
+  deviceId: string,
+  files: OutgoingFile[],
+): SendRow[] {
+  const next = [...rows];
+  files.forEach((f, i) => {
+    if (f.refused) {
+      next.push({
+        id: -(f.batch * 1000 + i + 1),
+        deviceId,
+        batch: f.batch,
+        name: f.name,
+        state: "failed",
+        done: 0,
+        size: null,
+        why: "folder",
+      });
+    } else if (!next.some((r) => r.id === f.id)) {
+      next.push({
+        id: f.id,
+        deviceId,
+        batch: f.batch,
+        name: f.name,
+        state: "waiting",
+        done: 0,
+        size: null,
+        why: null,
+      });
+    }
+  });
+  return next;
+}
+
+/** Whether every file of a batch is known and over; `expected` counts the files sent (not folders). */
+export function batchIsOver(rows: SendRow[], deviceId: string, batch: number, expected: number) {
+  const mine = rows.filter((r) => r.deviceId === deviceId && r.batch === batch);
+  const sendable = mine.filter((r) => r.why !== "folder");
+  return sendable.length >= expected && mine.every(isOver);
+}
+
+/** One Activity entry for a finished batch: counts only. */
+export function batchSummary(rows: SendRow[]): { title: string; detail?: string } {
+  const sent = rows.filter((r) => r.state === "saved").length;
+  const bad = rows.length - sent;
+  const title =
+    bad === 0
+      ? `Sent ${sent} file(s) to phone`
+      : `Sent ${sent} of ${rows.length} file(s) to phone`;
+  return bad === 0 ? { title } : { title, detail: `${bad} not sent` };
 }
 
 export function whyText(why: SendRow["why"]): string {
@@ -114,4 +178,28 @@ export function receivedNotice(e: {
   const where = e.folder ? ` Saved in ${e.folder}` : "";
   const fallback = e.fallback ? ` ${e.fallback}` : "";
   return { kind: "files", title, toast: `${title}.${where}${fallback}`.trim() };
+}
+
+/** What `announceReceived` needs from the app, so it can be tried without a window. */
+export interface AnnounceIo {
+  windowInSight: () => Promise<boolean>;
+  notify: (title: string, body: string) => Promise<void>;
+  toast: (text: string, open?: string) => void;
+  log: (kind: "files" | "clipboard", title: string) => void;
+}
+
+/** Tells the user what a phone sent: the toast and the Activity entry always; a system
+ * notification too when the window is hidden or not in front. Counts only, never names. */
+export async function announceReceived(e: PhoneReceived, io: AnnounceIo) {
+  const note = receivedNotice(e);
+  io.log(note.kind, note.title);
+  io.toast(note.toast, e.kind === "files" ? (e.first ?? e.folder ?? undefined) : undefined);
+  const inSight = await io.windowInSight().catch(() => true);
+  if (!inSight) {
+    const body =
+      e.kind === "text"
+        ? "It is on this PC's clipboard."
+        : [e.folder ? `Saved in ${e.folder}` : "", e.fallback ?? ""].join(" ").trim();
+    await io.notify(note.title, body).catch(() => {});
+  }
 }
