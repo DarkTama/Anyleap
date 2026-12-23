@@ -96,16 +96,9 @@ fn write_list<T: Serialize>(path: &Path, list: &[T]) {
 }
 
 fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
-    let tmp = path.with_extension("json.tmp");
     let result = serde_json::to_vec_pretty(value)
         .map_err(std::io::Error::other)
-        .and_then(|json| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(&tmp, json)?;
-            std::fs::rename(&tmp, path)
-        });
+        .and_then(|json| crate::safe_file::write_atomic(path, &json));
     if let Err(e) = result {
         eprintln!("[phone-link] could not save the trust store: {e}");
     }

@@ -292,7 +292,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all()
             .map_err(|e| format!("Failed to sync temp vault file: {e}"))?;
         drop(file);
-        fs::rename(&tmp_path, path)
+        crate::safe_file::replace(&tmp_path, path)
             .map_err(|e| format!("Failed to finalize atomic vault write: {e}"))?;
         Ok(())
     })();

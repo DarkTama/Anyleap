@@ -7,6 +7,7 @@ pub mod kvm;
 mod mirror_keep_alive;
 mod phone_files;
 mod proc_util;
+mod safe_file;
 pub mod secure_watch;
 // --- SPEC-27a ---
 pub mod phone_hub;

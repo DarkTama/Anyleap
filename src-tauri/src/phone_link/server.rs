@@ -352,7 +352,14 @@ impl LinkServer {
         };
 
         let remote_ip = conn.remote_address().ip().to_string();
-        let (device_id, name, proto) = match self.admit(first, &fp, remote_ip) {
+        // Pairing writes the trust store: not on a runtime thread, the phone is waiting.
+        let admitted = {
+            let (server, fp) = (self.clone(), fp.clone());
+            tokio::task::spawn_blocking(move || server.admit(first, &fp, remote_ip))
+                .await
+                .unwrap_or(Err(RefuseReason::NotPaired))
+        };
+        let (device_id, name, proto) = match admitted {
             Ok(admitted) => admitted,
             Err(reason) => {
                 let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
