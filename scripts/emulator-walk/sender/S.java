@@ -52,7 +52,12 @@ public class S extends Activity {
         i.setClipData(android.content.ClipData.newRawUri("", uri));
         i.setClassName("dev.anyleap.companion", "dev.anyleap.companion.ui.share.ShareActivity");
         try {
-            startActivity(i);
+            // i=1: the sender lets the receiving screen know who it is (Android 14 and later).
+            if ("1".equals(getIntent().getStringExtra("i")) && android.os.Build.VERSION.SDK_INT >= 34) {
+                startActivity(i, android.app.ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle());
+            } else {
+                startActivity(i);
+            }
         } catch (Exception e) {
             Log.i("WalkSender", "start failed " + e.getClass().getSimpleName());
         }

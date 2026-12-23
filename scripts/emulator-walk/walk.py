@@ -422,21 +422,35 @@ def screen_state():
     return frozenset((n.text, n.desc, n.checked) for n in dump() if n.pkg != "com.android.systemui")
 
 
+def stable_state():
+    """The screen's state once two looks 2 s apart agree (a picker keeps loading thumbnails at first)."""
+    last = screen_state()
+    for _ in range(8):
+        time.sleep(2)
+        now = screen_state()
+        if now == last:
+            return now
+        last = now
+    return last
+
+
 def pick_tiles(tiles):
-    """Selects every tile. Which gesture selects depends on the picker (a tap, a tap on the picture, a long press): the first that makes the picker offer to confirm is used for the rest, and printed."""
-    def at(n, above, hold):
+    """Selects every tile. Which gesture selects depends on the picker (a touch, a mouse click, a long press, on the label or the picture): the first that changes the screen is used for the rest, and printed."""
+    def at(n, source, above, hold):
         x, y = n.center
         y -= (300 if n.text else 90) if above else 0
-        shell(f"input swipe {x} {y} {x} {y} {hold}" if hold else f"input tap {x} {y}")
+        shell(f"input {source} swipe {x} {y} {x} {y} {hold}" if hold else f"input {source} tap {x} {y}")
 
-    ways = [("tap", False, 0), ("tap-on-picture", True, 0), ("long-press", False, 900), ("long-press-on-picture", True, 900)]
+    ways = [(f"{source} {how}", source, above, hold)
+            for above, how in ((False, "tap"), (True, "tap-on-picture"))
+            for source in ("touchscreen", "mouse")] + [("long-press", "touchscreen", False, 900), ("long-press-on-picture", "touchscreen", True, 900)]
     use = None
-    before = screen_state()
-    for name, above, hold in ways:
-        at(tiles[0], above, hold)
-        time.sleep(1.5)
+    before = stable_state()
+    for name, source, above, hold in ways:
+        at(tiles[0], source, above, hold)
+        time.sleep(2)
         if screen_state() != before:
-            use = (name, above, hold)
+            use = (name, source, above, hold)
             break
     print(f"DEBUG selecting gesture: {use[0] if use else 'none worked'}", flush=True)
     if not use:
@@ -444,7 +458,7 @@ def pick_tiles(tiles):
         print("DEBUG screen:", labels(), flush=True)
         use = ways[0]
     for n in tiles[1:]:
-        at(n, use[1], use[2])
+        at(n, use[1], use[2], use[3])
         time.sleep(0.6)
     print("DEBUG after selecting:", labels(), flush=True)
 
@@ -636,9 +650,21 @@ def part_share():
     print("DEBUG granted:", [l.strip() for l in shell("dumpsys package test.walk.sender").splitlines() if "READ_MEDIA_IMAGES" in l and "granted" in l], flush=True)
     time.sleep(2)
     # Direct start by an app that holds the photo permission, and the way a gallery shares: the share sheet.
+    # The sender holds the photo permission but has no grant and does not say who it is: from Android 15 the
+    # screen cannot tell what it may read, so it refuses; before, the caller is unknown and the countdown guards.
     start = files_now()
     start_sender(uri)
-    check("share-media-uri-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    if API >= 35:
+        end = time.time() + 25
+        while time.time() < end and "not allowed to share" not in " | ".join(labels()):
+            time.sleep(2)
+        check("share-media-uri-without-grant-from-app-hiding-its-identity-refused", "not allowed to share" in " | ".join(labels()) and files_now() == start, f"files_before={start} after={files_now()} screen={labels()}")
+    else:
+        check("share-media-uri-without-grant-from-app-hiding-its-identity-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    # The same sender, saying who it is: the photo permission of its uid counts.
+    start = files_now()
+    start_sender(uri, "--es i 1")
+    check("share-media-uri-without-grant-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
     start = files_now()
     start_sender(uri, "--es c 1")
     end = time.time() + 25
@@ -650,6 +676,8 @@ def part_share():
         elif (b := find(nodes, "Just once")):
             tap(b)
         else:
+            if find(nodes, "Sharing image") or find(nodes, "Quick Share"):
+                shell("input swipe 540 1900 540 700 300")
             time.sleep(2)
     shot("share-sheet")
     check("share-media-uri-through-the-share-sheet", sent_after(start, 30), f"files_before={start} screen={labels()}")
