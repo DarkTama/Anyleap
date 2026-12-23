@@ -102,6 +102,6 @@ Not in this plan: removing the `adb` Phone Hub paths, Files tab, Wi-Fi/Bluetooth
 
 ### Task 4: Proof and documents (coordinator)
 
-- [ ] Emulator: a clean AVD goes from no app to a paired phone using only the PC and the phone screen.
-- [ ] Tracker with the evidence; manual checklist for the real phone; `README.md`, `CONTEXT.md`.
-- [ ] Tell the maintainer what the signing key means and which four secrets to create.
+- [x] Emulator: a clean AVD goes from no app to a paired phone using only the PC and the phone screen.
+- [x] Tracker with the evidence; manual checklist for the real phone; `README.md`, `CONTEXT.md`.
+- [x] Tell the maintainer what the signing key means and which four secrets to create.
