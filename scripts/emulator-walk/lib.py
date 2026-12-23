@@ -59,6 +59,7 @@ class Node:
         self.cls = e.get("class", "")
         self.pkg = e.get("package", "")
         self.clickable = e.get("clickable") == "true"
+        self.checked = e.get("checked") == "true" or e.get("selected") == "true"
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", e.get("bounds", "[0,0][0,0]"))
         self.box = tuple(int(x) for x in m.groups()) if m else (0, 0, 0, 0)
 

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -112,12 +113,11 @@ class ShareActivity : ComponentActivity() {
         // The store gives a sender with the photo permission no grant: its permission is what counts.
         // By uid: a package lookup is filtered by package visibility and finds nothing here.
         fun holds(permission: String) = checkPermission(permission, android.os.Process.INVALID_PID, caller.uid) == PackageManager.PERMISSION_GRANTED
-        return callerReadsMedia(
-            granted = false,
-            collection = mediaCollection(uri.path),
-            holdsImages = holds(android.Manifest.permission.READ_MEDIA_IMAGES),
-            holdsVideos = holds(android.Manifest.permission.READ_MEDIA_VIDEO),
-        )
+        val collection = mediaCollection(uri.path)
+        val images = holds(android.Manifest.permission.READ_MEDIA_IMAGES)
+        val videos = holds(android.Manifest.permission.READ_MEDIA_VIDEO)
+        Log.i("AnyLeapShare", "caller check: collection=$collection images=$images videos=$videos")
+        return callerReadsMedia(granted = false, collection = collection, holdsImages = images, holdsVideos = videos)
     }
 
     private fun read(intent: Intent): Intake {

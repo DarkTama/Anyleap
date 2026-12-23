@@ -404,6 +404,25 @@ def part_photos():
     check("revoked-while-reading-serves-nothing", "Bytes" not in answers[3:], str(answers))
 
 
+def confirm_visible():
+    """The picker offers to confirm: at least one item is selected."""
+    return any(n.text in ("Done", "Open", "Select") or n.text.startswith("Add (") or n.rid.endswith("button_add") or re.fullmatch(r"\d+ selected", n.text) for n in dump())
+
+
+def pick_tiles(tiles):
+    """Selects every tile. A tap selects in some pickers, others need a long press first; the way that worked is printed."""
+    tap(tiles[0])
+    time.sleep(1.5)
+    if not confirm_visible():
+        x, y = tiles[0].center
+        shell(f"input swipe {x} {y} {x} {y} 900")
+        time.sleep(1.5)
+        print(f"DEBUG first tap selected nothing; after a long press confirm_visible={confirm_visible()} screen={labels()}", flush=True)
+    for n in tiles[1:]:
+        tap(n)
+        time.sleep(0.6)
+
+
 def pick_all():
     """Photo picker: selects every picture it shows and confirms. Returns the picker's package and how many it showed."""
     tap_label("Add photos", timeout=15)
@@ -417,9 +436,7 @@ def pick_all():
     docs = [n for n in nodes if n.text.startswith("walk_") and n.text.endswith((".jpg", ".mp4"))]
     if "documentsui" in picker and docs:
         # Android 10 and 11 have no photo picker: the file picker is shown, rows are tapped by name.
-        for n in docs:
-            tap(n)
-            time.sleep(0.5)
+        pick_tiles(docs)
         shot("picker-selected")
         tap_label("Open", timeout=8, exact=True) or tap_label("Select", timeout=3, exact=True)
         time.sleep(4)
@@ -435,9 +452,7 @@ def pick_all():
             continue
         seen.add(n.box)
         thumbs.append(n)
-    for n in thumbs[:8]:
-        tap(n)
-        time.sleep(0.5)
+    pick_tiles(thumbs[:8])
     shot("picker-selected")
     if not (tap_label("Done", timeout=5, exact=True) or tap_rid("button_add", timeout=3) or tap_label("Add", timeout=5)):
         print("DEBUG picker screen:", labels(), flush=True)
@@ -570,7 +585,9 @@ def part_share():
         return
     start = files_now()
     shell(f"am start -n test.walk.sender/.S --es u {uri}")
-    time.sleep(4)
+    end = time.time() + 30
+    while time.time() < end and not any(t in " | ".join(labels()) for t in ("not allowed to share", "Sent to", "Cancel")):
+        time.sleep(2)
     shot("share-without-access")
     refused = "not allowed to share" in " | ".join(labels())
     time.sleep(6)
@@ -578,8 +595,8 @@ def part_share():
         check("share-media-uri-from-app-without-access-refused", refused and files_now() == start, f"refused_text={refused} files_before={start} after={files_now()}")
     else:
         skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")
-    shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
-    shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE")
+    print("DEBUG grant:", shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES").strip()[:120], shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE").strip()[:120], flush=True)
+    print("DEBUG granted:", [l.strip() for l in shell("dumpsys package test.walk.sender").splitlines() if "READ_MEDIA_IMAGES" in l and "granted" in l], flush=True)
     time.sleep(2)
     # Direct start by an app that holds the photo permission, and the way a gallery shares: the share sheet.
     start = files_now()
@@ -590,7 +607,7 @@ def part_share():
     end = time.time() + 25
     while time.time() < end and files_now() == start:
         nodes = dump()
-        if (b := find(nodes, "AnyLeap", exact=True)):
+        if (b := find(nodes, "Send to PC", exact=True)):
             tap(b)
             time.sleep(2)
         elif (b := find(nodes, "Just once")):

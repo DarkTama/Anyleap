@@ -19,5 +19,5 @@ python3 -u "$HERE/walk.py" "$APK" "$W/dev" "$W/dev.log" "$W/media" "$PART"
 CODE=$?
 kill $DEV 2>/dev/null
 cp "$W/dev.log" walk-out/dev-server.log
-adb -s "$EMU_SERIAL" logcat -d -s AnyLeapFiles:* > walk-out/app-files-log.txt 2>&1
+adb -s "$EMU_SERIAL" logcat -d -s AnyLeapFiles:* AnyLeapShare:* > walk-out/app-files-log.txt 2>&1
 exit $CODE
