@@ -98,7 +98,8 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "emulator" "platform-tools" "system-images;android-${{ matrix.api }};google_apis;x86_64" > /dev/null
           echo no | avdmanager create avd -n walk -k "system-images;android-${{ matrix.api }};google_apis;x86_64" -d pixel_6 --force
-          printf 'disk.dataPartition.size=6G\nhw.ramSize=3072\n' >> ~/.android/avd/walk.avd/config.ini
+          CONFIG=$(find "$HOME" -path '*walk.avd/config.ini' | head -1)
+          printf 'disk.dataPartition.size=6G\nhw.ramSize=3072\n' >> "$CONFIG"
 
       - name: Boot the emulator
         run: |
