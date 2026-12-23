@@ -102,14 +102,18 @@ jobs:
           printf 'disk.dataPartition.size=6G\nhw.ramSize=3072\n' >> "$CONFIG"
 
       - name: Boot the emulator
+        timeout-minutes: 12
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           nohup emulator -avd walk -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > emulator.log 2>&1 &
-          adb wait-for-device
+          sleep 20
+          tail -5 emulator.log
+          timeout 180 adb wait-for-device || { tail -40 emulator.log; exit 1; }
           for i in $(seq 1 120); do
             [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
             sleep 5
           done
+          [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] || { tail -40 emulator.log; exit 1; }
           adb -s emulator-5554 shell getprop ro.build.version.sdk
           adb -s emulator-5554 shell getprop ro.product.cpu.abilist
 
