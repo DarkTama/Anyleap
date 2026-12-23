@@ -4,10 +4,8 @@ use std::sync::{Arc, Mutex};
 
 const SERIAL: &str = "R58M-test";
 
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("anyleap-install-{name}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(name: &str) -> crate::test_dir::TempDir {
+    crate::test_dir::TempDir::new(&format!("anyleap-install-{name}"))
 }
 
 /// The shape Gradle writes next to a release APK.
@@ -17,7 +15,7 @@ fn metadata(code: u32, name: &str) -> String {
     )
 }
 
-fn bundle(code: u32, name: &str) -> (PathBuf, Bundled) {
+fn bundle(code: u32, name: &str) -> (crate::test_dir::TempDir, Bundled) {
     let dir = temp("bundle");
     std::fs::write(dir.join("companion.apk"), b"PK made-up apk").unwrap();
     std::fs::write(dir.join("output-metadata.json"), metadata(code, name)).unwrap();
@@ -581,6 +579,56 @@ async fn a_second_install_on_the_same_serial_is_busy_and_is_free_again_after() {
     gate.notify_one();
     assert!(first.await.unwrap().is_ok());
     assert!(!busy().lock().unwrap().contains(&serial));
+}
+
+#[tokio::test]
+async fn the_state_tells_that_an_install_is_running_for_that_serial_only() {
+    let (_d, b) = bundle(10300, "1.3.0");
+    let serial = uniq("running");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::new().with(|s| s.lands = Some((10300, "1.3.0".into())));
+    let slow = {
+        let (fake, gate) = (fake.clone(), gate.clone());
+        move |a: Vec<String>| {
+            let (fake, gate) = (fake.clone(), gate.clone());
+            async move {
+                if a.contains(&"install".to_string()) {
+                    gate.notified().await;
+                }
+                fake.run(a).await
+            }
+        }
+    };
+    let first = {
+        let (b, serial) = (b.clone(), serial.clone());
+        tokio::spawn(async move { install(&slow, Some(&b), &serial, LIMIT).await })
+    };
+    for _ in 0..200 {
+        if busy().lock().unwrap().contains(&serial) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let commands_before = fake.log().len();
+    assert_eq!(
+        read_state(&run!(fake), Some(&b), &serial).await,
+        Ok(InstallState::Installing)
+    );
+    assert_eq!(
+        fake.log().len(),
+        commands_before,
+        "the phone is not asked meanwhile"
+    );
+    assert!(matches!(
+        read_state(&run!(fake), Some(&b), &uniq("other")).await,
+        Ok(InstallState::Missing { .. } | InstallState::Current { .. })
+    ));
+    gate.notify_one();
+    assert!(first.await.unwrap().is_ok());
+    assert!(matches!(
+        read_state(&run!(fake), Some(&b), &serial).await,
+        Ok(InstallState::Current { .. })
+    ));
 }
 
 struct EndsOnDrop(Arc<std::sync::atomic::AtomicBool>);

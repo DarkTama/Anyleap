@@ -159,19 +159,24 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     expect(container.innerHTML).toBe("");
   });
 
+  const UNCHANGED = "The version on the phone was not changed.";
+
   it.each([
-    ["storage", "The phone is out of space", true],
-    ["refused", "The phone did not allow it", true],
-    ["timeout", "The phone did not answer", true],
-    ["disconnected", "The phone disconnected", true],
-    ["failed", "The install failed", true],
-    ["busy", "An install is already running", false],
-  ] as const)("has its own sentence for %s", async (cls, title, retry) => {
+    ["storage", "The phone is out of space", true, UNCHANGED],
+    ["refused", "The phone did not allow it", true, UNCHANGED],
+    ["timeout", "The phone did not answer", true, "Check the phone, then look again."],
+    ["disconnected", "The phone disconnected", true, "Connect it again to see what is installed."],
+    ["failed", "The install failed", true, "Try again, or restart the phone."],
+    ["busy", "An install is already running", false, "Wait for it to finish."],
+  ] as const)("has its own sentence for %s", async (cls, title, retry, sentence) => {
     await render();
     await click("Install on phone");
     await act(async () => fail(cls));
     await tick();
     expect(text()).toContain(title);
+    expect(text()).toContain(sentence);
+    // The phone may have finished the install: only these three know it did not change.
+    if (!["storage", "refused", "signature"].includes(cls)) expect(text()).not.toContain(UNCHANGED);
     expect(button("Try again") !== undefined).toBe(retry);
   });
 
@@ -230,6 +235,53 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     await tick();
     expect(read).toHaveBeenCalledTimes(2);
     expect(text()).toContain("Update AnyLeap Companion");
+  });
+
+  it("a successful read clears an error", async () => {
+    await render();
+    await click("Install on phone");
+    await act(async () => fail("failed"));
+    await tick();
+    expect(text()).toContain("The install failed");
+    state = { state: "current", installed: "1.3.0" };
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(container.innerHTML).toBe("");
+    state = { state: "missing", bundled: "1.3.0" };
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(text()).toContain("AnyLeap Companion is not on Pixel");
+    expect(text()).not.toContain("The install failed");
+  });
+
+  it("a signature error stays while the state is outdated and goes when it is not", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await render();
+    await click("Update");
+    await act(async () => fail("signature"));
+    await tick();
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(text()).toContain("This PC cannot update the installed app");
+    state = { state: "missing", bundled: "1.4.0" };
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(text()).not.toContain("This PC cannot update the installed app");
+    expect(text()).toContain("AnyLeap Companion is not on Pixel");
+  });
+
+  it("shows the running card when an install is already under way, and reads again when it ends", async () => {
+    state = { state: "installing" };
+    await render();
+    expect(text()).toContain("Installing AnyLeap Companion…");
+    expect(text()).toContain("Check the phone if it asks for permission.");
+    expect((button("Installing…") as HTMLButtonElement).disabled).toBe(true);
+    expect(install).not.toHaveBeenCalled();
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await act(async () => handlers["phone-link-install"]());
+    await tick();
+    expect(text()).toContain("Update AnyLeap Companion");
+    expect(text()).not.toContain("Installing AnyLeap Companion…");
   });
 
   it("a phone that does not answer has no card", async () => {

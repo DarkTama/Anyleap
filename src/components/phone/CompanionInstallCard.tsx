@@ -9,7 +9,8 @@ import {
 import { isCompanionSerial } from "@/lib/deviceStatus";
 
 /** The phone's connection changed: what it has is read again. Never on a timer. */
-const REFRESH_EVENTS = ["phone-link-status", "phone-link-changed"];
+/** `phone-link-install` comes from the backend when an install ends, whichever view started it. */
+const REFRESH_EVENTS = ["phone-link-status", "phone-link-changed", "phone-link-install"];
 
 const ERRORS: Record<InstallError, { title: string; body: string; retry: boolean }> = {
   signature: {
@@ -30,12 +31,13 @@ const ERRORS: Record<InstallError, { title: string; body: string; retry: boolean
   },
   timeout: {
     title: "The phone did not answer",
-    body: "Check the phone: it may be waiting for you. The version on the phone was not changed.",
+    // The phone may have finished: nothing is claimed about the version.
+    body: "Check the phone, then look again.",
     retry: true,
   },
   disconnected: {
     title: "The phone disconnected",
-    body: "The version on the phone was not changed.",
+    body: "Connect it again to see what is installed.",
     retry: true,
   },
   busy: {
@@ -45,7 +47,7 @@ const ERRORS: Record<InstallError, { title: string; body: string; retry: boolean
   },
   failed: {
     title: "The install failed",
-    body: "The version on the phone was not changed.",
+    body: "Try again, or restart the phone.",
     retry: true,
   },
 };
@@ -92,7 +94,12 @@ export function CompanionInstallCard({
     } catch {
       // A phone that does not answer (offline, not allowed yet) has no card.
     }
-    if (mine === newest.current && !busy.current) setState(next);
+    if (mine !== newest.current || busy.current) return;
+    setState(next);
+    // A read that worked ends an error, except a signature clash that is still there.
+    if (next) {
+      setError((e) => (e === "signature" && next.state === "outdated" ? e : null));
+    }
   }, [serial]);
 
   useEffect(() => {
@@ -165,7 +172,7 @@ export function CompanionInstallCard({
   );
 
   let content: React.ReactNode = null;
-  if (running) {
+  if (running || state?.state === "installing") {
     content = (
       <>
         {heading("Installing AnyLeap Companion…")}

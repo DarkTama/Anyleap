@@ -511,6 +511,8 @@ export type InstallState =
   | { state: "missing"; bundled: string }
   | { state: "outdated"; installed: string; bundled: string }
   | { state: "current"; installed: string }
+  /** An install for this phone is running now (started here, perhaps from another view). */
+  | { state: "installing" }
   | { state: "newer"; installed: string; bundled: string }
   | { state: "unsupported"; why: "abi" | "android" };
 

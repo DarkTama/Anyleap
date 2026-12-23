@@ -43,6 +43,8 @@ pub enum InstallState {
     Current {
         installed: String,
     },
+    /// An install for this serial is running now.
+    Installing,
     Newer {
         installed: String,
         bundled: String,
@@ -277,8 +279,24 @@ where
 }
 
 /// Reads what the phone has, again. Not installed is `Missing`; a phone that does not answer
-/// (offline, unauthorized) is an error and never `Missing`.
+/// (offline, unauthorized) is an error and never `Missing`. While an install for the serial
+/// runs the answer is `Installing` and the phone is not asked.
 pub async fn read_state<R, Fut>(
+    run: &R,
+    bundled: Option<&Bundled>,
+    serial: &str,
+) -> Result<InstallState, InstallError>
+where
+    R: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<AdbOut, String>>,
+{
+    if bundled.is_some() && busy().lock().unwrap().contains(serial) {
+        return Ok(InstallState::Installing);
+    }
+    read_state_now(run, bundled, serial).await
+}
+
+async fn read_state_now<R, Fut>(
     run: &R,
     bundled: Option<&Bundled>,
     serial: &str,
@@ -373,7 +391,7 @@ where
     Fut: Future<Output = Result<AdbOut, String>>,
 {
     let _one = Installing::take(serial)?;
-    let before = read_state(run, bundled, serial).await?;
+    let before = read_state_now(run, bundled, serial).await?;
     let first = match before {
         InstallState::Missing { .. } => true,
         InstallState::Outdated { .. } => false,
@@ -387,7 +405,7 @@ where
     if !install_succeeded(&out) {
         return Err(classify_failure(&out.text));
     }
-    match read_state(run, Some(bundled), serial).await? {
+    match read_state_now(run, Some(bundled), serial).await? {
         done @ InstallState::Current { .. } => {
             if first {
                 // A failing start is not a failed install.
@@ -416,7 +434,10 @@ where
 
 // --- the real adb and the Tauri commands ----------------------------------------------------
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// An install ended (any way); the card reads the state again.
+const INSTALL_EVENT: &str = "phone-link-install";
 
 /// The folder of the bundled pair; it may not exist.
 fn bundled_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -484,9 +505,10 @@ pub async fn phone_link_install_companion(
     check_serial(&serial)?;
     let bundled = bundled_of(&app);
     let run = |a| adb_run(app.clone(), a);
-    install(&run, bundled.as_ref(), &serial, INSTALL_LIMIT)
-        .await
-        .map_err(report)
+    let done = install(&run, bundled.as_ref(), &serial, INSTALL_LIMIT).await;
+    // Tells every view that shows this phone, also one that was left during the install.
+    let _ = app.emit(INSTALL_EVENT, &serial);
+    done.map_err(report)
 }
 
 #[tauri::command]

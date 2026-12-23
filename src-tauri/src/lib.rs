@@ -9,6 +9,8 @@ mod phone_files;
 mod proc_util;
 mod safe_file;
 pub mod secure_watch;
+#[cfg(test)]
+mod test_dir;
 // --- SPEC-27a ---
 pub mod phone_hub;
 // --- end SPEC-27a ---
