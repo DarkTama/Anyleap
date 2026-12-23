@@ -417,9 +417,9 @@ def part_photos():
     check("revoked-while-reading-serves-nothing", "Bytes" not in answers[3:], str(answers))
 
 
-def confirm_visible():
-    """The picker offers to confirm: at least one item is selected."""
-    return any(n.text in ("Done", "Open", "Select") or n.text.startswith("Add (") or n.rid.endswith("button_add") or re.fullmatch(r"\d+ selected", n.text) for n in dump())
+def screen_state():
+    """What the app under test shows, without the system bars: a tap that selects changes it (a badge, a count, a confirm button)."""
+    return frozenset((n.text, n.desc, n.checked) for n in dump() if n.pkg != "com.android.systemui")
 
 
 def pick_tiles(tiles):
@@ -431,10 +431,11 @@ def pick_tiles(tiles):
 
     ways = [("tap", False, 0), ("tap-on-picture", True, 0), ("long-press", False, 900), ("long-press-on-picture", True, 900)]
     use = None
+    before = screen_state()
     for name, above, hold in ways:
         at(tiles[0], above, hold)
         time.sleep(1.5)
-        if confirm_visible():
+        if screen_state() != before:
             use = (name, above, hold)
             break
     print(f"DEBUG selecting gesture: {use[0] if use else 'none worked'}", flush=True)
@@ -445,6 +446,7 @@ def pick_tiles(tiles):
     for n in tiles[1:]:
         at(n, use[1], use[2])
         time.sleep(0.6)
+    print("DEBUG after selecting:", labels(), flush=True)
 
 
 def pick_all():
@@ -601,7 +603,9 @@ def part_share():
         shell("am force-stop test.walk.sender")
         shell("input keyevent 3")
         time.sleep(1)
-        shell(f"am start -n test.walk.sender/.S --es u {uri} {extra}")
+        # NEW_TASK + CLEAR_TASK: the share screen of the earlier start sits in the sender's task and would be brought
+        # to the front instead of starting the sender again.
+        shell(f"am start -f 0x10008000 -n test.walk.sender/.S --es u {uri} {extra}")
         time.sleep(3)
         print("DEBUG top after sender start:", shell("dumpsys activity activities | grep -m2 -E 'topResumedActivity|mResumedActivity'").strip()[:300], flush=True)
 

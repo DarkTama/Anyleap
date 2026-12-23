@@ -116,7 +116,13 @@ class ShareActivity : ComponentActivity() {
         val collection = mediaCollection(uri.path)
         val images = holds(android.Manifest.permission.READ_MEDIA_IMAGES)
         val videos = holds(android.Manifest.permission.READ_MEDIA_VIDEO)
-        Log.i("AnyLeapShare", "caller check: collection=$collection images=$images videos=$videos")
+        // Numbers only: what the system answers for other process ids, and how many packages of that uid are visible.
+        fun raw(pid: Int) = checkPermission(android.Manifest.permission.READ_MEDIA_IMAGES, pid, caller.uid)
+        Log.i(
+            "AnyLeapShare",
+            "caller check: collection=$collection images=$images videos=$videos uid=${caller.uid} me=${android.os.Process.myUid()} " +
+                "raw(-1)=${raw(-1)} raw(1)=${raw(1)} raw(2)=${raw(2)} visible=${packageManager.getPackagesForUid(caller.uid)?.size}",
+        )
         return callerReadsMedia(granted = false, collection = collection, holdsImages = images, holdsVideos = videos)
     }
 
