@@ -56,7 +56,7 @@ class Transfers(
     /** Reopens one file of a batch from its uri. Only while the share screen lives: its grant ends with it. */
     private val reopeners = java.util.concurrent.ConcurrentHashMap<Long, (Int) -> Source?>()
 
-    private val engine = TransferEngine(port) { batch ->
+    private val engine = TransferEngine(port, forgotten = { id -> mutableBatches.update { it - id } }) { batch ->
         mutableBatches.update { it + (batch.id to batch) }
         notifier.show(batch, visible())
     }
@@ -108,9 +108,15 @@ class Transfers(
         }
     }
 
-    /** The share screen is gone: its grant ended, so nothing can be opened again. */
-    fun releaseReopen(batchId: Long) {
-        scope.launch { reopeners.remove(batchId) }
+    /**
+     * The screen of this batch is gone: its grant ended, so nothing can be opened again, and the
+     * batch is forgotten as soon as it is finished. Safe to call before or after the hand-over.
+     */
+    fun screenGone(batchId: Long) {
+        scope.launch {
+            reopeners.remove(batchId)
+            engine.screenGone(batchId)
+        }
     }
 
     fun forget(batchId: Long) {

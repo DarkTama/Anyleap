@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
@@ -17,7 +16,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.data.COUNTDOWN_MS
@@ -34,6 +36,7 @@ import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.platform.openShared
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,7 +73,10 @@ class ShareActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
         intentType = runCatching { intent.type }.getOrNull()
-        when (val intake = read(intent)) {
+        // A screen that comes back from saved state or from Recents never sends: the share is over.
+        val old = savedInstanceState != null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val intake = if (old) Intake.Refused("This share is over", "Share again from the other app.") else read(intent)
+        when (intake) {
             is Intake.Refused -> {
                 opening = false
                 ui = ShareUi.Message(intake.title, intake.detail)
@@ -154,13 +160,17 @@ class ShareActivity : ComponentActivity() {
         }
         // The one connected PC gets it after a short wait; a PC that connects later is picked up here.
         val sole = (stage as? ShareStage.Counting)?.pc
+        // Counted only while this screen is in front, and from zero after every interruption:
+        // another app that covers it must not get its text sent unseen.
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
         LaunchedEffect(sole?.pcId, batchId, noneReadable) {
             if (sole != null && batchId == null && !noneReadable && ui !is ShareUi.Message) {
-                delay(COUNTDOWN_MS)
-                send(sole)
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    delay(COUNTDOWN_MS)
+                    send(sole)
+                }
             }
         }
-        BackHandler(enabled = batch?.finished != true) { cancel() }
         ShareScreen(
             ui = shown,
             onCancel = ::cancel,
@@ -182,13 +192,18 @@ class ShareActivity : ComponentActivity() {
         // A refused intake (too many files, bad extras) has nothing to send: show the refusal only.
         if (started || opening || ui is ShareUi.Message || (text == null && uris.isEmpty())) return
         started = true
+        // Handed over: this screen no longer closes the sources, so nothing may cut the hand-over short.
+        val files = items
+        items = emptyList()
         lifecycleScope.launch {
-            val reopen: (Int) -> Source? = { i -> openShared(contentResolver, uris[i], intentType).source }
-            // Handed over: this screen no longer closes the sources.
-            val files = items
-            items = emptyList()
-            batchId = text?.let { app.transfers.shareText(pc.pcId, pc.name, it, false) }
-                ?: app.transfers.shareFiles(pc.pcId, pc.name, files, reopen)
+            withContext(NonCancellable) {
+                val reopen: (Int) -> Source? = { i -> openShared(contentResolver, uris[i], intentType).source }
+                val id = text?.let { app.transfers.shareText(pc.pcId, pc.name, it, false) }
+                    ?: app.transfers.shareFiles(pc.pcId, pc.name, files, reopen)
+                batchId = id
+                // The screen went away while the hand-over ran: its grant is gone, so release the batch here.
+                if (isDestroyed) app.transfers.screenGone(id)
+            }
         }
     }
 
@@ -200,7 +215,7 @@ class ShareActivity : ComponentActivity() {
     override fun onDestroy() {
         // Not sent: close what is still open. Sent: the grant ends here, so no retry from now on.
         items.forEach { it.source?.close() }
-        batchId?.let(app.transfers::releaseReopen)
+        batchId?.let(app.transfers::screenGone)
         super.onDestroy()
     }
 }

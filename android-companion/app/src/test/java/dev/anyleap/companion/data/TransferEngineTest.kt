@@ -210,4 +210,50 @@ class TransferEngineTest {
         engine.forget(id)
         assertNull(engine.batch(id))
     }
+
+    @Test
+    fun retrying_a_cancelled_batch_sends_again() {
+        val id = engine.addFiles("a", "A", files(FakeSource()))
+        engine.cancel(id)
+        engine.onTransfer(port.sent[0].second, fail(TransferAnswer.Failed))
+        val again = FakeSource()
+        engine.requeue(id, mapOf(0 to again))
+        assertEquals(ItemState.Running, engine.batch(id)!!.items[0].state)
+        assertFalse(engine.batch(id)!!.cancelled)
+        assertEquals(2, port.sent.size)
+        assertEquals(1, again.detached)
+    }
+
+    @Test
+    fun retrying_a_cancelled_text_sends_again() {
+        val id = engine.addText("a", "A", "hello", false)
+        engine.cancel(id)
+        engine.onTransfer(port.texts[0].first, fail(TransferAnswer.Failed))
+        engine.retryText(id)
+        assertEquals(2, port.texts.size)
+    }
+
+    @Test
+    fun a_batch_is_forgotten_when_it_finishes_after_its_screen_is_gone() {
+        val gone = mutableListOf<Long>()
+        val e = TransferEngine(port, forgotten = { gone += it }) {}
+        val id = e.addFiles("a", "A", files(FakeSource()))
+        e.screenGone(id)
+        assertTrue(gone.isEmpty())
+        assertTrue(e.batch(id) != null)
+        e.onTransfer(port.sent[0].second, TransferState.Saved)
+        assertEquals(listOf(id), gone)
+        assertNull(e.batch(id))
+    }
+
+    @Test
+    fun a_finished_batch_is_forgotten_at_once_when_its_screen_is_gone() {
+        val gone = mutableListOf<Long>()
+        val e = TransferEngine(port, forgotten = { gone += it }) {}
+        val id = e.addFiles("a", "A", files(FakeSource()))
+        e.onTransfer(port.sent[0].second, TransferState.Saved)
+        e.screenGone(id)
+        assertEquals(listOf(id), gone)
+        assertNull(e.batch(id))
+    }
 }

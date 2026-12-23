@@ -63,12 +63,17 @@ class ClipboardActivity : ComponentActivity() {
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
+        // Restored or reopened from history: the tap that asked for this is long gone, so never read or send.
+        if (savedInstanceState != null || (intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            finish()
+            return
+        }
         setContent { AnyLeapTheme { Sheet() } }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || asked) return
+        if (!hasFocus || asked || isFinishing) return
         asked = true
         val cm = getSystemService(ClipboardManager::class.java)
         val description = cm.primaryClipDescription

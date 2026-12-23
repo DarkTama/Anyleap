@@ -66,6 +66,8 @@ class NewItem(val name: String, val size: Long?, val mime: String, val source: S
 class TransferEngine(
     private val port: TransferPort,
     private val perPc: Int = 2,
+    /** A batch was dropped because it finished after its screen was gone. */
+    private val forgotten: (Long) -> Unit = {},
     private val changed: (Batch) -> Unit,
 ) {
     private class Slot(val batch: Long, val index: Int)
@@ -75,6 +77,7 @@ class TransferEngine(
     private val batches = LinkedHashMap<Long, Batch>()
     private val pending = HashMap<Pair<Long, Int>, Pending>()
     private val running = HashMap<ULong, Slot>()
+    private val orphans = HashSet<Long>()
     private var nextTransfer = 1uL
     private var nextBatch = 1L
 
@@ -93,6 +96,7 @@ class TransferEngine(
         }
         publish(Batch(id, pcId, pcName, false, items))
         pump(pcId)
+        sweep()
         return id
     }
 
@@ -128,6 +132,7 @@ class TransferEngine(
             }
         }
         running.filterValues { it.batch == batchId }.keys.forEach(port::cancel)
+        sweep()
     }
 
     /** The PC is no longer there: what waits for it fails, what runs ends by itself. */
@@ -138,6 +143,7 @@ class TransferEngine(
                 set(batches[b.id]!!, item.index) { it.copy(state = ItemState.Failed, failure = Failure.PcGone) }
             }
         }
+        sweep()
     }
 
     /** Puts the failed items of [batchId] in the queue again, each with a freshly opened source. */
@@ -154,6 +160,8 @@ class TransferEngine(
                 continue
             }
             pending[batchId to index]!!.source = source
+            // Trying again undoes a cancel; without this the queue skips the batch for ever.
+            batches[batchId]?.takeIf { it.cancelled }?.let { publish(it.copy(cancelled = false)) }
             set(batches[batchId]!!, index) { it.copy(state = ItemState.Queued, failure = null, done = 0) }
         }
         pump(b.pcId)
@@ -163,8 +171,28 @@ class TransferEngine(
     fun retryText(batchId: Long) {
         val b = batches[batchId] ?: return
         if (!b.isText || b.items[0].state != ItemState.Failed) return
-        set(b, 0) { it.copy(state = ItemState.Queued, failure = null, done = 0) }
+        if (b.cancelled) publish(b.copy(cancelled = false))
+        set(batches[batchId]!!, 0) { it.copy(state = ItemState.Queued, failure = null, done = 0) }
         pump(b.pcId)
+    }
+
+    /** The screen that showed this batch is gone: forget the batch now, or when it finishes. */
+    fun screenGone(batchId: Long) {
+        orphans += batchId
+        sweep()
+    }
+
+    private fun sweep() {
+        for (id in orphans.toList()) {
+            val b = batches[id]
+            if (b == null) {
+                orphans -= id
+            } else if (b.finished) {
+                orphans -= id
+                forget(id)
+                forgotten(id)
+            }
+        }
     }
 
     /** Forgets a finished batch. */
@@ -227,6 +255,7 @@ class TransferEngine(
         val b = batches[slot.batch] ?: return
         set(b, slot.index) { it.copy(state = state, failure = failure) }
         pump(b.pcId)
+        sweep()
     }
 
     /** Closes the source if it is still ours; the entry stays, so the item can be sent again. */

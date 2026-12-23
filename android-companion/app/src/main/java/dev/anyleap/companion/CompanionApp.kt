@@ -113,6 +113,8 @@ class CompanionApp : Application() {
             override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
             override fun onActivityDestroyed(activity: android.app.Activity) {}
         })
+        // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
+        runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

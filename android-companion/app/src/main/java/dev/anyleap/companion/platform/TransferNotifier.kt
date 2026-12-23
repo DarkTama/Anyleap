@@ -31,6 +31,16 @@ class TransferNotifier(private val context: Context) {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "File transfers", NotificationManager.IMPORTANCE_LOW))
     }
 
+    /**
+     * A killed process leaves its "Sending to" notices behind, with a Cancel that reaches nothing:
+     * called once when the process starts, before any transfer exists.
+     */
+    fun clearLeftovers() {
+        manager.activeNotifications
+            .filter { it.notification.channelId == CHANNEL && it.id in BASE_ID until BASE_ID + 1000 && it.isOngoing }
+            .forEach { manager.cancel(it.id) }
+    }
+
     fun show(batch: Batch, visible: Boolean) {
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val id = BASE_ID + (batch.id % 1000).toInt()

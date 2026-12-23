@@ -106,4 +106,12 @@ class ShareRulesTest {
         assertEquals(ClipRead.Empty, clipRead(false, "content://x", false))
         assertEquals(ClipRead.TooLarge, clipRead(true, "a".repeat(MAX_SHARE_TEXT_BYTES + 1), false))
     }
+
+    @Test
+    fun an_authority_with_a_user_id_is_judged_by_the_part_after_the_last_at() {
+        assertFalse(uriAllowed("content", "0@dev.anyleap.companion", "dev.anyleap.companion"))
+        assertFalse(uriAllowed("content", "10@dev.anyleap.companion.files", "dev.anyleap.companion"))
+        assertTrue(uriAllowed("content", "0@com.example.gallery.files", "dev.anyleap.companion"))
+        assertFalse(uriAllowed("content", "0@", "dev.anyleap.companion"))
+    }
 }

@@ -12,9 +12,11 @@ const val MAX_SHARE_TEXT_BYTES = 1024 * 1024
 const val COUNTDOWN_MS = 2000L
 
 /** A uri that is shared by `content://` from another app. `file://` and this app's own provider are refused. */
-fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean =
-    scheme == "content" && !authority.isNullOrEmpty() &&
-        authority != ownPackage && !authority.startsWith("$ownPackage.")
+fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean {
+    // An authority may carry a user id in front: `0@provider`.
+    val host = authority?.substringAfterLast('@').orEmpty()
+    return scheme == "content" && host.isNotEmpty() && host != ownPackage && !host.startsWith("$ownPackage.")
+}
 
 fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
 
