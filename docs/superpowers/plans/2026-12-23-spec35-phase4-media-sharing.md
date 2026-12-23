@@ -30,7 +30,7 @@
 4. **Location is not sent.** Android removes it from the originals; asking for it is not worth another permission.
 5. **Descriptors are opened while the share screen is alive.** A share grant ends with the screen; an open descriptor does not. If the process dies, the transfer is lost and the phone says so at the next start only if a record of it exists (none is kept in this phase).
 6. **No queue for offline PCs.** The share screen waits while it is open and lists PCs as they connect. Keeping copies of shared files for later is not part of this phase.
-7. **Text goes to the PC clipboard,** never into a notice. Clipboard sync between PCs then treats it like any text copied on that PC. Text marked sensitive on the phone is put on the clipboard with the Windows format that keeps it out of clipboard history, and `kvm/clipboard.rs` does not pass on a clipboard that carries that format (new: today nothing there looks at it).
+7. **Text goes to the PC clipboard,** never into a notice. Clipboard sync between PCs then treats it like any text copied on that PC. Text marked sensitive on the phone is put on the clipboard with the Windows format that keeps it out of clipboard history, and with a private format of ours; `kvm/clipboard.rs` does not pass on a clipboard that carries the private one. Text a password manager on this PC marks the same public way is still shared between computers, as before.
 8. **Files from the PC always land in the phone's Download folder.** The existing "phone upload folder" setting belongs to the `adb` road and may point where the Companion may not write.
 9. **Apps** reuse `ForwardingApps` with a new `launcher` flag; icons are fetched one by one and cached on the PC. Opening an app still needs `adb` (design 10).
 10. **Which road the Gallery uses:** the Companion when it is connected, speaks version 7 and photos are not Off; otherwise `adb` while that is connected; otherwise the empty state from the mockup.
@@ -38,6 +38,8 @@
 12. **The tile sends at once** when one PC can take it: the tap is the decision. A share waits 2 seconds, counted only while its screen is visible.
 13. **A share of more than 100 files is refused whole,** never cut to 100.
 14. **Back leaves the share screen** and a running transfer goes on; only Cancel stops it.
+15. **The phone announces its media mode again whenever the allowed set changes,** also when the mode stays the same. The PC then asks the list again and drops what is gone, from its cache too.
+16. **Something that arrives while the PC window is hidden** is told by a system notification with counts, no names.
 
 ## Review Focus
 
