@@ -184,8 +184,10 @@ pub(crate) fn parse_stat_output(output: &str, parent_dir: &str) -> Vec<DeviceEnt
     entries
 }
 
-/// Pure eviction planner: given `(path, size, atime)`, return oldest paths to delete
-/// so that remaining bytes are `<= cap_bytes`.
+/// Pure eviction planner: given `(path, size, last_used)`, return oldest paths to delete
+/// so that remaining bytes are `<= cap_bytes`. The newest entry is never deleted, even when it
+/// alone is over the cap: it is the file that was just written for someone who is about to
+/// open it.
 pub(crate) fn select_evictions(entries: &[(PathBuf, u64, u64)], cap_bytes: u64) -> Vec<PathBuf> {
     let mut total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
     if total <= cap_bytes {
@@ -193,7 +195,8 @@ pub(crate) fn select_evictions(entries: &[(PathBuf, u64, u64)], cap_bytes: u64) 
     }
 
     let mut sorted: Vec<&(PathBuf, u64, u64)> = entries.iter().collect();
-    sorted.sort_by_key(|(_, _, atime)| *atime);
+    sorted.sort_by_key(|(_, _, used)| *used);
+    sorted.pop();
 
     let mut to_delete = Vec::new();
     for (path, size, _) in sorted {
@@ -234,17 +237,23 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) {
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
+        // Downloads on their way are hidden files; they are never evicted.
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         if path.is_dir() {
             collect_cache_files(&path, out);
         } else if let Ok(meta) = entry.metadata() {
-            let atime = meta
-                .accessed()
-                .or_else(|_| meta.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            out.push((path, meta.len(), atime));
+            // Last used: the later of access and modification, in milliseconds. A file that was
+            // just written is the newest whatever the (often not updated) access time says.
+            let ms = |t: std::io::Result<std::time::SystemTime>| {
+                t.ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            };
+            let used = ms(meta.accessed()).max(ms(meta.modified()));
+            out.push((path, meta.len(), used));
         }
     }
 }
@@ -1362,6 +1371,43 @@ regular empty file|0|1700000000|/storage/emulated/0/Download/*\n\
         let evict = select_evictions(&entries, 500);
         assert_eq!(evict, vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]);
         assert!(select_evictions(&entries, 900).is_empty());
+    }
+
+    #[test]
+    fn the_newest_entry_is_never_evicted_even_when_it_alone_is_over_the_cap() {
+        let one = vec![(PathBuf::from("movie.mp4"), 800, 5)];
+        assert!(select_evictions(&one, 100).is_empty());
+        let two = vec![
+            (PathBuf::from("movie.mp4"), 800, 50),
+            (PathBuf::from("old.jpg"), 10, 5),
+        ];
+        assert_eq!(select_evictions(&two, 100), vec![PathBuf::from("old.jpg")]);
+    }
+
+    #[test]
+    fn a_file_just_written_counts_as_newest_whatever_its_access_time() {
+        let dir = std::env::temp_dir().join(format!("anyleap-evict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for n in 0..3 {
+            let f = std::fs::File::create(dir.join(format!("old{n}.jpg"))).unwrap();
+            f.set_len(10).unwrap();
+            f.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(old)
+                    .set_modified(old),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("fresh.mp4"), vec![0u8; 5000]).unwrap();
+        evict_dir_to_cap(&dir, 100);
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["fresh.mp4"]);
     }
 
     #[test]

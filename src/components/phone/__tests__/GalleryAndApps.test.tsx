@@ -659,9 +659,11 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
         root.render(<GalleryView serial="companion-x" />);
       });
       await flush();
+      // The count is over all albums (72 + 10), not the 24 of the current filter.
       expect(container.textContent).toContain(
-        "Showing only the 24 photos and videos chosen on the phone.",
+        "Showing only the 82 photos and videos chosen on the phone.",
       );
+      expect(container.textContent).not.toContain("the 24 photos");
       const before = mockPhoneListMedia.mock.calls.length;
       gstate = { road: "adb", mode: null };
       await act(async () => {
@@ -670,6 +672,34 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
       await flush();
       expect(mockPhoneListMedia.mock.calls.length).toBeGreaterThan(before);
       expect(container.textContent).not.toContain("chosen on the phone");
+    });
+
+    it("goes back to All albums when the chosen album is gone after a reload", async () => {
+      mockPhoneListMedia.mockResolvedValue({ items: [makeMediaItem(1)], total: 1 });
+      await act(async () => {
+        root.render(<GalleryView serial="serial-1" />);
+      });
+      await flush();
+      const select = container.querySelector("#gallery-album") as HTMLSelectElement;
+      await act(async () => {
+        select.value = "Screenshots";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+      expect((container.querySelector("#gallery-album") as HTMLSelectElement).value).toBe(
+        "Screenshots",
+      );
+      mockPhoneListAlbums.mockResolvedValue([{ name: "Camera", photoCount: 3, videoCount: 0 }]);
+      await act(async () => {
+        mediaChanged();
+      });
+      await flush();
+      // The list asks for all albums again (null), not for the album that is gone.
+      const last = mockPhoneListMedia.mock.calls[mockPhoneListMedia.mock.calls.length - 1] as unknown[];
+      expect(last[2]).toBeNull();
+      expect(
+        Array.from(container.querySelectorAll("#gallery-album option")).map((o) => o.textContent),
+      ).not.toContain("Screenshots");
     });
 
     it("lists apps without adb, gives the reason, and never offers Open", async () => {
@@ -689,6 +719,25 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
         open.click();
       });
       expect(mockPhoneOpenApp).not.toHaveBeenCalled();
+    });
+
+    it("asks for the icons again when the Companion connects while Apps stays open", async () => {
+      let connected = false;
+      mockPhoneAppIcon.mockImplementation(() =>
+        Promise.resolve(connected ? "data:image/png;base64,BBBB" : null),
+      );
+      await act(async () => {
+        root.render(<AppsView serial="serial-adb-later" />);
+      });
+      await flush();
+      expect(container.querySelectorAll("img").length).toBe(0);
+      connected = true;
+      await act(async () => {
+        mediaChanged();
+      });
+      await flush();
+      await flush();
+      expect(container.querySelectorAll("img").length).toBeGreaterThan(0);
     });
 
     it("shows an app icon from the Companion and keeps the letter when there is none", async () => {

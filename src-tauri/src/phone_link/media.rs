@@ -13,6 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -116,6 +117,9 @@ pub struct MediaProgress {
 #[derive(Clone)]
 pub struct MediaEnv {
     pub cache_root: PathBuf,
+    /// Caps of the two caches, kept apart so thumbnails and originals never push each other out.
+    pub thumb_cap: u64,
+    pub original_cap: u64,
     pub free_space: FreeSpace,
     /// Called with the device id when what the view shows may have changed.
     pub changed: Arc<dyn Fn(&str) + Send + Sync>,
@@ -143,7 +147,12 @@ pub struct MediaHub {
     /// Icons of this run; `None` for an app that has none to give.
     icons: Mutex<IconMemory>,
     active: Mutex<HashMap<(String, String), Cancel>>,
+    /// Counts thumbnails written; the cache is looked at only every `EVICT_EVERY`.
+    thumbs_written: AtomicU64,
 }
+
+/// How many thumbnails are written between two looks at the size of their cache.
+const EVICT_EVERY: u64 = 32;
 
 /// `abcd…` of a SHA-256, so no id or name ever becomes a file name.
 fn hex(bytes: &[u8]) -> String {
@@ -160,9 +169,22 @@ fn digest(parts: &[&str], stamp: i64) -> String {
     hex(&h.finalize())
 }
 
-/// The folder of one phone in the cache; a hash of its device id.
-pub fn device_dir(root: &Path, device_id: &str) -> PathBuf {
-    root.join(&digest(&[device_id], 0)[..32])
+/// The cache folder under the app's cache dir, and the two folders in it. The front end loads
+/// thumbnails through the asset protocol, so `tauri.conf.json` allows exactly
+/// `$APPCACHE/{CACHE_FOLDER}/{THUMB_FOLDER}/**` and nothing of the originals.
+pub const CACHE_FOLDER: &str = "phone_link_media";
+pub const THUMB_FOLDER: &str = "thumbs";
+pub const ORIGINAL_FOLDER: &str = "originals";
+
+/// The folder of one phone's thumbnails; a hash of its device id under `thumbs`.
+pub fn thumb_dir(root: &Path, device_id: &str) -> PathBuf {
+    root.join(THUMB_FOLDER).join(&digest(&[device_id], 0)[..32])
+}
+
+/// The folder of one phone's originals (and the downloads on their way) under `originals`.
+pub fn original_dir(root: &Path, device_id: &str) -> PathBuf {
+    root.join(ORIGINAL_FOLDER)
+        .join(&digest(&[device_id], 0)[..32])
 }
 
 /// The file name of a cached thumbnail or original: a hash of device, road, kind, id and
@@ -230,14 +252,7 @@ fn clean_items(items: Vec<MediaItemWire>) -> Vec<MediaItemWire> {
 
 /// Removes what is cached for pictures that are not in `items` (any more), and what is left
 /// over from an earlier run. Hidden files are downloads on their way and stay.
-fn collect_garbage(dir: &Path, device_id: &str, items: &[MediaItemWire]) {
-    let mut expected = HashSet::new();
-    for item in items {
-        expected.insert(thumb_name(device_id, item));
-        if let Some(name) = original_name(device_id, item) {
-            expected.insert(name);
-        }
-    }
+fn collect_garbage(dir: &Path, expected: &HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -301,6 +316,8 @@ impl MediaHub {
             .map(|(_, c)| c.clone())
             .collect();
         gone.iter().for_each(Cancel::cancel);
+        // The view reads its road and list again: the Companion road is gone with the connection.
+        self.changed(device_id);
     }
 
     /// The phone announced its mode. The same mode again means the allowed set changed: a
@@ -330,8 +347,16 @@ impl MediaHub {
 
     async fn wipe_disk(&self, device_id: &str) {
         let Ok(env) = self.env() else { return };
-        let dir = device_dir(&env.cache_root, device_id);
-        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+        let dirs = [
+            thumb_dir(&env.cache_root, device_id),
+            original_dir(&env.cache_root, device_id),
+        ];
+        let _ = tokio::task::spawn_blocking(move || {
+            dirs.iter().for_each(|d| {
+                let _ = std::fs::remove_dir_all(d);
+            })
+        })
+        .await;
     }
 
     fn fetch_lock(&self, device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -443,10 +468,24 @@ impl MediaHub {
     /// Drops what a newer list no longer has from the disk cache.
     async fn tidy(&self, device_id: &str, list: &Arc<Snapshot>) {
         let Ok(env) = self.env() else { return };
-        let dir = device_dir(&env.cache_root, device_id);
+        let (thumbs, originals) = (
+            thumb_dir(&env.cache_root, device_id),
+            original_dir(&env.cache_root, device_id),
+        );
         let (list, device_id) = (list.clone(), device_id.to_string());
         let _ = tokio::task::spawn_blocking(move || {
-            collect_garbage(&dir, &device_id, &list.items);
+            let t = list
+                .items
+                .iter()
+                .map(|i| thumb_name(&device_id, i))
+                .collect();
+            let o = list
+                .items
+                .iter()
+                .filter_map(|i| original_name(&device_id, i))
+                .collect();
+            collect_garbage(&thumbs, &t);
+            collect_garbage(&originals, &o);
         })
         .await;
     }
@@ -516,7 +555,7 @@ impl MediaHub {
     ) -> Result<Option<PathBuf>, MediaError> {
         let env = self.env()?;
         let item = self.find(device_id, id).ok_or(MediaError::Gone)?;
-        let dir = device_dir(&env.cache_root, device_id);
+        let dir = thumb_dir(&env.cache_root, device_id);
         let path = dir.join(thumb_name(device_id, &item));
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
             return Ok(Some(path));
@@ -556,6 +595,18 @@ impl MediaHub {
         .await
         .map_err(|_| MediaError::Failed)?
         .map_err(|_| MediaError::Failed)?;
+        // Not a walk after every thumbnail: a look at the size of the thumbnails every few.
+        if self
+            .thumbs_written
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(EVICT_EVERY)
+        {
+            let (root, cap) = (env.cache_root.join(THUMB_FOLDER), env.thumb_cap);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::phone_files::evict_dir_to_cap(&root, cap)
+            })
+            .await;
+        }
         Ok(Some(path))
     }
 
@@ -756,7 +807,7 @@ impl MediaHub {
         let env = self.env()?;
         let item = self.find(device_id, id).ok_or(MediaError::Gone)?;
         let name = original_name(device_id, &item).ok_or(MediaError::Failed)?;
-        let dir = device_dir(&env.cache_root, device_id);
+        let dir = original_dir(&env.cache_root, device_id);
         let target = dir.join(name);
         if std::fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
             return Ok(target);
@@ -787,11 +838,10 @@ impl MediaHub {
             return Err(MediaError::Failed);
         }
         (env.progress)(done_event(device_id, id, "saved"));
-        let root = env.cache_root.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::phone_files::evict_dir_to_cap(&root, ORIGINALS_CAP_BYTES)
-        })
-        .await;
+        let (root, cap) = (env.cache_root.join(ORIGINAL_FOLDER), env.original_cap);
+        let _ =
+            tokio::task::spawn_blocking(move || crate::phone_files::evict_dir_to_cap(&root, cap))
+                .await;
         Ok(target)
     }
 
@@ -883,11 +933,13 @@ pub fn app_env(app: &AppHandle) -> MediaEnv {
     let cache_root = app
         .path()
         .app_cache_dir()
-        .map(|d| d.join("phone_link_media"))
+        .map(|d| d.join(CACHE_FOLDER))
         .unwrap_or_else(|_| std::env::temp_dir().join("anyleap-phone-link-media"));
     let (changed, progress) = (app.clone(), app.clone());
     MediaEnv {
         cache_root,
+        thumb_cap: crate::phone_hub::thumbs::THUMB_CACHE_CAP_BYTES,
+        original_cap: ORIGINALS_CAP_BYTES,
         free_space: Arc::new(super::transfers::free_bytes),
         changed: Arc::new(move |device_id| {
             let _ = changed.emit(

@@ -209,7 +209,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
 
   const [kind, setKind] = useState<MediaKind>("all");
   const [album, setAlbum] = useState<string>("__all");
-  const [albums, setAlbums] = useState<Album[]>([]);
+  const [albums, setAlbums] = useState<Album[] | null>(null);
   const [items, setItems] = useState<MediaItem[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
@@ -283,7 +283,12 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     if (reloadKey === 0) return;
     let cancelled = false;
     phoneListAlbums(serial)
-      .then((list) => !cancelled && setAlbums(list))
+      .then((list) => {
+        if (cancelled) return;
+        setAlbums(list);
+        // The album that was chosen may be gone: back to all albums, not an empty list.
+        setAlbum((cur) => (cur !== "__all" && !list.some((a) => a.name === cur) ? "__all" : cur));
+      })
       .catch(() => {});
     return () => {
       cancelled = true;
@@ -298,7 +303,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
   // Load albums and reset thumbnail queue on serial change
   useEffect(() => {
     let cancelled = false;
-    setAlbums([]);
+    setAlbums(null);
     setAlbum("__all");
     setKind("all");
     setThumbs({});
@@ -319,7 +324,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
         if (!cancelled) setAlbums(list);
       })
       .catch(() => {
-        if (!cancelled) setAlbums([]);
+        if (!cancelled) setAlbums(null);
       });
 
     return () => {
@@ -523,7 +528,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
   ]);
 
   const totalAllAlbums = useMemo(
-    () => albums.reduce((sum, a) => sum + a.photoCount + a.videoCount, 0),
+    () => (albums ?? []).reduce((sum, a) => sum + a.photoCount + a.videoCount, 0),
     [albums],
   );
 
@@ -660,7 +665,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     }
   }
 
-  const show = describeGallery(gstate, total);
+  const show = describeGallery(gstate, albums === null ? null : totalAllAlbums);
   if (show.kind !== "ready") {
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -718,7 +723,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
             <option value="__all" className={optionClass}>
               All albums{totalAllAlbums > 0 ? ` (${totalAllAlbums})` : ""}
             </option>
-            {albums.map((a) => (
+            {(albums ?? []).map((a) => (
               <option key={a.name} value={a.name} className={optionClass}>
                 {a.name} ({a.photoCount + a.videoCount})
               </option>

@@ -13,6 +13,7 @@ import {
   phoneGetPinnedApps,
   phoneListApps,
   phoneOpenApp,
+  onPhoneLinkMedia,
   phoneAppIcon,
   phoneSetAppPinned,
 } from "@/services/phoneHubService";
@@ -29,12 +30,22 @@ import type { PhoneApp } from "@/types/phone";
 const icons = createIconLoader((s, p) => phoneAppIcon(s, p));
 
 /** The icon from the Companion, asked for only once the row is in view; the letter until then. */
-function AppIcon({ serial, app, size }: { serial: string; app: PhoneApp; size: string }) {
+function AppIcon({
+  serial,
+  app,
+  size,
+  retry,
+}: {
+  serial: string;
+  app: PhoneApp;
+  size: string;
+  retry: number;
+}) {
   const name = app.label || app.package;
   const [src, setSrc] = useState<string | null>(icons.cached(serial, app.package) ?? null);
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => {
-    if (src || icons.cached(serial, app.package) === null) return;
+    if (src) return;
     let gone = false;
     const ask = () =>
       void icons.load(serial, app.package).then((i) => !gone && i && setSrc(i));
@@ -55,7 +66,7 @@ function AppIcon({ serial, app, size }: { serial: string; app: PhoneApp; size: s
       gone = true;
       seen.disconnect();
     };
-  }, [serial, app.package, src]);
+  }, [serial, app.package, src, retry]);
   return (
     <span
       ref={box}
@@ -76,6 +87,20 @@ interface AppsViewProps {
 
 export function AppsView({ serial }: AppsViewProps) {
   const noAdb = isCompanionOnly(serial);
+  // The Companion connecting (or its photo mode changing) is told by this event: icons that
+  // were missed are asked for again.
+  const [iconRetry, setIconRetry] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    let un: (() => void) | null = null;
+    onPhoneLinkMedia(() => setIconRetry((n) => n + 1))
+      .then((f) => (gone ? f() : (un = f)))
+      .catch(() => {});
+    return () => {
+      gone = true;
+      un?.();
+    };
+  }, []);
   const [apps, setApps] = useState<PhoneApp[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -327,6 +352,7 @@ export function AppsView({ serial }: AppsViewProps) {
               openingPkg={openingPkg}
               serial={serial}
               noAdb={noAdb}
+              iconRetry={iconRetry}
               onOpen={(a) => void handleOpen(a)}
               onTogglePin={(a) => void handleTogglePin(a)}
             />
@@ -370,6 +396,7 @@ export function AppsView({ serial }: AppsViewProps) {
             openingPkg={openingPkg}
             serial={serial}
             noAdb={noAdb}
+            iconRetry={iconRetry}
             onOpen={(a) => void handleOpen(a)}
             onTogglePin={(a) => void handleTogglePin(a)}
           />
@@ -386,6 +413,7 @@ interface AppCollectionProps {
   openingPkg: string | null;
   serial: string;
   noAdb: boolean;
+  iconRetry: number;
   onOpen: (app: PhoneApp) => void;
   onTogglePin: (app: PhoneApp) => void;
 }
@@ -440,6 +468,7 @@ function AppCollection({
   openingPkg,
   serial,
   noAdb,
+  iconRetry,
   onOpen,
   onTogglePin,
 }: AppCollectionProps) {
@@ -451,7 +480,7 @@ function AppCollection({
           const isOpening = openingPkg === app.package;
           return (
             <li key={app.package} className="flex items-center gap-3 px-3.5 py-2">
-              <AppIcon serial={serial} app={app} size="h-8 w-8" />
+              <AppIcon serial={serial} app={app} size="h-8 w-8" retry={iconRetry} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-xs font-semibold text-text-strong">
                   {name}
@@ -497,7 +526,7 @@ function AppCollection({
             className="flex min-w-0 flex-col items-start gap-2 rounded-xl border border-ink-700 bg-ink-900 p-3"
           >
             <div className="flex w-full items-center justify-between gap-2">
-              <AppIcon serial={serial} app={app} size="h-9 w-9" />
+              <AppIcon serial={serial} app={app} size="h-9 w-9" retry={iconRetry} />
               <span className="flex items-center gap-1.5">
                 {app.system && (
                   <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 font-mono text-[11px] text-text">

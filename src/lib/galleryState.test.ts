@@ -16,6 +16,11 @@ describe("describeGallery (mockup section 6)", () => {
     expect(describeGallery({ road: "companion", mode: "limited" }, 3)).toMatchObject({
       kind: "ready",
     });
+    // Until the count over all albums is known, the text has no number.
+    expect(describeGallery({ road: "companion", mode: "chosen" }, null)).toEqual({
+      kind: "ready",
+      banner: "Showing only the photos and videos chosen on the phone.",
+    });
     expect(describeGallery({ road: "companion", mode: "all" }, 500)).toEqual({
       kind: "ready",
       banner: null,

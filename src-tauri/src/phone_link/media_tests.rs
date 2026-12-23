@@ -253,6 +253,10 @@ struct Bench {
 }
 
 async fn bench(items: Vec<MediaItemWire>) -> Bench {
+    bench_caps(items, u64::MAX, u64::MAX).await
+}
+
+async fn bench_caps(items: Vec<MediaItemWire>, thumb_cap: u64, original_cap: u64) -> Bench {
     let rig = rig().await;
     let phone = phone(&rig, 7).await;
     let stand = Stand::new(items, "v1");
@@ -267,6 +271,8 @@ async fn bench(items: Vec<MediaItemWire>) -> Bench {
     let (changed, progress) = (seen.changed.clone(), seen.progress.clone());
     hub.set_env(MediaEnv {
         cache_root: cache.0.clone(),
+        thumb_cap,
+        original_cap,
         free_space,
         changed: Arc::new(move |d| changed.lock().unwrap().push(d.to_string())),
         progress: Arc::new(move |p| progress.lock().unwrap().push(p)),
@@ -369,8 +375,8 @@ fn a_cache_name_is_a_hash_for_any_id_and_the_roads_never_share_one() {
         assert_ne!(base, other);
     }
     assert_ne!(
-        device_dir(std::path::Path::new("r"), "a"),
-        device_dir(std::path::Path::new("r"), "b")
+        thumb_dir(std::path::Path::new("r"), "a"),
+        thumb_dir(std::path::Path::new("r"), "b")
     );
 }
 
@@ -775,6 +781,120 @@ async fn an_original_is_cached_for_opening_and_a_picture_gone_is_told() {
         "{:?}",
         b.cache.files()
     );
+}
+
+// --- the two caches ----------------------------------------------------------------------
+
+fn cached(b: &Bench, folder: &str) -> Vec<String> {
+    b.cache
+        .files()
+        .into_iter()
+        .filter(|f| f.replace('\\', "/").starts_with(&format!("{folder}/")))
+        .collect()
+}
+
+#[tokio::test]
+async fn thumbnails_alone_stay_under_their_cap() {
+    let many: Vec<_> = (0..70)
+        .map(|n| item(&format!("t{n}"), &format!("{n}.jpg"), false))
+        .collect();
+    let b = bench_caps(many, 10 * 1000, u64::MAX).await;
+    for n in 0..70 {
+        b.stand.act(&format!("t{n}"), Act::Bytes(vec![7u8; 1000]));
+    }
+    b.list(false).await.unwrap();
+    for n in 0..70 {
+        let path = b.thumb(&format!("t{n}")).await.unwrap().unwrap();
+        assert!(path.exists(), "the thumbnail just written stays");
+    }
+    let left = cached(&b, "thumbs").len();
+    // Looked at every 32nd write, so up to 31 may follow the last look.
+    assert!(left <= 10 + 31, "{left} thumbnails left over a cap of 10");
+    assert!(left < 70);
+}
+
+#[tokio::test]
+async fn originals_and_thumbnails_never_push_each_other_out() {
+    let items = vec![
+        item("p", "a.jpg", false),
+        item("q", "b.jpg", false),
+        item("v", "c.mp4", true),
+    ];
+    // Room for one thumbnail, none for an original beyond the newest.
+    let b = bench_caps(items, 1000, 100).await;
+    b.stand.act("p", Act::Bytes(vec![1u8; 1000]));
+    b.stand.act("q", Act::Bytes(vec![2u8; 1000]));
+    b.list(false).await.unwrap();
+    let thumb = b.thumb("p").await.unwrap().unwrap();
+    let first = b.hub.original(&b.rig.server, b.id(), "p").await.unwrap();
+    let second = b.hub.original(&b.rig.server, b.id(), "q").await.unwrap();
+    assert!(thumb.exists(), "an original never pushes a thumbnail out");
+    assert!(second.exists(), "the original just opened stays");
+    assert!(!first.exists(), "the older original makes room");
+    let t2 = b.thumb("q").await.unwrap().unwrap();
+    assert!(t2.exists() && second.exists() && cached(&b, "thumbs").len() == 2);
+}
+
+#[tokio::test]
+async fn an_original_bigger_than_its_cap_survives_until_it_is_opened() {
+    let b = bench_caps(vec![item("v", "big.mp4", true)], u64::MAX, 100).await;
+    b.stand.act("v", Act::Bytes(vec![9u8; 5000]));
+    b.list(false).await.unwrap();
+    let path = b.hub.original(&b.rig.server, b.id(), "v").await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 5000);
+}
+
+#[tokio::test]
+async fn the_connection_ending_tells_the_view() {
+    let b = bench(vec![]).await;
+    b.hub.announce(&b.rig.server, b.id(), MediaMode::All);
+    until("the announce was told", || {
+        !b.seen.changed.lock().unwrap().is_empty()
+    })
+    .await;
+    b.seen.changed.lock().unwrap().clear();
+    b.hub.forget(b.id());
+    assert_eq!(*b.seen.changed.lock().unwrap(), [b.id().to_string()]);
+}
+
+#[test]
+fn the_asset_scope_covers_the_thumbnails_and_never_the_originals() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+    let scope: Vec<String> = conf["app"]["security"]["assetProtocol"]["scope"]
+        .as_array()
+        .expect("an asset scope")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let thumbs = format!("$APPCACHE/{CACHE_FOLDER}/{THUMB_FOLDER}/**");
+    assert!(scope.contains(&thumbs), "{scope:?} lacks {thumbs}");
+    // A scope entry that would also let the originals through: the whole cache folder, or the
+    // originals folder itself.
+    for entry in &scope {
+        let e = entry.trim_end_matches("/**").trim_end_matches('/');
+        assert!(
+            e != format!("$APPCACHE/{CACHE_FOLDER}")
+                && !e.contains(ORIGINAL_FOLDER)
+                && e != "$APPCACHE"
+                && !e.contains('*'),
+            "{entry} reaches the originals"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_part_of_a_thumbnail_path_starts_with_a_dot() {
+    let b = bench(vec![item("a", "a.jpg", false)]).await;
+    b.stand.act("a", Act::Bytes(jpeg()));
+    b.list(false).await.unwrap();
+    let path = b.thumb("a").await.unwrap().unwrap();
+    let below = path.strip_prefix(&b.cache.0).unwrap();
+    assert!(below.starts_with(THUMB_FOLDER));
+    for part in below.components() {
+        let part = part.as_os_str().to_string_lossy();
+        assert!(!part.starts_with('.'), "{part}: `**` skips dotted parts");
+    }
 }
 
 // --- icons ---------------------------------------------------------------------------------

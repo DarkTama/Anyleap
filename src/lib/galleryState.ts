@@ -14,8 +14,11 @@ export type GalleryShow =
   | { kind: "off"; title: string; hint: string }
   | { kind: "nothing"; title: string; hint: string };
 
-/** The states of the Gallery (mockup section 6). `total` is how many pictures the list has. */
-export function describeGallery(state: GalleryState, total: number): GalleryShow {
+/**
+ * The states of the Gallery (mockup section 6). `allCount` is how many pictures the phone lets
+ * this PC see over all albums, or null while that is not known (then the text has no number).
+ */
+export function describeGallery(state: GalleryState, allCount: number | null): GalleryShow {
   if (state.road === "off") {
     return {
       kind: "off",
@@ -34,7 +37,7 @@ export function describeGallery(state: GalleryState, total: number): GalleryShow
   return {
     kind: "ready",
     banner: partial
-      ? `Showing only the ${total} photos and videos chosen on the phone.`
+      ? `Showing only the ${allCount === null ? "" : `${allCount} `}photos and videos chosen on the phone.`
       : null,
   };
 }
