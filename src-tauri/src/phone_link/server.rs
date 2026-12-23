@@ -376,9 +376,13 @@ impl LinkServer {
         // Pairing writes the trust store: not on a runtime thread, the phone is waiting.
         let admitted = {
             let (server, fp) = (self.clone(), fp.clone());
-            tokio::task::spawn_blocking(move || server.admit(first, &fp, remote_ip))
-                .await
-                .unwrap_or(Err(RefuseReason::NotPaired))
+            tokio::task::spawn_blocking(move || server.admit(first, &fp, remote_ip)).await
+        };
+        // An admission that did not finish (panic, shutdown) is no answer: a phone told
+        // `NotPaired` forgets this PC. The connection closes and the phone tries again.
+        let Some(admitted) = finished(admitted) else {
+            conn.close(1u32.into(), b"admission failed");
+            return;
         };
         let (device_id, name, proto) = match admitted {
             Ok(admitted) => admitted,
@@ -518,8 +522,26 @@ impl LinkServer {
     }
 }
 
+/// The result of a blocking task, `None` when the task itself failed.
+fn finished<T>(joined: Result<T, tokio::task::JoinError>) -> Option<T> {
+    joined.ok()
+}
+
 pub fn pc_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "AnyLeap-PC".to_string())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::finished;
+
+    #[tokio::test]
+    async fn an_admission_that_panics_is_no_answer() {
+        let panicked = tokio::task::spawn_blocking(|| -> u8 { panic!("admit") }).await;
+        assert_eq!(finished(panicked), None);
+        let done = tokio::task::spawn_blocking(|| 7u8).await;
+        assert_eq!(finished(done), Some(7));
+    }
 }
