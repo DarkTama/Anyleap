@@ -95,6 +95,9 @@ jobs:
       - name: Install the emulator and the system image
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p "$HOME/.android/avd"
+          echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "emulator" "platform-tools" "system-images;android-${{ matrix.api }};google_apis;x86_64" > /dev/null
           echo no | avdmanager create avd -n walk -k "system-images;android-${{ matrix.api }};google_apis;x86_64" -d pixel_6 --force
