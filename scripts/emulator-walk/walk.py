@@ -21,6 +21,7 @@ from lib import *
 
 APK, DEV_DIR, DEV_LOG, MEDIA, PART = sys.argv[1:6]
 SENDER_APK = os.environ.get("WALK_SENDER_APK", "")
+A11Y_APK = os.environ.get("WALK_A11Y_APK", "")
 API = int(shell("getprop ro.build.version.sdk").strip() or 0)
 dev = Dev(DEV_DIR, DEV_LOG)
 BIG = {f: os.path.getsize(f"{MEDIA}/big/{f}") for f in os.listdir(f"{MEDIA}/big") if f.endswith((".jpg", ".mp4"))}
@@ -422,83 +423,393 @@ def part_photos():
     check("revoked-while-reading-serves-nothing", "Bytes" not in answers[3:], str(answers))
 
 
-SELECTION = re.compile(r"^(Add( \(\d+\))?|Done|Open|Select)$|\d+ selected|(?<!\w)selected\b|deselect", re.I)
+SEL_COUNT = re.compile(
+    r"\b(?:Add|Done|Open|Select)\s*\((\d+)\)|\b(\d+)\s+(?:items?\s+)?selected\b|\bselected\s*\(?(\d+)\)?",
+    re.I,
+)
 
 
-def selection_shown():
-    """The picker shows that something is selected: a confirm button, a count, or a node marked selected."""
-    return any(SELECTION.search(n.text) or SELECTION.search(n.desc) or (n.checked and "Chip" not in n.cls) for n in dump() if n.pkg != "com.android.systemui")
+def selected_count(nodes=None):
+    """Number of selected items shown by a confirm button with a count or a selected count (0 if none)."""
+    if nodes is None:
+        nodes = dump()
+    best = 0
+    for n in nodes:
+        if n.pkg == "com.android.systemui":
+            continue
+        for s in (n.text, n.desc):
+            for m in SEL_COUNT.finditer(s):
+                num = int(next(g for g in m.groups() if g is not None))
+                if num > best:
+                    best = num
+    return best
 
 
-def pick_tiles(tiles):
-    """Selects every tile. Which gesture selects depends on the picker (a finger as the touch screen reports it, `input` touches, a mouse click, a long press, on the label or the picture): the first that makes the picker show a selection is used for the rest, and printed."""
-    def at(n, how, above, hold):
-        x, y = n.center
-        y -= (300 if n.text else 90) if above else 0
-        if how == "raw":
-            raw_touch(x, y, hold / 1000 if hold else 0.1)
-        else:
-            shell(f"input {how} swipe {x} {y} {x} {y} {hold}" if hold else f"input {how} tap {x} {y}")
-
-    ways = [(f"{how} {name}", how, above, hold)
-            for how in ("raw", "touchscreen", "mouse")
-            for name, above, hold in (("tap", False, 0), ("tap-on-picture", True, 0), ("long-press", False, 900))]
-    print("DEBUG touch device:", touch_info(), flush=True)
-    use = None
-    if selection_shown():
-        print("DEBUG something already looks selected before the first tap", flush=True)
-    for name, how, above, hold in ways:
-        at(tiles[0], how, above, hold)
-        time.sleep(2)
-        if selection_shown():
-            use = (name, how, above, hold)
-            break
-    print(f"DEBUG selecting gesture: {use[0] if use else 'none worked'}", flush=True)
-    if not use:
-        save_dump("picker-none-worked")
-        print("DEBUG screen:", labels(), flush=True)
-        use = ways[0]
-    for n in tiles[1:]:
-        at(n, use[1], use[2], use[3])
-        time.sleep(0.6)
-    print("DEBUG after selecting:", labels(), flush=True)
+def selection_shown(nodes=None):
+    """A real selection is shown: a confirm button with a count, or a selected count."""
+    return selected_count(nodes) > 0
 
 
-def pick_all():
-    """Photo picker: selects every picture it shows and confirms. Returns the picker's package and how many it showed."""
-    tap_label("Add photos", timeout=15)
-    time.sleep(5)
-    picker = re.sub(r".*\{\S+ \S+ (\S+?)/.*", r"\1", focus()).strip()
-    shot("picker")
+def snap(name):
+    """Saves both the XML hierarchy dump and screenshot, and returns the parsed nodes."""
+    shot(name)
+    save_dump(name)
     nodes = dump()
+    sc = selected_count(nodes)
+    focused = [(n.cls.split(".")[-1], n.rid.split("/")[-1], n.text or n.desc, n.box) for n in nodes if n.focused and n.pkg != "com.android.systemui"]
+    print(f"DEBUG snap[{name}]: selected_count={sc} focused={focused[:3]} labels={sorted({n.text or n.desc for n in nodes if (n.text or n.desc)})[:25]}", flush=True)
+    return nodes
+
+
+def current_pkg():
+    return re.sub(r".*\{\S+ \S+ (\S+?)/.*", r"\1", focus()).strip()
+
+
+def pick_tiles_a11y(nodes, kind, action="click", up=0):
+    """Runs an accessibility action on tile nodes matched by bounds from the initial snapshot."""
+    results = []
+    for n in nodes:
+        if n.box == (0, 0, 0, 0):
+            continue
+        bstr = f"[{n.box[0]},{n.box[1]}][{n.box[2]},{n.box[3]}]"
+        out = a11y_run(op="act", action=action, by="bounds", val=bstr, up=up)
+        results.append((bstr, out[-1] if out else ""))
+        print(f"DEBUG a11y[{kind}] {action} up={up} {bstr}: {out[-1] if out else 'empty'}", flush=True)
+        time.sleep(0.5)
+    return results
+
+
+def probe_documentsui(docs, a11y_ok):
+    """API 30 file picker (com.google.android.documentsui): non-tap selection attempts with dump+shot after each."""
+    print("DEBUG input devices:", input_devices(), flush=True)
+    window_diag("docs-initial")
+    if a11y_ok:
+        adump = a11y_run(op="dump")
+        os.makedirs(SHOTS, exist_ok=True)
+        with open(os.path.join(SHOTS, "probe-docs-a11y.txt"), "w") as f:
+            f.write("\n".join(adump) + "\n")
+        for line in adump:
+            if line.startswith("WIN ") or "item_root" in line or "preview_icon" in line or "title" in line or "dir_list" in line:
+                print(f"DEBUG docs-a11y: {line}", flush=True)
+    nodes = snap("probe-docs-0-initial")
+    if current_pkg() != "com.google.android.documentsui":
+        print(f"DEBUG docs: left picker early ({current_pkg()})", flush=True)
+        return "left-early"
+
+    # Attempt 1: focus the file grid, then Ctrl+A via kernel keyboard device.
+    shell("input keyevent 61")  # TAB
+    time.sleep(0.5)
+    shell("input keyevent 20")  # DPAD_DOWN
+    time.sleep(0.5)
+    ok_ca, msg_ca = send_ctrl_a()
+    print(f"DEBUG docs attempt Ctrl+A: sent={ok_ca} ({msg_ca})", flush=True)
+    time.sleep(2)
+    nodes = snap("probe-docs-1-ctrla")
+    if selected_count(nodes) > 0:
+        return "ctrl+a"
+    if current_pkg() != "com.google.android.documentsui":
+        return "ctrl+a-left-picker"
+
+    # Attempt 2: move focus onto an item_root inside dir_list and press Space / long-press DPAD_CENTER / long-press ENTER.
+    def focus_an_item():
+        for step in range(14):
+            cur_nodes = dump()
+            if any(n.focused and "item_root" in n.rid for n in cur_nodes):
+                return True
+            key = 20 if step < 8 else (61 if step < 12 else 22)
+            shell(f"input keyevent {key}")
+            time.sleep(0.4)
+        return any(n.focused and ("item_root" in n.rid or n.text.startswith("walk_")) for n in dump())
+
+    focused_item = focus_an_item()
+    print(f"DEBUG docs focused_item={focused_item}", flush=True)
+    nodes = snap("probe-docs-2-focused")
+
+    for label, cmd in (
+        ("space", "input keyevent 62"),
+        ("dpad-center-long", "input keyevent --longpress 23"),
+        ("enter-long", "input keyevent --longpress 66"),
+    ):
+        if current_pkg() != "com.google.android.documentsui":
+            break
+        shell(cmd)
+        time.sleep(2)
+        nodes = snap(f"probe-docs-3-{label}")
+        if selected_count(nodes) > 0:
+            return label
+
+    # Attempt 3: accessibility actions on the first item_root / icon_thumb.
+    if a11y_ok and current_pkg() == "com.google.android.documentsui":
+        roots = [n for n in dump() if "item_root" in n.rid and n.box != (0, 0, 0, 0)]
+        target = roots[0] if roots else docs[0]
+        bstr = f"[{target.box[0]},{target.box[1]}][{target.box[2]},{target.box[3]}]"
+        for action in ("longclick", "select", "click"):
+            if current_pkg() != "com.google.android.documentsui":
+                break
+            out = a11y_run(op="act", action=action, by="bounds", val=bstr, up=0)
+            print(f"DEBUG docs a11y {action} {bstr}: {out[-1] if out else 'empty'}", flush=True)
+            time.sleep(2)
+            nodes = snap(f"probe-docs-4-a11y-{action}")
+            if selected_count(nodes) > 0:
+                return f"a11y-{action}"
+
+    # Attempt 4: check the More options menu for Select all.
+    if current_pkg() == "com.google.android.documentsui":
+        if tap_label("More options", timeout=3):
+            time.sleep(1.5)
+            nodes = snap("probe-docs-5-menu")
+            if tap_label("Select all", timeout=2):
+                time.sleep(2)
+                nodes = snap("probe-docs-5-menu-select-all")
+                if selected_count(nodes) > 0:
+                    return "menu-select-all"
+            else:
+                shell("input keyevent 4")
+                time.sleep(1)
+    return "none"
+
+
+def select_rest_documentsui(how, a11y_ok):
+    """After selection mode starts in documentsui, select all remaining files (including below the fold)."""
+    if selected_count() >= len(BIG):
+        return
+    # Try More options -> Select all first.
+    if tap_label("More options", timeout=2):
+        time.sleep(1)
+        if tap_label("Select all", timeout=2):
+            time.sleep(2)
+            if selected_count() >= len(BIG):
+                return
+        else:
+            shell("input keyevent 4")
+            time.sleep(0.5)
+    # Try Ctrl+A.
+    send_ctrl_a()
+    time.sleep(1.5)
+    if selected_count() >= len(BIG):
+        return
+    # Otherwise arrow through the grid and press the working select key, scrolling down for the 7th item.
+    if how == "space":
+        seen_boxes = set()
+        for step in range(16):
+            cur = dump()
+            if selected_count(cur) >= len(BIG):
+                break
+            foc = next((n for n in cur if n.focused and "item_root" in n.rid), None)
+            if foc and foc.box not in seen_boxes:
+                # Only toggle if this tile is not already marked selected.
+                if not foc.selected:
+                    shell("input keyevent 62")
+                    time.sleep(0.5)
+                seen_boxes.add(foc.box)
+            shell("input keyevent 22" if step % 2 == 0 else "input keyevent 20")
+            time.sleep(0.4)
+    elif a11y_ok and how.startswith("a11y-"):
+        act = how.split("-", 1)[1]
+        for _ in range(2):
+            cur = dump()
+            roots = [n for n in cur if "item_root" in n.rid and n.box != (0, 0, 0, 0) and not n.selected]
+            for r in roots:
+                if selected_count() >= len(BIG):
+                    break
+                bstr = f"[{r.box[0]},{r.box[1]}][{r.box[2]},{r.box[3]}]"
+                a11y_run(op="act", action=act, by="bounds", val=bstr, up=0)
+                time.sleep(0.4)
+            if selected_count() >= len(BIG):
+                break
+            shell("input swipe 540 1800 540 800 300")
+            time.sleep(1.5)
+
+
+def probe_modern_picker(tiles, a11y_ok, picker):
+    """Non-tap selection attempts for com.google.android.photopicker (or fallback if touchscreen tap failed)."""
+    print("DEBUG input devices:", input_devices(), flush=True)
+    window_diag("pp-initial")
+    if a11y_ok:
+        adump = a11y_run(op="dump")
+        os.makedirs(SHOTS, exist_ok=True)
+        with open(os.path.join(SHOTS, "probe-pp-a11y.txt"), "w") as f:
+            f.write("\n".join(adump) + "\n")
+        for line in adump:
+            if line.startswith("WIN ") or "Photo taken" in line or "Video taken" in line or "Dismiss" in line:
+                print(f"DEBUG pp-a11y: {line}", flush=True)
+    nodes = snap("probe-pp-0-initial")
+
+    # Check if the onboarding banner ("Dismiss") covers or alters selection behavior.
+    dismiss = find(nodes, "Dismiss", exact=True)
+    if dismiss:
+        if a11y_ok:
+            bstr = f"[{dismiss.box[0]},{dismiss.box[1]}][{dismiss.box[2]},{dismiss.box[3]}]"
+            out = a11y_run(op="act", action="click", by="bounds", val=bstr, up=0)
+            print(f"DEBUG pp dismiss via a11y: {out[-1] if out else 'empty'}", flush=True)
+        else:
+            tap(dismiss)
+        time.sleep(2)
+        nodes = snap("probe-pp-1-after-dismiss")
+        # Refresh tile boxes after banner collapses.
+        new_tiles = photo_tiles(nodes)
+        if new_tiles:
+            tiles = new_tiles
+
+    # Attempt 1: focus a photo tile via Tab/DPAD keys, then try Enter / Space / DPAD_CENTER.
+    def focus_tile():
+        for step in range(16):
+            cur = dump()
+            foc = [n for n in cur if n.focused and n.pkg != "com.android.systemui"]
+            if any(n.desc.lower().startswith(("photo taken", "video taken")) or "icon_thumbnail" in n.rid for n in foc):
+                return True
+            key = 20 if step < 8 else (61 if step < 14 else 22)
+            shell(f"input keyevent {key}")
+            time.sleep(0.4)
+        return False
+
+    ft = focus_tile()
+    print(f"DEBUG pp focused_tile={ft}", flush=True)
+    nodes = snap("probe-pp-2-focused")
+    if ft:
+        for label, key in (("enter", 66), ("space", 62), ("dpad-center", 23)):
+            if current_pkg() != picker:
+                print(f"DEBUG pp: left picker after {label} ({current_pkg()})", flush=True)
+                return f"left-after-{label}"
+            shell(f"input keyevent {key}")
+            time.sleep(2)
+            nodes = snap(f"probe-pp-3-{label}")
+            if selected_count(nodes) > 0:
+                return f"key-{label}"
+
+    # Attempt 2: accessibility actions via instrumentation test.
+    if a11y_ok and tiles and current_pkg() == picker:
+        t0 = tiles[0]
+        bstr = f"[{t0.box[0]},{t0.box[1]}][{t0.box[2]},{t0.box[3]}]"
+        for action, up in (("click", 0), ("click", 1), ("longclick", 0), ("longclick", 1), ("select", 0)):
+            if current_pkg() != picker:
+                print(f"DEBUG pp: left picker after a11y-{action}-up{up} ({current_pkg()})", flush=True)
+                return f"left-after-a11y-{action}-up{up}"
+            out = a11y_run(op="act", action=action, by="bounds", val=bstr, up=up)
+            print(f"DEBUG pp a11y {action} up={up} {bstr}: {out[-1] if out else 'empty'}", flush=True)
+            time.sleep(2)
+            nodes = snap(f"probe-pp-4-a11y-{action}-up{up}")
+            if selected_count(nodes) > 0:
+                return f"a11y-{action}-up{up}"
+    return "none"
+
+
+def photo_tiles(nodes):
     cands = [n for n in nodes if "icon_thumbnail" in n.rid or n.desc.lower().startswith(("photo taken", "video taken"))]
     if any(n.clickable for n in cands):
         cands = [n for n in cands if n.clickable]
-    docs = [n for n in nodes if n.text.startswith("walk_") and n.text.endswith((".jpg", ".mp4"))]
-    if "documentsui" in picker and docs:
-        # Android 10 and 11 have no photo picker: the file picker is shown, rows are tapped by name.
-        pick_tiles(docs)
-        shot("picker-selected")
-        tap_label("Open", timeout=8, exact=True) or tap_label("Select", timeout=3, exact=True)
-        time.sleep(4)
-        return picker, len(docs)
 
     def inside(a, b):  # a lies inside b (and is not the same box)
         return a.box != b.box and a.box[0] >= b.box[0] and a.box[1] >= b.box[1] and a.box[2] <= b.box[2] and a.box[3] <= b.box[3]
 
-    # One tap per tile: a tile may show up as a container and a child with the same picture.
+    # One entry per tile: a tile may show up as a container and a child with the same picture.
     thumbs, seen = [], set()
     for n in cands:
         if any(inside(m, n) for m in cands) or n.box in seen:
             continue
         seen.add(n.box)
         thumbs.append(n)
-    pick_tiles(thumbs[:8])
+    return thumbs
+
+
+def pick_tiles(tiles, picker=""):
+    """Selects every tile using the picker-appropriate method, verifying a real selected count."""
+    a11y_ok = ensure_a11y(A11Y_APK)
+    if "documentsui" in picker:
+        how = probe_documentsui(tiles, a11y_ok)
+        print(f"DEBUG selecting method: {how}", flush=True)
+        if how not in ("none", "left-early", "ctrl+a-left-picker"):
+            select_rest_documentsui(how, a11y_ok)
+        nodes = snap("picker-after-select")
+        print(f"DEBUG after selecting count={selected_count(nodes)}: {labels()}", flush=True)
+        return
+
+    # Classic MediaProvider picker (API 34 and sometimes API 36): restore the known-working `touchscreen tap`.
+    if "providers.media.module" in picker:
+        if selection_shown():
+            print("DEBUG unexpected selection shown before first tap", flush=True)
+        x, y = tiles[0].center
+        shell(f"input touchscreen tap {x} {y}")
+        time.sleep(2)
+        if selection_shown():
+            print("DEBUG selecting gesture: touchscreen tap", flush=True)
+            for n in tiles[1:]:
+                nx, ny = n.center
+                shell(f"input touchscreen tap {nx} {ny}")
+                time.sleep(0.6)
+            nodes = snap("picker-after-select")
+            print(f"DEBUG after selecting count={selected_count(nodes)}: {labels()}", flush=True)
+            return
+        print("DEBUG media.module touchscreen tap did not show a selection count; running non-tap probe", flush=True)
+
+    # Modern photopicker (API 36) or fallback if media.module did not respond to touchscreen tap.
+    how = probe_modern_picker(tiles, a11y_ok, picker)
+    print(f"DEBUG selecting method: {how}", flush=True)
+    if how.startswith("a11y-"):
+        parts = how.split("-")
+        action = parts[1]
+        up = int(parts[2][2:]) if len(parts) > 2 and parts[2].startswith("up") else 0
+        # Re-read current tile boxes (banner dismissal may have shifted them).
+        cur_tiles = photo_tiles(dump())
+        use_tiles = cur_tiles if cur_tiles else tiles
+        pick_tiles_a11y(use_tiles[1:8], picker, action=action, up=up)
+    elif how.startswith("key-"):
+        key = {"key-enter": 66, "key-space": 62, "key-dpad-center": 23}[how]
+        seen = set()
+        for n in dump():
+            if n.focused and n.pkg != "com.android.systemui":
+                seen.add(n.box)
+        for _ in range(18):
+            if selected_count() >= len(tiles):
+                break
+            moved = False
+            for nav in (22, 20, 21):  # RIGHT, DOWN, LEFT
+                shell(f"input keyevent {nav}")
+                time.sleep(0.4)
+                foc = [n for n in dump() if n.focused and (n.desc.lower().startswith(("photo taken", "video taken")) or "icon_thumbnail" in n.rid)]
+                if foc and foc[0].box not in seen:
+                    seen.add(foc[0].box)
+                    shell(f"input keyevent {key}")
+                    time.sleep(0.6)
+                    moved = True
+                    break
+            if not moved:
+                break
+    nodes = snap("picker-after-select")
+    print(f"DEBUG after selecting count={selected_count(nodes)}: {labels()}", flush=True)
+
+
+def pick_all():
+    """Photo picker: selects every picture it shows and confirms. Returns the picker's package and how many it showed."""
+    tap_label("Add photos", timeout=15)
+    time.sleep(5)
+    picker = current_pkg()
+    shot("picker")
+    nodes = dump()
+    docs = [n for n in nodes if n.text.startswith("walk_") and n.text.endswith((".jpg", ".mp4"))]
+    if "documentsui" in picker and docs:
+        # Android 10 and 11 have no photo picker: the file picker is shown.
+        pick_tiles(docs, picker)
+        sc = selected_count()
+        shot("picker-selected")
+        if sc > 0:
+            if not (tap_label("Select", timeout=5, exact=True) or tap_rid("action_menu_select", timeout=3) or tap_label("Open", timeout=5, exact=True)):
+                print("DEBUG documentsui confirm missing:", labels(), flush=True)
+            time.sleep(4)
+        return picker, max(len(docs), sc)
+
+    thumbs = photo_tiles(nodes)
+    if thumbs:
+        pick_tiles(thumbs[:8], picker)
+    else:
+        print("DEBUG no thumbnails found:", labels(), flush=True)
+    sc = selected_count()
     shot("picker-selected")
-    if not (tap_label("Done", timeout=5, exact=True) or tap_rid("button_add", timeout=3) or tap_label("Add", timeout=5)):
-        print("DEBUG picker screen:", labels(), flush=True)
-    time.sleep(4)
-    return picker, len(thumbs)
+    if sc > 0:
+        if not (tap_label("Done", timeout=5, exact=True) or tap_rid("button_add", timeout=3) or tap_label("Add", timeout=5)):
+            print("DEBUG picker confirm missing:", labels(), flush=True)
+        time.sleep(4)
+    return picker, max(len(thumbs), sc)
 
 
 def part_chosen():
@@ -510,9 +821,15 @@ def part_chosen():
     picker, shown = pick_all()
     print(f"INFO picker={picker} thumbnails_shown={shown}", flush=True)
     check("chosen-picker-appeared", shown >= len(IMAGES), f"picker={picker} shown={shown}")
+    save_dump("photos-chosen")
     shot("photos-chosen")
-    line, rows = listing()
+    for _ in range(4):
+        line, rows = listing()
+        if "answer=List" in line and len(rows) >= len(IMAGES):
+            break
+        time.sleep(3)
     if not ("answer=List" in line and len(rows) >= len(IMAGES)):
+        print("DEBUG photos-chosen screen:", labels(), flush=True)
         unproven("chosen-list", f"{line} picked_shown={shown}")
         return
     check("chosen-list", True)

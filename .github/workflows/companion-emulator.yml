@@ -33,6 +33,7 @@ jobs:
     outputs:
       kind: ${{ steps.kind.outputs.kind }}
       parts: ${{ steps.kind.outputs.parts }}
+      matrix: ${{ steps.kind.outputs.matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,8 +47,32 @@ jobs:
           case "$KIND" in debug|release) ;; *) echo "apk must be debug or release, not '$KIND'"; exit 1;; esac
           PARTS='["photos","chosen","files","share","many"]'
           [ "$KIND" = release ] && PARTS='["photos","chosen","files","share","many","extras"]'
+          MATRIX=$(python3 - "$PARTS" <<'PY'
+          import json, os, sys
+          parts = json.loads(sys.argv[1])
+          apis = [36, 34, 30]
+          entries = []
+          path = "scripts/emulator-walk/only"
+          if os.path.exists(path):
+              for raw in open(path):
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  p, a = line.split()
+                  if p not in parts:
+                      raise SystemExit(f"unknown part {p!r} for this build ({parts})")
+                  ai = int(a)
+                  if ai not in apis:
+                      raise SystemExit(f"unknown api {a!r} ({apis})")
+                  entries.append({"part": p, "api": ai})
+          if not entries:
+              entries = [{"part": p, "api": a} for a in apis for p in parts]
+          print(json.dumps(entries))
+          PY
+          )
           echo "kind=$KIND" >> "$GITHUB_OUTPUT"
           echo "parts=$PARTS" >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux system dependencies
         run: |
@@ -94,7 +119,7 @@ jobs:
         working-directory: android-companion
 
       - name: Build the test sender app
-        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk 34 && bash scripts/emulator-walk/sender/build.sh walk-build/sender36.apk 36
+        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk 34 && bash scripts/emulator-walk/sender/build.sh walk-build/sender36.apk 36 && bash scripts/emulator-walk/a11y/build.sh walk-build/a11y.apk
 
       # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
       - name: Build the stand-in PC
@@ -139,8 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [36, 34, 30]
-        part: ${{ fromJSON(needs.build.outputs.parts) }}
+        include: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -210,7 +234,7 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           chmod +x walk-build/dev-server
           pip install --quiet pillow
-          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk"
+          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk" WALK_A11Y_APK="$PWD/walk-build/a11y.apk"
           bash scripts/emulator-walk/run.sh "walk-build/app-$APK_KIND.apk" walk-build/dev-server ${{ matrix.part }}
 
       - name: Upload screenshots and the stand-in PC log

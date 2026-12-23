@@ -5,6 +5,7 @@ texts or amounts.
 """
 import os
 import re
+import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -59,6 +60,10 @@ class Node:
         self.cls = e.get("class", "")
         self.pkg = e.get("package", "")
         self.clickable = e.get("clickable") == "true"
+        self.long_clickable = e.get("long-clickable") == "true"
+        self.focusable = e.get("focusable") == "true"
+        self.focused = e.get("focused") == "true"
+        self.selected = e.get("selected") == "true"
         self.checked = e.get("checked") == "true" or e.get("selected") == "true"
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", e.get("bounds", "[0,0][0,0]"))
         self.box = tuple(int(x) for x in m.groups()) if m else (0, 0, 0, 0)
@@ -121,6 +126,106 @@ def raw_touch(x, y, hold=0.1):
         f"sleep {hold}; sendevent $d 3 57 4294967295; sendevent $d 1 330 0; sendevent $d 0 0 0"
     )
     return True
+
+
+_INPUT_DEVS = []
+
+
+def input_devices():
+    """Summary of kernel input devices from `getevent -pl`: list of (path, name, has_ctrl_a, has_mt)."""
+    if not _INPUT_DEVS:
+        devs = []
+        for block in shell("getevent -pl", timeout=30).split("add device")[1:]:
+            path = re.search(r"(/dev/input/event\d+)", block)
+            name = re.search(r'name:\s*"([^"]+)"', block)
+            if not path:
+                continue
+            has_ctrl_a = ("KEY_LEFTCTRL" in block or "001d" in block) and ("KEY_A" in block or "001e" in block)
+            has_mt = "ABS_MT_POSITION_X" in block and "ABS_MT_POSITION_Y" in block
+            devs.append((path.group(1), name.group(1) if name else "", has_ctrl_a, has_mt))
+        _INPUT_DEVS.append(devs)
+    return _INPUT_DEVS[0]
+
+
+def send_ctrl_a():
+    """Sends Ctrl+A via a real keyboard input device (works on API 30 where `input keycombination` does not exist)."""
+    kbds = [d for d in input_devices() if d[2]]
+    if not kbds:
+        return False, "no keyboard device with KEY_LEFTCTRL and KEY_A"
+    # Prefer virtual/qwerty/virtio keyboard over generic power/switch devices.
+    kbds.sort(key=lambda d: (0 if any(k in d[1].lower() for k in ("keyboard", "qwerty", "virtio", "at translated")) else 1, d[0]))
+    dev = kbds[0][0]
+    shell(
+        f"d={dev}; sendevent $d 1 29 1; sendevent $d 0 0 0; sendevent $d 1 30 1; sendevent $d 0 0 0; "
+        f"sleep 0.1; sendevent $d 1 30 0; sendevent $d 0 0 0; sendevent $d 1 29 0; sendevent $d 0 0 0"
+    )
+    return True, f"sendevent {dev} ({kbds[0][1]})"
+
+
+_A11Y_READY = []
+
+
+def ensure_a11y(apk):
+    """Installs the walk's small accessibility helper instrumentation APK once."""
+    if _A11Y_READY:
+        return _A11Y_READY[0]
+    ok = False
+    if apk and os.path.exists(apk):
+        out = adb("install", "-r", "-t", apk, timeout=120)
+        ok = "Success" in out
+        print(f"DEBUG a11y install ok={ok} {out.strip()[-120:]}", flush=True)
+    else:
+        print(f"DEBUG a11y apk missing: {apk!r}", flush=True)
+    _A11Y_READY.append(ok)
+    return ok
+
+
+def a11y_run(**kwargs):
+    """Runs test.walk.a11y/.A and returns the collected output lines."""
+    cmd = ["am", "instrument", "-w"]
+    for k, v in kwargs.items():
+        cmd += ["-e", str(k), shlex.quote(str(v))]
+    cmd.append("test.walk.a11y/.A")
+    out = shell(" ".join(cmd), timeout=60)
+    lines = []
+    for line in out.splitlines():
+        if line.startswith("INSTRUMENTATION_STATUS: chunk="):
+            lines.append(line.split("chunk=", 1)[1])
+        elif line.startswith("INSTRUMENTATION_RESULT:") or line.startswith("INSTRUMENTATION_FAILED") or line.startswith("ERR "):
+            lines.append(line)
+    # Multi-line chunks arrive with raw newlines inside `INSTRUMENTATION_STATUS: chunk=...`.
+    parsed = []
+    for raw in re.findall(r"INSTRUMENTATION_STATUS: chunk=(.*?)(?=\r?\nINSTRUMENTATION_STATUS_CODE:|\Z)", out, re.S):
+        parsed.extend(l for l in raw.splitlines() if l.strip())
+    if not parsed:
+        return lines if lines else [l for l in out.splitlines() if l.strip()][:20]
+    return parsed
+
+
+def window_diag(tag):
+    """Prints focused window/app and visible window layers to spot overlays swallowing input."""
+    out = shell("dumpsys window windows", timeout=30)
+    focus_lines = [l.strip() for l in out.splitlines() if re.search(r"mCurrentFocus|mFocusedApp|mObscuringWindow|mHoldScreenWindow", l)]
+    print(f"DEBUG win-focus[{tag}]: {focus_lines[:6]}", flush=True)
+    cur = None
+    shown = []
+    for l in out.splitlines():
+        if l.startswith("  Window #"):
+            cur = [l.strip()]
+        elif cur is not None:
+            if any(k in l for k in ("ty=", "mViewVisibility=", "mHasSurface=", "isOnScreen=", "isVisible=", "mFrame=")):
+                cur.append(l.strip())
+            if l.strip() == "" or l.startswith("  Window #"):
+                txt = " ".join(cur)
+                if "isOnScreen=true" in txt or "isVisible=true" in txt or "mViewVisibility=0x0" in txt:
+                    shown.append(txt[:240])
+                cur = None
+    if cur:
+        txt = " ".join(cur)
+        if "isOnScreen=true" in txt or "isVisible=true" in txt or "mViewVisibility=0x0" in txt:
+            shown.append(txt[:240])
+    for w in shown[:12]:
+        print(f"DEBUG win[{tag}]: {w}", flush=True)
 
 
 def tap(node):
