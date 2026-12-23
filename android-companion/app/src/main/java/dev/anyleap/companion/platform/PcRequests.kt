@@ -1,0 +1,116 @@
+package dev.anyleap.companion.platform
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import androidx.core.graphics.drawable.toBitmap
+import dev.anyleap.companion.data.iconPx
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import uniffi.anyleap_proto.FromPc
+import uniffi.anyleap_proto.MediaItemWire
+import uniffi.anyleap_proto.TransferAnswer
+
+/** What the link offers to answer a PC's request. */
+interface RequestPort {
+    fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String)
+    fun answerBytes(request: ULong, bytes: ByteArray, mime: String)
+    fun answerList(request: ULong, version: String, items: List<MediaItemWire>)
+    fun answerNot(request: ULong, why: TransferAnswer)
+    fun acceptFile(request: ULong, fd: Int)
+    fun confirmFile(request: ULong, saved: Boolean)
+}
+
+/**
+ * Serves what the PCs ask for. The link's thread only calls [handle]; the work runs here, one
+ * coroutine per request, and every request ends in exactly one answer: the coroutine produces
+ * one reply and sends it once, and an exception becomes `Failed`.
+ */
+class PcRequests(
+    private val context: Context,
+    private val port: RequestPort,
+    private val media: MediaServer,
+    private val downloads: Downloads,
+    /** Packages the PCs were last sent with a launcher entry: the only ones whose icon may be asked for. */
+    private val launcherApp: (String) -> Boolean,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobs = ConcurrentHashMap<ULong, Job>()
+
+    private sealed interface Reply {
+        class Serve(val s: Served) : Reply
+        class Accept(val fd: Int) : Reply
+        class Not(val why: TransferAnswer) : Reply
+    }
+
+    /** Called on a link thread: only hands over. */
+    fun handle(pcId: String, request: ULong, what: FromPc) {
+        jobs[request] = scope.launch {
+            val reply = try {
+                compute(pcId, request, what)
+            } catch (e: CancellationException) {
+                // The PC gave up: nothing to answer.
+                throw e
+            } catch (e: Exception) {
+                Reply.Not(TransferAnswer.Failed)
+            } finally {
+                jobs.remove(request)
+            }
+            send(request, reply)
+        }
+    }
+
+    private suspend fun compute(pcId: String, request: ULong, what: FromPc): Reply = when (what) {
+        is FromPc.MediaList -> Reply.Serve(media.list(what.known))
+        is FromPc.MediaThumb -> Reply.Serve(media.thumbnail(what.id, what.maxPx))
+        is FromPc.MediaOriginal -> Reply.Serve(media.original(what.id))
+        is FromPc.AppIcon -> icon(what.`package`, what.maxPx)
+        is FromPc.File -> downloads.begin(request.toLong(), pcId, what)?.let { Reply.Accept(it) } ?: Reply.Not(TransferAnswer.Failed)
+    }
+
+    private fun icon(pkg: String, maxPx: UInt): Reply {
+        if (!launcherApp(pkg)) return Reply.Not(TransferAnswer.NotAllowed)
+        val px = iconPx(maxPx)
+        val bytes = try {
+            val drawable = context.packageManager.getApplicationIcon(pkg)
+            val out = ByteArrayOutputStream()
+            val bmp = drawable.toBitmap(px, px)
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        } catch (e: PackageManager.NameNotFoundException) {
+            return Reply.Not(TransferAnswer.Gone)
+        }
+        return Reply.Serve(Served.Bytes(bytes, "image/png"))
+    }
+
+    private fun send(request: ULong, reply: Reply) {
+        when (reply) {
+            is Reply.Accept -> port.acceptFile(request, reply.fd)
+            is Reply.Not -> port.answerNot(request, reply.why)
+            is Reply.Serve -> when (val s = reply.s) {
+                is Served.Listing -> port.answerList(request, s.version, s.items)
+                is Served.Unchanged -> port.answerNot(request, TransferAnswer.Unchanged)
+                is Served.Bytes -> port.answerBytes(request, s.bytes, s.mime)
+                is Served.Original -> port.answerFile(request, s.fd, s.size?.toULong(), s.mime)
+                is Served.Not -> port.answerNot(request, s.why)
+            }
+        }
+    }
+
+    /** The bytes of an accepted file are in, or the copy ended early. Hands over only. */
+    fun fileCopied(request: ULong, complete: Boolean) {
+        scope.launch { port.confirmFile(request, downloads.finish(request.toLong(), complete)) }
+    }
+
+    /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
+    fun gone(request: ULong) {
+        jobs.remove(request)?.cancel()
+        scope.launch { downloads.abandon(request.toLong()) }
+    }
+}

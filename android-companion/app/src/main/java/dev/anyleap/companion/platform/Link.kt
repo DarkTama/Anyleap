@@ -59,7 +59,9 @@ class Link(
     private val forwarding: ForwardingStore,
     private val money: Lazy<MoneyHub>,
     private val transfers: Lazy<Transfers>,
-) : LinkListener, TransferPort {
+    private val requests: Lazy<PcRequests>,
+    private val mediaAccess: Lazy<MediaAccess>,
+) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
         private set
@@ -67,7 +69,10 @@ class Link(
     private val phone by lazy {
         val identity = vault.loadOrCreate()
         fingerprint = identity.fingerprint
-        PhoneLink(identity.cert, identity.key, deviceName(), this)
+        PhoneLink(identity.cert, identity.key, deviceName(), this).also {
+            // Before any PC is set: a PC never sees a mode older than the user's choice.
+            it.setMediaAccess(mediaAccess.value.mode())
+        }
     }
     private val mutableStates = MutableStateFlow<Map<String, LinkState>>(emptyMap())
     val states: StateFlow<Map<String, LinkState>> = mutableStates
@@ -130,6 +135,8 @@ class Link(
 
     /** The packages the PCs were last told about: a request about any other one is `Gone`. */
     @Volatile private var knownApps: Set<String> = emptySet()
+
+    @Volatile private var launcherApps: Set<String> = emptySet()
 
     /**
      * The right is read when the request runs, in the same queue as everything else, so a switch
@@ -203,14 +210,31 @@ class Link(
 
     override fun cancel(transfer: ULong) = phone.cancelTransfer(transfer)
 
-    // Nothing in the app serves PC requests yet: refuse at once, so a PC never waits for an answer.
+    /** Called on a link thread: only hands over. Every request gets exactly one answer from [PcRequests]. */
+    override fun onPcRequest(pcId: String, request: ULong, what: FromPc) = requests.value.handle(pcId, request, what)
 
-    override fun onPcRequest(pcId: String, request: ULong, what: FromPc) =
-        phone.answerNot(request, TransferAnswer.NotAllowed)
+    override fun onFileCopied(request: ULong, complete: Boolean) = requests.value.fileCopied(request, complete)
 
-    override fun onFileCopied(request: ULong, complete: Boolean) = phone.confirmFile(request, false)
+    override fun onRequestGone(request: ULong) = requests.value.gone(request)
 
-    override fun onRequestGone(request: ULong) {}
+    override fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String) = phone.answerFile(request, fd, size, mime)
+
+    override fun answerBytes(request: ULong, bytes: ByteArray, mime: String) = phone.answerBytes(request, bytes, mime)
+
+    override fun answerList(request: ULong, version: String, items: List<uniffi.anyleap_proto.MediaItemWire>) =
+        phone.answerList(request, version, items)
+
+    override fun answerNot(request: ULong, why: TransferAnswer) = phone.answerNot(request, why)
+
+    override fun acceptFile(request: ULong, fd: Int) = phone.acceptFile(request, fd)
+
+    override fun confirmFile(request: ULong, saved: Boolean) = phone.confirmFile(request, saved)
+
+    /** What the PCs may see of the photos. Not for the main thread. */
+    fun setMediaAccess(mode: uniffi.anyleap_proto.MediaMode) = phone.setMediaAccess(mode)
+
+    /** Whether the PCs were last sent this package with a launcher entry. */
+    fun isLauncherApp(pkg: String): Boolean = pkg in launcherApps
 
     /** Exactly one answer, also when the book throws. Apart from the link's queue: a save can be slow. */
     private fun answerMoney(name: String, pcId: String, id: UInt, action: suspend () -> ActionResult) {
@@ -278,6 +302,7 @@ class Link(
     /** The list of apps and whether each is forwarded. Does not block: not for the main thread. */
     fun setForwardingApps(apps: List<ForwardingAppWire>) {
         knownApps = apps.mapTo(HashSet()) { it.`package` }
+        launcherApps = apps.filter { it.launcher }.mapTo(HashSet()) { it.`package` }
         phone.setForwardingApps(apps)
     }
 

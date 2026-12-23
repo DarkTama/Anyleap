@@ -2,7 +2,9 @@ package dev.anyleap.companion.ui.share
 
 import android.content.Intent
 import android.graphics.Color
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -30,6 +32,7 @@ import dev.anyleap.companion.data.ShareablePc
 import dev.anyleap.companion.data.Source
 import dev.anyleap.companion.data.shareSummary
 import dev.anyleap.companion.data.stageFor
+import dev.anyleap.companion.data.isMediaUri
 import dev.anyleap.companion.data.textTooLarge
 import dev.anyleap.companion.data.uriAllowed
 import dev.anyleap.companion.platform.LinkService
@@ -95,6 +98,14 @@ class ShareActivity : ComponentActivity() {
         setContent { AnyLeapTheme { Content() } }
     }
 
+    /** Whether the app that started this screen can read [uri] itself. From Android 14 the caller is known; before, it is not. */
+    private fun callerMayRead(uri: Uri): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        return runCatching {
+            initialCaller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
     private fun read(intent: Intent): Intake {
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
@@ -117,6 +128,11 @@ class ShareActivity : ComponentActivity() {
             // `file://` and this app's own files never leave through a share.
             if (found.any { !uriAllowed(it.scheme, it.authority, packageName) }) {
                 return Intake.Refused("Nothing was sent", "Only files that another app shares with AnyLeap can be sent.")
+            }
+            // This app may read media uris itself once the user allowed photos: the sender must be
+            // able to read them too, or the share could hand over a picture the sender cannot see.
+            if (found.any { isMediaUri(it.authority) && !callerMayRead(it) }) {
+                return Intake.Refused("Nothing was sent", "The other app is not allowed to share that picture.")
             }
             return Intake.Files(found)
         }

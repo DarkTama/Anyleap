@@ -12,7 +12,11 @@ import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Forwarding
 import dev.anyleap.companion.platform.KeystoreKeyWrapper
 import dev.anyleap.companion.platform.BookLedger
+import dev.anyleap.companion.platform.Downloads
 import dev.anyleap.companion.platform.Link
+import dev.anyleap.companion.platform.MediaAccess
+import dev.anyleap.companion.platform.MediaServer
+import dev.anyleap.companion.platform.PcRequests
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
@@ -49,7 +53,15 @@ class CompanionApp : Application() {
     val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
-    val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }) }
+    val link by lazy {
+        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess })
+    }
+
+    /** What the user lets the PCs see of the photos. */
+    val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
+    private val mediaServer by lazy { MediaServer(this, mediaAccess) }
+    private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
+    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads) { link.isLauncherApp(it) } }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
     private val startedActivities = java.util.concurrent.atomic.AtomicInteger()

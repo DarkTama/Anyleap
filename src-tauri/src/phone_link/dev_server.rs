@@ -15,12 +15,21 @@
 //! `received/` in the printed folder and are counted with their size and the start of their
 //! SHA-256, texts are only counted. Setting `ANYLEAP_DEV_REFUSE=1` makes it answer every
 //! stream with `NoSpace`.
+//!
+//! It can also ask the phone for things, to try the phone's side by hand: lines written to the
+//! file `ask` in the printed folder are run, one task each, against the first connected phone
+//! (`list|<known>`, `thumb|<id>|<px>`, `orig|<id>`, `icon|<package or first>|<px>`,
+//! `send|<path>|<name>|<mime>|<batch>|<index>|<count>|<cut after n bytes, or 0>`). Only
+//! counts, sizes and answer names are printed; what came back is saved under `ask-out/`.
 use super::server::ServerEvent;
 use super::streams::PhoneStream;
 use super::PhoneLink;
 use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
+use anyleap_proto::framing::{read_frame_capped, write_frame};
 use anyleap_proto::money::types::{TransactionRetention, TxClassification};
-use anyleap_proto::transfer::{self, Cancel, FromPhone, TransferAnswer, TransferState};
+use anyleap_proto::transfer::{
+    self, Cancel, FromPc, FromPhone, MediaItemWire, TransferAnswer, TransferState,
+};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -54,7 +63,21 @@ async fn dev_server() {
         Arc::new(AtomicUsize::new(0)),
     );
     let (o, b, c) = (overviews.clone(), batches.clone(), configs.clone());
+    let launcher_apps = Arc::new(Mutex::new(Vec::<String>::new()));
+    let la = launcher_apps.clone();
     let link = PhoneLink::new(&dir, SocketAddr::from(([127, 0, 0, 1], port)), move |e| {
+        if let ServerEvent::ForwardingApps { apps, .. } = &e {
+            *la.lock().unwrap() = apps
+                .iter()
+                .filter(|a| a.launcher)
+                .map(|a| a.package.clone())
+                .collect();
+            println!(
+                "DEV apps={} launcher={}",
+                apps.len(),
+                la.lock().unwrap().len()
+            );
+        }
         let counter = match e {
             ServerEvent::Overview { .. } => &o,
             ServerEvent::MoneyBatch { .. } => &b,
@@ -93,6 +116,10 @@ async fn dev_server() {
 
     let started = Instant::now();
     let flag = dir.join("correct");
+    let asks = dir.join("ask");
+    let out_dir = dir.join("ask-out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
     let again = dir.join("pair");
     while started.elapsed() < Duration::from_secs(seconds) {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -102,6 +129,19 @@ async fn dev_server() {
             match link.start_pairing().await {
                 Ok((pin, ..)) => println!("DEV pin={pin}"),
                 Err(e) => println!("DEV pairing failed: {e}"),
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&asks) {
+            let _ = std::fs::remove_file(&asks);
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let n = asked.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(ask(
+                    link.clone(),
+                    line.trim().to_string(),
+                    out_dir.clone(),
+                    n,
+                    launcher_apps.clone(),
+                ));
             }
         }
         if flag.exists() {
@@ -239,4 +279,146 @@ fn hash_of(path: &std::path::Path) -> (u64, String) {
         len,
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
     )
+}
+
+/// One thing the stand-in PC asks the first connected phone. Prints answer names and sizes only.
+async fn ask(
+    link: Arc<PhoneLink>,
+    line: String,
+    out: std::path::PathBuf,
+    n: usize,
+    apps: Arc<Mutex<Vec<String>>>,
+) {
+    let parts: Vec<&str> = line.split('|').collect();
+    let cmd = parts[0];
+    let say = |what: String| println!("DEV ask#{n} {cmd} {what}");
+    let (Some(server), Some(device)) = (
+        link.server(),
+        link.phones()
+            .into_iter()
+            .find(|p| p.connected)
+            .map(|p| p.phone.device_id),
+    ) else {
+        return say("no phone".into());
+    };
+    let arg = |i: usize| parts.get(i).copied().unwrap_or("");
+    let num = |i: usize| arg(i).parse::<u64>().unwrap_or(0);
+    let started = Instant::now();
+    match cmd {
+        "list" => {
+            let known = Some(arg(1).to_string()).filter(|k| !k.is_empty());
+            match server.request(&device, FromPc::MediaList { known }).await {
+                Ok((TransferAnswer::List { version, total }, mut recv, _permit)) => {
+                    let mut items: Vec<MediaItemWire> = Vec::new();
+                    while items.len() < total as usize {
+                        match read_frame_capped::<_, Vec<MediaItemWire>>(&mut recv, 4 << 20).await {
+                            Ok(Some(chunk)) if !chunk.is_empty() => items.extend(chunk),
+                            _ => break,
+                        }
+                    }
+                    let json = serde_json::to_string(
+                        &items
+                            .iter()
+                            .map(|i| {
+                                (
+                                    &i.id,
+                                    i.video,
+                                    i.size,
+                                    i.modified_ms,
+                                    i.taken_ms,
+                                    i.width,
+                                    i.height,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    let _ = std::fs::write(out.join(format!("list-{n}.json")), json);
+                    say(format!(
+                        "answer=List total={total} got={} version={} ms={}",
+                        items.len(),
+                        version,
+                        started.elapsed().as_millis()
+                    ));
+                }
+                Ok((other, ..)) => say(format!("answer={other:?}")),
+                Err(e) => say(format!("error={e}")),
+            }
+        }
+        "thumb" | "orig" | "icon" => {
+            let head = match cmd {
+                "thumb" => FromPc::MediaThumb {
+                    id: arg(1).to_string(),
+                    max_px: num(2) as u32,
+                },
+                "orig" => FromPc::MediaOriginal {
+                    id: arg(1).to_string(),
+                },
+                _ => {
+                    let package = if arg(1) == "first" {
+                        apps.lock().unwrap().first().cloned().unwrap_or_default()
+                    } else {
+                        arg(1).to_string()
+                    };
+                    FromPc::AppIcon {
+                        package,
+                        max_px: num(2) as u32,
+                    }
+                }
+            };
+            match server.request(&device, head).await {
+                Ok((TransferAnswer::Bytes { size, mime }, mut recv, _permit)) => {
+                    let path = out.join(format!("{n}.bin"));
+                    let mut file = tokio::fs::File::create(&path).await.unwrap();
+                    let copied = tokio::io::copy(&mut recv, &mut file).await;
+                    drop(file);
+                    let (len, sha) = hash_of(&path);
+                    say(format!(
+                        "answer=Bytes announced={size:?} got={len} copy={} mime={mime} sha={} ms={}",
+                        copied.is_ok(),
+                        &sha[..16],
+                        started.elapsed().as_millis()
+                    ));
+                }
+                Ok((other, ..)) => say(format!("answer={other:?}")),
+                Err(e) => say(format!("error={e}")),
+            }
+        }
+        "send" => {
+            let path = std::path::PathBuf::from(arg(1));
+            let size = std::fs::metadata(&path).map(|m| m.len()).ok();
+            let head = FromPc::File {
+                batch: num(4),
+                index: num(5) as u32,
+                count: num(6) as u32,
+                name: arg(2).to_string(),
+                mime: arg(3).to_string(),
+                size,
+            };
+            let cut = num(7);
+            let (permit, mut send, recv) = match server.open_stream(&device).await {
+                Ok(s) => s,
+                Err(e) => return say(format!("error={e}")),
+            };
+            let file = tokio::fs::File::open(&path).await.unwrap();
+            if cut == 0 {
+                let state = transfer::push(send, recv, &head, file, |_| {}, &Cancel::new()).await;
+                say(format!(
+                    "state={state:?} ms={}",
+                    started.elapsed().as_millis()
+                ));
+            } else {
+                use tokio::io::AsyncReadExt;
+                write_frame(&mut send, &head).await.unwrap();
+                let mut buf = vec![0u8; cut as usize];
+                let got = file.take(cut).read_exact(&mut buf).await.is_ok();
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut send, &buf).await;
+                // Cut halfway: the stream is reset, not finished.
+                let _ = send.reset(quinn::VarInt::from_u32(7));
+                say(format!("cut after={cut} read={got}"));
+            }
+            drop(permit);
+        }
+        other => say(format!("unknown command {}", other.len())),
+    }
 }

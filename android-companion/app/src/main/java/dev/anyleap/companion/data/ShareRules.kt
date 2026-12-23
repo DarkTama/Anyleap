@@ -18,6 +18,12 @@ fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean
     return scheme == "content" && host.isNotEmpty() && host != ownPackage && !host.startsWith("$ownPackage.")
 }
 
+/**
+ * The system's media store. With the photos permission this app can open its uris whoever sends
+ * them, so a sender must show it may read them itself (see ShareActivity).
+ */
+fun isMediaUri(authority: String?): Boolean = authority?.substringAfterLast('@') == "media"
+
 fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
 
 /**

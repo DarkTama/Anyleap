@@ -114,4 +114,13 @@ class ShareRulesTest {
         assertTrue(uriAllowed("content", "0@com.example.gallery.files", "dev.anyleap.companion"))
         assertFalse(uriAllowed("content", "0@", "dev.anyleap.companion"))
     }
+
+    @Test
+    fun the_media_store_is_recognised_with_or_without_a_user_id() {
+        assertTrue(isMediaUri("media"))
+        assertTrue(isMediaUri("0@media"))
+        assertFalse(isMediaUri("media.files"))
+        assertFalse(isMediaUri("0@com.example.media"))
+        assertFalse(isMediaUri(null))
+    }
 }

@@ -35,6 +35,8 @@ import dev.anyleap.companion.ui.Screen
 import dev.anyleap.companion.ui.settle
 import dev.anyleap.companion.ui.apps.ForwardedAppsScreen
 import dev.anyleap.companion.ui.home.HomeScreen
+import dev.anyleap.companion.ui.photos.PhotosModel
+import dev.anyleap.companion.ui.photos.PhotosScreen
 import dev.anyleap.companion.ui.onboarding.OnboardingScreen
 import dev.anyleap.companion.ui.onboarding.onboardingRows
 import dev.anyleap.companion.ui.onboarding.requiredLeft
@@ -148,6 +150,7 @@ class MainActivity : ComponentActivity() {
             mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
         var pairedName by rememberSaveable { mutableStateOf("") }
+        val photosModel = remember { PhotosModel(app.mediaAccess) }
         LaunchedEffect(screen, hasHome) { screen = settle(screen, hasHome) }
         // The window is hidden from Recents and screenshots while a Money screen is up and the lock is on.
         val lockOn by app.moneyPrefs.lockOn.collectAsStateWithLifecycle()
@@ -166,8 +169,11 @@ class MainActivity : ComponentActivity() {
                 app.pcStore, app.unpairStore, app.link, app.debug, app.forwardingStore,
                 onOpenApps = { screen = Screen.Apps },
                 onOpenMoney = { screen = Screen.Money },
+                onOpenPhotos = { screen = Screen.Photos },
+                photos = photosModel,
                 onPairAnother = { screen = Screen.Pair },
             )
+            Screen.Photos -> PhotosScreen(photosModel, onBack = { screen = Screen.Home })
             Screen.Apps -> ForwardedAppsScreen(app.forwardingStore, app.forwarding, onBack = { screen = Screen.Home })
             Screen.Pair -> {
                 val back = if (!hasHome) null else ({ screen = Screen.Home })

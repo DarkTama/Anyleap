@@ -2081,6 +2081,27 @@ mod tests {
         link.shutdown();
     }
 
+    /// What a PC may see can change while the mode stays (a picture picked or removed): the app
+    /// says it again and the PC is told again, so it asks for the list anew.
+    #[test]
+    fn the_same_media_mode_is_sent_again_when_the_app_says_it_again() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_media_access(MediaMode::Chosen);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, _s, mut recv) = rt.block_on(welcome(&ea));
+        let told = PhoneMsg::MediaAccess {
+            mode: MediaMode::Chosen,
+        };
+        assert_eq!(rt.block_on(next(&mut recv)), told);
+        link.set_media_access(MediaMode::Chosen);
+        assert_eq!(rt.block_on(next(&mut recv)), told);
+        link.set_media_access(MediaMode::Chosen);
+        assert_eq!(rt.block_on(next(&mut recv)), told);
+        link.shutdown();
+    }
+
     #[test]
     fn a_text_goes_to_the_pc_on_a_stream_of_its_own() {
         let rt = tokio::runtime::Runtime::new().unwrap();

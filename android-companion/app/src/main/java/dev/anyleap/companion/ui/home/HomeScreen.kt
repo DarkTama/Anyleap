@@ -54,6 +54,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.R
+import dev.anyleap.companion.data.modeOf
+import dev.anyleap.companion.data.photosSummary
+import dev.anyleap.companion.ui.photos.PhotosModel
 import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.Latency
@@ -89,8 +92,15 @@ fun HomeScreen(
     forwardingStore: ForwardingStore,
     onOpenApps: () -> Unit,
     onOpenMoney: () -> Unit,
+    onOpenPhotos: () -> Unit,
+    photos: PhotosModel,
     onPairAnother: () -> Unit,
 ) {
+    // The system's answer about photos may have changed while the app was away.
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { photos.refresh() }
+    val photoChoice by photos.choice.collectAsStateWithLifecycle()
+    val photoPicked by photos.picked.collectAsStateWithLifecycle()
+    val photoPerms by photos.perms.collectAsStateWithLifecycle()
     val pcs by store.changes.collectAsStateWithLifecycle()
     val pending by removals.changes.collectAsStateWithLifecycle()
     val states by link.states.collectAsStateWithLifecycle()
@@ -147,6 +157,11 @@ fun HomeScreen(
             // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
             if (pcs.isNotEmpty() && Build.VERSION.SDK_INT >= 33) {
                 item(key = "tile") { ClipboardTileCard() }
+            }
+            if (pcs.isNotEmpty()) {
+                item(key = "photos") {
+                    PhotosRow(photosSummary(photoChoice, modeOf(photoChoice, photoPerms), photoPicked.size), onOpenPhotos)
+                }
             }
             if (pcs.isNotEmpty()) {
                 item(key = "forwarding") { ForwardingCard(forwardingSummary(blocked), blocked == null, onOpenApps) }
@@ -254,6 +269,19 @@ private fun PcCard(
                 }
             }
             TextButton(onOpenSettings) { Text("Open Developer options") }
+        }
+    }
+}
+
+@Composable
+private fun PhotosRow(summary: String, onOpen: () -> Unit) {
+    InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = onOpen)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Photos for your PCs", style = MaterialTheme.typography.titleSmall)
+                Muted(summary)
+            }
+            LineIcon(R.drawable.ic_back, Modifier.rotate(180f))
         }
     }
 }
