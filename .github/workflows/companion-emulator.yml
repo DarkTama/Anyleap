@@ -78,8 +78,10 @@ jobs:
           import json
           for line in open("build.json"):
               m = json.loads(line)
-              if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and "lib" in m.get("target", {}).get("kind", []) and m.get("executable"):
-                  open("dev-server-path", "w").write(m["executable"])
+              if m.get("reason") == "compiler-artifact" and m.get("executable"):
+                  print("artifact", m["target"]["name"], m["target"]["kind"], m.get("profile", {}).get("test"))
+                  if m["target"]["name"].startswith("anyleap") and m.get("profile", {}).get("test"):
+                      open("dev-server-path", "w").write(m["executable"])
           PY
           test -s dev-server-path
 
