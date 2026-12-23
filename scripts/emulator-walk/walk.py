@@ -93,10 +93,9 @@ def wait_indexed(want, timeout):
     return count
 
 
-def pair(start=True):
+def pair():
     """Walks onboarding and the pairing screen of a fresh install. True once the PC shows the phone connected."""
-    if start:
-        start_app()
+    start_app()
     end = time.time() + 150
     typed_addr = typed_pin = False
     while time.time() < end and not dev.connected():
@@ -1167,7 +1166,14 @@ def part_install():
         time.sleep(1)
     shot("install-opened")
     check("install-opened-by-pc", opened, f"focus={focus().strip()[:160]}")
-    paired = pair(start=False)
+    # Same two required onboarding permissions setup() grants; no adb install is run.
+    if API >= 33:
+        shell(f"pm grant {PKG} android.permission.POST_NOTIFICATIONS")
+    shell(f"cmd notification allow_listener {PKG}/{PKG}.platform.CompanionNotificationListener")
+    # Pause and resume the already-installed app so OnboardingScreen re-reads the grants.
+    shell("input keyevent 3")
+    time.sleep(1)
+    paired = pair()
     shot("install-paired")
     check("install-pairing", paired, "the phone never showed as connected or Home never came up")
     check("install-connected", dev.connected(), f"status={dev.last_status()}")
