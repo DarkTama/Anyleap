@@ -192,6 +192,16 @@ public class A extends Instrumentation {
         for (int i = 0; i < up && target.getParent() != null; i++) {
             target = target.getParent();
         }
+        if ("true".equals(arg("auto_parent", "false")) && code == AccessibilityNodeInfo.ACTION_CLICK && !target.isClickable()) {
+            AccessibilityNodeInfo cur = target;
+            for (int i = 0; i < 5 && cur != null; i++) {
+                if (cur.isClickable()) {
+                    target = cur;
+                    break;
+                }
+                cur = cur.getParent();
+            }
+        }
         boolean ok = target.performAction(code);
         Rect r = new Rect();
         target.getBoundsInScreen(r);

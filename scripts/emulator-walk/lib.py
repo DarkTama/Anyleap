@@ -156,8 +156,11 @@ def send_ctrl_a():
     kbds.sort(key=lambda d: (0 if any(k in d[1].lower() for k in ("keyboard", "qwerty", "virtio", "at translated")) else 1, d[0]))
     dev = kbds[0][0]
     shell(
-        f"d={dev}; sendevent $d 1 29 1; sendevent $d 0 0 0; sendevent $d 1 30 1; sendevent $d 0 0 0; "
-        f"sleep 0.1; sendevent $d 1 30 0; sendevent $d 0 0 0; sendevent $d 1 29 0; sendevent $d 0 0 0"
+        f"d={dev}; "
+        f"sendevent $d 4 4 29; sendevent $d 1 29 1; sendevent $d 0 0 0; sleep 0.05; "
+        f"sendevent $d 4 4 30; sendevent $d 1 30 1; sendevent $d 0 0 0; sleep 0.15; "
+        f"sendevent $d 4 4 30; sendevent $d 1 30 0; sendevent $d 0 0 0; sleep 0.05; "
+        f"sendevent $d 4 4 29; sendevent $d 1 29 0; sendevent $d 0 0 0"
     )
     return True, f"sendevent {dev} ({kbds[0][1]})"
 
