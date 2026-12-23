@@ -101,8 +101,7 @@ def pair():
             pin = dev.pair_window() or dev.first_pin()
             box = next((n for n in nodes if n.desc.startswith("PIN,")), None)
             if box and pin:
-                tap(box)
-                shell(f"input text {pin}")
+                type_pin(box, pin)
                 typed_pin = True
                 time.sleep(1)
                 tap_label("Pair", timeout=10, exact=True)
@@ -123,11 +122,27 @@ def pair():
     if not ok:
         print("DEBUG screen:", labels(), flush=True)
         shot("pairing-stuck")
+        crash = adb("logcat", "-d", "-b", "crash").splitlines()
+        print("DEBUG crash log:", [l.split(": ", 1)[-1][:160] for l in crash[:14]], flush=True)
+        print("DEBUG app abi/pid:", shell(f"pidof {PKG}").strip(), shell("getprop ro.product.cpu.abilist").strip(), flush=True)
         return False
     # The app now shows "Paired with ..." until Done is tapped.
     if visible("Paired with", 20):
         tap_label("Done", timeout=10, exact=True)
     return visible("Your PCs", 20)
+
+
+def type_pin(box, pin):
+    """Digit by digit, checked: a fast `input text` can drop a digit."""
+    for _ in range(3):
+        tap(box)
+        for d in pin:
+            shell(f"input text {d}")
+            time.sleep(0.4)
+        if any(n.desc.startswith("PIN, 6 of 6") for n in dump()):
+            return
+        for _ in range(8):
+            shell("input keyevent 67")
 
 
 def prepare():
@@ -215,6 +230,19 @@ def check_original_pair(ids, tag):
     check(f"{tag}-original-location-removed", ok, why)
 
 
+def sender_reads_gps(uri):
+    """Whether an app with photo access but no location permission still gets the location when it reads [uri] itself."""
+    if not SENDER_APK or "Success" not in adb("install", "-r", "-t", SENDER_APK, timeout=120):
+        return None
+    shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
+    shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE")
+    adb("logcat", "-c")
+    shell(f"am start -n test.walk.sender/.S --es u {uri} --es m read")
+    time.sleep(4)
+    out = adb("logcat", "-d", "-s", "WalkSender:*")
+    return "gps=true" if "gps=true" in out else "gps=false" if "gps=false" in out else out.strip()[-80:]
+
+
 # ---- parts ----------------------------------------------------------------------------------
 
 def part_photos():
@@ -235,6 +263,8 @@ def part_photos():
     check("all-ids-found", all(ids.values()), str(ids))
     line, _ = dev.ask(f"thumb|{ids['walk_a1.jpg']}|128")
     check("all-thumb", is_bytes(line), line)
+    probe = sender_reads_gps(f"content://media/external/images/media/{ids['walk_gps.jpg'].split(':')[1]}")
+    print(f"INFO platform: another app with photo access and no location permission reading the tagged picture itself: {probe}", flush=True)
     check_original_pair(ids, "all")
     # Mode change while connected: Off, then All again.
     open_photos()
@@ -287,7 +317,11 @@ def pick_all():
     time.sleep(5)
     picker = re.sub(r".*\{\S+ \S+ (\S+?)/.*", r"\1", focus()).strip()
     shot("picker")
-    thumbs = [n for n in dump() if "icon_thumbnail" in n.rid or n.desc.lower().startswith("photo")]
+    thumbs, seen = [], set()
+    for n in dump():
+        if ("icon_thumbnail" in n.rid or n.desc.lower().startswith("photo taken")) and n.box not in seen:
+            seen.add(n.box)
+            thumbs.append(n)
     for n in thumbs[:6]:
         tap(n)
         time.sleep(0.5)
@@ -415,7 +449,7 @@ def part_share():
 
     # An app with access (the shell).
     start = files_now()
-    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} -n {PKG}/.ui.share.ShareActivity")
+    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} --grant-read-uri-permission -n {PKG}/.ui.share.ShareActivity")
     time.sleep(2)
     shot("share")
     check("share-media-uri-from-app-with-access", sent_after(start), f"files_before={start} screen={labels()}")
@@ -439,7 +473,7 @@ def part_share():
         shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
         time.sleep(2)
         start = files_now()
-        shell(f"am start -n test.walk.sender/.S --es u {uri}")
+        shell(f"am start -n test.walk.sender/.S --es u {uri} --es g 1")
         check("share-media-uri-from-app-given-access-sent", sent_after(start), f"files_before={start} screen={labels()}")
     else:
         skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")
