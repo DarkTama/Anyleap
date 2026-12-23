@@ -34,6 +34,7 @@
 8. **Files from the PC always land in the phone's Download folder.** The existing "phone upload folder" setting belongs to the `adb` road and may point where the Companion may not write.
 9. **Apps** reuse `ForwardingApps` with a new `launcher` flag; icons are fetched one by one and cached on the PC. Opening an app still needs `adb` (design 10).
 10. **Which road the Gallery uses:** the Companion when it is connected, speaks version 7 and photos are not Off; otherwise `adb` while that is connected; otherwise the empty state from the mockup.
+11. **A connected PC that is too old for transfers** (below version 7) is shown on the share screen and by the tile as unavailable with "Update AnyLeap on this PC". It is not counted as the one connected PC.
 
 ## Review Focus
 
@@ -111,6 +112,7 @@ fn on_request_gone(&self, request: u64);                                        
 
 **Interfaces — Consumes:** Task 1. **Produces:** `LinkServer::request(device_id, FromPc) -> Result<(TransferAnswer, RecvStream), String>`; commands `phone_link_send_files(serial, paths)`, `phone_link_cancel_transfer(id)`; event `phone-link-transfer`.
 
+- [ ] Streams from the phone arrive through the handler hook Task 2 adds in `server.rs`. Streams the PC opens take a slot from the same `Slots` in `Peer`; the PC opens none towards a phone below version 7.
 - [ ] Receive: free-space check when the size is known, write to a hidden partial name in the receive folder, `unique_dest_path`, rename, then answer `Saved`. Partial files from a crash are removed at the next start (only this feature's own name pattern). Do not use `kvm::files::receive*`: those follow the shared-mouse clipboard and drag settings.
 - [ ] One notice per batch with "Open folder" (the last known batch wins after 2 s of quiet), one Activity Timeline entry. Text: decision 7, in `kvm/clipboard.rs` (`set_clipboard_text` variant with `ExcludeClipboardContentFromMonitorProcessing`; the sync loop skips a clipboard that has it), with a unit test for the skip decision. The two-PC check goes on the manual list.
 - [ ] Send: files only, folders are refused with a message; each reports its own result. A drop goes over the Companion when it is connected with version 7, else over `adb` as today.
