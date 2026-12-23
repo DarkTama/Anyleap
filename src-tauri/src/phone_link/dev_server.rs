@@ -89,16 +89,18 @@ async fn dev_server() {
     .unwrap();
 
     let mut store = VaultStore::new_with_dir(dir.join("vault"));
-    store
-        .apply_config(
-            NotificationStorageConfig {
-                history_enabled: true,
-                transaction_retention: TransactionRetention::Forever,
-                ..Default::default()
-            },
-            1_700_000_000,
-        )
-        .unwrap();
+    // The encrypted vault exists only on Windows: elsewhere (the emulator walk on a Linux runner)
+    // the stand-in runs without Money rows.
+    if let Err(e) = store.apply_config(
+        NotificationStorageConfig {
+            history_enabled: true,
+            transaction_retention: TransactionRetention::Forever,
+            ..Default::default()
+        },
+        1_700_000_000,
+    ) {
+        println!("DEV money vault unavailable: {}", e.len());
+    }
     let vault = Arc::new(Mutex::new(store));
     let access = vault.clone();
     link.set_money_vault(Arc::new(move |f| f(&mut access.lock().unwrap())));

@@ -12,6 +12,7 @@ ANYLEAP_DEV_PORT=7710 ANYLEAP_DEV_SECONDS=3000 ANYLEAP_DEV_DIR="$W/dev" RUST_MIN
   "$BIN" phone_link::dev_server::dev_server --ignored --nocapture --exact > "$W/dev.log" 2>&1 &
 DEV=$!
 sleep 5
+if ! kill -0 $DEV 2>/dev/null; then mkdir -p walk-out; cp "$W/dev.log" walk-out/dev-server.log; cat "$W/dev.log"; echo 'FAIL stand-in-pc did not start'; exit 1; fi
 python3 -u "$HERE/walk.py" "$APK" "$W/dev" "$W/dev.log" "$W/media"
 CODE=$?
 kill $DEV 2>/dev/null
