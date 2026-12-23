@@ -217,7 +217,12 @@ def select_all():
         return None
     time.sleep(3)
     shot("photos-all")
-    line, rows = listing()
+    # The store may still be scanning when the mode changes: ask again for a while before calling it empty.
+    for _ in range(12):
+        line, rows = listing()
+        if "answer=List" in line and len(rows) >= len(IMAGES):
+            break
+        time.sleep(5)
     if not ("answer=List" in line and len(rows) >= len(IMAGES)):
         perms = shell(f"dumpsys package {PKG}").count("granted=true")
         unproven("all-select", f"{line} granted_entries={perms} screen={labels()}")
@@ -441,7 +446,7 @@ def pick_tiles(tiles):
         y -= (300 if n.text else 90) if above else 0
         shell(f"input {source} swipe {x} {y} {x} {y} {hold}" if hold else f"input {source} tap {x} {y}")
 
-    ways = [(f"{source} {how}", source, above, hold)
+    ways = [(f"{source} {how}", source, above, 0)
             for above, how in ((False, "tap"), (True, "tap-on-picture"))
             for source in ("touchscreen", "mouse")] + [("long-press", "touchscreen", False, 900), ("long-press-on-picture", "touchscreen", True, 900)]
     use = None
