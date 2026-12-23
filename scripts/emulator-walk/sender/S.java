@@ -1,10 +1,14 @@
 package test.walk.sender;
 
 import android.app.Activity;
+import android.app.AutomaticZenRule;
+import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.service.notification.Condition;
 import android.util.Log;
 import java.io.InputStream;
 
@@ -17,6 +21,21 @@ public class S extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // m=dnd: an automatic Do Not Disturb rule of this app, switched on, like a schedule that is running.
+        if ("dnd".equals(getIntent().getStringExtra("m"))) {
+            try {
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                Uri id = Uri.parse("condition://test.walk.sender/rule");
+                String rule = nm.addAutomaticZenRule(new AutomaticZenRule("walk rule", null,
+                    new ComponentName(this, S.class), id, null, NotificationManager.INTERRUPTION_FILTER_PRIORITY, true));
+                nm.setAutomaticZenRuleState(rule, new Condition(id, "walk", Condition.STATE_TRUE));
+                Log.i("WalkSender", "dnd rule on");
+            } catch (Exception e) {
+                Log.i("WalkSender", "dnd rule failed " + e.getClass().getSimpleName());
+            }
+            finish();
+            return;
+        }
         Uri uri = Uri.parse(getIntent().getStringExtra("u"));
         if ("read".equals(getIntent().getStringExtra("m"))) {
             try (InputStream in = getContentResolver().openInputStream(uri)) {

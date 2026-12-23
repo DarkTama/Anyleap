@@ -7,7 +7,8 @@ import java.lang.reflect.InvocationTargetException
  * `CLASSPATH=<apk> app_process / dev.anyleap.companion.shell.EndDnd`, started by the desktop over adb.
  * `cmd notification set_dnd off` leaves such a rule on. It is not an app component and takes no
  * arguments. The rule stays enabled and starts again at its next window; no setting of any rule
- * is changed. It prints `ended=<count>` or `failed=<exception class>`, never a rule name.
+ * is changed. Android 15 and later end a rule by its id; 14 and lower have no such call, and there
+ * turning Do Not Disturb off snoozes every running rule until its window is over. It prints `ended=<count>` or `failed=<exception class>`, never a rule name.
  */
 object EndDnd {
     private const val STATE_FALSE = 0
@@ -19,8 +20,7 @@ object EndDnd {
 
     private fun run(): String {
         val manager = notificationManager()
-        val ids = ruleIds(invoke(manager, "getAutomaticZenRules"))
-        return endActive(ids, { id -> invoke(manager, "getAutomaticZenRuleState", id) as Int }, { id -> end(manager, id) })
+        return endRunning(manager) { id -> end(manager, id) }
     }
 
     /** Off from the user's side, so it stays off until the schedule's window is over. */
@@ -41,12 +41,34 @@ object EndDnd {
         return Class.forName("android.app.INotificationManager\$Stub").getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder)
             ?: error("no notification service")
     }
+}
 
-    private fun invoke(target: Any, name: String, vararg args: Any?): Any? {
-        val method = target.javaClass.methods.firstOrNull { it.name == name && it.parameterTypes.size == args.size }
-            ?: throw NoSuchMethodException(name)
-        return method.invoke(target, *args)
+private const val INTERRUPTION_FILTER_ALL = 1
+
+private fun invoke(target: Any, name: String, vararg args: Any?): Any? {
+    val method = target.javaClass.methods.firstOrNull { it.name == name && it.parameterTypes.size == args.size }
+        ?: throw NoSuchMethodException(name)
+    // The class itself may be private (a test's stand-in); the method is public.
+    method.isAccessible = true
+    return method.invoke(target, *args)
+}
+
+/**
+ * Ends what is running on [manager], the system's notification service, and says how many rules.
+ * Which way is decided by the methods it has, not by the version number: by id with [endById], or,
+ * where rules have no id calls (Android 14 and lower), by turning Do Not Disturb off as a user does.
+ */
+fun endRunning(manager: Any, endById: (String) -> Unit): String {
+    val names = manager.javaClass.methods.map { it.name }.toSet()
+    if ("getAutomaticZenRules" in names && "getAutomaticZenRuleState" in names) {
+        val ids = ruleIds(invoke(manager, "getAutomaticZenRules"))
+        return endActive(ids, { id -> invoke(manager, "getAutomaticZenRuleState", id) as Int }, endById)
     }
+    val rules = invoke(manager, "getZenRules") as? List<*> ?: error("no rules")
+    // Enabled, not snoozed, and its condition says it is on: the system's own test.
+    val running = rules.count { invoke(it ?: error("unexpected rule"), "isAutomaticActive") as Boolean }
+    if (running > 0) invoke(manager, "setInterruptionFilter", "com.android.shell", INTERRUPTION_FILTER_ALL)
+    return "ended=$running"
 }
 
 /** What to print for [block]: its answer, or `failed=` and the class of what went wrong. */

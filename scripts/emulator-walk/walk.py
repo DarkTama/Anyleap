@@ -1122,6 +1122,26 @@ def part_extras():
     path = shell(f"pm path {PKG}").strip().replace("package:", "")
     out = shell(f"CLASSPATH={path} app_process / dev.anyleap.companion.shell.EndDnd", timeout=60).strip()
     check("enddnd-answers-through-app_process", re.fullmatch(r"ended=\d+", out) is not None, out[:80])
+    # A made-up automatic rule of the test app, switched on: the helper must end it.
+    def zen():
+        return shell("settings get global zen_mode").strip()
+
+    if not SENDER_APK or "Success" not in adb("install", "-r", "-t", SENDER_APK, timeout=120):
+        unproven("enddnd-ends-a-running-rule", "no test sender app")
+    else:
+        shell("cmd notification allow_dnd test.walk.sender")
+        shell("logcat -c")
+        shell("am start -n test.walk.sender/.S --es m dnd")
+        dev.wait(lambda: zen() != "0", 20)
+        before = zen()
+        if before in ("0", ""):
+            unproven("enddnd-ends-a-running-rule", f"the rule did not turn Do Not Disturb on: zen={before} log={shell('logcat -d -s WalkSender:I').strip()[-160:]}")
+        else:
+            out = shell(f"CLASSPATH={path} app_process / dev.anyleap.companion.shell.EndDnd", timeout=60).strip()
+            dev.wait(lambda: zen() == "0", 10)
+            after = zen()
+            check("enddnd-ends-a-running-rule", out == "ended=1" and after == "0", f"answer={out[:80]} zen_before={before} zen_after={after}")
+        adb("uninstall", "test.walk.sender")
     # One made-up notification from the shell: forwarded by default, so it reaches the PC.
     before = stat("notifs")
     shell("cmd notification post -S bigtext -t Walk walk-tag 'made-up walk text'")

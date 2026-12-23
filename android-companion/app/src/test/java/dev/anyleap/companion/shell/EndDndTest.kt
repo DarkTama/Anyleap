@@ -57,4 +57,42 @@ class EndDndTest {
         )
         assertEquals("ended=0", answerOf { "ended=0" })
     }
+
+    private class OldRule(private val active: Boolean) {
+        @Suppress("unused") fun isAutomaticActive() = active
+    }
+
+    /** Android 14 and lower: no rule map and no rule state, only the list of rules. */
+    private class OldManager(private val rules: List<Any>) {
+        val filters = mutableListOf<Pair<String, Int>>()
+        @Suppress("unused") fun getZenRules(): List<Any> = rules
+        @Suppress("unused") fun setInterruptionFilter(pkg: String, filter: Int) { filters += pkg to filter }
+    }
+
+    private class NewManager {
+        @Suppress("unused") fun getAutomaticZenRules(): Map<String, Any> = linkedMapOf("on" to Any(), "off" to Any())
+        @Suppress("unused") fun getAutomaticZenRuleState(id: String): Int = if (id == "on") 1 else 0
+    }
+
+    @Test
+    fun an_old_system_ends_running_rules_by_turning_do_not_disturb_off() {
+        val manager = OldManager(listOf(OldRule(true), OldRule(false), OldRule(true)))
+        assertEquals("ended=2", endRunning(manager) { error("not on an old system: $it") })
+        // 1 is INTERRUPTION_FILTER_ALL, sent once: it snoozes every rule that is running.
+        assertEquals(listOf("com.android.shell" to 1), manager.filters)
+    }
+
+    @Test
+    fun an_old_system_with_nothing_running_is_left_alone() {
+        val manager = OldManager(listOf(OldRule(false)))
+        assertEquals("ended=0", endRunning(manager) { error("no") })
+        assertTrue(manager.filters.isEmpty())
+    }
+
+    @Test
+    fun a_new_system_ends_each_running_rule_by_id() {
+        val ended = mutableListOf<String>()
+        assertEquals("ended=1", endRunning(NewManager()) { ended += it })
+        assertEquals(listOf("on"), ended)
+    }
 }
