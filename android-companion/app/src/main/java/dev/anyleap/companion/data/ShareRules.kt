@@ -58,11 +58,33 @@ fun callerReadsMedia(granted: Boolean, collection: String?, holdsImages: Boolean
  * not covered. Only for the media store, and only for the uris [isMediaRow] accepts: the store forces a
  * per-uri check, so the sender is asked even when this app already holds access. For other providers
  * the system may skip that check. On Android 11 and lower any app can grant any media uri, so this
- * proves nothing there: call it only where [callerCheckable] is true (Android 15 and later).
+ * proves nothing there: call it only where [mediaProof] asks for a grant (Android 12 and later).
  * [readFlag] is `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
  */
 fun grantedByIntent(flags: Int, clipUris: List<String>, uri: String, readFlag: Int = 1): Boolean =
     flags and readFlag != 0 && uri in clipUris
+
+/** What shows that the sender of a media uri may read it. */
+enum class MediaProof { None, Grant, GrantOrCaller }
+
+/**
+ * Android 12 to 14 check the sender of a read grant but do not name it, so only the grant counts
+ * (an ordinary share gets one from the platform). From 15 the caller can be asked too. Android 11
+ * and lower prove nothing: the countdown is the guard there.
+ */
+fun mediaProof(sdk: Int): MediaProof = when {
+    callerCheckable(sdk) -> MediaProof.GrantOrCaller
+    sdk >= 31 -> MediaProof.Grant
+    else -> MediaProof.None
+}
+
+/** Whether every one of [uris] has the proof [sdk] asks for. [callerReads] is only called from Android 15. */
+fun <T> mediaProven(sdk: Int, uris: List<T>, granted: (T) -> Boolean, callerReads: (T) -> Boolean): Boolean =
+    when (mediaProof(sdk)) {
+        MediaProof.None -> true
+        MediaProof.Grant -> uris.all(granted)
+        MediaProof.GrantOrCaller -> uris.all { granted(it) || callerReads(it) }
+    }
 
 fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
 

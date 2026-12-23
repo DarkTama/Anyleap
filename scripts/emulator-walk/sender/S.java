@@ -15,7 +15,9 @@ import java.io.InputStream;
 /**
  * A test-only app, built only in the emulator workflow. With `m=read` it reads the uri itself and
  * logs whether the copy it got still carries a location (what Android hands an app that has no
- * location permission). Otherwise it shares the uri it is given; `g=1` adds a read grant.
+ * location permission). Otherwise it shares the uri it is given (`u2`: a second one, as
+ * ACTION_SEND_MULTIPLE). `p=1` is a plain share: the uris in the extra only, so the system makes
+ * the clip and adds the read grant itself.
  */
 public class S extends Activity {
     @Override
@@ -52,12 +54,21 @@ public class S extends Activity {
             finish();
             return;
         }
-        Intent i = new Intent(Intent.ACTION_SEND);
+        String second = getIntent().getStringExtra("u2");
+        boolean plain = "1".equals(getIntent().getStringExtra("p"));
+        Intent i = new Intent(second == null ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE);
         i.setType("image/jpeg");
-        i.putExtra(Intent.EXTRA_STREAM, uri);
+        if (second == null) {
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+        } else {
+            i.putParcelableArrayListExtra(Intent.EXTRA_STREAM,
+                new java.util.ArrayList<Uri>(java.util.Arrays.asList(uri, Uri.parse(second))));
+        }
         if ("1".equals(getIntent().getStringExtra("c"))) {
             // The way a gallery shares: through the system share sheet, with a read grant.
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (!plain) {
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
             try {
                 startActivity(Intent.createChooser(i, null));
             } catch (Exception e) {
@@ -68,7 +79,13 @@ public class S extends Activity {
         }
         // Its own clip: without one the system adds a read grant (and refuses an app that cannot give it),
         // so this is how an app shares a uri without any grant.
-        i.setClipData(android.content.ClipData.newRawUri("", uri));
+        if (!plain) {
+            android.content.ClipData clip = android.content.ClipData.newRawUri("", uri);
+            if (second != null) {
+                clip.addItem(new android.content.ClipData.Item(Uri.parse(second)));
+            }
+            i.setClipData(clip);
+        }
         // f=1: the sender asks for a read grant of its own for that clip, whatever it may read.
         if ("1".equals(getIntent().getStringExtra("f"))) {
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);

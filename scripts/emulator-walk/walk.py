@@ -1020,17 +1020,16 @@ def part_share():
     shot("share-without-access")
     refused = "not allowed to share" in " | ".join(labels())
     time.sleep(6)
-    if API >= 35:
+    if API >= 31:
         check("share-media-uri-from-app-without-access-refused", refused and files_now() == start, f"refused_text={refused} files_before={start} after={files_now()}")
     else:
-        skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")
-    # The sender asks for a read grant of a media uri for the Companion, which holds the photo permission itself
-    # (All mode): the system must refuse the start or the Companion the item. Nothing may reach the PC. The store
-    # answers "granted" to any app for the thumbnail shapes, so for those only the Companion's rule can refuse.
-    for label, target in (("photo", uri), ("thumbnail-path", f"{uri}/thumbnail"), ("thumbnail-row", f"content://media/external/images/thumbnails/{n}")):
+        skip("share-media-uri-from-app-without-access", f"API {API}: known limit, nothing shows who may read below Android 12, only the countdown guards")
+
+    def refused_start(uri, extra, label):
+        """A start that must send nothing: the system refuses it, or the share screen refuses the item."""
         shell("logcat -c")
         start = files_now()
-        start_sender(target, "--es f 1")
+        start_sender(uri, extra)
         end = time.time() + 25
         while time.time() < end and "not allowed to share" not in " | ".join(labels()) and "start failed" not in shell("logcat -d -s WalkSender:I"):
             time.sleep(2)
@@ -1039,51 +1038,91 @@ def part_share():
         system_refused = "start failed SecurityException" in sender_log
         screen_refused = "not allowed to share" in " | ".join(labels())
         print(f"INFO forged-grant {label}: system_refused_the_start={system_refused} companion_refused_the_item={screen_refused}", flush=True)
+        return start, system_refused, screen_refused, sender_log.strip()[-160:]
+
+    # A second photo, for the shares of several files.
+    second = next((v.split(":")[1] for f, v in ids_by_name(rows).items() if f.endswith(".jpg") and v and v != rows[0][0]), None)
+    uri2 = f"content://media/external/images/media/{second}"
+    # The sender asks for a read grant of a media uri for the Companion, which holds the photo permission itself
+    # (All mode): the system must refuse the start or the Companion the item. Nothing may reach the PC. The store
+    # answers "granted" to any app for the thumbnail shapes, so for those only the Companion's rule can refuse.
+    for label, target in (("photo", uri), ("thumbnail-path", f"{uri}/thumbnail"), ("thumbnail-row", f"content://media/external/images/thumbnails/{n}")):
+        start, system_refused, screen_refused, sender_log = refused_start(target, "--es f 1", label)
         if label == "photo" and API <= 30:
             # Android 11 never asks the store about a grant (UriGrantsManagerService ENABLE_DYNAMIC_PERMISSIONS=false),
-            # and below Android 15 the Companion cannot know the caller: only the countdown guards. Not a pass.
+            # and the Companion asks for no proof there: only the countdown guards. Not a pass.
             print(f"INFO known-limit share-{label}-forged-read-grant api={API}: photo_sent={files_now() > start} system_refused_the_start={system_refused}: any app can grant a media uri on this Android version", flush=True)
             continue
-        check(f"share-{label}-with-forged-read-grant-from-app-without-access-refused", (system_refused or screen_refused) and files_now() == start, f"files_before={start} after={files_now()} sender_log={sender_log.strip()[-160:]}")
+        check(f"share-{label}-with-forged-read-grant-from-app-without-access-refused", (system_refused or screen_refused) and files_now() == start, f"files_before={start} after={files_now()} sender_log={sender_log}")
+    if second is None:
+        unproven("share-two-media-uris", "no second photo row")
+    elif API <= 30:
+        print(f"INFO known-limit share-two-forged-read-grant api={API}: not run, any app can grant a media uri on this Android version", flush=True)
+    else:
+        start, system_refused, screen_refused, sender_log = refused_start(uri, f"--es u2 {uri2} --es f 1", "two-photos")
+        check("share-two-media-uris-with-forged-read-grant-from-app-without-access-refused", (system_refused or screen_refused) and files_now() == start, f"files_before={start} after={files_now()} sender_log={sender_log}")
     print("DEBUG grant:", shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES").strip()[:120], shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE").strip()[:120], flush=True)
     print("DEBUG granted:", [l.strip() for l in shell("dumpsys package test.walk.sender").splitlines() if "READ_MEDIA_IMAGES" in l and "granted" in l], flush=True)
     time.sleep(2)
     # Direct start by an app that holds the photo permission, and the way a gallery shares: the share sheet.
-    # The sender holds the photo permission but has no grant and does not say who it is: from Android 15 the
-    # screen cannot tell what it may read, so it refuses; before, the caller is unknown and the countdown guards.
-    start = files_now()
-    start_sender(uri)
-    if API >= 35:
+    def screen_refuses(name, extra):
+        start = files_now()
+        start_sender(uri, extra)
         end = time.time() + 25
         while time.time() < end and "not allowed to share" not in " | ".join(labels()):
             time.sleep(2)
-        check("share-media-uri-without-grant-from-app-hiding-its-identity-refused", "not allowed to share" in " | ".join(labels()) and files_now() == start, f"files_before={start} after={files_now()} screen={labels()}")
+        time.sleep(3)
+        check(name, "not allowed to share" in " | ".join(labels()) and files_now() == start, f"files_before={start} after={files_now()} screen={labels()}")
+
+    # The sender holds the photo permission but has no grant and does not say who it is: from Android 12 the
+    # screen cannot tell what it may read, so it refuses; before, nothing is proven and the countdown guards.
+    start = files_now()
+    if API >= 31:
+        screen_refuses("share-media-uri-without-grant-from-app-hiding-its-identity-refused", "")
     else:
+        start_sender(uri)
         check("share-media-uri-without-grant-from-app-hiding-its-identity-sent", sent_after(start), f"files_before={start} screen={labels()}")
     # The control for the forged cases above: with the photo permission the same start is a share that goes.
     start = files_now()
     start_sender(uri, "--es f 1")
     check("share-media-uri-with-read-grant-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
-    # The same sender, saying who it is: the photo permission of its uid counts.
+    # The same sender, saying who it is: from Android 15 the photo permission of its uid counts. Android 14
+    # takes the identity option but the screen has no caller to ask; Android 11 and lower ask for nothing.
+    if 31 <= API <= 34:
+        screen_refuses("share-media-uri-without-grant-from-app-with-photo-permission-refused", "--es i 1")
+    else:
+        start = files_now()
+        start_sender(uri, "--es i 1")
+        check("share-media-uri-without-grant-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    # A plain share, the extra only: the system makes the clip and adds the grant.
     start = files_now()
-    start_sender(uri, "--es i 1")
-    check("share-media-uri-without-grant-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
-    start = files_now()
-    start_sender(uri, "--es c 1")
-    end = time.time() + 25
-    while time.time() < end and files_now() == start:
-        nodes = dump()
-        if (b := find(nodes, "Send to PC", exact=True)):
-            tap(b)
-            time.sleep(2)
-        elif (b := find(nodes, "Just once")):
-            tap(b)
-        else:
-            if find(nodes, "Sharing image") or find(nodes, "Quick Share"):
-                shell("input swipe 540 1900 540 700 300")
-            time.sleep(2)
-    shot("share-sheet")
-    check("share-media-uri-through-the-share-sheet", sent_after(start, 30), f"files_before={start} screen={labels()}")
+    start_sender(uri, "--es p 1")
+    check("share-media-uri-plain-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    if second is not None:
+        start = files_now()
+        start_sender(uri, f"--es u2 {uri2} --es p 1")
+        check("share-two-media-uris-plain-sent", dev.wait(lambda: files_now() >= start + 2, 40), f"files_before={start} after={files_now()} screen={labels()}")
+
+    def share_sheet(name, extra):
+        start = files_now()
+        start_sender(uri, extra)
+        end = time.time() + 25
+        while time.time() < end and files_now() == start:
+            nodes = dump()
+            if (b := find(nodes, "Send to PC", exact=True)):
+                tap(b)
+                time.sleep(2)
+            elif (b := find(nodes, "Just once")):
+                tap(b)
+            else:
+                if find(nodes, "Sharing image") or find(nodes, "Quick Share"):
+                    shell("input swipe 540 1900 540 700 300")
+                time.sleep(2)
+        shot(name)
+        check(name, sent_after(start, 30), f"files_before={start} screen={labels()}")
+
+    share_sheet("share-media-uri-through-the-share-sheet", "--es c 1")
+    share_sheet("share-media-uri-plain-through-the-share-sheet", "--es c 1 --es p 1")
 
 
 def part_many():

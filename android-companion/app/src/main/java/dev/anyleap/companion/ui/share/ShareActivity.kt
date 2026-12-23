@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.annotation.RequiresApi
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -38,10 +39,10 @@ import dev.anyleap.companion.data.textTooLarge
 import dev.anyleap.companion.data.uriAllowed
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.platform.openShared
-import dev.anyleap.companion.data.callerCheckable
 import dev.anyleap.companion.data.grantedByIntent
 import dev.anyleap.companion.data.callerReadsMedia
 import dev.anyleap.companion.data.mediaCollection
+import dev.anyleap.companion.data.mediaProven
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -103,12 +104,9 @@ class ShareActivity : ComponentActivity() {
         setContent { AnyLeapTheme { Content() } }
     }
 
-    /** Whether the app that started this screen can read [uri] itself. From Android 15 (API 35) the caller is known; before, it is not. */
+    /** Whether the app that started this screen can read [uri] itself. Only Android 15 (API 35) and later tells who the caller is. */
+    @RequiresApi(35) // mediaProven asks only from there.
     private fun callerMayRead(uri: Uri): Boolean {
-        if (!callerCheckable(Build.VERSION.SDK_INT)) return true
-        val clip = runCatching { intent.clipData }.getOrNull()
-        val clipUris = (0 until (clip?.itemCount ?: 0)).mapNotNull { clip?.getItemAt(it)?.uri?.toString() }
-        if (grantedByIntent(intent.flags, clipUris, uri.toString(), Intent.FLAG_GRANT_READ_URI_PERMISSION)) return true
         val caller = runCatching { initialCaller }.getOrNull() ?: return false
         val granted = runCatching {
             caller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
@@ -148,7 +146,15 @@ class ShareActivity : ComponentActivity() {
             }
             // This app may read media uris itself once the user allowed photos: the sender must be
             // able to read them too, or the share could hand over a picture the sender cannot see.
-            if (found.any { isMediaUri(it.authority) && !(isMediaRow(it.pathSegments) && callerMayRead(it)) }) {
+            val media = found.filter { isMediaUri(it.authority) }
+            val clipUris = (0 until (clip?.itemCount ?: 0)).mapNotNull { clip?.getItemAt(it)?.uri?.toString() }
+            val proven = media.all { isMediaRow(it.pathSegments) } && mediaProven(
+                Build.VERSION.SDK_INT,
+                media,
+                granted = { grantedByIntent(intent.flags, clipUris, it.toString(), Intent.FLAG_GRANT_READ_URI_PERMISSION) },
+                callerReads = { callerMayRead(it) },
+            )
+            if (!proven) {
                 return Intake.Refused("Nothing was sent", "The other app is not allowed to share that picture.")
             }
             return Intake.Files(found)

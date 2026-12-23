@@ -176,4 +176,56 @@ class ShareRulesTest {
         assertFalse(isMediaRow(listOf("external/images", "media", "1", "x")))
         assertFalse(isMediaRow(emptyList()))
     }
+
+    @Test
+    fun `the proof a media uri needs depends on the Android version`() {
+        fun proof(sdk: Int) = mediaProof(sdk)
+        org.junit.Assert.assertEquals(MediaProof.None, proof(29))
+        org.junit.Assert.assertEquals(MediaProof.None, proof(30))
+        org.junit.Assert.assertEquals(MediaProof.Grant, proof(31))
+        org.junit.Assert.assertEquals(MediaProof.Grant, proof(34))
+        org.junit.Assert.assertEquals(MediaProof.GrantOrCaller, proof(35))
+        org.junit.Assert.assertEquals(MediaProof.GrantOrCaller, proof(36))
+    }
+
+    @Test
+    fun `one media uri passes with the proof its Android version asks for`() {
+        fun proven(sdk: Int, granted: Boolean, reads: Boolean) =
+            mediaProven(sdk, listOf("a"), granted = { granted }, callerReads = { reads })
+        assertTrue(proven(29, granted = false, reads = false))
+        assertTrue(proven(30, granted = false, reads = false))
+        for (sdk in listOf(31, 34)) {
+            assertTrue(proven(sdk, granted = true, reads = false))
+            assertFalse(proven(sdk, granted = false, reads = true))
+        }
+        for (sdk in listOf(35, 36)) {
+            assertTrue(proven(sdk, granted = true, reads = false))
+            assertTrue(proven(sdk, granted = false, reads = true))
+            assertFalse(proven(sdk, granted = false, reads = false))
+        }
+    }
+
+    @Test
+    fun `below Android 15 the caller is never asked`() {
+        for (sdk in listOf(29, 30, 31, 34)) {
+            mediaProven(sdk, listOf("a"), granted = { false }, callerReads = { error("no caller API on $sdk") })
+        }
+    }
+
+    @Test
+    fun `several media uris pass only when every one of them does`() {
+        val clip = listOf("content://media/external/images/media/1", "content://media/external/images/media/2")
+        val missing = clip + "content://media/external/images/media/3"
+        fun proven(sdk: Int, uris: List<String>, reads: (String) -> Boolean = { false }) =
+            mediaProven(sdk, uris, granted = { grantedByIntent(1, clip, it) }, callerReads = reads)
+        for (sdk in listOf(31, 34, 35, 36)) {
+            assertTrue(proven(sdk, clip))
+            // A stream that is not in the clip has no grant.
+            assertFalse(proven(sdk, missing))
+        }
+        assertTrue(proven(29, missing))
+        assertTrue(proven(30, missing))
+        assertTrue(proven(35, missing) { it.endsWith("/3") })
+        assertFalse(proven(34, missing) { true })
+    }
 }
