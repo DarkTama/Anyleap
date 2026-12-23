@@ -65,6 +65,9 @@ async fn dev_server() {
     let (o, b, c) = (overviews.clone(), batches.clone(), configs.clone());
     let launcher_apps = Arc::new(Mutex::new(Vec::<String>::new()));
     let la = launcher_apps.clone();
+    // The size of the phone's latest notification set (the walk's release run checks one arrives).
+    let notifs = Arc::new(AtomicUsize::new(0));
+    let nt = notifs.clone();
     let link = PhoneLink::new(&dir, SocketAddr::from(([127, 0, 0, 1], port)), move |e| {
         if let ServerEvent::ForwardingApps { apps, .. } = &e {
             *la.lock().unwrap() = apps
@@ -77,6 +80,9 @@ async fn dev_server() {
                 apps.len(),
                 la.lock().unwrap().len()
             );
+        }
+        if let ServerEvent::Notifications { items, .. } = &e {
+            nt.store(items.len(), Ordering::Relaxed);
         }
         let counter = match e {
             ServerEvent::Overview { .. } => &o,
@@ -162,7 +168,7 @@ async fn dev_server() {
             (all.len(), ignored)
         };
         println!(
-            "DEV t={}s phones={} connected={} overview={} batches={} configs={} rows={} ignored={} files={} texts={} bytes={} failed={}",
+            "DEV t={}s phones={} connected={} overview={} batches={} configs={} rows={} ignored={} notifs={} files={} texts={} bytes={} failed={}",
             started.elapsed().as_secs(),
             phones.len(),
             phones.iter().filter(|p| p.connected).count(),
@@ -171,6 +177,7 @@ async fn dev_server() {
             configs.load(Ordering::Relaxed),
             rows.0,
             rows.1,
+            notifs.load(Ordering::Relaxed),
             shared.files.load(Ordering::Relaxed),
             shared.texts.load(Ordering::Relaxed),
             shared.bytes.load(Ordering::Relaxed),

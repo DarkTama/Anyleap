@@ -11,6 +11,11 @@ on:
       - 'scripts/emulator-walk/**'
       - '.github/workflows/companion-emulator.yml'
   workflow_dispatch:
+    inputs:
+      apk:
+        description: 'Which build to walk: debug or release (empty: the word in scripts/emulator-walk/apk)'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,9 +29,24 @@ jobs:
     name: Build the APK and the stand-in PC
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      kind: ${{ steps.kind.outputs.kind }}
+      parts: ${{ steps.kind.outputs.parts }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The release run adds the part `extras`: what a shrunk build must still do.
+      - name: Decide which build to walk
+        id: kind
+        run: |
+          KIND="${{ inputs.apk }}"
+          [ -n "$KIND" ] || KIND=$(tr -d '[:space:]' < scripts/emulator-walk/apk)
+          case "$KIND" in debug|release) ;; *) echo "apk must be debug or release, not '$KIND'"; exit 1;; esac
+          PARTS='["photos","chosen","files","share","many"]'
+          [ "$KIND" = release ] && PARTS='["photos","chosen","files","share","many","extras"]'
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "parts=$PARTS" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux system dependencies
         run: |
@@ -56,6 +76,20 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./gradlew assembleDebug --no-daemon
+        working-directory: android-companion
+
+      # A throwaway key made here, with the same four variables the release workflow sets.
+      - name: Build the release APK
+        if: steps.kind.outputs.kind == 'release'
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/t.jks" -storepass throwaway1 -keypass throwaway1 -alias t -keyalg RSA -keysize 2048 -validity 2 -dname "CN=throwaway"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANYLEAP_ANDROID_KEYSTORE="$RUNNER_TEMP/t.jks" ANYLEAP_ANDROID_KEYSTORE_PASSWORD=throwaway1 ANYLEAP_ANDROID_KEY_ALIAS=t ANYLEAP_ANDROID_KEY_PASSWORD=throwaway1
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p ../walk-build/bundle
+          cp app/build/outputs/apk/release/app-release.apk ../walk-build/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk ../walk-build/bundle/companion.apk
+          cp app/build/outputs/apk/release/output-metadata.json ../walk-build/bundle/output-metadata.json
         working-directory: android-companion
 
       - name: Build the test sender app
@@ -97,13 +131,15 @@ jobs:
   walk:
     name: ${{ matrix.part }} on API ${{ matrix.api }}
     needs: build
+    env:
+      APK_KIND: ${{ needs.build.outputs.kind }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         api: [36, 34, 30]
-        part: [photos, chosen, files, share, many]
+        part: ${{ fromJSON(needs.build.outputs.parts) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -154,18 +190,32 @@ jobs:
           adb -s emulator-5554 shell getprop ro.build.version.sdk
           adb -s emulator-5554 shell getprop ro.product.cpu.abilist
 
+      # The release build is installed by the desktop's own install code: missing, current, another key, newer.
+      # The debug build has another key and serves as the one that must be refused. The test starts from an
+      # emulator without the app and `adb uninstall` clears what it leaves.
+      - name: Install test of the desktop (release build)
+        if: matrix.part == 'extras'
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          chmod +x walk-build/dev-server
+          adb -s emulator-5554 uninstall dev.anyleap.companion || true
+          ANYLEAP_E2E_SERIAL=emulator-5554 ANYLEAP_ADB="$(command -v adb)" \
+            ANYLEAP_E2E_APK="$PWD/walk-build/bundle" ANYLEAP_E2E_OTHER_KEY_APK="$PWD/walk-build/app-debug.apk" \
+            walk-build/dev-server on_an_emulator_missing_to_current --ignored --nocapture
+          adb -s emulator-5554 uninstall dev.anyleap.companion || true
+
       - name: Walk
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           chmod +x walk-build/dev-server
           pip install --quiet pillow
           export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk"
-          bash scripts/emulator-walk/run.sh walk-build/app-debug.apk walk-build/dev-server ${{ matrix.part }}
+          bash scripts/emulator-walk/run.sh "walk-build/app-$APK_KIND.apk" walk-build/dev-server ${{ matrix.part }}
 
       - name: Upload screenshots and the stand-in PC log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: walk-${{ matrix.part }}-api-${{ matrix.api }}
+          name: walk-${{ env.APK_KIND }}-${{ matrix.part }}-api-${{ matrix.api }}
           path: walk-out/
           if-no-files-found: ignore

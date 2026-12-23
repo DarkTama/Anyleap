@@ -625,8 +625,28 @@ def part_many():
     print(f"INFO many items={got(line)} list_ms={ms[1] if ms else '?'} json_bytes={size} app_pss_kb_before={before} after={after}", flush=True)
 
 
+def stat(name):
+    return int((re.search(name + r"=(\d+)", dev.last_status()) or [0, 0])[1])
+
+
+def part_extras():
+    """What a release (shrunk) build must still do: the shell entry point, one notification, one Money batch."""
+    if not prepare():
+        return
+    # The shell entry point the desktop starts over adb, by name: a shrunk build can drop it.
+    path = shell(f"pm path {PKG}").strip().replace("package:", "")
+    out = shell(f"CLASSPATH={path} app_process / dev.anyleap.companion.shell.EndDnd", timeout=60).strip()
+    check("enddnd-answers-through-app_process", re.fullmatch(r"ended=\d+", out) is not None, out[:80])
+    # One made-up notification from the shell: forwarded by default, so it reaches the PC.
+    before = stat("notifs")
+    shell("cmd notification post -S bigtext -t Walk walk-tag 'made-up walk text'")
+    check("notification-reaches-the-pc", dev.wait(lambda: stat("notifs") > before, 40), f"notifs_before={before} now={stat('notifs')} {dev.last_status()}")
+    # The Money queue answers a PC that asks: a batch arrives (rows cannot be counted here: the vault is Windows-only).
+    check("money-batch-reaches-the-pc", dev.wait(lambda: stat("batches") >= 1, 40), dev.last_status())
+
+
 def main():
-    {"photos": part_photos, "chosen": part_chosen, "files": part_files, "share": part_share, "many": part_many}[PART]()
+    {"photos": part_photos, "chosen": part_chosen, "files": part_files, "share": part_share, "many": part_many, "extras": part_extras}[PART]()
     finish()
 
 
