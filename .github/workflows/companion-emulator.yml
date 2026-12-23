@@ -46,7 +46,7 @@ jobs:
           [ -n "$KIND" ] || KIND=$(tr -d '[:space:]' < scripts/emulator-walk/apk)
           case "$KIND" in debug|release) ;; *) echo "apk must be debug or release, not '$KIND'"; exit 1;; esac
           PARTS='["photos","chosen","files","share","many"]'
-          [ "$KIND" = release ] && PARTS='["photos","chosen","files","share","many","extras"]'
+          [ "$KIND" = release ] && PARTS='["photos","chosen","files","share","many","extras","install"]'
           MATRIX=$(python3 - "$PARTS" <<'PY'
           import json, os, sys
           parts = json.loads(sys.argv[1])
@@ -234,7 +234,7 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           chmod +x walk-build/dev-server
           pip install --quiet pillow
-          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk" WALK_A11Y_APK="$PWD/walk-build/a11y.apk"
+          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk" WALK_A11Y_APK="$PWD/walk-build/a11y.apk" WALK_BUNDLE_DIR="$PWD/walk-build/bundle" WALK_OTHER_KEY_APK="$PWD/walk-build/app-debug.apk"
           bash scripts/emulator-walk/run.sh "walk-build/app-$APK_KIND.apk" walk-build/dev-server ${{ matrix.part }}
 
       - name: Upload screenshots and the stand-in PC log

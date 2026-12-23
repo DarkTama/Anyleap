@@ -12,6 +12,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -22,6 +24,9 @@ from lib import *
 APK, DEV_DIR, DEV_LOG, MEDIA, PART = sys.argv[1:6]
 SENDER_APK = os.environ.get("WALK_SENDER_APK", "")
 A11Y_APK = os.environ.get("WALK_A11Y_APK", "")
+DEV_BIN = os.environ.get("WALK_DEV_BIN", "")
+BUNDLE_DIR = os.environ.get("WALK_BUNDLE_DIR", "")
+OTHER_KEY_APK = os.environ.get("WALK_OTHER_KEY_APK", "")
 API = int(shell("getprop ro.build.version.sdk").strip() or 0)
 dev = Dev(DEV_DIR, DEV_LOG)
 BIG = {f: os.path.getsize(f"{MEDIA}/big/{f}") for f in os.listdir(f"{MEDIA}/big") if f.endswith((".jpg", ".mp4"))}
@@ -88,9 +93,10 @@ def wait_indexed(want, timeout):
     return count
 
 
-def pair():
+def pair(start=True):
     """Walks onboarding and the pairing screen of a fresh install. True once the PC shows the phone connected."""
-    start_app()
+    if start:
+        start_app()
     end = time.time() + 150
     typed_addr = typed_pin = False
     while time.time() < end and not dev.connected():
@@ -1103,8 +1109,74 @@ def part_extras():
     check("money-batch-reaches-the-pc", dev.wait(lambda: stat("batches") >= 1, 40), dev.last_status())
 
 
+def part_install():
+    """A clean emulator without the Companion goes to a paired phone, installed and opened by the PC code."""
+    for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        shell(f"settings put global {k} 0")
+    shell("input keyevent 82")
+    pm_before = shell(f"pm path {PKG}").strip()
+    if not check("install-starts-missing", pm_before == "", f"already installed: {pm_before[:120]}"):
+        return
+    if not (SERIAL.startswith("emulator-") and DEV_BIN and os.path.exists(DEV_BIN) and BUNDLE_DIR and os.path.isdir(BUNDLE_DIR)):
+        unproven("install-pc-test-passed", f"serial={SERIAL!r} dev_bin={DEV_BIN!r} bundle={BUNDLE_DIR!r}")
+        return
+    adb_bin = shutil.which("adb")
+    if not adb_bin:
+        unproven("install-pc-test-passed", "adb not found on PATH")
+        return
+    test_name = "phone_link::install::tests::on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app"
+    env = os.environ.copy()
+    env["ANYLEAP_E2E_SERIAL"] = SERIAL
+    env["ANYLEAP_ADB"] = adb_bin
+    env["ANYLEAP_E2E_APK"] = BUNDLE_DIR
+    if OTHER_KEY_APK and os.path.exists(OTHER_KEY_APK):
+        env["ANYLEAP_E2E_OTHER_KEY_APK"] = OTHER_KEY_APK
+    p = subprocess.run(
+        [DEV_BIN, "--ignored", "--exact", test_name, "--nocapture"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    out = (p.stdout or "") + (p.stderr or "")
+    for line in out.splitlines():
+        print(f"INFO pc-test: {line[:200]}", flush=True)
+    ran_one = bool(re.search(r"^running 1 test$", out, re.M))
+    passed_one = bool(re.search(r"^test result: ok\. 1 passed; 0 failed;", out, re.M))
+    ok = p.returncode == 0 and ran_one and passed_one
+    if not check("install-pc-test-passed", ok, f"rc={p.returncode} ran_one={ran_one} passed_one={passed_one}"):
+        return
+    meta_path = os.path.join(BUNDLE_DIR, "output-metadata.json")
+    meta = json.load(open(meta_path))
+    want_code = int(meta["elements"][0]["versionCode"])
+    want_name = str(meta["elements"][0]["versionName"]).strip()
+    pm_after = shell(f"pm path {PKG}").strip()
+    codes = shell(f"pm list packages --show-versioncode {PKG}").strip()
+    dump_pkg = shell(f"dumpsys package {PKG}")
+    code_ok = any(l.strip() == f"package:{PKG} versionCode:{want_code}" for l in codes.splitlines())
+    name_ok = any(l.strip() == f"versionName={want_name}" for l in dump_pkg.splitlines())
+    print(f"INFO installed want_code={want_code} want_name={want_name} codes={codes!r} pm_path_set={bool(pm_after)}", flush=True)
+    if not check("install-bundled-version", bool(pm_after) and code_ok and name_ok, f"codes={codes!r} name_ok={name_ok}"):
+        return
+    opened = False
+    end = time.time() + 20
+    while time.time() < end:
+        if PKG in focus():
+            opened = True
+            break
+        time.sleep(1)
+    shot("install-opened")
+    check("install-opened-by-pc", opened, f"focus={focus().strip()[:160]}")
+    paired = pair(start=False)
+    shot("install-paired")
+    check("install-pairing", paired, "the phone never showed as connected or Home never came up")
+    check("install-connected", dev.connected(), f"status={dev.last_status()}")
+    codes_after = shell(f"pm list packages --show-versioncode {PKG}").strip()
+    check("install-version-unchanged-after-pair", any(l.strip() == f"package:{PKG} versionCode:{want_code}" for l in codes_after.splitlines()), f"codes_after={codes_after!r}")
+
+
 def main():
-    {"photos": part_photos, "chosen": part_chosen, "files": part_files, "share": part_share, "many": part_many, "extras": part_extras}[PART]()
+    {"photos": part_photos, "chosen": part_chosen, "files": part_files, "share": part_share, "many": part_many, "extras": part_extras, "install": part_install}[PART]()
     finish()
 
 

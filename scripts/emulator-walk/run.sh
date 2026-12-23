@@ -7,6 +7,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d)
 export EMU_SERIAL=${EMU_SERIAL:-emulator-5554}
 export WALK_SHOTS=${WALK_SHOTS:-$PWD/walk-out/shots}
+export WALK_DEV_BIN="$BIN"
 MANY=0; [ "$PART" = many ] && MANY=2000
 python3 "$HERE/make_media.py" "$W/media" "$MANY"
 mkdir -p "$W/dev" walk-out

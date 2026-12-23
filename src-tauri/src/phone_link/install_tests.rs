@@ -698,6 +698,55 @@ fn a_serial_of_a_companion_only_phone_or_a_bad_one_is_refused() {
     assert!(check_serial("a b").is_err());
 }
 
+fn package_identity(dumpsys: &str) -> Vec<String> {
+    const KEYS: &[&str] = &[
+        "codePath=",
+        "userId=",
+        "appId=",
+        "versionCode=",
+        "versionName=",
+        "firstInstallTime=",
+        "lastUpdateTime=",
+        "signatures=",
+    ];
+    let mut lines: Vec<String> = dumpsys
+        .lines()
+        .map(str::trim)
+        .filter(|l| KEYS.iter().any(|k| l.starts_with(k)))
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn package_identity_keeps_install_timestamps_and_path() {
+    let dump = "\
+  Package [dev.anyleap.companion]
+    userId=10142
+    codePath=/data/app/~~abc/dev.anyleap.companion-1
+    versionCode=10300 minSdk=29 targetSdk=37
+    versionName=1.3.0
+    firstInstallTime=2026-12-24 00:00:00
+    lastUpdateTime=2026-12-24 00:00:00
+    signatures=PackageSignatures{abc}
+    unrelated=ignored
+";
+    let got = package_identity(dump);
+    assert_eq!(
+        got,
+        vec![
+            "codePath=/data/app/~~abc/dev.anyleap.companion-1",
+            "firstInstallTime=2026-12-24 00:00:00",
+            "lastUpdateTime=2026-12-24 00:00:00",
+            "signatures=PackageSignatures{abc}",
+            "userId=10142",
+            "versionCode=10300 minSdk=29 targetSdk=37",
+            "versionName=1.3.0",
+        ]
+    );
+}
+
 /// Needs an emulator: `ANYLEAP_E2E_SERIAL=emulator-5554`, `ANYLEAP_E2E_APK` (the bundled
 /// folder), `ANYLEAP_E2E_OTHER_KEY_APK` (a copy signed with another key) and `ANYLEAP_ADB`.
 /// Refuses any serial that is not an emulator. Runs later on a CI emulator.
@@ -729,6 +778,16 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
             })
         }
     };
+    let snapshot = || async {
+        let path = run(args(&serial, &["shell", "pm", "path", PACKAGE]))
+            .await
+            .unwrap();
+        let dump = run(args(&serial, &["shell", "dumpsys", "package", PACKAGE]))
+            .await
+            .unwrap();
+        (path.text.trim().to_string(), package_identity(&dump.text))
+    };
+
     // Missing -> install -> current.
     let state = read_state(&run, Some(&b), &serial).await.unwrap();
     assert!(matches!(
@@ -739,6 +798,15 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
         .await
         .unwrap();
     assert!(matches!(done, InstallState::Current { .. }));
+    let before = snapshot().await;
+    assert!(
+        !before.0.is_empty(),
+        "pm path must be present after install"
+    );
+    assert!(
+        !before.1.is_empty(),
+        "dumpsys package identity must be present after install"
+    );
 
     // An APK with another key: the signature class, and the app and its data stay.
     if let Ok(other) = std::env::var("ANYLEAP_E2E_OTHER_KEY_APK") {
@@ -752,7 +820,17 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
             "-c",
             "echo kept > files/marker",
         ];
-        let _ = run(marker.iter().map(|s| s.to_string()).collect()).await;
+        let marked = run(marker.iter().map(|s| s.to_string()).collect())
+            .await
+            .unwrap();
+        let check_marker = if marked.ok {
+            true
+        } else if marked.text.contains("not debuggable") {
+            println!("note: non-debuggable build; checking pm path and dumpsys identity instead of run-as");
+            false
+        } else {
+            panic!("unexpected run-as failure writing marker: {}", marked.text);
+        };
         let r = run(vec![
             "-s".into(),
             serial.clone(),
@@ -765,21 +843,25 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
         assert_eq!(classify_failure(&r.text), InstallError::Signature);
         let still = read_state(&run, Some(&b), &serial).await.unwrap();
         assert!(matches!(still, InstallState::Current { .. }));
-        let kept = run([
-            "-s",
-            &serial,
-            "shell",
-            "run-as",
-            PACKAGE,
-            "cat",
-            "files/marker",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect())
-        .await
-        .unwrap();
-        assert!(kept.text.contains("kept"), "the data is still there");
+        let after = snapshot().await;
+        assert_eq!(after, before, "the installed app must stay unchanged");
+        if check_marker {
+            let kept = run([
+                "-s",
+                &serial,
+                "shell",
+                "run-as",
+                PACKAGE,
+                "cat",
+                "files/marker",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect())
+            .await
+            .unwrap();
+            assert!(kept.text.contains("kept"), "the data is still there");
+        }
     }
 
     // A higher installed code than the bundled one: newer, and install refuses.
@@ -789,4 +871,7 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
         .await
         .unwrap();
     assert!(matches!(newer, InstallState::Newer { .. }));
+
+    // Open the app the way the PC does.
+    open(&run, &serial).await.unwrap();
 }
