@@ -165,6 +165,7 @@ class ShareRulesTest {
         assertTrue(row("external/images/media/RUID0123456789abcdef0123456789abcdef"))
         assertTrue(row("picker/0/com.android.providers.media.photopicker/media/1000000001"))
         assertTrue(row("picker_get_content/0/com.android.providers.media.photopicker/media/1"))
+        assertTrue(row("picker_transcoded/0/com.android.providers.media.photopicker/media/1"))
         // The store answers "granted" to any app for these, so a grant of one proves nothing.
         assertFalse(row("external/images/thumbnails/12"))
         assertFalse(row("external/video/thumbnails/12"))

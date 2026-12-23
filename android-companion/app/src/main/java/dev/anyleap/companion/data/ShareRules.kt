@@ -33,7 +33,7 @@ private val MEDIA_ID = Regex("[0-9]+|RUID[0-9a-fA-F]{32}")
  * system's answer proves anything there, while this app could open them with its own permission.
  */
 fun isMediaRow(segments: List<String>): Boolean {
-    if (segments.firstOrNull() == "picker" || segments.firstOrNull() == "picker_get_content") return true
+    if (segments.firstOrNull() in setOf("picker", "picker_get_content", "picker_transcoded")) return true
     if (segments.size < 3 || !MEDIA_ID.matches(segments.last())) return false
     val table = segments.drop(1).dropLast(1)
     return table == listOf("file") || table == listOf("downloads") ||
