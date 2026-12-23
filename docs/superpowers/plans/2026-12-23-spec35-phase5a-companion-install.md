@@ -29,6 +29,7 @@ Not in this plan: removing the `adb` Phone Hub paths, Files tab, Wi-Fi/Bluetooth
 3. **`versionCode` = major × 10000 + minor × 100 + patch, `versionName` = the version,** both read from `package.json` (the release workflow already writes the tag there). Everything installed so far has code 1, so it counts as older.
 4. **Release signing comes from environment variables** (`ANYLEAP_ANDROID_KEYSTORE`, `ANYLEAP_ANDROID_KEYSTORE_PASSWORD`, `ANYLEAP_ANDROID_KEY_ALIAS`, `ANYLEAP_ANDROID_KEY_PASSWORD`). Without them the release APK stays unsigned and is not bundled. The maintainer creates the key.
 5. **The maintainer has to settle the key before a build with real Money history goes on the phone.** An app signed with another key cannot replace the installed one without an uninstall. Debug keys differ between the laptop and CI.
+   The same key must later be the app signing key in the store: it is handed to the store's signing service when the app is registered there, instead of letting the store create a new one. Otherwise the two versions cannot replace each other either.
 6. **After a first install the PC opens the Companion on the phone,** so the user can pair at once. After an update it does not: the app's update receiver starts the service again.
 
 ## Review Focus
