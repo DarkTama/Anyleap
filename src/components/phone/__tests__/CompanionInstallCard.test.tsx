@@ -284,6 +284,34 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     expect(text()).not.toContain("Installing AnyLeap Companion…");
   });
 
+  it("the event of the card's own failed install does not clear its error, in either order", async () => {
+    // The answer first, then the event of that install.
+    await render();
+    await click("Install on phone");
+    await act(async () => fail("storage"));
+    await tick();
+    await act(async () => handlers["phone-link-install"]());
+    await tick();
+    expect(text()).toContain("The phone is out of space");
+    // A change of the connection ends it.
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(text()).not.toContain("The phone is out of space");
+    expect(text()).toContain("AnyLeap Companion is not on Pixel");
+
+    // The event first (the card is busy), then the answer.
+    await click("Install on phone");
+    await act(async () => handlers["phone-link-install"]());
+    await tick();
+    await act(async () => fail("storage"));
+    await tick();
+    expect(text()).toContain("The phone is out of space");
+    // A new click ends it too.
+    await click("Try again");
+    expect(text()).toContain("Installing AnyLeap Companion…");
+    expect(text()).not.toContain("The phone is out of space");
+  });
+
   it("a phone that does not answer has no card", async () => {
     read.mockRejectedValueOnce("refused");
     await render();

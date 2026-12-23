@@ -84,6 +84,9 @@ export function CompanionInstallCard({
   const currentSerial = useRef(serial);
   const busy = useRef(false);
   const wasMissing = useRef(false);
+  // The error of this card's own install: only a change of the connection or a new click ends it,
+  // not the `phone-link-install` event of that same install.
+  const ownError = useRef(false);
 
   const reload = useCallback(async () => {
     if (busy.current) return;
@@ -97,7 +100,7 @@ export function CompanionInstallCard({
     if (mine !== newest.current || busy.current) return;
     setState(next);
     // A read that worked ends an error, except a signature clash that is still there.
-    if (next) {
+    if (next && !ownError.current) {
       setError((e) => (e === "signature" && next.state === "outdated" ? e : null));
     }
   }, [serial]);
@@ -110,12 +113,16 @@ export function CompanionInstallCard({
     setRunning(false);
     setInstalled(false);
     setError(null);
+    ownError.current = false;
     if (isCompanionSerial(serial)) return;
     void reload();
     let gone = false;
     const unlisten: Array<() => void> = [];
     for (const name of REFRESH_EVENTS) {
-      listen(name, () => void reload())
+      listen(name, () => {
+        if (name !== "phone-link-install") ownError.current = false;
+        void reload();
+      })
         .then((un) => (gone ? un() : unlisten.push(un)))
         .catch(() => {});
     }
@@ -134,6 +141,7 @@ export function CompanionInstallCard({
     const mine = serial;
     setRunning(true);
     setError(null);
+    ownError.current = false;
     try {
       const next = await phoneLinkInstallCompanion(serial);
       if (currentSerial.current !== mine) return;
@@ -141,6 +149,7 @@ export function CompanionInstallCard({
       if (next.state === "current") setInstalled(wasMissing.current);
     } catch (e) {
       if (currentSerial.current !== mine) return;
+      ownError.current = true;
       setError(errorClass(e));
     } finally {
       if (currentSerial.current === mine) {
