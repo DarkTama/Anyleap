@@ -160,6 +160,18 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
     expect(formatMinorAmount(120_000_00, "IDR", 2, "in")).toBe("+IDR 120,000");
   });
 
+  it("compares the large income limit in whole currency, with the transaction's own scale", () => {
+    const txs = [
+      makeTx({ id: "just_under", direction: "in", amountMinor: 4_999_999_99, scale: 2 }),
+      makeTx({ id: "small", direction: "in", amountMinor: 60_000_00, scale: 2 }),
+      makeTx({ id: "at_limit", direction: "in", amountMinor: 5_000_000_00, scale: 2 }),
+      makeTx({ id: "whole", direction: "in", amountMinor: 5_000_000, scale: 0 }),
+    ];
+    const ids = findLargeIncomes(txs, "IDR", "month", { IDR: 5_000_000 }, nowMs).map((t) => t.id);
+    expect(ids).toEqual(expect.arrayContaining(["at_limit", "whole"]));
+    expect(ids).toHaveLength(2);
+  });
+
   it("finds large incomes at or above currency threshold and computes chart + category summaries", () => {
     const dayAgo = nowMs - 86_400_000;
     const txs = [
@@ -170,7 +182,7 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
       makeTx({ id: "o_tr", direction: "out", amountMinor: 900_000_00, classification: "transfer", category: "Transfer" }),
     ];
 
-    const large = findLargeIncomes(txs, "IDR", "month", { IDR: 2_000_000_00 }, nowMs);
+    const large = findLargeIncomes(txs, "IDR", "month", { IDR: 2_000_000 }, nowMs);
     expect(large.map((t) => t.id)).toEqual(["in_big"]);
 
     const series = computeDailyInOutSeries(txs, "IDR", nowMs, 7);
@@ -279,6 +291,11 @@ describe("shared summary cases", () => {
           transactions.filter((t) => t.classification !== "ignored").map((t) => t.currency),
         ),
       ].sort();
+      // The shared cases give the limit in minor units (the phone's engine); the PC setting is
+      // whole currency.
+      const wholeLimits = Object.fromEntries(
+        Object.entries(c.largeIncome as Record<string, number>).map(([k, v]) => [k, v / 100]),
+      );
       const snapshot: MoneyVaultSnapshot = {
         transactions,
         liabilityEvents,
@@ -300,7 +317,7 @@ describe("shared summary cases", () => {
       expect([totals.netMinor, totals.netCount]).toEqual(expected.totals.net);
       expect(countReviewItems(transactions, liabilityEvents, currency)).toBe(expected.review);
       expect(
-        findLargeIncomes(transactions, currency, period, c.largeIncome as Record<string, number>, nowMs).map((t) => t.id),
+        findLargeIncomes(transactions, currency, period, wholeLimits, nowMs).map((t) => t.id),
       ).toEqual(expected.largeIncomeIds);
       expect(daily.map((d) => [d.dateKey, d.inMinor, d.outMinor])).toEqual(
         expected.daily.map(([k, i, o]) => [k, i, o]),

@@ -232,6 +232,7 @@ export function computePeriodTotals(
   };
 }
 
+/** `thresholdByCurrency` is in whole currency, as typed in the settings; amounts are minor units. */
 export function findLargeIncomes(
   transactions: StoredTransaction[],
   currency: string | null,
@@ -251,7 +252,7 @@ export function findLargeIncomes(
         tx.timestampMs >= startMs &&
         tx.direction === "in" &&
         isIncludedInSpendingTotals(tx) &&
-        tx.amountMinor >= threshold,
+        tx.amountMinor >= threshold * 10 ** tx.scale,
     )
     .sort((a, b) => {
       if (b.amountMinor !== a.amountMinor) return b.amountMinor - a.amountMinor;
