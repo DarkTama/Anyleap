@@ -124,7 +124,7 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           pip install --quiet pillow
-          scripts/emulator-walk/run.sh android-companion/app/build/outputs/apk/debug/app-debug.apk "$(cat dev-server-path)"
+          bash scripts/emulator-walk/run.sh android-companion/app/build/outputs/apk/debug/app-debug.apk "$(cat dev-server-path)"
 
       - name: Upload screenshots and the stand-in PC log
         if: always()
