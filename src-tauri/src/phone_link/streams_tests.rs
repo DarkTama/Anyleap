@@ -50,7 +50,7 @@ pub(super) async fn rig() -> Rig {
 pub(super) struct Phone {
     _endpoint: quinn::Endpoint,
     pub(super) conn: quinn::Connection,
-    _control: (quinn::SendStream, quinn::RecvStream),
+    pub(super) control: (quinn::SendStream, quinn::RecvStream),
     pub(super) device_id: String,
 }
 
@@ -90,7 +90,7 @@ pub(super) async fn phone(rig: &Rig, proto: u32) -> Phone {
     Phone {
         _endpoint: endpoint,
         conn,
-        _control: (send, recv),
+        control: (send, recv),
         device_id,
     }
 }

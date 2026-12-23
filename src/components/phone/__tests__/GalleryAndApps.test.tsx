@@ -42,7 +42,26 @@ const mockPullDeviceFile = vi.fn((..._args: unknown[]) =>
 const mockOpenDialog = vi.fn((..._args: unknown[]) => Promise.resolve("C:\\Downloads"));
 const mockRevealItemInDir = vi.fn((..._args: unknown[]) => Promise.resolve());
 
+let gstate: { road: string; mode: string | null } = { road: "adb", mode: null };
+const mockPhoneGalleryState = vi.fn(() => Promise.resolve(gstate));
+let mediaChanged: () => void = () => {};
+const mockPhoneAppIcon = vi.fn<(...args: unknown[]) => Promise<string | null>>(() =>
+  Promise.resolve(null),
+);
+const mockPhoneSaveMedia = vi.fn((..._args: unknown[]) =>
+  Promise.resolve({ savedPath: "C:\\Downloads\\AnyLeap\\IMG_1.jpg", fallbackFrom: null }),
+);
+
 vi.mock("@/services/phoneHubService", () => ({
+  phoneGalleryState: () => mockPhoneGalleryState(),
+  phoneSaveMedia: (...args: unknown[]) => mockPhoneSaveMedia(...args),
+  phoneCancelMedia: vi.fn(() => Promise.resolve(true)),
+  phoneAppIcon: (...args: unknown[]) => mockPhoneAppIcon(...args),
+  onPhoneLinkMedia: (cb: () => void) => {
+    mediaChanged = cb;
+    return Promise.resolve(() => {});
+  },
+  onPhoneLinkMediaProgress: () => Promise.resolve(() => {}),
   phoneListAlbums: (...args: unknown[]) => mockPhoneListAlbums(...args),
   phoneListMedia: (...args: unknown[]) => mockPhoneListMedia(...args),
   phoneMediaThumbnail: (...args: unknown[]) => mockPhoneMediaThumbnail(...args),
@@ -112,6 +131,10 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
     mockPhoneListApps.mockClear();
     mockPhoneOpenApp.mockClear();
     mockPullDeviceFile.mockClear();
+    mockPhoneSaveMedia.mockClear();
+    mockPhoneAppIcon.mockClear();
+    mockPhoneAppIcon.mockResolvedValue(null);
+    gstate = { road: "adb", mode: null };
     mockOpenDialog.mockClear();
     mockRevealItemInDir.mockClear();
     usePhoneHubStore.getState().reset();
@@ -268,11 +291,7 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
 
     // Default askWhereToSave: false downloads directly without prompting
     expect(mockOpenDialog).not.toHaveBeenCalled();
-    expect(mockPullDeviceFile).toHaveBeenCalledWith(
-      "serial-1",
-      "/storage/emulated/0/DCIM/Camera/IMG_1.jpg",
-      null,
-    );
+    expect(mockPhoneSaveMedia).toHaveBeenCalledWith("serial-1", "m-1", null);
 
     const showBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Show in folder"),
@@ -314,17 +333,13 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
     expect(mockOpenDialog).toHaveBeenCalledWith(
       expect.objectContaining({ directory: true, defaultPath: "D:\\CustomPhotos" }),
     );
-    expect(mockPullDeviceFile).not.toHaveBeenCalled();
+    expect(mockPhoneSaveMedia).not.toHaveBeenCalled();
 
     mockOpenDialog.mockResolvedValueOnce("E:\\Picked");
     await act(async () => {
       downloadBtn?.click();
     });
-    expect(mockPullDeviceFile).toHaveBeenCalledWith(
-      "serial-1",
-      "/storage/emulated/0/DCIM/Camera/IMG_1.jpg",
-      "E:\\Picked",
-    );
+    expect(mockPhoneSaveMedia).toHaveBeenCalledWith("serial-1", "m-1", "E:\\Picked");
   });
 
   it("filters AppsView by search and scope and launches selected app", async () => {
@@ -618,5 +633,75 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
       tile5.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
     });
     expect([1, 2, 3, 4, 5].map(isChecked)).toEqual([true, true, true, true, true]);
+  });
+  describe("over the Companion (SPEC-35 mockup 6 and 7)", () => {
+    const flush = () => act(async () => {});
+
+    it("says photos are off, with the way to turn them on, and shows no grid", async () => {
+      gstate = { road: "off", mode: "off" };
+      await act(async () => {
+        root.render(<GalleryView serial="companion-x" />);
+      });
+      await flush();
+      expect(container.textContent).toContain("Photos are off on this phone");
+      expect(container.textContent).toContain(
+        "On the phone, open AnyLeap, Photos, and choose what your PCs may see.",
+      );
+    });
+
+    it("names how many pictures the phone chose, and reloads by itself when the road changes", async () => {
+      gstate = { road: "companion", mode: "chosen" };
+      mockPhoneListMedia.mockResolvedValue({
+        items: Array.from({ length: 24 }, (_, i) => makeMediaItem(i)),
+        total: 24,
+      });
+      await act(async () => {
+        root.render(<GalleryView serial="companion-x" />);
+      });
+      await flush();
+      expect(container.textContent).toContain(
+        "Showing only the 24 photos and videos chosen on the phone.",
+      );
+      const before = mockPhoneListMedia.mock.calls.length;
+      gstate = { road: "adb", mode: null };
+      await act(async () => {
+        mediaChanged();
+      });
+      await flush();
+      expect(mockPhoneListMedia.mock.calls.length).toBeGreaterThan(before);
+      expect(container.textContent).not.toContain("chosen on the phone");
+    });
+
+    it("lists apps without adb, gives the reason, and never offers Open", async () => {
+      await act(async () => {
+        root.render(<AppsView serial="companion-x" />);
+      });
+      await flush();
+      expect(container.textContent).toContain(
+        "Open in Flex needs debugging: connect the phone with adb",
+      );
+      expect(container.textContent).toContain(
+        "Names and icons come from the Companion, also without adb.",
+      );
+      const open = container.querySelector('button[aria-label="Open Chat"]') as HTMLButtonElement;
+      expect(open.disabled).toBe(true);
+      await act(async () => {
+        open.click();
+      });
+      expect(mockPhoneOpenApp).not.toHaveBeenCalled();
+    });
+
+    it("shows an app icon from the Companion and keeps the letter when there is none", async () => {
+      mockPhoneAppIcon.mockImplementation((_s, pkg) =>
+        Promise.resolve(pkg === "app.example.chat" ? "data:image/png;base64,AAAA" : null),
+      );
+      await act(async () => {
+        root.render(<AppsView serial="companion-icons" />);
+      });
+      await flush();
+      await flush();
+      const imgs = Array.from(container.querySelectorAll("img")).map((i) => i.getAttribute("src"));
+      expect(imgs).toEqual(["data:image/png;base64,AAAA"]);
+    });
   });
 });

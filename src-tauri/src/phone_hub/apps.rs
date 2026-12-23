@@ -546,6 +546,14 @@ pub async fn phone_list_apps(
     refresh: bool,
 ) -> Result<Vec<PhoneApp>, String> {
     validate_serial(&serial)?;
+    // Over the Companion the phone pushes its list; names and icons need no adb.
+    if let Some(list) = crate::phone_link::media::companion_apps(&app, &serial) {
+        return Ok(list);
+    }
+    // A phone only the Companion reaches, whose list has no launcher entries: nothing for adb.
+    if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+        return Err(crate::phone_link::linking::MSG_NOT_OVER_COMPANION.to_string());
+    }
     let identity = resolve_device_identity(&app, &state, &serial).await;
 
     if !refresh {

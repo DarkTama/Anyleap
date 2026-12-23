@@ -12,7 +12,7 @@ use anyleap_proto::phone::{
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_config};
-use anyleap_proto::transfer::{self, may_open, FromPc, Slots, TransferAnswer};
+use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -103,6 +103,12 @@ pub enum ServerEvent {
     /// The phone's Money in this PC's vault changed (reported by `PhoneLink`).
     MoneyStored {
         device_id: String,
+    },
+    /// What the phone lets this PC see of its photos. The same mode again means the allowed
+    /// set changed.
+    MediaAccess {
+        device_id: String,
+        mode: MediaMode,
     },
 }
 
@@ -221,13 +227,24 @@ impl LinkServer {
         device_id: &str,
         head: FromPc,
     ) -> Result<(TransferAnswer, quinn::RecvStream, OwnedSemaphorePermit), String> {
+        self.request_within(device_id, head, REQUEST_WAIT).await
+    }
+
+    /// `request` with its own limit for the answer, for what takes the phone longer to make
+    /// (the first list of a big gallery).
+    pub async fn request_within(
+        &self,
+        device_id: &str,
+        head: FromPc,
+        wait: Duration,
+    ) -> Result<(TransferAnswer, quinn::RecvStream, OwnedSemaphorePermit), String> {
         let (permit, mut send, mut recv) = self.open_stream(device_id).await?;
         write_frame(&mut send, &head)
             .await
             .map_err(|_| "The phone is not connected".to_string())?;
         let _ = send.set_priority(-1);
         let _ = send.finish();
-        match timeout(REQUEST_WAIT, transfer::read_answer(&mut recv)).await {
+        match timeout(wait, transfer::read_answer(&mut recv)).await {
             Ok(Some(answer)) => Ok((answer, recv, permit)),
             _ => Err("The phone did not answer".to_string()),
         }
@@ -544,6 +561,10 @@ impl LinkServer {
                             up_to,
                             more,
                         })),
+                    },
+                    PhoneMsg::MediaAccess { mode } => ServerEvent::MediaAccess {
+                        device_id: device_id.clone(),
+                        mode,
                     },
                     PhoneMsg::MoneyConfig(cfg) => ServerEvent::MoneyConfig {
                         device_id: device_id.clone(),

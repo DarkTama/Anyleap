@@ -10,6 +10,7 @@ use crate::phone_files::{
     sanitize_pc_filename,
 };
 use crate::phone_hub::{adb, thumbs, validate_serial, PhoneHubState};
+use crate::phone_link::media::{self as companion, Pick};
 
 const MEDIA_CACHE_CAP_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_MEDIA_LIMIT: u32 = 200;
@@ -438,6 +439,15 @@ pub async fn phone_list_albums(
     serial: String,
 ) -> Result<Vec<Album>, String> {
     validate_serial(&serial)?;
+    match companion::pick(&app, &serial) {
+        Pick::Companion {
+            server,
+            hub,
+            device_id,
+        } => return companion::companion_albums(&hub, &server, &device_id).await,
+        Pick::Adb => {}
+        Pick::Off | Pick::Nothing => return Ok(Vec::new()),
+    }
     let all = query_all_media(&app, &serial).await?;
     let albums = aggregate_albums(&all);
     if let Ok(mut guard) = state.media_cache.lock() {
@@ -457,6 +467,28 @@ pub async fn phone_list_media(
     limit: u32,
 ) -> Result<MediaPage, String> {
     validate_serial(&serial)?;
+    match companion::pick(&app, &serial) {
+        Pick::Companion {
+            server,
+            hub,
+            device_id,
+        } => {
+            return companion::companion_page(
+                &hub,
+                &server,
+                &device_id,
+                (&kind, album.as_deref(), offset, limit.min(MAX_MEDIA_LIMIT)),
+            )
+            .await
+        }
+        Pick::Adb => {}
+        Pick::Off | Pick::Nothing => {
+            return Ok(MediaPage {
+                items: Vec::new(),
+                total: 0,
+            })
+        }
+    }
     let use_cached = offset > 0;
     let all = if use_cached {
         let cached = state
@@ -499,6 +531,15 @@ pub async fn phone_media_thumbnail(
     id: String,
 ) -> Result<Option<String>, String> {
     validate_serial(&serial)?;
+    match companion::pick(&app, &serial) {
+        Pick::Companion {
+            server,
+            hub,
+            device_id,
+        } => return companion::companion_thumbnail(&hub, &server, &device_id, &id).await,
+        Pick::Adb => {}
+        Pick::Off | Pick::Nothing => return Ok(None),
+    }
     if id.starts_with("vid:") {
         return Ok(None);
     }
@@ -507,6 +548,32 @@ pub async fn phone_media_thumbnail(
         return Ok(None);
     }
     thumbs::fetch_media_thumbnail(&app, &serial, &item).await
+}
+
+/// Saves a picture or video of the phone into a folder (`dest`, or the receive folder). Both
+/// roads give the shape `pull_device_file` has.
+#[tauri::command]
+pub async fn phone_save_media(
+    app: AppHandle,
+    state: State<'_, PhoneHubState>,
+    serial: String,
+    id: String,
+    dest: Option<String>,
+) -> Result<crate::phone_files::PullResult, String> {
+    validate_serial(&serial)?;
+    match companion::pick(&app, &serial) {
+        Pick::Companion {
+            server,
+            hub,
+            device_id,
+        } => companion::companion_save(&hub, &server, &device_id, &id, dest.as_deref()).await,
+        Pick::Adb => {
+            let item = resolve_media_item(&app, &state, &serial, &id).await?;
+            crate::phone_files::pull_device_file(app, serial, item.path, dest).await
+        }
+        Pick::Off => Err(companion::MediaError::Off.message()),
+        Pick::Nothing => Err("The phone is not connected".to_string()),
+    }
 }
 
 pub fn allowed_media_extension(name: &str, kind: &str) -> Option<&'static str> {
@@ -550,6 +617,25 @@ pub async fn phone_open_media(
     id: String,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
+    match companion::pick(&app, &serial) {
+        Pick::Companion {
+            server,
+            hub,
+            device_id,
+        } => {
+            let path = hub
+                .original(&server, &device_id, &id)
+                .await
+                .map_err(|e| e.message())?;
+            return app
+                .opener()
+                .open_path(path.to_string_lossy().as_ref(), None::<&str>)
+                .map_err(|e| format!("Failed to open media: {e}"));
+        }
+        Pick::Adb => {}
+        Pick::Off => return Err(companion::MediaError::Off.message()),
+        Pick::Nothing => return Err("The phone is not connected".to_string()),
+    }
     let item = resolve_media_item(&app, &state, &serial, &id).await?;
     let norm = normalize_device_path(&item.path)?;
     let filename = sanitize_pc_filename(&norm)?;

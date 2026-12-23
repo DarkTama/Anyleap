@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { OpenAppResult } from "@/lib/types";
 import type { NotificationStorageSettings } from "@/lib/notificationStorage";
 import { resolveSelectedLaunchSettings } from "@/lib/modeActions";
+import type { GalleryState } from "@/lib/galleryState";
 import type {
   Album,
   Conversation,
@@ -75,6 +76,40 @@ export const phoneMediaThumbnail = (serial: string, id: string) =>
 
 export const phoneOpenMedia = (serial: string, id: string) =>
   invoke<void>("phone_open_media", { serial, id });
+
+/** Which road the Gallery takes for this phone and what the phone allows. */
+export const phoneGalleryState = (serial: string) =>
+  invoke<GalleryState>("phone_gallery_state", { serial });
+
+/** Saves into `dest` (a folder) or the receive folder; the same result as `pullDeviceFile`. */
+export const phoneSaveMedia = (serial: string, id: string, dest: string | null) =>
+  invoke<{ savedPath: string; fallbackFrom: string | null }>("phone_save_media", {
+    serial,
+    id,
+    dest,
+  });
+
+export const phoneCancelMedia = (serial: string, id: string) =>
+  invoke<boolean>("phone_cancel_media", { serial, id });
+
+/** An app's icon from the Companion as a `data:` url, or null. */
+export const phoneAppIcon = (serial: string, packageName: string) =>
+  invoke<string | null>("phone_app_icon", { serial, package: packageName });
+
+/** What the phone allows, or its list, changed. */
+export const onPhoneLinkMedia = (cb: () => void): Promise<UnlistenFn> =>
+  listen("phone-link-media", () => cb());
+
+export interface MediaProgress {
+  deviceId: string;
+  id: string;
+  state: "running" | "saved" | "failed" | "cancelled";
+  done: number;
+  size: number | null;
+}
+
+export const onPhoneLinkMediaProgress = (cb: (p: MediaProgress) => void): Promise<UnlistenFn> =>
+  listen<MediaProgress>("phone-link-media-progress", (e) => cb(e.payload));
 
 export const phoneAudioStart = (serial: string) =>
   invoke<void>("phone_audio_start", { serial });

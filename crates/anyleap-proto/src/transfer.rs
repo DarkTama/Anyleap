@@ -498,6 +498,13 @@ pub async fn read_list(recv: &mut RecvStream) -> Option<(String, Vec<MediaItemWi
     let Some(TransferAnswer::List { version, total }) = read_answer(recv).await else {
         return None;
     };
+    Some((version, read_items(recv, total).await?))
+}
+
+/// The items after a `List` answer that the caller already took off the stream (as
+/// `LinkServer::request` does): `total` of them in chunks. `None` when the stream was cut
+/// short or sent more or other than it said.
+pub async fn read_items(recv: &mut RecvStream, total: u32) -> Option<Vec<MediaItemWire>> {
     let total = total as usize;
     let mut items = Vec::with_capacity(total.min(LIST_CHUNK));
     while items.len() < total {
@@ -507,7 +514,7 @@ pub async fn read_list(recv: &mut RecvStream) -> Option<(String, Vec<MediaItemWi
         }
         items.extend(chunk);
     }
-    Some((version, items))
+    Some(items)
 }
 
 #[cfg(test)]
@@ -1223,6 +1230,55 @@ mod tests {
         let (version, list) = timeout(WAIT, read_list(&mut recv)).await.unwrap().unwrap();
         assert_eq!(version, "v1");
         assert_eq!(list, items(1203));
+    }
+
+    #[tokio::test]
+    async fn the_items_can_be_read_after_the_answer_was_taken_off_the_stream() {
+        let p = pair().await;
+        let server = p.server.clone();
+        tokio::spawn(async move {
+            let (send, mut recv) = server.accept_bi().await.unwrap();
+            read_head::<FromPc>(&mut recv).await.unwrap();
+            serve_list(send, "v9".into(), items(1203)).await.unwrap();
+        });
+        let (mut send, mut recv) = p.client.open_bi().await.unwrap();
+        write_frame(&mut send, &FromPc::MediaList { known: None })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        // The caller reads the answer itself, then asks for the items it announced.
+        let answer = timeout(WAIT, read_answer(&mut recv)).await.unwrap();
+        let Some(TransferAnswer::List { version, total }) = answer else {
+            panic!("not a list");
+        };
+        assert_eq!((version.as_str(), total), ("v9", 1203));
+        let list = timeout(WAIT, read_items(&mut recv, total))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(list, items(1203));
+    }
+
+    #[tokio::test]
+    async fn fewer_items_than_announced_are_not_taken_by_read_items() {
+        let p = pair().await;
+        let server = p.server.clone();
+        tokio::spawn(async move {
+            let (mut send, mut recv) = server.accept_bi().await.unwrap();
+            read_head::<FromPc>(&mut recv).await.unwrap();
+            write_frame(&mut send, &items(10)).await.unwrap();
+            send.finish().unwrap();
+            let _ = send.stopped().await;
+        });
+        let (mut send, mut recv) = p.client.open_bi().await.unwrap();
+        write_frame(&mut send, &FromPc::MediaList { known: None })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        assert!(timeout(WAIT, read_items(&mut recv, 11))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

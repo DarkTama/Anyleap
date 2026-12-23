@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ExternalLink,
@@ -13,17 +13,69 @@ import {
   phoneGetPinnedApps,
   phoneListApps,
   phoneOpenApp,
+  phoneAppIcon,
   phoneSetAppPinned,
 } from "@/services/phoneHubService";
+import {
+  COMPANION_NAMES_NOTE,
+  NO_ADB_OPEN,
+  createIconLoader,
+  isCompanionOnly,
+} from "@/lib/appIcons";
 import { describeOpenApp } from "@/lib/openApp";
 import { logActivity } from "@/stores/activityStore";
 import type { PhoneApp } from "@/types/phone";
+
+const icons = createIconLoader((s, p) => phoneAppIcon(s, p));
+
+/** The icon from the Companion, asked for only once the row is in view; the letter until then. */
+function AppIcon({ serial, app, size }: { serial: string; app: PhoneApp; size: string }) {
+  const name = app.label || app.package;
+  const [src, setSrc] = useState<string | null>(icons.cached(serial, app.package) ?? null);
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (src || icons.cached(serial, app.package) === null) return;
+    let gone = false;
+    const ask = () =>
+      void icons.load(serial, app.package).then((i) => !gone && i && setSrc(i));
+    if (typeof IntersectionObserver === "undefined" || !box.current) {
+      ask();
+      return () => {
+        gone = true;
+      };
+    }
+    const seen = new IntersectionObserver((e) => {
+      if (e.some((x) => x.isIntersecting)) {
+        seen.disconnect();
+        ask();
+      }
+    });
+    seen.observe(box.current);
+    return () => {
+      gone = true;
+      seen.disconnect();
+    };
+  }, [serial, app.package, src]);
+  return (
+    <span
+      ref={box}
+      className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-[13px] font-bold text-text-strong`}
+    >
+      {src ? (
+        <img src={src} alt="" className="h-full w-full object-cover" />
+      ) : (
+        (name[0] || "?").toUpperCase()
+      )}
+    </span>
+  );
+}
 
 interface AppsViewProps {
   serial: string;
 }
 
 export function AppsView({ serial }: AppsViewProps) {
+  const noAdb = isCompanionOnly(serial);
   const [apps, setApps] = useState<PhoneApp[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -255,6 +307,11 @@ export function AppsView({ serial }: AppsViewProps) {
                 : ""}
           </span>
           {statusMsg && <span className="text-gold-400">{statusMsg}</span>}
+          {noAdb && (
+            <span data-testid="apps-companion-note">
+              {NO_ADB_OPEN}. {COMPANION_NAMES_NOTE}
+            </span>
+          )}
         </div>
 
         {pinnedApps.length > 0 && (
@@ -268,6 +325,8 @@ export function AppsView({ serial }: AppsViewProps) {
               viewMode={viewMode}
               pinnedSet={pinnedSet}
               openingPkg={openingPkg}
+              serial={serial}
+              noAdb={noAdb}
               onOpen={(a) => void handleOpen(a)}
               onTogglePin={(a) => void handleTogglePin(a)}
             />
@@ -309,6 +368,8 @@ export function AppsView({ serial }: AppsViewProps) {
             viewMode={viewMode}
             pinnedSet={pinnedSet}
             openingPkg={openingPkg}
+            serial={serial}
+            noAdb={noAdb}
             onOpen={(a) => void handleOpen(a)}
             onTogglePin={(a) => void handleTogglePin(a)}
           />
@@ -323,6 +384,8 @@ interface AppCollectionProps {
   viewMode: "list" | "grid";
   pinnedSet: Set<string>;
   openingPkg: string | null;
+  serial: string;
+  noAdb: boolean;
   onOpen: (app: PhoneApp) => void;
   onTogglePin: (app: PhoneApp) => void;
 }
@@ -375,6 +438,8 @@ function AppCollection({
   viewMode,
   pinnedSet,
   openingPkg,
+  serial,
+  noAdb,
   onOpen,
   onTogglePin,
 }: AppCollectionProps) {
@@ -386,9 +451,7 @@ function AppCollection({
           const isOpening = openingPkg === app.package;
           return (
             <li key={app.package} className="flex items-center gap-3 px-3.5 py-2">
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-ink-700 bg-ink-800 text-[13px] font-bold text-text-strong">
-                {(name[0] || "?").toUpperCase()}
-              </span>
+              <AppIcon serial={serial} app={app} size="h-8 w-8" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-xs font-semibold text-text-strong">
                   {name}
@@ -409,7 +472,8 @@ function AppCollection({
               />
               <button
                 type="button"
-                disabled={isOpening}
+                disabled={isOpening || noAdb}
+                title={noAdb ? NO_ADB_OPEN : undefined}
                 aria-label={`Open ${name}`}
                 onClick={() => onOpen(app)}
                 className="btn-tactile inline-flex shrink-0 items-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"
@@ -433,9 +497,7 @@ function AppCollection({
             className="flex min-w-0 flex-col items-start gap-2 rounded-xl border border-ink-700 bg-ink-900 p-3"
           >
             <div className="flex w-full items-center justify-between gap-2">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-ink-700 bg-ink-800 text-[13px] font-bold text-text-strong">
-                {(name[0] || "?").toUpperCase()}
-              </span>
+              <AppIcon serial={serial} app={app} size="h-9 w-9" />
               <span className="flex items-center gap-1.5">
                 {app.system && (
                   <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 font-mono text-[11px] text-text">
@@ -457,7 +519,8 @@ function AppCollection({
             </span>
             <button
               type="button"
-              disabled={isOpening}
+              disabled={isOpening || noAdb}
+              title={noAdb ? NO_ADB_OPEN : undefined}
               aria-label={`Open ${name}`}
               onClick={() => onOpen(app)}
               className="btn-tactile inline-flex w-full items-center justify-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"

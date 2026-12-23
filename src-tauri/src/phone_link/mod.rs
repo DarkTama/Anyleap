@@ -6,6 +6,9 @@ mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
 pub mod linking;
+pub mod media;
+#[cfg(test)]
+mod media_tests;
 pub mod money;
 pub mod money_sources;
 pub mod notifs;
@@ -222,6 +225,8 @@ pub struct PhoneLink {
     streams: streams::StreamHook,
     /// Files and text sent in either direction.
     transfers: Arc<transfers::TransferHub>,
+    /// The phones' galleries and app icons.
+    media: Arc<media::MediaHub>,
 }
 
 impl PhoneLink {
@@ -246,6 +251,7 @@ impl PhoneLink {
             money: money::MoneyLink::default(),
             streams: streams::StreamHook::default(),
             transfers: Arc::default(),
+            media: Arc::default(),
         }))
     }
 
@@ -360,6 +366,7 @@ impl PhoneLink {
         self.start_money_worker();
         let (mut events, notify) = (server.subscribe(), self.notify.clone());
         let link = Arc::downgrade(self);
+        let media_server = Arc::downgrade(&server);
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
@@ -368,6 +375,9 @@ impl PhoneLink {
                         let link = link.upgrade();
                         if let Some(link) = &link {
                             link.forward_money(&event);
+                        }
+                        if let Some((link, server)) = link.as_ref().zip(media_server.upgrade()) {
+                            link.media_follows(&server, &event);
                         }
                         if let Some(device_id) = link.as_ref().and_then(|l| l.record(&event)) {
                             notify(ServerEvent::NotificationsLost { device_id });
@@ -524,9 +534,37 @@ impl PhoneLink {
             | ServerEvent::MoneyBatch { .. }
             | ServerEvent::MoneyConfig { .. }
             | ServerEvent::MoneyStored { .. }
+            | ServerEvent::MediaAccess { .. }
             | ServerEvent::Forgotten => {}
         }
         None
+    }
+
+    /// What the gallery has to do with an event: a new mode is told to it, a phone that went
+    /// takes its mode and list with it.
+    fn media_follows(&self, server: &Arc<LinkServer>, event: &ServerEvent) {
+        match event {
+            ServerEvent::MediaAccess { device_id, mode } => {
+                self.media.announce(server, device_id, *mode)
+            }
+            ServerEvent::Status(s) if !s.connected => self.media.forget(&s.device_id),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn media(&self) -> &Arc<media::MediaHub> {
+        &self.media
+    }
+
+    /// A connected Companion's protocol version and last announced photo mode.
+    pub(crate) fn companion_media(
+        &self,
+        serial: &str,
+    ) -> Option<(String, u32, Option<anyleap_proto::transfer::MediaMode>)> {
+        let device_id = self.connected_device_for(serial)?;
+        let proto = self.server()?.peer_proto(&device_id)?;
+        let mode = self.media.mode(&device_id);
+        Some((device_id, proto, mode))
     }
 
     pub(crate) fn companion_phones(&self) -> Vec<CompanionPhone> {
@@ -894,6 +932,8 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
             }
         }
         ServerEvent::Forgotten => {}
+        // The gallery tells the view itself, once it has asked the phone again.
+        ServerEvent::MediaAccess { .. } => {}
         ServerEvent::MoneyBatch { .. } | ServerEvent::MoneyConfig { .. } => {}
         ServerEvent::MoneyStored { device_id } => {
             let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
@@ -1013,6 +1053,7 @@ pub fn init(app: &AppHandle) {
     link.set_beacon_routes(lan_beacon_routes);
     link.start_transfers(transfers::app_env(app));
     transfers::clean_configured_folder();
+    link.media().set_env(media::app_env(app));
     let vault_app = app.clone();
     link.set_money_vault(Arc::new(move |f| {
         let Some(state) = vault_app.try_state::<crate::phone_hub::PhoneHubState>() else {
