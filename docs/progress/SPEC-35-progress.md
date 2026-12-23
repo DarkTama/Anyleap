@@ -168,6 +168,18 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [x] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is the Money sources card)
 
 ### Phase 4 — Media & sharing
+Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
+
+**Phase 4 spike** (2026-12-23, throwaway apps, stock Android 16 emulator, made-up files; not the test phone, not API 29/37):
+
+- A `connectedDevice` foreground service listed, thumbnailed and opened photos and videos after 330 s in the background and after its process was killed, with full access, with "selected photos" and with Photo Picker uris. Selected photos and picker grants also survived a reboot. Android's documentation says selected-photo access ends eventually; that was not seen in this time.
+- A shared uri cannot be opened once the receiving screen has finished (`SecurityException`); a descriptor opened before stays readable (500 MB, read 120 s later).
+- A shared pipe has no size; it reads to a clean end.
+- A Quick Settings tile can start a screen that reads the clipboard when it has focus, also when the app was not running. On a locked phone the screen comes after unlocking. Text marked sensitive is recognisable.
+- `MediaStore.Downloads` takes files from the background service without a storage permission; a repeated name becomes `name (1)`; a write cut by process death stays hidden as pending, and the app can find and delete it.
+- A detached file descriptor works in Rust for reading and writing.
+- Plain UDP reaches the PC through `10.0.2.2`. **Not tested:** QUIC over it, slow or dying sources, low disk, the Windows firewall.
+
 - [ ] Gallery with Photo Picker fallback
 - [ ] Share to PC
 - [ ] PC → phone into Download
