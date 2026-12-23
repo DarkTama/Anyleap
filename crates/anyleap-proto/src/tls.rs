@@ -148,7 +148,7 @@ const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 // needs: the connection windows stay above eight of them.
 const RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const STREAM_RECEIVE_WINDOW_BYTES: u32 = 1_250_000;
-const SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const SEND_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();

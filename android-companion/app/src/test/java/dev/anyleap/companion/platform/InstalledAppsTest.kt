@@ -6,8 +6,8 @@ import org.junit.Test
 import uniffi.anyleap_proto.ForwardingAppWire
 
 class InstalledAppsTest {
-    private fun listed(vararg apps: Triple<String, String, Boolean>) =
-        apps.map { (p, l, f) -> ForwardingAppWire(p, l, f, true) }
+    private fun app(package_: String, label: String, forwarded: Boolean, launcher: Boolean) =
+        ForwardingAppWire(package_, label, forwarded, launcher)
 
     @Test
     fun the_list_is_launcher_apps_notifying_apps_and_blocked_apps() {
@@ -18,13 +18,13 @@ class InstalledAppsTest {
             self = "dev.self",
         )
         assertEquals(
-            listed(
+            listOf(
                 // Blocked and no longer known: the package name stands in, so it can be turned on.
-                Triple("a.game", "a.game", false),
-                Triple("a.chat", "Chat", true),
-                // Not a launcher app, but its label was read from its notification.
-                Triple("a.hidden", "Hidden", true),
-                Triple("a.mail", "Mail", false),
+                app("a.game", "a.game", forwarded = false, launcher = false),
+                app("a.chat", "Chat", forwarded = true, launcher = true),
+                // Not a launcher app, but its label was read from its notification: no icon to ask for.
+                app("a.hidden", "Hidden", forwarded = true, launcher = false),
+                app("a.mail", "Mail", forwarded = false, launcher = true),
             ),
             out,
         )

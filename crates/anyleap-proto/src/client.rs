@@ -681,6 +681,8 @@ struct Transfers {
     next_request: AtomicU64,
 }
 
+/// How long a PC may take to send the head of a stream it opened.
+const HEAD_WAIT: Duration = Duration::from_secs(10);
 /// How long a request of a PC waits for the app before it is let go.
 const REQUEST_WAIT: Duration = Duration::from_secs(120);
 /// How long a copied file waits for the app to make it permanent.
@@ -730,6 +732,18 @@ impl Dialer {
         self.listener.on_transfer(transfer, state);
     }
 
+    /// Makes a transfer cancellable from now on: before its task even starts, so a cancel
+    /// that comes right behind the start is not lost.
+    fn begin(&self, transfer: u64) -> Cancel {
+        let cancel = Cancel::new();
+        self.transfers
+            .cancels
+            .lock()
+            .unwrap()
+            .insert(transfer, cancel.clone());
+        cancel
+    }
+
     /// A transfer the phone starts: a file from `file`, or a text (no file, an empty body).
     async fn run_push<F: tokio::io::AsyncRead + Unpin>(
         self: Arc<Self>,
@@ -739,11 +753,6 @@ impl Dialer {
         body: F,
         cancel: Cancel,
     ) {
-        self.transfers
-            .cancels
-            .lock()
-            .unwrap()
-            .insert(transfer, cancel.clone());
         self.report(transfer, TransferState::Waiting);
         let state = self.push_on(&session, transfer, &head, body, &cancel).await;
         self.transfers.cancels.lock().unwrap().remove(&transfer);
@@ -780,33 +789,42 @@ impl Dialer {
     }
 
     /// Takes the streams a PC opens: only on this welcomed connection, at most eight open at
-    /// once. Each becomes a request for the app to answer.
+    /// once (a ninth waits for a free slot before its head is read). Each becomes a request
+    /// for the app to answer.
     async fn accept_pc_streams(self: Arc<Self>, pc_id: String, session: Session) {
-        loop {
-            let permit = session.slots.take().await;
-            let Ok((mut send, mut recv)) = session.conn.accept_bi().await else {
-                return;
-            };
-            let Some(head) = transfer::read_head::<FromPc>(&mut recv).await else {
-                transfer::reject_head(&mut send, &mut recv);
-                continue;
-            };
-            let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
-            let (tx, rx) = mpsc::unbounded_channel();
-            self.transfers.requests.lock().unwrap().insert(request, tx);
-            tokio::spawn(Arc::clone(&self).serve_request(
+        while let Ok((send, recv)) = session.conn.accept_bi().await {
+            tokio::spawn(Arc::clone(&self).take_pc_stream(
                 pc_id.clone(),
-                request,
-                head,
-                (send, recv),
-                permit,
-                rx,
+                session.slots.clone(),
+                send,
+                recv,
             ));
         }
     }
 
-    async fn serve_request(
+    async fn take_pc_stream(
         self: Arc<Self>,
+        pc_id: String,
+        slots: Slots,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+    ) {
+        let permit = slots.take().await;
+        // A head that does not come ends this stream, not the ones behind it.
+        let head = timeout(HEAD_WAIT, transfer::read_head::<FromPc>(&mut recv)).await;
+        let Ok(Some(head)) = head else {
+            transfer::reject_head(&mut send, &mut recv);
+            return;
+        };
+        let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.transfers.requests.lock().unwrap().insert(request, tx);
+        self.serve_request(pc_id, request, head, (send, recv), permit, rx)
+            .await;
+    }
+
+    async fn serve_request(
+        &self,
         pc_id: String,
         request: u64,
         head: FromPc,
@@ -924,6 +942,51 @@ impl PhoneLink {
             .unwrap()
             .as_ref()
             .map(|r| r.handle().clone())
+    }
+
+    /// `send_file` once the descriptor is a file: what the tests drive on every platform.
+    fn start_file(
+        &self,
+        pc_id: String,
+        transfer: u64,
+        head: FromPhone,
+        file: Option<tokio::fs::File>,
+    ) {
+        let session = self.session_of(&pc_id);
+        let (Some(handle), Some(session), Some(file), FromPhone::File { .. }) =
+            (self.handle(), session, file, &head)
+        else {
+            return self.dialer.report(
+                transfer,
+                TransferState::Failed {
+                    why: TransferAnswer::NotAllowed,
+                },
+            );
+        };
+        let cancel = self.dialer.begin(transfer);
+        handle.spawn(Arc::clone(&self.dialer).run_push(session, transfer, head, file, cancel));
+    }
+
+    fn answer_file_from(
+        &self,
+        request: u64,
+        file: Option<tokio::fs::File>,
+        size: Option<u64>,
+        mime: String,
+    ) {
+        let reply = match file {
+            Some(file) => Reply::File { file, size, mime },
+            None => Reply::Not(TransferAnswer::Failed),
+        };
+        self.dialer.reply(request, reply);
+    }
+
+    fn accept_file_from(&self, request: u64, file: Option<tokio::fs::File>) {
+        let reply = match file {
+            Some(file) => Reply::Accept { file },
+            None => Reply::Not(TransferAnswer::Failed),
+        };
+        self.dialer.reply(request, reply);
     }
 
     fn session_of(&self, pc_id: &str) -> Option<Session> {
@@ -1217,26 +1280,8 @@ impl PhoneLink {
     /// this call on and closes it in every case. Progress and the end come through
     /// `on_transfer`; a `size` of `None` means the length is not known beforehand.
     pub fn send_file(&self, pc_id: String, transfer: u64, head: FromPhone, fd: i32) {
-        // Taken first, so it is closed on every path below.
-        let file = file_from_fd(fd);
-        let session = self.session_of(&pc_id);
-        let (Some(handle), Some(session), Some(file), FromPhone::File { .. }) =
-            (self.handle(), session, file, &head)
-        else {
-            return self.dialer.report(
-                transfer,
-                TransferState::Failed {
-                    why: TransferAnswer::NotAllowed,
-                },
-            );
-        };
-        handle.spawn(Arc::clone(&self.dialer).run_push(
-            session,
-            transfer,
-            head,
-            file,
-            Cancel::new(),
-        ));
+        // Taken first, so it is closed on every path.
+        self.start_file(pc_id, transfer, head, file_from_fd(fd));
     }
 
     /// Send a text (the clipboard) to a PC, at most `MAX_TEXT_BYTES`.
@@ -1258,12 +1303,13 @@ impl PhoneLink {
                 },
             );
         }
+        let cancel = self.dialer.begin(transfer);
         handle.spawn(Arc::clone(&self.dialer).run_push(
             session,
             transfer,
             FromPhone::Text { text, sensitive },
             tokio::io::empty(),
-            Cancel::new(),
+            cancel,
         ));
     }
 
@@ -1277,12 +1323,7 @@ impl PhoneLink {
     /// Answer `on_pc_request` for an original (`MediaOriginal`): `fd` is open for reading and
     /// is closed by Rust in every case. `size` is `None` for a pipe.
     pub fn answer_file(&self, request: u64, fd: i32, size: Option<u64>, mime: String) {
-        if let Some(file) = file_from_fd(fd) {
-            self.dialer.reply(request, Reply::File { file, size, mime });
-        } else {
-            self.dialer
-                .reply(request, Reply::Not(TransferAnswer::Failed));
-        }
+        self.answer_file_from(request, file_from_fd(fd), size, mime);
     }
 
     /// Answer a thumbnail or icon request with its bytes.
@@ -1304,12 +1345,7 @@ impl PhoneLink {
     /// Take a file a PC wants to send (`FromPc::File`): `fd` is open for writing, ideally on a
     /// pending download. `on_file_copied` follows when the bytes are in.
     pub fn accept_file(&self, request: u64, fd: i32) {
-        if let Some(file) = file_from_fd(fd) {
-            self.dialer.reply(request, Reply::Accept { file });
-        } else {
-            self.dialer
-                .reply(request, Reply::Not(TransferAnswer::Failed));
-        }
+        self.accept_file_from(request, file_from_fd(fd));
     }
 
     /// The app made the copied file permanent (or could not): now the PC is told.
@@ -2268,6 +2304,214 @@ mod tests {
         assert!(rt
             .block_on(async { timeout(QUIET, conn.accept_bi()).await })
             .is_err());
+        link.shutdown();
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("anyleap-client-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn file_head(size: Option<u64>) -> FromPhone {
+        FromPhone::File {
+            batch: 1,
+            index: 0,
+            count: 1,
+            name: "n".into(),
+            mime: "application/octet-stream".into(),
+            size,
+        }
+    }
+
+    #[test]
+    fn a_file_goes_to_the_pc_and_ends_saved() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        online(&link, "a");
+        let (from, data) = (scratch("from.bin"), vec![3u8; 250_000]);
+        std::fs::write(&from, &data).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.start_file("a".into(), 4, file_head(Some(250_000)), Some(file));
+        let got = rt.block_on(async {
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let head = transfer::read_head::<FromPhone>(&mut recv).await.unwrap();
+            assert!(matches!(
+                head,
+                FromPhone::File {
+                    size: Some(250_000),
+                    ..
+                }
+            ));
+            let mut got = Vec::new();
+            let space: Space = Arc::new(|| None);
+            let state = transfer::pull(
+                &mut recv,
+                &mut got,
+                Some(250_000),
+                &space,
+                |_| {},
+                &Cancel::new(),
+            )
+            .await;
+            transfer::conclude(&mut send, &state).await;
+            got
+        });
+        assert_eq!(got, data);
+        assert_eq!(ended(&asked), (4, TransferState::Saved));
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_cancel_right_behind_the_start_is_not_lost() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_conn, _s, _r) = rt.block_on(welcome(&ea));
+        online(&link, "a");
+        let from = scratch("big.bin");
+        std::fs::write(&from, vec![1u8; 20_000_000]).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.start_file("a".into(), 5, file_head(None), Some(file));
+        link.cancel_transfer(5);
+        assert_eq!(ended(&asked), (5, TransferState::Cancelled));
+        link.shutdown();
+    }
+
+    /// A PC sends `data` as a file of `size`; the app accepts it into a file; the app then
+    /// says `saved`. Returns what the PC heard after the bytes, and whether it heard
+    /// anything before the app confirmed.
+    fn accepted_file(saved: bool) -> (Option<TransferAnswer>, bool) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let head = FromPc::File {
+            batch: 1,
+            index: 0,
+            count: 1,
+            name: "n".into(),
+            mime: "text/plain".into(),
+            size: Some(100_000),
+        };
+        let (mut send, mut recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &head).await.unwrap();
+            send.write_all(&vec![8u8; 100_000]).await.unwrap();
+            send.finish().unwrap();
+            (send, recv)
+        });
+        let _ = &mut send;
+        let (request, _) = pc_request(&asked);
+        let to = scratch("to.bin");
+        let out = tokio::fs::File::from_std(std::fs::File::create(&to).unwrap());
+        link.accept_file_from(request, Some(out));
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Asked::Copied(request, true)
+        );
+        assert_eq!(std::fs::read(&to).unwrap(), vec![8u8; 100_000]);
+        // The app has not made the file permanent yet: the PC is not told it is saved.
+        let early = rt
+            .block_on(async { timeout(QUIET, transfer::read_answer(&mut recv)).await })
+            .is_ok();
+        link.confirm_file(request, saved);
+        let answer = rt.block_on(async {
+            timeout(Duration::from_secs(10), transfer::read_answer(&mut recv))
+                .await
+                .unwrap()
+        });
+        link.shutdown();
+        (answer, early)
+    }
+
+    #[test]
+    fn an_accepted_file_is_saved_for_the_pc_only_once_the_app_confirms() {
+        assert_eq!(accepted_file(true), (Some(TransferAnswer::Saved), false));
+    }
+
+    #[test]
+    fn an_accepted_file_the_app_could_not_keep_fails_for_the_pc() {
+        assert_eq!(accepted_file(false), (Some(TransferAnswer::Failed), false));
+    }
+
+    #[test]
+    fn a_file_with_no_descriptor_is_answered_failed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaOriginal { id: "m".into() }));
+        let (request, _) = pc_request(&asked);
+        link.answer_file(request, -1, None, "video/mp4".into());
+        assert_eq!(
+            rt.block_on(transfer::read_answer(&mut recv)),
+            Some(TransferAnswer::Failed)
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn an_original_is_answered_from_a_file() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaOriginal { id: "m".into() }));
+        let (request, _) = pc_request(&asked);
+        let from = scratch("orig.bin");
+        std::fs::write(&from, vec![6u8; 400_000]).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), Some(400_000), "video/mp4".into());
+        let (answer, bytes) = rt.block_on(async {
+            let answer = transfer::read_answer(&mut recv).await.unwrap();
+            (answer, recv.read_to_end(usize::MAX).await.unwrap())
+        });
+        assert_eq!(
+            answer,
+            TransferAnswer::Bytes {
+                size: Some(400_000),
+                mime: "video/mp4".into()
+            }
+        );
+        assert_eq!(bytes, vec![6u8; 400_000]);
+        link.shutdown();
+    }
+
+    #[test]
+    fn the_media_list_comes_back_in_chunks() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaList { known: None }));
+        let (request, _) = pc_request(&asked);
+        let items: Vec<MediaItemWire> = (0..1203)
+            .map(|i| MediaItemWire {
+                id: i.to_string(),
+                video: false,
+                name: "n".into(),
+                album: "a".into(),
+                mime: "image/jpeg".into(),
+                taken_ms: i,
+                modified_ms: i,
+                size: 1,
+                width: 1,
+                height: 1,
+                duration_ms: None,
+            })
+            .collect();
+        link.answer_list(request, "v9".into(), items.clone());
+        let got = rt.block_on(async { transfer::read_list(&mut recv).await });
+        assert_eq!(got, Some(("v9".to_string(), items)));
         link.shutdown();
     }
 }

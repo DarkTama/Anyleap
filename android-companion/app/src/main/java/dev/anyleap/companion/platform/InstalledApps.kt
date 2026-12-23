@@ -24,9 +24,11 @@ fun appList(
     seen.forEach { (name, label) -> labels[name] = label }
     launcher.forEach { (name, label) -> labels[name] = label }
     blocked.forEach { labels.putIfAbsent(it, null) }
+    // Only an app with a launcher entry has an icon the PC can ask for.
+    val launchable = launcher.mapTo(HashSet()) { it.first }
     return labels.entries
         .filter { it.key != self }
-        .map { (name, label) -> ForwardingAppWire(name, label?.takeIf { it.isNotBlank() } ?: name, name !in blocked, launcher = true) }
+        .map { (name, label) -> ForwardingAppWire(name, label?.takeIf { it.isNotBlank() } ?: name, name !in blocked, launcher = name in launchable) }
         .sortedWith(compareBy({ it.label.lowercase() }, { it.`package` }))
 }
 

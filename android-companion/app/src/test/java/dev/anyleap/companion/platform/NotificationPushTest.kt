@@ -52,7 +52,7 @@ class NotificationPushTest {
             launcher = { listOf("a.mail" to "Mail") }, self = "dev.self",
         )
         assertEquals(
-            listOf(ForwardingAppWire("a.game", "a.game", false, true), ForwardingAppWire("a.mail", "Mail", true, true)),
+            listOf(ForwardingAppWire("a.game", "a.game", false, false), ForwardingAppWire("a.mail", "Mail", true, true)),
             out,
         )
     }
