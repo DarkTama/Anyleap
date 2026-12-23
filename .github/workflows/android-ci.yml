@@ -91,7 +91,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Companion unit tests, debug APK and release APK (unsigned: R8 and its rules are tried)
+      - name: Companion unit tests, debug APK and release APK (unsigned, so R8 and its rules are tried)
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
