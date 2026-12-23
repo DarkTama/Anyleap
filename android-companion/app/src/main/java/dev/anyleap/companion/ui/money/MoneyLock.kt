@@ -61,7 +61,7 @@ object MoneyLock {
                 },
             )
         } catch (e: Exception) {
-            Log.w(TAG, "lock prompt start failed: ${e.javaClass.simpleName} ${e.message?.take(80)}")
+            Log.w(TAG, "lock prompt start failed: ${e.javaClass.simpleName}")
             session.promptEnded()
             done(false)
         }

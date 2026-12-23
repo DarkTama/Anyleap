@@ -35,12 +35,15 @@ class LockSession {
 
     val unlocked: Boolean get() = open.value
 
+    private var stoppedWhilePrompting = false
+
     @Volatile var prompting = false
         private set
 
     fun granted() {
         open.value = true
         prompting = false
+        stoppedWhilePrompting = false
     }
 
     fun promptShown() {
@@ -49,10 +52,17 @@ class LockSession {
 
     fun promptEnded() {
         prompting = false
+        // The app went to the background while the prompt was up and the prompt then ended without a pass.
+        if (stoppedWhilePrompting) open.value = false
+        stoppedWhilePrompting = false
     }
 
     fun stopped(changingConfiguration: Boolean) {
-        if (changingConfiguration || prompting) return
+        if (changingConfiguration) return
+        if (prompting) {
+            stoppedWhilePrompting = true
+            return
+        }
         open.value = false
     }
 }

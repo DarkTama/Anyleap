@@ -49,6 +49,26 @@ class MoneyLockModelTest {
     }
 
     @Test
+    fun a_stop_during_a_prompt_that_then_ends_without_a_pass_locks_again() {
+        val s = LockSession()
+        s.granted()
+        s.promptShown()
+        // Home pressed while the "turn off" prompt is up; the platform cancels it.
+        s.stopped(changingConfiguration = false)
+        s.promptEnded()
+        assertFalse(s.unlocked)
+    }
+
+    @Test
+    fun a_stop_during_a_prompt_that_passes_stays_open_until_the_next_stop() {
+        val s = LockSession()
+        s.promptShown()
+        s.stopped(changingConfiguration = false)
+        s.granted()
+        assertTrue(s.unlocked)
+    }
+
+    @Test
     fun a_new_process_starts_locked() {
         assertFalse(LockSession().unlocked)
     }
