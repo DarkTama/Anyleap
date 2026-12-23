@@ -317,11 +317,18 @@ def pick_all():
     time.sleep(5)
     picker = re.sub(r".*\{\S+ \S+ (\S+?)/.*", r"\1", focus()).strip()
     shot("picker")
+    cands = [n for n in dump() if "icon_thumbnail" in n.rid or n.desc.lower().startswith("photo taken")]
+
+    def inside(a, b):  # a lies inside b (and is not the same box)
+        return a.box != b.box and a.box[0] >= b.box[0] and a.box[1] >= b.box[1] and a.box[2] <= b.box[2] and a.box[3] <= b.box[3]
+
+    # One tap per tile: a tile may show up as a container and a child with the same picture.
     thumbs, seen = [], set()
-    for n in dump():
-        if ("icon_thumbnail" in n.rid or n.desc.lower().startswith("photo taken")) and n.box not in seen:
-            seen.add(n.box)
-            thumbs.append(n)
+    for n in cands:
+        if any(inside(m, n) for m in cands) or n.box in seen:
+            continue
+        seen.add(n.box)
+        thumbs.append(n)
     for n in thumbs[:6]:
         tap(n)
         time.sleep(0.5)
@@ -447,9 +454,24 @@ def part_share():
     def sent_after(start, timeout=40):
         return dev.wait(lambda: files_now() > start, timeout)
 
-    # An app with access (the shell).
+    # Through the system share sheet, as a person shares: the caller is then the system.
     start = files_now()
-    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} --grant-read-uri-permission -n {PKG}/.ui.share.ShareActivity")
+    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} --grant-read-uri-permission")
+    end = time.time() + 25
+    while time.time() < end and files_now() == start:
+        nodes = dump()
+        if (b := find(nodes, "AnyLeap", exact=True)):
+            tap(b)
+            time.sleep(2)
+        elif (b := find(nodes, "Just once")):
+            tap(b)
+        else:
+            time.sleep(2)
+    shot("share-sheet")
+    check("share-media-uri-through-the-share-sheet", sent_after(start, 30), f"files_before={start} screen={labels()}")
+    # An app with access started directly (the shell, which holds the photo permission).
+    start = files_now()
+    shell(f"am start -a android.intent.action.SEND -t image/jpeg --eu android.intent.extra.STREAM {uri} -n {PKG}/.ui.share.ShareActivity")
     time.sleep(2)
     shot("share")
     check("share-media-uri-from-app-with-access", sent_after(start), f"files_before={start} screen={labels()}")
@@ -473,7 +495,7 @@ def part_share():
         shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
         time.sleep(2)
         start = files_now()
-        shell(f"am start -n test.walk.sender/.S --es u {uri} --es g 1")
+        shell(f"am start -n test.walk.sender/.S --es u {uri}")
         check("share-media-uri-from-app-given-access-sent", sent_after(start), f"files_before={start} screen={labels()}")
     else:
         skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")

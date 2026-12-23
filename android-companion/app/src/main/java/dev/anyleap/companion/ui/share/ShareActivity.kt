@@ -38,6 +38,8 @@ import dev.anyleap.companion.data.uriAllowed
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.platform.openShared
 import dev.anyleap.companion.data.callerCheckable
+import dev.anyleap.companion.data.callerReadsMedia
+import dev.anyleap.companion.data.mediaCollection
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -102,9 +104,20 @@ class ShareActivity : ComponentActivity() {
     /** Whether the app that started this screen can read [uri] itself. From Android 15 (API 35) the caller is known; before, it is not. */
     private fun callerMayRead(uri: Uri): Boolean {
         if (!callerCheckable(Build.VERSION.SDK_INT)) return true
-        return runCatching {
-            initialCaller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
+        val caller = runCatching { initialCaller }.getOrNull() ?: return false
+        val granted = runCatching {
+            caller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
+        if (granted) return true
+        // The store gives a sender with the photo permission no grant: its permission is what counts.
+        val packages = runCatching { packageManager.getPackagesForUid(caller.uid).orEmpty() }.getOrDefault(emptyArray())
+        fun holds(permission: String) = packages.any { packageManager.checkPermission(permission, it) == PackageManager.PERMISSION_GRANTED }
+        return callerReadsMedia(
+            granted = false,
+            collection = mediaCollection(uri.path),
+            holdsImages = holds(android.Manifest.permission.READ_MEDIA_IMAGES),
+            holdsVideos = holds(android.Manifest.permission.READ_MEDIA_VIDEO),
+        )
     }
 
     private fun read(intent: Intent): Intake {

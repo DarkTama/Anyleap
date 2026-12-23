@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
+import dev.anyleap.companion.data.bleKeepAliveMayRun
 import java.util.UUID
 
 private const val TAG = "AnyLeapLink"
@@ -120,8 +121,8 @@ class BleKeepAlive(private val context: Context) {
     }
 
     private fun hasScanPermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
-        return ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
-            PackageManager.PERMISSION_GRANTED
+        val granted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+        return bleKeepAliveMayRun(Build.VERSION.SDK_INT, granted)
     }
 }

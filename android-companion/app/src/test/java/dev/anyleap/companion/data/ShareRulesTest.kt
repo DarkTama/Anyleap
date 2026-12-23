@@ -123,4 +123,22 @@ class ShareRulesTest {
         assertFalse(isMediaUri("0@com.example.media"))
         assertFalse(isMediaUri(null))
     }
+
+    @Test
+    fun `a media uri names its collection`() {
+        org.junit.Assert.assertEquals("images", mediaCollection("/external/images/media/12"))
+        org.junit.Assert.assertEquals("video", mediaCollection("/external_primary/video/media/3"))
+        org.junit.Assert.assertNull(mediaCollection("/external/file/9"))
+        org.junit.Assert.assertNull(mediaCollection(null))
+    }
+
+    @Test
+    fun `a sender may share a media uri with a grant or with the photo permission for that collection`() {
+        assertTrue(callerReadsMedia(granted = true, collection = null, holdsImages = false, holdsVideos = false))
+        assertTrue(callerReadsMedia(false, "images", holdsImages = true, holdsVideos = false))
+        assertTrue(callerReadsMedia(false, "video", holdsImages = false, holdsVideos = true))
+        assertFalse(callerReadsMedia(false, "video", holdsImages = true, holdsVideos = false))
+        assertFalse(callerReadsMedia(false, "images", holdsImages = false, holdsVideos = false))
+        assertFalse(callerReadsMedia(false, null, holdsImages = true, holdsVideos = true))
+    }
 }

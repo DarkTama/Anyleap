@@ -24,6 +24,17 @@ fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean
  */
 fun isMediaUri(authority: String?): Boolean = authority?.substringAfterLast('@') == "media"
 
+/** The store collection a media uri's path is in: `images`, `video`, or `null` for anything else. */
+fun mediaCollection(path: String?): String? = path?.split('/')?.firstOrNull { it == "images" || it == "video" }
+
+/**
+ * Whether the sender can read a media uri itself: it holds a grant for it (a share from a gallery
+ * through the share sheet comes with one), or the photo permission of that collection. The store
+ * gives no manifest permission to test, so a sender with only the permission has no grant.
+ */
+fun callerReadsMedia(granted: Boolean, collection: String?, holdsImages: Boolean, holdsVideos: Boolean): Boolean =
+    granted || (collection == "images" && holdsImages) || (collection == "video" && holdsVideos)
+
 fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
 
 /**
