@@ -167,6 +167,34 @@ Tried on an Android 16 emulator with made-up rows only. Nothing below was checke
 - [ ] Money history is still there after a reboot and after an app update
 - [ ] Not seen on the emulator: Android 10 lock prompt, 3-button navigation, dismissing a bill, editing a nickname, "Money unavailable" and "made by a newer version" states
 
+### Phase 4 — Manual checklist (maintainer; no real phone was used in Phase 4)
+Tried on emulators with made-up files only. The results of the emulator walk are listed under Phase 4 below.
+
+**Share to PC**
+- [ ] "Send to PC" is in the share menu of the phone's own gallery and file manager; a photo, a video, a document and a text arrive
+- [ ] The share is cancelled within the 2 seconds: nothing arrives
+- [ ] A real 1 GB video over Wi-Fi: time, speed, and notifications that arrive during it come within 2 s (the emulator reached about 4 MB/s with a debug receiver, which says nothing about the phone)
+- [ ] Phone Wi-Fi off in the middle of a file: both sides say it failed and no partial file is visible
+- [ ] The app is swiped away during a transfer: it goes on
+- [ ] The Clipboard to PC tile works, also from the lock screen (unlock first); a copied password does not show up in the PC's clipboard history
+- [ ] With two PCs: text shared to one PC reaches the other through the shared clipboard, a password does not
+
+**Gallery and Apps**
+- [ ] Photos off: the PC says so. All: count and albums match the phone's gallery. Only ones I choose: only those, also after a reboot of the phone
+- [ ] Which picker this phone shows, and how many picks it keeps
+- [ ] A photo with location data that was saved on the PC has none
+- [ ] Thumbnails are visible in an installed build (the unit test checks only the configuration)
+- [ ] A photo taken or deleted on the phone shows up on the PC after opening the Companion or refreshing
+- [ ] App names and icons without `adb`
+
+**PC to phone**
+- [ ] Files dropped on the Phone tab are in Download; two with the same name are both kept; the notice opens the folder
+
+**General**
+- [ ] Battery use over a normal day with the gallery used now and then
+- [ ] Not seen on a real device: Android 10 to 13
+
+
 ### Phase 2 — Notifications
 Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 3 done (unverified with a phone): dismiss and reply from the PC. Own chat lines are marked on the wire (`from_me`), so a PC reply merges only with them. A paired phone keeps one Messages store across link loss. A reply draft survives the chat becoming unanswerable. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
 
