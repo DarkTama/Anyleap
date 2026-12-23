@@ -27,8 +27,8 @@
 | 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
 | 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
 | 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
-| 3 | Money on the phone and per-PC sync | planned | — | Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
-| 4 | Media and sharing | queued | — | |
+| 3 | Money on the phone and per-PC sync | code done | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
+| 4 | Media and sharing | in progress | — | Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
 | 5 | Cutover and final PR | queued | — | |
 | v2 | ADB-free camera and view-only mirror | queued | — | |
 
@@ -147,6 +147,26 @@ The checks below were not run. Code and unit tests only.
 - [ ] (unverified) After an app update the link comes back without opening the Companion. It did not on the test phone on 2026-12-23; fixed since (`9d3b78b`) and seen to work on an emulator
 - [ ] (unverified) How Do Not Disturb started from the PC shows in the phone's settings, and that it can be turned off there
 
+### Phase 3 — Manual checklist (maintainer; no real phone was used in Phase 3)
+Tried on an Android 16 emulator with made-up rows only. Nothing below was checked on a real phone.
+
+**Before a Phase 3 desktop build is installed** (the first connection changes the real Money vault):
+- [ ] One real notification read over `adb` and through the Companion gives the same identity (compare ids only)
+- [ ] The merge is run on a copy of the vault in a temporary folder; only counts are compared
+- [ ] A copy of the vault is kept
+
+**With the phone:**
+- [ ] Notification text of each configured Money app is the same over both roads. **This gates the cutover**
+- [ ] A new transaction appears on the phone and on the PC once, not twice
+- [ ] One made while the PC is off appears after it reconnects
+- [ ] A correction on the PC shows on the phone and on a second PC; one made while the phone is away arrives later
+- [ ] An app that is off under "Notifications sent to PCs" still counts in Money
+- [ ] "Copy from this PC" fills the phone's sources; with "May manage settings" off the card is read-only
+- [ ] The large income mark follows the limit as typed. Before this phase the PC compared it 100 times too low for currencies with two decimals, so fewer rows are marked now
+- [ ] The Money lock asks after the app was in the background; Recents shows no amounts
+- [ ] Money history is still there after a reboot and after an app update
+- [ ] Not seen on the emulator: Android 10 lock prompt, 3-button navigation, dismissing a bill, editing a nickname, "Money unavailable" and "made by a newer version" states
+
 ### Phase 2 — Notifications
 Phase 2a plan: `docs/superpowers/plans/2026-12-10-spec35-phase2a-notifications.md`. Task 1 done: protocol v3 (snapshot, dismiss, reply) and classification in `anyleap-proto`. Task 2 done: the desktop feeds pushed snapshots into Notifications, Messages and history, and the adb poller stands down for that phone. Task 3 done (unverified with a phone): dismiss and reply from the PC. Own chat lines are marked on the wire (`from_me`), so a PC reply merges only with them. A paired phone keeps one Messages store across link loss. A reply draft survives the chat becoming unanswerable. Task 4 done (unverified on device): the Companion pushes the active notifications to connected PCs. Task 5 done (unverified on device): the Companion carries out dismiss and reply requests.
 
@@ -159,7 +179,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [x] "May manage settings" switch per PC (code; on-device checks in the Phase 2b manual checklist)
 
 ### Phase 3 — Money
-- [ ] Parser moved into `anyleap-proto`
+- [x] Parser moved into `anyleap-proto` (code)
 - [x] Encrypted full history on the phone (code, Task 4: capture before the forwarding filter, `money.bin` sealed under its own Keystore key `anyleap_money`, an unreadable file kept aside, a newer one left alone; `MoneyHub` in `platform/MoneyCapture.kt`; unverified on a phone)
 - [x] Money dashboard (optional biometric lock) and Money sources on the phone (code, Task 5: `ui/money/`; Money opens without a PC from Home and from the pairing screen; lock = platform `BiometricPrompt` with `USE_BIOMETRIC` (a normal permission, without it `authenticate` throws), off by default, in-memory unlock, `FLAG_SECURE` while a Money screen is up with the lock on; walked on an API 36 emulator with made-up data (200 % text, rotation, force-stop, a broken `money.bin`, PIN lock); API 29 prompt branch and a real phone unverified)
 - [x] `since_seq` / `ack_seq` sync into each PC's DPAPI store (PC end: money cursor and pending corrections live in the transactions file; batches taken only from a known place)
@@ -167,6 +187,8 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [x] Managed Money sources from the PC (code, Task 6: card on Overview with add, name, on/off, remove and "Copy from this PC"; mixed-setup note; "Saving is off on this PC" wording; the settings page names the apps the phone reads)
 - [x] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is the Money sources card)
 - [x] Reading vault commands off the main thread (status, saved devices, saved packages, history, like the money commands). Known limit: the writing vault commands (`phone_set_notification_storage_config`, `phone_set_notification_hidden`, `phone_delete_app_notification_data`, `phone_delete_all_notification_data`) still take the vault lock on the main thread; a long phone batch can make them wait
+- Known limit: on the PC's Money sources card, a third change for the same app made after two were taken but before the phone announced the second one builds on the first and undoes the second. The window is the time the phone needs to save and announce
+- [ ] Open: if admitting a phone fails inside the PC (panic, shutdown), the phone is told it is not paired and forgets the PC; it must only lose the connection (with Phase 4 Task 3)
 
 ### Phase 4 — Media & sharing
 Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
