@@ -59,7 +59,7 @@ class CompanionApp : Application() {
 
     /** What the user lets the PCs see of the photos. */
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
-    private val mediaServer by lazy { MediaServer(this, mediaAccess) }
+    val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
     private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads) { link.isLauncherApp(it) } }
 

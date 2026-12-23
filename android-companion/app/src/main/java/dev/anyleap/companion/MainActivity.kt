@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
             mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
         var pairedName by rememberSaveable { mutableStateOf("") }
-        val photosModel = remember { PhotosModel(app.mediaAccess) }
+        val photosModel = remember { PhotosModel(app.mediaAccess, app.mediaServer) { app.link.transferable.value.isNotEmpty() } }
         LaunchedEffect(screen, hasHome) { screen = settle(screen, hasHome) }
         // The window is hidden from Recents and screenshots while a Money screen is up and the lock is on.
         val lockOn by app.moneyPrefs.lockOn.collectAsStateWithLifecycle()

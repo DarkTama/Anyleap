@@ -19,14 +19,15 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import dev.anyleap.companion.R
+import dev.anyleap.companion.data.Entries
+import dev.anyleap.companion.data.Tallies
 import dev.anyleap.companion.data.downloadMime
 import dev.anyleap.companion.data.downloadName
+import dev.anyleap.companion.data.noticeId
 import dev.anyleap.companion.data.savedNotice
-import java.util.concurrent.ConcurrentHashMap
 import uniffi.anyleap_proto.FromPc
 
 private const val CHANNEL = "received"
-private const val NOTICE_BASE = 2000
 
 /**
  * Files the PC sends land in the Download folder through the media store, with no storage
@@ -36,11 +37,9 @@ private const val NOTICE_BASE = 2000
 class Downloads(private val context: Context, private val pcName: (String) -> String?) {
     private class Open(val uri: Uri, val batch: Long, val count: Int, val pcId: String)
 
-    private class Tally(var saved: Int = 0, var failed: Int = 0)
-
     private val resolver get() = context.contentResolver
-    private val open = ConcurrentHashMap<Long, Open>()
-    private val tallies = HashMap<Long, Tally>()
+    private val open = Entries<Open>()
+    private val tallies = Tallies()
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val cleaned = Any()
     private var cleanedOnce = false
@@ -94,51 +93,56 @@ class Downloads(private val context: Context, private val pcName: (String) -> St
             put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = runCatching { resolver.insert(base, values) }.getOrNull() ?: return null
+        val uri = runCatching { resolver.insert(base, values) }.getOrNull() ?: return failedBegin(pcId, head)
         val pfd = runCatching { resolver.openFileDescriptor(uri, "w") }.getOrNull()
         if (pfd == null) {
             runCatching { resolver.delete(uri, null, null) }
+            return failedBegin(pcId, head)
+        }
+        if (!open.add(request, Open(uri, head.batch.toLong(), head.count.toInt(), pcId))) {
+            // The PC gave up while the entry was being made: nothing may stay.
+            runCatching { pfd.close() }
+            runCatching { resolver.delete(uri, null, null) }
             return null
         }
-        open[request] = Open(uri, head.batch.toLong(), head.count.toInt(), pcId)
         return pfd.detachFd()
+    }
+
+    /** A file whose entry could not be made still counts in its batch, as failed. */
+    private fun failedBegin(pcId: String, head: FromPc.File): Int? {
+        note(pcId, head.batch.toLong(), head.count.toInt(), false)
+        return null
     }
 
     /** The bytes are in, or the copy ended early. Returns whether the file was published. */
     fun finish(request: Long, complete: Boolean): Boolean {
-        val entry = open.remove(request) ?: return false
+        val entry = open.end(request) ?: return false
         val published = complete && runCatching {
             resolver.update(entry.uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) > 0
         }.getOrDefault(false)
         if (!published) runCatching { resolver.delete(entry.uri, null, null) }
-        note(entry, published)
+        note(entry.pcId, entry.batch, entry.count, published)
         return published
     }
 
     /** The request is gone without `finish` (the PC gave up before the bytes): nothing may stay behind. */
     fun abandon(request: Long) {
-        val entry = open.remove(request) ?: return
+        val entry = open.markGone(request) ?: return
         runCatching { resolver.delete(entry.uri, null, null) }
-        note(entry, false)
+        note(entry.pcId, entry.batch, entry.count, false)
     }
 
-    private fun note(entry: Open, saved: Boolean) {
-        val (done, failed, finished) = synchronized(tallies) {
-            val t = tallies.getOrPut(entry.batch) { Tally() }
-            if (saved) t.saved++ else t.failed++
-            val finished = t.saved + t.failed >= entry.count
-            if (finished) tallies.remove(entry.batch)
-            Triple(t.saved, t.failed, finished)
-        }
+    private fun note(pcId: String, batch: Long, count: Int, saved: Boolean) {
+        val (done, failed, finished) = tallies.add(pcId, batch, count, saved)
         Log.i("AnyLeapFiles", "file saved=$saved batchDone=$finished")
         if (done == 0 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val view = PendingIntent.getActivity(
             context, 0, Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val from = pcName(entry.pcId) ?: "your PC"
+        val from = pcName(pcId) ?: "your PC"
         manager.notify(
-            NOTICE_BASE + (entry.batch % 1000).toInt(),
+            noticeId(pcId, batch),
             NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_pc)
                 .setContentTitle("Files from $from")

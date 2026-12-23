@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +44,9 @@ class PcRequests(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
 
+    /** Requests for a file from a PC: only these have an entry for [Downloads.abandon] to remove. */
+    private val fileRequests = ConcurrentHashMap.newKeySet<ULong>()
+
     private sealed interface Reply {
         class Serve(val s: Served) : Reply
         class Accept(val fd: Int) : Reply
@@ -51,7 +55,9 @@ class PcRequests(
 
     /** Called on a link thread: only hands over. */
     fun handle(pcId: String, request: ULong, what: FromPc) {
-        jobs[request] = scope.launch {
+        if (what is FromPc.File) fileRequests += request
+        // Lazy: the job is stored before it runs, so a quick one removes itself after, not before.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val reply = try {
                 compute(pcId, request, what)
             } catch (e: CancellationException) {
@@ -62,8 +68,11 @@ class PcRequests(
             } finally {
                 jobs.remove(request)
             }
+            if (reply is Reply.Not) fileRequests.remove(request)
             send(request, reply)
         }
+        jobs[request] = job
+        job.start()
     }
 
     private suspend fun compute(pcId: String, request: ULong, what: FromPc): Reply = when (what) {
@@ -105,12 +114,13 @@ class PcRequests(
 
     /** The bytes of an accepted file are in, or the copy ended early. Hands over only. */
     fun fileCopied(request: ULong, complete: Boolean) {
+        fileRequests.remove(request)
         scope.launch { port.confirmFile(request, downloads.finish(request.toLong(), complete)) }
     }
 
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {
         jobs.remove(request)?.cancel()
-        scope.launch { downloads.abandon(request.toLong()) }
+        if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }
     }
 }

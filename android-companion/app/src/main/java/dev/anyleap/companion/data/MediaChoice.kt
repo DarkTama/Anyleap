@@ -87,6 +87,12 @@ fun listVersion(mode: MediaMode, items: List<MediaItemWire>): String {
     for (i in items) {
         d.update(0)
         d.update(i.id.toByteArray())
+        // Name and album too: a renamed or moved picture must not stay stale on the PC.
+        d.update(0)
+        d.update(i.name.toByteArray())
+        d.update(0)
+        d.update(i.album.toByteArray())
+        d.update(longBytes(i.takenMs))
         d.update(longBytes(i.modifiedMs))
         d.update(longBytes(i.size.toLong()))
     }

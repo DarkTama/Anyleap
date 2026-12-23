@@ -58,6 +58,9 @@ class MediaAccess(private val context: Context, private val tell: (MediaMode) ->
     /** The mode the PCs were last told; `null` until the first time. */
     @Volatile private var told: MediaMode? = null
 
+    /** What the PCs were told last, `null` before the first time. */
+    val toldMode: MediaMode? get() = told
+
     private fun readChoice() = runCatching { Choice.valueOf(prefs.getString("choice", null) ?: "Off") }.getOrDefault(Choice.Off)
 
     private fun readPicked(): List<Uri> {
@@ -153,79 +156,138 @@ class MediaServer(private val context: Context, private val access: MediaAccess)
     private val notPending = "${MediaStore.MediaColumns.IS_PENDING} = 0" +
         if (Build.VERSION.SDK_INT >= 30) " AND ${MediaStore.MediaColumns.IS_TRASHED} = 0" else ""
 
+    /** Told last by [announceIfStale] or [announce]: only a difference from these is worth telling again. */
+    @Volatile private var toldVersion: String? = null
+
     fun list(known: String?): Served {
         val mode = access.announceIfChanged()
         if (mode == MediaMode.OFF) return Served.Not(TransferAnswer.NotAllowed)
-        val items = if (mode == MediaMode.CHOSEN) pickedItems() else storeItems()
+        // A query that failed is not an empty gallery: the PC would drop what it holds.
+        val items = itemsFor(mode) ?: return Served.Not(TransferAnswer.Failed)
         val version = listVersion(mode, items)
         return if (version == known) Served.Unchanged else Served.Listing(version, items)
     }
 
-    private fun storeItems(): List<MediaItemWire> {
+    private fun itemsFor(mode: MediaMode): List<MediaItemWire>? =
+        if (mode == MediaMode.CHOSEN) pickedItems() else if (mode == MediaMode.OFF) emptyList() else storeItems()
+
+    /** Tells the PCs what they may see, whatever they were told before: the user changed something. Not for the main thread. */
+    fun announce() {
+        val mode = access.mode()
+        toldVersion = if (mode == MediaMode.OFF) null else itemsFor(mode)?.let { listVersion(mode, it) }
+        access.announce()
+    }
+
+    /**
+     * The screen came back. The PCs reload their gallery whenever they are told, so tell them only
+     * when the mode or the list differs from what they were told last. The list is read (and hashed)
+     * only while a PC is connected and the mode is not Off. Not for the main thread.
+     */
+    fun announceIfStale(pcConnected: Boolean) {
+        val mode = access.mode()
+        val version = if (pcConnected && mode != MediaMode.OFF) itemsFor(mode)?.let { listVersion(mode, it) } else null
+        val changed = mode != access.toldMode || (version != null && version != toldVersion)
+        if (!changed) return
+        // A version that could not be computed (no PC, or a failed query) is not remembered as told.
+        toldVersion = version ?: toldVersion.takeIf { mode == access.toldMode }
+        access.announce()
+    }
+
+    private fun storeItems(): List<MediaItemWire>? {
         val perms = access.perms()
         val out = ArrayList<MediaItemWire>()
-        if (readsImages(perms)) out += queryStore(imageBase, false)
-        if (readsVideos(perms)) out += queryStore(videoBase, true)
+        if (readsImages(perms)) out += queryStore(imageBase, false) ?: return null
+        if (readsVideos(perms)) out += queryStore(videoBase, true) ?: return null
         return out.sortedWith(compareByDescending<MediaItemWire> { it.takenMs }.thenBy { it.id })
     }
 
-    private fun queryStore(base: Uri, video: Boolean): List<MediaItemWire> {
-        val cols = arrayOf(
-            MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
-            MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.WIDTH, MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.DURATION,
-        )
-        val out = ArrayList<MediaItemWire>()
-        runCatching {
-            resolver.query(base, cols, notPending, null, null)?.use { c ->
-                while (c.moveToNext()) {
-                    val n = c.getLong(0)
-                    out += wire(if (video) videoId(n) else imageId(n), video, c, 1, 2, 3, 4, 5, 6, 7, 8, 9, "")
-                }
+    private val storeColumns = arrayOf(
+        MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+        MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_MODIFIED,
+        MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.WIDTH, MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.DURATION,
+    )
+
+    /** `null` when the store could not be read. */
+    private fun queryStore(base: Uri, video: Boolean): List<MediaItemWire>? {
+        val cursor = try {
+            resolver.query(base, storeColumns, notPending, null, null)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return cursor.use { c ->
+            val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+            if (idCol < 0) return@use null
+            val out = ArrayList<MediaItemWire>()
+            while (c.moveToNext()) {
+                val n = c.getLong(idCol)
+                out += wire(if (video) videoId(n) else imageId(n), video, c, "")
             }
+            out
         }
-        return out
     }
 
+    private val pickedWide = arrayOf(
+        MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_TAKEN,
+        MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.WIDTH, MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.DURATION,
+    )
+
+    /** What every provider that can hand out a uri knows. */
+    private val pickedNarrow = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE)
+
+    /**
+     * One item per pick that still has a grant. A provider may know only some columns: those it does
+     * not know are unknown (0 or empty), and a pick that cannot be described at all is listed with
+     * what the uri alone tells.
+     */
     private fun pickedItems(): List<MediaItemWire> {
-        val cols = arrayOf(
-            MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_TAKEN,
-            MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.WIDTH, MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.DURATION,
-        )
         val out = ArrayList<MediaItemWire>()
         for (uri in access.picked.value) {
-            runCatching {
-                resolver.query(uri, cols, null, null, null)?.use { c ->
-                    if (!c.moveToFirst()) return@use
-                    val mime = c.getStringOrNull(1).orEmpty()
-                    // The picker's uris have no modified date: the id changes with the uri, which is enough.
-                    out += wire(pickedId(uri.toString()), mime.startsWith("video/"), c, 0, -1, 1, 2, -1, 3, 4, 5, 6, "Chosen")
+            val id = pickedId(uri.toString())
+            val item = describe(uri, pickedWide) { wire(id, it.mimeIsVideo(), it, "Chosen") }
+                ?: describe(uri, pickedNarrow) { wire(id, it.mimeIsVideo(), it, "Chosen") }
+                ?: run {
+                    val mime = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
+                    MediaItemWire(id, mime.startsWith("video/"), "", "Chosen", mime, 0, 0, 0u, 0u, 0u, null)
                 }
-            }
+            out += item
         }
         return out.sortedWith(compareByDescending<MediaItemWire> { it.takenMs }.thenBy { it.id })
     }
+
+    /** [read] on the first row of [uri] with the columns it knows; `null` if the provider refuses [columns] or has no row. */
+    private fun <T> describe(uri: Uri, columns: Array<String>, read: (Cursor) -> T): T? = try {
+        resolver.query(uri, columns, null, null, null)?.use { c -> if (c.moveToFirst()) read(c) else null }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun Cursor.mimeIsVideo() = getStringOrNull(getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)).orEmpty().startsWith("video/")
 
     private fun Cursor.getStringOrNull(i: Int): String? = if (i < 0 || isNull(i)) null else getString(i)
 
-    private fun Cursor.longOr0(i: Int): Long = if (i < 0 || isNull(i)) 0 else runCatching { getLong(i) }.getOrDefault(0).coerceAtLeast(0)
+    private fun Cursor.longByName(name: String): Long {
+        val i = getColumnIndex(name)
+        return if (i < 0 || isNull(i)) 0 else runCatching { getLong(i) }.getOrDefault(0).coerceAtLeast(0)
+    }
 
-    private fun wire(
-        id: String, video: Boolean, c: Cursor,
-        name: Int, album: Int, mime: Int, taken: Int, modified: Int, size: Int, w: Int, h: Int, dur: Int, fixedAlbum: String,
-    ) = MediaItemWire(
-        id = id,
-        video = video,
-        name = c.getStringOrNull(name).orEmpty(),
-        album = c.getStringOrNull(album) ?: fixedAlbum,
-        mime = c.getStringOrNull(mime).orEmpty(),
-        takenMs = c.longOr0(taken),
-        modifiedMs = c.longOr0(modified) * 1000,
-        size = c.longOr0(size).toULong(),
-        width = c.longOr0(w).coerceAtMost(Int.MAX_VALUE.toLong()).toUInt(),
-        height = c.longOr0(h).coerceAtMost(Int.MAX_VALUE.toLong()).toUInt(),
-        durationMs = if (video) c.longOr0(dur).toULong() else null,
-    )
+    /** A column that is missing or empty is unknown: 0, or an empty text. */
+    private fun wire(id: String, video: Boolean, c: Cursor, fixedAlbum: String): MediaItemWire {
+        fun text(name: String) = c.getStringOrNull(c.getColumnIndex(name))
+        fun u32(name: String) = c.longByName(name).coerceAtMost(Int.MAX_VALUE.toLong()).toUInt()
+        return MediaItemWire(
+            id = id,
+            video = video,
+            name = text(MediaStore.MediaColumns.DISPLAY_NAME).orEmpty(),
+            album = text(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME) ?: fixedAlbum,
+            mime = text(MediaStore.MediaColumns.MIME_TYPE).orEmpty(),
+            takenMs = c.longByName(MediaStore.MediaColumns.DATE_TAKEN),
+            modifiedMs = c.longByName(MediaStore.MediaColumns.DATE_MODIFIED) * 1000,
+            size = c.longByName(MediaStore.MediaColumns.SIZE).toULong(),
+            width = u32(MediaStore.MediaColumns.WIDTH),
+            height = u32(MediaStore.MediaColumns.HEIGHT),
+            durationMs = if (video) c.longByName(MediaStore.MediaColumns.DURATION).toULong() else null,
+        )
+    }
 
     /** The picture this id names inside what is allowed now, or why not. */
     fun find(rawId: String): Found {

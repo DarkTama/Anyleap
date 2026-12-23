@@ -2081,6 +2081,31 @@ mod tests {
         link.shutdown();
     }
 
+    /// A descriptor given for a request the PC already gave up is closed, not kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_for_a_request_that_is_gone_is_closed() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let (link, _asked) = new_link();
+        for answer in 0..2 {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let fd = theirs.into_raw_fd();
+            if answer == 0 {
+                link.answer_file(4242, fd, None, "x/y".into());
+            } else {
+                link.accept_file(4243, fd);
+            }
+            // The other end sees the descriptor closed: end of file, not a hang.
+            let mut mine = mine;
+            mine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; 1];
+            assert_eq!(mine.read(&mut buf).unwrap(), 0, "answer {answer}");
+        }
+        link.shutdown();
+    }
+
     /// What a PC may see can change while the mode stays (a picture picked or removed): the app
     /// says it again and the PC is told again, so it asks for the list anew.
     #[test]

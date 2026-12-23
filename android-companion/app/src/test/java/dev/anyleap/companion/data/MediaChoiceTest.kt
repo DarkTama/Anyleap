@@ -78,8 +78,8 @@ class MediaChoiceTest {
         assertEquals(MediaId.Picked(a.removePrefix("pick:")), parseMediaId(a))
     }
 
-    private fun item(id: String, modified: Long = 1, size: ULong = 10u) =
-        MediaItemWire(id, false, "n", "a", "image/jpeg", 0, modified, size, 0u, 0u, null)
+    private fun item(id: String, modified: Long = 1, size: ULong = 10u, name: String = "n", album: String = "a", taken: Long = 0) =
+        MediaItemWire(id, false, name, album, "image/jpeg", taken, modified, size, 0u, 0u, null)
 
     @Test
     fun the_version_changes_with_ids_time_size_and_mode_only() {
@@ -89,6 +89,9 @@ class MediaChoiceTest {
         assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:3"))))
         assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:2", modified = 2))))
         assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:2", size = 11u))))
+        assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:2", name = "renamed"))))
+        assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:2", album = "moved"))))
+        assertNotEquals(base, listVersion(MediaMode.ALL, listOf(item("img:1"), item("img:2", taken = 5))))
         assertNotEquals(base, listVersion(MediaMode.LIMITED, listOf(item("img:1"), item("img:2"))))
         assertNotEquals(listVersion(MediaMode.OFF, emptyList()), listVersion(MediaMode.CHOSEN, emptyList()))
         // Two ids that would run together without a separator.

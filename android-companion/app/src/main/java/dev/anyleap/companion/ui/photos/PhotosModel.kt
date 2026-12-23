@@ -4,6 +4,7 @@ import android.net.Uri
 import dev.anyleap.companion.data.Choice
 import dev.anyleap.companion.data.MediaPerms
 import dev.anyleap.companion.platform.MediaAccess
+import dev.anyleap.companion.platform.MediaServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,7 +13,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /** The state of the Photos screen. The system's permissions are read again each time, never kept. */
-class PhotosModel(private val access: MediaAccess) {
+class PhotosModel(
+    private val access: MediaAccess,
+    private val server: MediaServer,
+    private val pcConnected: () -> Boolean,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutablePerms = MutableStateFlow(access.perms())
     private val mutableFailed = MutableStateFlow(0)
@@ -28,20 +33,21 @@ class PhotosModel(private val access: MediaAccess) {
     fun refresh() {
         access.refresh()
         mutablePerms.value = access.perms()
-        scope.launch { access.announce() }
+        // The PCs reload their gallery whenever they are told: only a real difference is told.
+        scope.launch { server.announceIfStale(pcConnected()) }
     }
 
     fun select(c: Choice) {
         access.setChoice(c)
         mutableFailed.value = 0
-        scope.launch { access.announce() }
+        scope.launch { server.announce() }
     }
 
     fun add(uris: List<Uri>) {
         if (uris.isEmpty()) return
         scope.launch {
             mutableFailed.value = access.addPicked(uris)
-            access.announce()
+            server.announce()
         }
     }
 
@@ -49,7 +55,7 @@ class PhotosModel(private val access: MediaAccess) {
         scope.launch {
             access.removeAll()
             mutableFailed.value = 0
-            access.announce()
+            server.announce()
         }
     }
 }

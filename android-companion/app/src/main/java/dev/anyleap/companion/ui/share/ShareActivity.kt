@@ -37,6 +37,7 @@ import dev.anyleap.companion.data.textTooLarge
 import dev.anyleap.companion.data.uriAllowed
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.platform.openShared
+import dev.anyleap.companion.data.callerCheckable
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -98,9 +99,9 @@ class ShareActivity : ComponentActivity() {
         setContent { AnyLeapTheme { Content() } }
     }
 
-    /** Whether the app that started this screen can read [uri] itself. From Android 14 the caller is known; before, it is not. */
+    /** Whether the app that started this screen can read [uri] itself. From Android 15 (API 35) the caller is known; before, it is not. */
     private fun callerMayRead(uri: Uri): Boolean {
-        if (Build.VERSION.SDK_INT < 34) return true
+        if (!callerCheckable(Build.VERSION.SDK_INT)) return true
         return runCatching {
             initialCaller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
