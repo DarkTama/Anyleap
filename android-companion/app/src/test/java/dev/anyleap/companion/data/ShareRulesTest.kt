@@ -125,6 +125,18 @@ class ShareRulesTest {
     }
 
     @Test
+    fun `a read grant on the intent covers the uris of its clip and no others`() {
+        val read = 1
+        val clip = listOf("content://media/external/images/media/1", "content://media/external/images/media/2")
+        // The system refuses to start a screen with a grant the sender cannot give for a uri of the clip.
+        assertTrue(grantedByIntent(read, clip, "content://media/external/images/media/2"))
+        // A uri passed another way (the extra) is not covered by a grant given for the clip.
+        assertFalse(grantedByIntent(read, clip, "content://media/external/images/media/3"))
+        assertFalse(grantedByIntent(0, clip, "content://media/external/images/media/1"))
+        assertFalse(grantedByIntent(read, emptyList(), "content://media/external/images/media/1"))
+    }
+
+    @Test
     fun `a media uri names its collection`() {
         org.junit.Assert.assertEquals("images", mediaCollection("/external/images/media/12"))
         org.junit.Assert.assertEquals("video", mediaCollection("/external_primary/video/media/3"))

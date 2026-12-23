@@ -39,6 +39,7 @@ import dev.anyleap.companion.data.uriAllowed
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.platform.openShared
 import dev.anyleap.companion.data.callerCheckable
+import dev.anyleap.companion.data.grantedByIntent
 import dev.anyleap.companion.data.callerReadsMedia
 import dev.anyleap.companion.data.mediaCollection
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
@@ -105,6 +106,9 @@ class ShareActivity : ComponentActivity() {
     /** Whether the app that started this screen can read [uri] itself. From Android 15 (API 35) the caller is known; before, it is not. */
     private fun callerMayRead(uri: Uri): Boolean {
         if (!callerCheckable(Build.VERSION.SDK_INT)) return true
+        val clip = runCatching { intent.clipData }.getOrNull()
+        val clipUris = (0 until (clip?.itemCount ?: 0)).mapNotNull { clip?.getItemAt(it)?.uri?.toString() }
+        if (grantedByIntent(intent.flags, clipUris, uri.toString(), Intent.FLAG_GRANT_READ_URI_PERMISSION)) return true
         val caller = runCatching { initialCaller }.getOrNull() ?: return false
         val granted = runCatching {
             caller.checkContentUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED

@@ -35,6 +35,16 @@ fun mediaCollection(path: String?): String? = path?.split('/')?.firstOrNull { it
 fun callerReadsMedia(granted: Boolean, collection: String?, holdsImages: Boolean, holdsVideos: Boolean): Boolean =
     granted || (collection == "images" && holdsImages) || (collection == "video" && holdsVideos)
 
+/**
+ * Whether the intent itself carries a read grant for [uri]. The system refuses to start a screen with a
+ * grant the sender cannot give for a uri of the clip, so a uri that comes in the clip with the flag
+ * was readable by the sender (a share through the system share sheet arrives like this, from an app
+ * that never says who it is). A uri that only came as an extra is not covered. [readFlag] is
+ * `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
+ */
+fun grantedByIntent(flags: Int, clipUris: List<String>, uri: String, readFlag: Int = 1): Boolean =
+    flags and readFlag != 0 && uri in clipUris
+
 fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
 
 /**
