@@ -1,6 +1,8 @@
 //! Desktop side of the phone link (SPEC-35 Phase 1a). Separate from KVM: own identity,
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
+#[cfg(test)]
+mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
 pub mod linking;

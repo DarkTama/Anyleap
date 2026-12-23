@@ -178,7 +178,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - A Quick Settings tile can start a screen that reads the clipboard when it has focus, also when the app was not running. On a locked phone the screen comes after unlocking. Text marked sensitive is recognisable.
 - `MediaStore.Downloads` takes files from the background service without a storage permission; a repeated name becomes `name (1)`; a write cut by process death stays hidden as pending, and the app can find and delete it.
 - A detached file descriptor works in Rust for reading and writing.
-- Plain UDP reaches the PC through `10.0.2.2`. **Not tested:** QUIC over it, slow or dying sources, low disk, the Windows firewall.
+- Plain UDP reaches the PC through `10.0.2.2`. **Not tested:** slow or dying sources, low disk, the Windows firewall.
+- Stand-in PC for the emulator (`phone_link/dev_server.rs`, an ignored test: the real link on 127.0.0.1, a temporary folder and Money vault, nothing announced on the LAN, counts only; files `pair` and `correct` in its folder open a new pairing window and make the PC ignore its first phone row). Proof on the API 36 emulator over `10.0.2.2`, protocol 6, made-up rows: QUIC and pairing by PIN work (link up after 1 s, Overview 2 within 2 s); 2 rows on the phone and 2 on the PC; one PC-side correction went to the phone within 6 s (phone Out 57,000 to 12,000, PC ignored 1); a cut (airplane mode, 9 s) with a third row posted during it: after reconnecting both sides hold 3 rows, the correction is kept (phone Out 19,000), reconnection about 9 s. The pairing window closes after 2 minutes and the server stops listening with it.
 
 - [ ] Gallery with Photo Picker fallback
 - [ ] Share to PC
