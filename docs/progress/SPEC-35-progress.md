@@ -223,7 +223,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Prove on the test phone (gates cutover): notification access after a non-store install
 - [ ] Prove on the test phone (gates cutover): the `ForegroundService` survives overnight
 - [ ] Prove on the test phone: identity edge cases (never on `adb`; Companion reinstall) give no second entry or split history
-- [ ] Companion install over `adb` from the desktop
+- [ ] Companion install over `adb` from the desktop — plan `docs/superpowers/plans/2026-12-23-spec35-phase5a-companion-install.md`. Before the first build that keeps real Money history on the phone: the maintainer settles the signing key, because another key cannot replace the installed app without losing that history
 - [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `phone_link/end_dnd.rs`, which the Do Not Disturb card uses to end what the user turned on or a running schedule (only while `adb` is already connected)
 - [ ] Remove the integration-branch CI push triggers
 - [ ] Docs sync (README, CONTEXT, PLAN/BACKLOG, QUEUE)
