@@ -54,7 +54,9 @@ them the release still builds, with a warning and without the Companion.
 **One key, forever.** Android installs an update only when it is signed with the same key
 as the installed app. If the key is lost or changed, everyone has to uninstall the
 Companion first, and that deletes the Money history on the phone. Use the same key for
-GitHub releases and for the store.
+GitHub releases and for the store. In the store console this must be chosen: provide your own signing
+key when app signing is set up. By default the store generates another one, and that cannot
+be the same app as the one from GitHub.
 
 1. Create the key in a folder **outside the repository**. `keytool` comes with any JDK; it
    asks for a password and a name (the name can be read by anyone who has the APK, so
