@@ -818,7 +818,7 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
             PACKAGE,
             "sh",
             "-c",
-            "echo kept > files/marker",
+            "mkdir -p files && echo kept > files/marker",
         ];
         let marked = run(marker.iter().map(|s| s.to_string()).collect())
             .await
