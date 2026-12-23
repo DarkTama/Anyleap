@@ -587,6 +587,8 @@ struct Heard {
     money_corrected: Mutex<Vec<(anyleap_proto::money::wire::MoneyOp, ActionResult)>>,
     /// The `up_to` of the last batch sent.
     money_up_to: Mutex<u64>,
+    /// How many asks were answered with a batch (a stalled ask is not).
+    money_answered: Mutex<usize>,
     /// Every `SetMoneySources` asked for, in order.
     money_sources_set: Mutex<Vec<(String, Vec<anyleap_proto::money::types::MoneySourceConfig>)>>,
     /// What the next `SetMoneySources` are answered with, in order; `None` is no answer at all.
@@ -678,6 +680,7 @@ impl LinkListener for Recorder {
             let batch = book.since(epoch, seq);
             *h.money_up_to.lock().unwrap() = batch.up_to;
             phone.send_money_batch(pc_id, batch);
+            *h.money_answered.lock().unwrap() += 1;
         }
     }
     fn on_set_money_sources(
@@ -2843,6 +2846,13 @@ mod money_link {
         })
         .await;
 
+        // The last question is answered before the live row exists: the stand-in records an
+        // ask first and answers it after, and an answer made later would carry the row too.
+        until("the last question is answered", || {
+            let asks = heard.money_asks.lock().unwrap().len();
+            asks == 5 && *heard.money_answered.lock().unwrap() == asks - 1
+        })
+        .await;
         // A live update, sent without being asked.
         assert!(book.ingest(vec![spent(2000)], T0 + 6000));
         live_update(&heard, &phone, &book, &pc_id);
@@ -2856,11 +2866,8 @@ mod money_link {
         .await;
         let settled = heard.money_asks.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(
-            heard.money_asks.lock().unwrap().len(),
-            settled,
-            "no looping"
-        );
+        let asks = heard.money_asks.lock().unwrap().clone();
+        assert_eq!(asks.len(), settled, "no looping: {asks:?}");
 
         // A correction made here goes to the phone, comes back confirmed, and ends.
         let row = vault.lock().unwrap().transactions_vault().transactions[0]
@@ -3320,6 +3327,12 @@ mod money_link {
             .set_money_sources(&serial, BANK, vec![], SHORT)
             .await;
         assert_eq!(gone.unwrap_err(), "This app is no longer on the phone");
+        ask(Some(ActionResult::Failed));
+        let failed = desk
+            .link
+            .set_money_sources(&serial, BANK, vec![], SHORT)
+            .await;
+        assert_eq!(failed.unwrap_err(), "The phone could not save it");
         ask(None);
         let silent = desk
             .link

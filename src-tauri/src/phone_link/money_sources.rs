@@ -126,11 +126,13 @@ impl PhoneLink {
             package,
             sources,
         };
-        Err(match self.ask_result(&device_id, request, wait).await? {
-            ActionResult::Ok => return Ok(()),
-            ActionResult::NotAllowed => NOT_ALLOWED,
-            ActionResult::Gone => "This app is no longer on the phone",
-            ActionResult::Failed | ActionResult::NeedsUser => NO_ANSWER,
+        Err(match self.ask_answered(&device_id, request, wait).await? {
+            Some(ActionResult::Ok) => return Ok(()),
+            Some(ActionResult::NotAllowed) => NOT_ALLOWED,
+            Some(ActionResult::Gone) => "This app is no longer on the phone",
+            // The phone answered and could not save it; `NeedsUser` is not expected here.
+            Some(ActionResult::Failed | ActionResult::NeedsUser) => "The phone could not save it",
+            None => NO_ANSWER,
         }
         .to_string())
     }
@@ -143,7 +145,7 @@ impl PhoneLink {
         serial: &str,
         wait: Duration,
     ) -> Result<CopyReport, String> {
-        let device_id = self.connected_device_for(serial).ok_or(NOT_CONNECTED)?;
+        self.connected_device_for(serial).ok_or(NOT_CONNECTED)?;
         let view = self.money_sources(serial).ok_or(TOO_OLD)?;
         if !view.can_manage {
             return Err(NOT_ALLOWED.to_string());
@@ -182,7 +184,6 @@ impl PhoneLink {
                 }
             }
         }
-        let _ = device_id;
         Ok(report)
     }
 

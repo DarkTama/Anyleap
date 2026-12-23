@@ -289,6 +289,89 @@ describe("CompanionMoneySourcesCard (SPEC-35 Phase 3)", () => {
     expect(button("Copy from this PC")).toBeUndefined();
   });
 
+  describe("switching to another phone while a request runs", () => {
+    const renderFor = async (serial: string) => {
+      await act(async () => root.render(<CompanionMoneySourcesCard serial={serial} />));
+      await tick();
+      await tick();
+    };
+    const switchEnabled = () =>
+      !container.querySelector<HTMLButtonElement>("[role=switch]")!.disabled;
+
+    it("leaves the new phone's controls usable", async () => {
+      change.mockImplementationOnce(() => new Promise<void>(() => {}));
+      await render();
+      await act(async () => container.querySelector<HTMLElement>("[role=switch]")!.click());
+      await tick();
+      expect(switchEnabled()).toBe(false);
+      await renderFor("companion-other");
+      expect(switchEnabled()).toBe(true);
+    });
+
+    it("lets an old request that ends later leave the new phone's request alone", async () => {
+      let endOld: () => void = () => {};
+      change.mockImplementationOnce(() => new Promise<void>((r) => (endOld = r)));
+      change.mockImplementationOnce(() => new Promise<void>(() => {}));
+      await render();
+      await act(async () => container.querySelector<HTMLElement>("[role=switch]")!.click());
+      await tick();
+      await renderFor("companion-other");
+      await act(async () => container.querySelector<HTMLElement>("[role=switch]")!.click());
+      await tick();
+      expect(switchEnabled()).toBe(false);
+      await act(async () => endOld());
+      await tick();
+      expect(switchEnabled()).toBe(false);
+    });
+  });
+
+  describe("a second change before the phone's new settings arrive", () => {
+    const twoSources = () =>
+      phoneView({
+        apps: [
+          { package: BANK, label: "Example Bank", sources: [bank("bank_1"), bank("bank_2")] },
+        ],
+      });
+    const flip = async (i: number) => {
+      await act(async () => container.querySelectorAll<HTMLElement>("[role=switch]")[i].click());
+      await tick();
+    };
+
+    it("builds on the first change, not on the old list", async () => {
+      view = twoSources();
+      await render();
+      await flip(0);
+      await flip(1);
+      expect(change).toHaveBeenCalledTimes(2);
+      const second = change.mock.calls[1][2];
+      expect(second.map((s) => [s.id, s.enabled])).toEqual([
+        ["bank_1", false],
+        ["bank_2", false],
+      ]);
+    });
+
+    it("goes back to what the phone announces, and stays usable when it announces nothing", async () => {
+      view = twoSources();
+      await render();
+      await flip(0);
+      // The phone saved something else than asked, and says so.
+      view = phoneView({
+        apps: [
+          { package: BANK, label: "Example Bank", sources: [bank("bank_1"), bank("bank_2", false)] },
+        ],
+      });
+      await act(async () => emit("phone-link-money"));
+      await tick();
+      await flip(0);
+      expect(change.mock.calls[1][2].map((s) => [s.id, s.enabled])).toEqual([
+        ["bank_1", false],
+        ["bank_2", false],
+      ]);
+      const sw = container.querySelectorAll<HTMLButtonElement>("[role=switch]")[1];
+      expect(sw.disabled).toBe(false);
+    });
+  });
+
   it("explains a mixed setup and offers only the apps the phone does not read", async () => {
     // The phone reads the bank; this PC also has the wallet.
     withOwn(BANK, WALLET);

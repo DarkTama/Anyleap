@@ -29,6 +29,10 @@ const apps = (n: number) => (n === 1 ? "1 app" : `${n} apps`);
 
 const sourceName = (s: PhoneMoneySource) => s.label || MONEY_SOURCE_TYPE_LABELS[s.type];
 
+/** An app's sources as the phone announced them, for comparing. */
+const listOf = (v: PhoneMoneySources | null, pkg: string) =>
+  JSON.stringify(v?.apps.find((a) => a.package === pkg)?.sources ?? []);
+
 interface Draft {
   pkg: string;
   type: MoneySourceType;
@@ -48,10 +52,20 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
   const [draft, setDraft] = useState<Draft | null>(null);
   const [removing, setRemoving] = useState<{ pkg: string; id: string } | null>(null);
   const [report, setReport] = useState<MoneySourcesCopyReport | null>(null);
+  // What was last sent for an app, until the phone announces a different list for it: the
+  // phone saves and announces its new settings later, and a second change in between must
+  // build on this one. Only used to build the next request, never shown.
+  const [sent, setSent] = useState<Record<string, { base: string; sources: PhoneMoneySource[] }>>(
+    {},
+  );
 
   // Only the newest reload for the phone now shown may write.
   const newest = useRef(0);
+  const shownView = useRef<PhoneMoneySources | null>(null);
   const currentSerial = useRef(serial);
+  // The request that holds `busy`: a newer phone or request takes it over, so an old one that
+  // ends later cannot clear it.
+  const holder = useRef(0);
 
   const reload = useCallback(async () => {
     const mine = ++newest.current;
@@ -61,12 +75,23 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
     } catch {
       // No card without an answer.
     }
-    if (mine === newest.current) setView(next);
+    if (mine !== newest.current) return;
+    setView(next);
+    setSent((old) =>
+      Object.fromEntries(
+        Object.entries(old).filter(
+          ([pkg, o]) => listOf(next, pkg) === o.base,
+        ),
+      ),
+    );
   }, [serial]);
 
   useEffect(() => {
     currentSerial.current = serial;
+    holder.current++;
+    setBusy(false);
     setView(null);
+    setSent({});
     setError(null);
     setDraft(null);
     setRemoving(null);
@@ -88,23 +113,28 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
 
   const send = useCallback(
     async (pkg: string, sources: PhoneMoneySource[]): Promise<boolean> => {
+      const mine = ++holder.current;
       setBusy(true);
       setError(null);
       try {
         // The phone's next settings update the card; nothing is assumed here.
         await phoneLinkSetMoneySources(serial, pkg, sources);
+        if (currentSerial.current === serial) {
+          setSent((old) => ({ ...old, [pkg]: { base: listOf(shownView.current, pkg), sources } }));
+        }
         return true;
       } catch (e) {
         if (currentSerial.current === serial) setError(String(e));
         return false;
       } finally {
-        if (currentSerial.current === serial) setBusy(false);
+        if (holder.current === mine) setBusy(false);
       }
     },
     [serial],
   );
 
   const copy = useCallback(async () => {
+    const mine = ++holder.current;
     setBusy(true);
     setError(null);
     setReport(null);
@@ -114,11 +144,15 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
     } catch (e) {
       if (currentSerial.current === serial) setError(String(e));
     } finally {
-      if (currentSerial.current === serial) setBusy(false);
+      if (holder.current === mine) setBusy(false);
     }
   }, [serial]);
 
   if (!view) return null;
+  shownView.current = view;
+  // The sources of an app to build a request on: what was sent last, else what the phone said.
+  const sourcesOf = (pkg: string) =>
+    sent[pkg]?.sources ?? view.apps.find((a) => a.package === pkg)?.sources ?? [];
 
   const editable = view.canManage && view.connected;
   const subtitle = !view.connected
@@ -136,22 +170,21 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
   const canCopy = editable && phoneEmpty && pcApps.length > 0;
   const mixed = !phoneEmpty && pcOnly.length > 0;
 
-  const toggle = (pkg: string, sources: PhoneMoneySource[], id: string) =>
+  const toggle = (pkg: string, id: string) =>
     send(
       pkg,
-      sources.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)),
+      sourcesOf(pkg).map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)),
     );
 
   const confirmRemove = async () => {
     if (!removing) return;
-    const app = view.apps.find((a) => a.package === removing.pkg);
-    const left = (app?.sources ?? []).filter((s) => s.id !== removing.id);
+    const left = sourcesOf(removing.pkg).filter((s) => s.id !== removing.id);
     if (await send(removing.pkg, left)) setRemoving(null);
   };
 
   const saveDraft = async () => {
     if (!draft || !draft.pkg) return;
-    const existing = view.apps.find((a) => a.package === draft.pkg)?.sources ?? [];
+    const existing = sourcesOf(draft.pkg);
     const added: PhoneMoneySource = {
       id: createMoneySourceId(
         existing.map((s) => ({ ...s, label: s.label ?? undefined })),
@@ -221,7 +254,7 @@ export function CompanionMoneySourcesCard({ serial }: CompanionMoneySourcesCardP
                             aria-checked={s.enabled}
                             aria-label={`Read ${sourceName(s)} in ${app.label}`}
                             disabled={busy}
-                            onClick={() => void toggle(app.package, app.sources, s.id)}
+                            onClick={() => void toggle(app.package, s.id)}
                             className={`btn-tactile relative inline-block h-[18px] w-8 shrink-0 rounded-full border-2 border-transparent transition-colors duration-150 ease-out cursor-pointer disabled:opacity-50 ${
                               s.enabled ? "bg-gold-400" : "bg-ink-800 ring-1 ring-inset ring-ink-700"
                             }`}
