@@ -15,6 +15,7 @@ import dev.anyleap.companion.platform.BookLedger
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
+import dev.anyleap.companion.platform.Transfers
 import dev.anyleap.companion.ui.money.LockSession
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -48,7 +49,13 @@ class CompanionApp : Application() {
     val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
-    val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }) }
+    val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }) }
+
+    /** How many activities of this app are started: a result notice is only needed when none is. */
+    private val startedActivities = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The one set of running transfers, outside any activity. */
+    val transfers: Transfers by lazy { Transfers(this, link, link.transferable) { startedActivities.get() > 0 } }
 
     /** What only this phone decides about its Money screens: the lock and the dismissed notices. */
     val moneyPrefs by lazy { MoneyPrefs(File(filesDir, "money-ui.json")) }
@@ -97,6 +104,15 @@ class CompanionApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: android.app.Activity) { startedActivities.incrementAndGet() }
+            override fun onActivityStopped(activity: android.app.Activity) { startedActivities.decrementAndGet() }
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

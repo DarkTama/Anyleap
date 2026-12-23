@@ -11,6 +11,7 @@ import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.data.TransferPort
 import dev.anyleap.companion.data.expireUnpairs
 import dev.anyleap.companion.data.forget
 import dev.anyleap.companion.data.orderedHosts
@@ -35,6 +36,7 @@ import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.FromPc
+import uniffi.anyleap_proto.FromPhone
 import uniffi.anyleap_proto.LinkState
 import uniffi.anyleap_proto.MoneyBatch
 import uniffi.anyleap_proto.MoneyConfigWire
@@ -56,7 +58,8 @@ class Link(
     private val unpairs: PairedPcStore,
     private val forwarding: ForwardingStore,
     private val money: Lazy<MoneyHub>,
-) : LinkListener {
+    private val transfers: Lazy<Transfers>,
+) : LinkListener, TransferPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
         private set
@@ -68,6 +71,11 @@ class Link(
     }
     private val mutableStates = MutableStateFlow<Map<String, LinkState>>(emptyMap())
     val states: StateFlow<Map<String, LinkState>> = mutableStates
+
+    private val mutableTransferable = MutableStateFlow<Set<String>>(emptySet())
+
+    /** The online PCs that speak the transfer version: the only ones a share or a clip goes to. */
+    val transferable: StateFlow<Set<String>> = mutableTransferable
 
     // ponytail: in memory, so a notice is lost if the process dies before the app is opened.
     private val mutableRemovedBy = MutableStateFlow<List<String>>(emptyList())
@@ -99,6 +107,9 @@ class Link(
                     mutableRemovedBy.update { it + name }
                 }
             }
+            // The session is stored before `Online` is reported, so asking now is right.
+            val canTransfer = state is LinkState.Online && runCatching { phone.canTransfer(pcId) }.getOrDefault(false)
+            mutableTransferable.update { if (canTransfer) it + pcId else it - pcId }
             if (state is LinkState.Offline) rediscover()
         }
     }
@@ -179,8 +190,20 @@ class Link(
     override fun onCorrectMoney(pcId: String, id: UInt, op: MoneyOp) =
         answerMoney("correct_money", pcId, id) { money.value.correct(op) }
 
+    /** Called on a link thread: handed over, never answered from here. */
+    override fun onTransfer(transfer: ULong, state: TransferState) = transfers.value.onTransfer(transfer, state)
+
+    override fun ready(): Boolean = runCatching { phone }.isSuccess
+
+    override fun sendFile(pcId: String, transfer: ULong, head: FromPhone, fd: Int) =
+        phone.sendFile(pcId, transfer, head, fd)
+
+    override fun sendText(pcId: String, transfer: ULong, text: String, sensitive: Boolean) =
+        phone.sendText(pcId, transfer, text, sensitive)
+
+    override fun cancel(transfer: ULong) = phone.cancelTransfer(transfer)
+
     // Nothing in the app serves PC requests yet: refuse at once, so a PC never waits for an answer.
-    override fun onTransfer(transfer: ULong, state: TransferState) {}
 
     override fun onPcRequest(pcId: String, request: ULong, what: FromPc) =
         phone.answerNot(request, TransferAnswer.NotAllowed)

@@ -1,5 +1,9 @@
 package dev.anyleap.companion.ui.home
 
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.graphics.drawable.Icon
+import android.os.Build
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -60,6 +64,7 @@ import dev.anyleap.companion.data.debuggingOffHint
 import dev.anyleap.companion.data.latencyBand
 import dev.anyleap.companion.data.pendingRemovalText
 import dev.anyleap.companion.platform.AccessGrants
+import dev.anyleap.companion.platform.ClipboardTile
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.ui.Chip
@@ -139,6 +144,10 @@ fun HomeScreen(
                 InkCard { Muted(pendingRemovalText(pc.name)) }
             }
             item(key = "money") { MoneyRow(onOpenMoney) }
+            // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
+            if (pcs.isNotEmpty() && Build.VERSION.SDK_INT >= 33) {
+                item(key = "tile") { ClipboardTileCard() }
+            }
             if (pcs.isNotEmpty()) {
                 item(key = "forwarding") { ForwardingCard(forwardingSummary(blocked), blocked == null, onOpenApps) }
             }
@@ -321,4 +330,29 @@ private fun seen(pc: PairedPc): String {
     val at = pc.lastSeenMs ?: return ""
     val ago = DateUtils.getRelativeTimeSpanString(at, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
     return " · seen " + ago.toString().replaceFirstChar { it.lowercase() }
+}
+
+/** Offers the Quick Settings tile that sends the clipboard to a PC. Gone once the tile is there. */
+@androidx.annotation.RequiresApi(33)
+@Composable
+private fun ClipboardTileCard() {
+    var added by rememberSaveable { mutableStateOf(false) }
+    if (added) return
+    val context = LocalContext.current
+    InkCard {
+        Text("Clipboard to PC", style = MaterialTheme.typography.titleSmall)
+        Muted("Send what you copied to your PC from Quick Settings.")
+        OutlinedButton({
+            context.getSystemService(StatusBarManager::class.java).requestAddTileService(
+                ComponentName(context, ClipboardTile::class.java),
+                "Clipboard to PC",
+                Icon.createWithResource(context, R.drawable.ic_clipboard),
+                context.mainExecutor,
+            ) { result ->
+                if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ||
+                    result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
+                ) added = true
+            }
+        }) { Text("Add the tile") }
+    }
 }

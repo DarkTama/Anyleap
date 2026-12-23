@@ -1,0 +1,110 @@
+package dev.anyleap.companion.data
+
+import uniffi.anyleap_proto.LinkState
+
+/** The most files one share may carry. A longer list sends nothing. */
+const val MAX_SHARE_FILES = 100
+
+/** The PC takes at most this much text (UTF-8 bytes). */
+const val MAX_SHARE_TEXT_BYTES = 1024 * 1024
+
+/** How long a share to the only connected PC waits, so the user can see where it goes and stop it. */
+const val COUNTDOWN_MS = 2000L
+
+/** A uri that is shared by `content://` from another app. `file://` and this app's own provider are refused. */
+fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean =
+    scheme == "content" && !authority.isNullOrEmpty() &&
+        authority != ownPackage && !authority.startsWith("$ownPackage.")
+
+fun textTooLarge(text: String): Boolean = text.toByteArray().size > MAX_SHARE_TEXT_BYTES
+
+/**
+ * The size to announce: the descriptor's own, and only when it is a real file whose size the
+ * provider's column does not contradict. A wrong size makes the transfer fail, no size never does.
+ */
+fun knownSize(statSize: Long, column: Long?): Long? =
+    statSize.takeIf { it >= 0 && (column == null || column < 0 || column == it) }
+
+/** Only the last path segment of a name from another app. */
+fun cleanName(name: String?): String =
+    name.orEmpty().substringAfterLast('/').substringAfterLast('\\').trim().ifEmpty { "file" }
+
+/** "IMG_01.jpg and 2 more, 14.2 MB". */
+fun shareSummary(names: List<String>, bytes: Long?): String {
+    val first = names.firstOrNull() ?: return ""
+    val more = if (names.size > 1) " and ${names.size - 1} more" else ""
+    return first + more + (bytes?.let { ", ${sizeText(it)}" } ?: "")
+}
+
+fun sizeText(bytes: Long): String = when {
+    bytes >= 1_000_000_000 -> "%.1f GB".format(java.util.Locale.US, bytes / 1e9)
+    bytes >= 1_000_000 -> "%.1f MB".format(java.util.Locale.US, bytes / 1e6)
+    bytes >= 1_000 -> "%.0f kB".format(java.util.Locale.US, bytes / 1e3)
+    else -> "$bytes B"
+}
+
+/** How a paired PC looks to the share screen and the tile. */
+enum class Reach { Ready, TooOld, Offline }
+
+data class ShareablePc(val pcId: String, val name: String, val reach: Reach)
+
+/**
+ * `Ready` needs the link to be online and the PC to speak the transfer version
+ * (`PhoneLink.canTransfer`); an online older PC is never sent to.
+ */
+fun reachOf(state: LinkState?, canTransfer: Boolean): Reach = when {
+    state !is LinkState.Online -> Reach.Offline
+    canTransfer -> Reach.Ready
+    else -> Reach.TooOld
+}
+
+/** The one connected PC that can take a share, or `null` when there are none or several. */
+fun soleReady(pcs: List<ShareablePc>): ShareablePc? = pcs.filter { it.reach == Reach.Ready }.singleOrNull()
+
+/** What the share screen shows for the PCs it has now. */
+sealed interface ShareStage {
+    /** Descriptors are being opened. */
+    data object Preparing : ShareStage
+
+    /** No PC can take it yet; a PC appears here when it connects. */
+    data object Waiting : ShareStage
+
+    /** One PC: the send starts after [COUNTDOWN_MS]. */
+    data class Counting(val pc: ShareablePc) : ShareStage
+
+    data class Choose(val pcs: List<ShareablePc>) : ShareStage
+}
+
+fun stageFor(opening: Boolean, pcs: List<ShareablePc>): ShareStage = when {
+    opening -> ShareStage.Preparing
+    soleReady(pcs) != null -> ShareStage.Counting(soleReady(pcs)!!)
+    pcs.count { it.reach == Reach.Ready } > 1 -> ShareStage.Choose(pcs)
+    else -> ShareStage.Waiting
+}
+
+/** The tile's second line. */
+fun tileSubtitle(pcs: List<ShareablePc>): String = when {
+    soleReady(pcs) != null -> soleReady(pcs)!!.name
+    pcs.count { it.reach == Reach.Ready } > 1 -> "Choose a PC"
+    pcs.any { it.reach == Reach.TooOld } -> "Update AnyLeap on this PC"
+    else -> "No PC is connected"
+}
+
+/** What the clipboard holds, as far as the tile cares. The text is never shown. */
+sealed interface ClipRead {
+    data object Empty : ClipRead
+
+    data object TooLarge : ClipRead
+
+    data class Text(val text: String, val sensitive: Boolean) : ClipRead
+}
+
+/** Only plain text goes: an image or a file in the clipboard is `Empty` here (they go through Share). */
+fun clipRead(isText: Boolean, text: CharSequence?, sensitive: Boolean): ClipRead {
+    val body = text?.toString()
+    return when {
+        !isText || body.isNullOrBlank() -> ClipRead.Empty
+        textTooLarge(body) -> ClipRead.TooLarge
+        else -> ClipRead.Text(body, sensitive)
+    }
+}

@@ -43,6 +43,53 @@
             </intent-filter>
         </activity>
 
+        <!--
+            Exported: any app can start the share screen. It sends only what the sharing app grants
+            access to and, for text, only after a visible wait with Cancel. Config changes are
+            handled here, so the screen is never recreated and no descriptor is lost.
+        -->
+        <activity
+            android:name=".ui.share.ShareActivity"
+            android:exported="true"
+            android:label="Send to PC"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Not exported: only the tile, inside this app, opens it. -->
+        <activity
+            android:name=".ui.share.ClipboardActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AnyLeap.Sheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
+
+        <!-- Exported for the system only: the bind permission is held by nothing else. -->
+        <service
+            android:name=".platform.ClipboardTile"
+            android:exported="true"
+            android:label="Clipboard to PC"
+            android:icon="@drawable/ic_clipboard"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Not exported: only the progress notice's Cancel button reaches it. -->
+        <receiver android:name=".platform.TransferCancelReceiver" android:exported="false" />
+
         <service
             android:name=".platform.LinkService"
             android:exported="false"

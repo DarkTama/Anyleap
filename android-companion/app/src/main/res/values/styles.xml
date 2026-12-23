@@ -4,4 +4,10 @@
     <style name="Theme.AnyLeap" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#12141F</item>
     </style>
+    <!-- The clipboard sheet: the screen behind it stays visible. -->
+    <style name="Theme.AnyLeap.Sheet" parent="Theme.AnyLeap">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
 </resources>
