@@ -35,6 +35,9 @@
 9. **Apps** reuse `ForwardingApps` with a new `launcher` flag; icons are fetched one by one and cached on the PC. Opening an app still needs `adb` (design 10).
 10. **Which road the Gallery uses:** the Companion when it is connected, speaks version 7 and photos are not Off; otherwise `adb` while that is connected; otherwise the empty state from the mockup.
 11. **A connected PC that is too old for transfers** (below version 7) is shown on the share screen and by the tile as unavailable with "Update AnyLeap on this PC". It is not counted as the one connected PC.
+12. **The tile sends at once** when one PC can take it: the tap is the decision. A share waits 2 seconds, counted only while its screen is visible.
+13. **A share of more than 100 files is refused whole,** never cut to 100.
+14. **Back leaves the share screen** and a running transfer goes on; only Cancel stops it.
 
 ## Review Focus
 
