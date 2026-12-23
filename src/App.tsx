@@ -1238,6 +1238,7 @@ function App() {
             notificationsLoading={notificationsLoading}
             notificationsError={notificationsError}
             onRefreshNotifications={() => void fetchPhoneNotifications()}
+            onOpenPair={() => setPairOpen(true)}
             onOpenSettings={() => {
               setSettingsFocusTarget({
                 section: "general",

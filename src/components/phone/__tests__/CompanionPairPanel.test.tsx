@@ -23,6 +23,8 @@ vi.mock("@/lib/tauri", () => ({
   phoneLinkListPhones: async () => phones,
   phoneLinkUnpair: (id: string) => unpair(id),
   phoneLinkCurrentPin: () => currentPin(),
+  phoneLinkInstallState: async () => ({ state: "missing", bundled: "1.3.0" }),
+  phoneLinkInstallCompanion: () => new Promise(() => {}),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -32,6 +34,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 
+import { useAppStore } from "@/store/useAppStore";
 import { CompanionPairPanel } from "../CompanionPairPanel";
 
 describe("CompanionPairPanel (SPEC-35)", () => {
@@ -80,6 +83,29 @@ describe("CompanionPairPanel (SPEC-35)", () => {
     expect(text()).toContain("One phone per code");
     await tick(6_000);
     expect(text()).toContain("Expires in 1:54");
+  });
+
+  it("lists a phone ready over adb above the code, and an install does not disturb the pairing", async () => {
+    useAppStore.setState({
+      devices: [
+        { serial: "R58M", state: "device", model: "Pixel", product: null },
+        { serial: "companion-abc", state: "companion", model: "Pixel", product: null },
+      ],
+    });
+    try {
+      await render();
+      expect(text()).toContain("AnyLeap Companion is not on Pixel");
+      expect(container.querySelectorAll("[aria-label='AnyLeap Companion install']").length).toBe(1);
+      await click("Install on phone");
+      expect(text()).toContain("Installing AnyLeap Companion…");
+      // The window stays open: same code, no second start, no cancel.
+      expect(text()).toContain("481 306");
+      expect(container.querySelector("svg[aria-label='Pairing QR code']")).not.toBeNull();
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(cancel).not.toHaveBeenCalled();
+    } finally {
+      useAppStore.setState({ devices: [] });
+    }
   });
 
   it("expires the code and New code starts again", async () => {

@@ -31,6 +31,7 @@ import {
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { CompanionDndCard } from "./CompanionDndCard";
+import { CompanionInstallCard } from "./CompanionInstallCard";
 import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
 import { logActivity } from "@/stores/activityStore";
@@ -40,6 +41,7 @@ import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
 interface OverviewViewProps {
   serial: string;
   isWireless: boolean;
+  onOpenPair?: () => void;
 }
 
 const Nil = () => (
@@ -138,7 +140,7 @@ function ProgressBar({
   );
 }
 
-export function OverviewView({ serial, isWireless }: OverviewViewProps) {
+export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewProps) {
   const overview: PhoneOverview | undefined = usePhoneHubStore(
     (s) => s.overviewsBySerial[serial],
   );
@@ -659,6 +661,7 @@ export function OverviewView({ serial, isWireless }: OverviewViewProps) {
           </section>
         </div>
 
+        <CompanionInstallCard serial={serial} onPair={onOpenPair} />
         <CompanionDndCard serial={serial} onShownChange={setDndCardShown} />
         <CompanionSettingsCard serial={serial} />
         <CompanionMoneySourcesCard serial={serial} />

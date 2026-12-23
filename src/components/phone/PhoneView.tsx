@@ -67,6 +67,7 @@ interface PhoneViewProps {
   notificationsError: string | null;
   onRefreshNotifications: () => void;
   onOpenSettings?: () => void;
+  onOpenPair?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -112,6 +113,7 @@ export function PhoneView({
   notificationsError,
   onRefreshNotifications,
   onOpenSettings,
+  onOpenPair,
 }: PhoneViewProps) {
   const devices = useAppStore((s) => s.devices);
   const savedDevices = useAppStore((s) => s.savedDevices);
@@ -603,7 +605,7 @@ export function PhoneView({
           ) : (
             <>
               {subTab === "overview" && (
-                <OverviewView serial={activeSerial} isWireless={isWireless} />
+                <OverviewView serial={activeSerial} isWireless={isWireless} onOpenPair={onOpenPair} />
               )}
               {subTab === "messages" && (
                 <MessagesView

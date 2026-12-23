@@ -504,6 +504,32 @@ export const phoneLinkDnd = (serial: string) =>
 /** `asked_on_phone`: Android only lets the user end it; the phone was asked to show the setting. */
 export const phoneLinkSetDnd = (serial: string, on: boolean) =>
   invoke<"done" | "asked_on_phone">("phone_link_set_dnd", { serial, on });
+
+/** What a phone connected over adb has of the Companion, next to what this build brings. */
+export type InstallState =
+  | { state: "noPackage" }
+  | { state: "missing"; bundled: string }
+  | { state: "outdated"; installed: string; bundled: string }
+  | { state: "current"; installed: string }
+  | { state: "newer"; installed: string; bundled: string }
+  | { state: "unsupported"; why: "abi" | "android" };
+
+/** The class of a failed install; the phone's own text never reaches the screen. */
+export type InstallError =
+  | "signature"
+  | "storage"
+  | "refused"
+  | "timeout"
+  | "disconnected"
+  | "busy"
+  | "failed";
+
+export const phoneLinkInstallState = (serial: string) =>
+  invoke<InstallState>("phone_link_install_state", { serial });
+export const phoneLinkInstallCompanion = (serial: string) =>
+  invoke<InstallState>("phone_link_install_companion", { serial });
+export const phoneLinkOpenCompanion = (serial: string) =>
+  invoke<void>("phone_link_open_companion", { serial });
 // --- end SPEC-35 ---
 
 /** Sending files to a phone over the Companion (SPEC-35 Phase 4). */

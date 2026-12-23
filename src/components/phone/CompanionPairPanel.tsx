@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useAppStore } from "@/store/useAppStore";
+import { isCompanionSerial } from "@/lib/deviceStatus";
+import { CompanionInstallCard } from "./CompanionInstallCard";
 import {
   phoneLinkCancelPairing,
   phoneLinkCurrentPin,
@@ -25,6 +28,13 @@ export function CompanionPairPanel({ onClose }: { onClose: () => void }) {
   const [phones, setPhones] = useState<PhoneLinkPhone[]>([]);
   const [pairedName, setPairedName] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  // Phones ready over adb: the card offers the install for those that need it. It does not
+  // touch the pairing window: the code stays valid while an install runs.
+  const devices = useAppStore((s) => s.devices);
+  const adbPhones = useMemo(
+    () => devices.filter((d) => d.state === "device" && !isCompanionSerial(d.serial)),
+    [devices],
+  );
 
   // Phones that were already paired: only another one counts as "just paired".
   const known = useRef<Set<string> | null>(null);
@@ -122,6 +132,15 @@ export function CompanionPairPanel({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="space-y-4">
+      {!pairedName &&
+        adbPhones.map((d) => (
+          <CompanionInstallCard
+            key={d.serial}
+            serial={d.serial}
+            deviceName={d.model ?? undefined}
+            inPairing
+          />
+        ))}
       {pairedName ? (
         <p
           role="status"

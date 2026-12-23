@@ -1,0 +1,240 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { InstallState } from "@/lib/tauri";
+
+let state: InstallState = { state: "missing", bundled: "1.3.0" };
+const read = vi.fn(async (_serial: string): Promise<InstallState> => state);
+let finish: (s: InstallState) => void = () => {};
+let fail: (e: string) => void = () => {};
+const install = vi.fn(
+  (_serial: string) =>
+    new Promise<InstallState>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    }),
+);
+const handlers: Record<string, () => void> = {};
+
+vi.mock("@/lib/tauri", () => ({
+  phoneLinkInstallState: (serial: string) => read(serial),
+  phoneLinkInstallCompanion: (serial: string) => install(serial),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: () => void) => {
+    handlers[name] = handler;
+    return () => {};
+  },
+}));
+
+import { CompanionInstallCard } from "../CompanionInstallCard";
+
+describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const onPair = vi.fn();
+
+  const text = () => container.textContent ?? "";
+  const tick = () => act(async () => void (await Promise.resolve()));
+  const button = (label: string) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+  const render = async (
+    serial = "R58M",
+    props: { inPairing?: boolean; withPair?: boolean } = {},
+  ) => {
+    await act(async () =>
+      root.render(
+        <CompanionInstallCard
+          serial={serial}
+          deviceName="Pixel"
+          onPair={props.withPair === false ? undefined : onPair}
+          inPairing={props.inPairing}
+        />,
+      ),
+    );
+    await tick();
+    await tick();
+  };
+  const click = async (label: string) => {
+    await act(async () => button(label)!.click());
+    await tick();
+  };
+
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.clearAllMocks();
+    state = { state: "missing", bundled: "1.3.0" };
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it("shows nothing for a build without the app, an app that is up to date or newer", async () => {
+    for (const s of [
+      { state: "noPackage" },
+      { state: "current", installed: "1.3.0" },
+      { state: "newer", installed: "1.4.0", bundled: "1.3.0" },
+    ] as InstallState[]) {
+      state = s;
+      await render();
+      expect(container.innerHTML, s.state).toBe("");
+    }
+  });
+
+  it("shows nothing for a Companion-only phone and does not ask the PC about it", async () => {
+    await render("companion-abc");
+    expect(container.innerHTML).toBe("");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("offers Install when the app is missing, naming the phone", async () => {
+    await render();
+    expect(text()).toContain("AnyLeap Companion is not on Pixel");
+    expect(text()).toContain("Notifications, messages, money, gallery and sharing without debugging.");
+    expect(button("Install on phone")).toBeDefined();
+  });
+
+  it("offers Update with both versions and the promise about data", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await render();
+    expect(text()).toContain("The phone has 1.3.0, this PC brings 1.4.0. Your data on the phone stays.");
+    expect(button("Update")).toBeDefined();
+  });
+
+  it("says why an unsupported phone has no button, and is silent about it while pairing", async () => {
+    state = { state: "unsupported", why: "abi" };
+    await render();
+    expect(text()).toContain("This phone cannot run the Companion");
+    expect(text()).toContain("Android 10 or newer and a 64-bit ARM processor");
+    expect(container.querySelector("button")).toBeNull();
+    await render("R58M", { inPairing: true });
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("turns the button off and says to check the phone while it installs; a second click does nothing", async () => {
+    await render();
+    await click("Install on phone");
+    expect(text()).toContain("Installing AnyLeap Companion…");
+    expect(text()).toContain("Check the phone if it asks for permission.");
+    const busy = button("Installing…") as HTMLButtonElement;
+    expect(busy.disabled).toBe(true);
+    await act(async () => busy.click());
+    await act(async () => busy.click());
+    expect(install).toHaveBeenCalledTimes(1);
+  });
+
+  it("after a first install says to allow notifications and offers to pair", async () => {
+    await render();
+    await click("Install on phone");
+    await act(async () => finish({ state: "current", installed: "1.3.0" }));
+    await tick();
+    expect(text()).toContain("Installed");
+    expect(text()).toContain("Allow notifications on the phone, then pair it.");
+    await click("Pair this phone");
+    expect(onPair).toHaveBeenCalledTimes(1);
+  });
+
+  it("in the pairing panel the installed line stays but has no second pair button", async () => {
+    await render("R58M", { inPairing: true, withPair: false });
+    await click("Install on phone");
+    await act(async () => finish({ state: "current", installed: "1.3.0" }));
+    await tick();
+    expect(text()).toContain("Allow notifications on the phone, then pair it.");
+    expect(button("Pair this phone")).toBeUndefined();
+  });
+
+  it("after an update it says nothing more and shows no card", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await render();
+    await click("Update");
+    await act(async () => finish({ state: "current", installed: "1.4.0" }));
+    await tick();
+    expect(container.innerHTML).toBe("");
+  });
+
+  it.each([
+    ["storage", "The phone is out of space", true],
+    ["refused", "The phone did not allow it", true],
+    ["timeout", "The phone did not answer", true],
+    ["disconnected", "The phone disconnected", true],
+    ["failed", "The install failed", true],
+    ["busy", "An install is already running", false],
+  ] as const)("has its own sentence for %s", async (cls, title, retry) => {
+    await render();
+    await click("Install on phone");
+    await act(async () => fail(cls));
+    await tick();
+    expect(text()).toContain(title);
+    expect(button("Try again") !== undefined).toBe(retry);
+  });
+
+  it("an unknown error is a plain failure and never shows the phone's own text", async () => {
+    await render();
+    await click("Install on phone");
+    await act(async () => fail("Failure [INSTALL_FAILED_INVALID_APK: /data/local/tmp/x.apk]"));
+    await tick();
+    expect(text()).toContain("The install failed");
+    expect(text()).not.toContain("/data/local");
+  });
+
+  it("a signature clash has no button and says the money history would be lost", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await render();
+    await click("Update");
+    await act(async () => fail("signature"));
+    await tick();
+    expect(text()).toContain("This PC cannot update the installed app");
+    expect(text()).toContain("Removing it would also delete the money history on the phone, so nothing was changed.");
+    expect(container.querySelector("button")).toBeNull();
+    expect(text().toLowerCase()).not.toContain("uninstall");
+  });
+
+  it("Try again starts the install again", async () => {
+    await render();
+    await click("Install on phone");
+    await act(async () => fail("disconnected"));
+    await tick();
+    await click("Try again");
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(text()).toContain("Installing AnyLeap Companion…");
+  });
+
+  it("drops an answer for a phone that is no longer shown", async () => {
+    await render("R58M");
+    await click("Install on phone");
+    // The view moves to another phone while the install runs.
+    state = { state: "outdated", installed: "1.0.0", bundled: "1.3.0" };
+    await render("OTHER");
+    expect(text()).toContain("Update AnyLeap Companion");
+    await act(async () => finish({ state: "current", installed: "1.3.0" }));
+    await tick();
+    expect(text()).toContain("Update AnyLeap Companion");
+    expect(text()).not.toContain("Installed");
+  });
+
+  it("reads the state when shown and when the phone's connection changes, not on a timer", async () => {
+    vi.useFakeTimers();
+    await render();
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(10 * 60_000)));
+    expect(read).toHaveBeenCalledTimes(1);
+    state = { state: "outdated", installed: "1.0.0", bundled: "1.3.0" };
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(text()).toContain("Update AnyLeap Companion");
+  });
+
+  it("a phone that does not answer has no card", async () => {
+    read.mockRejectedValueOnce("refused");
+    await render();
+    expect(container.innerHTML).toBe("");
+  });
+});
