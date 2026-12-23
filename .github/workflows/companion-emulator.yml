@@ -59,7 +59,7 @@ jobs:
         working-directory: android-companion
 
       - name: Build the test sender app
-        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk
+        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk 34 && bash scripts/emulator-walk/sender/build.sh walk-build/sender36.apk 36
 
       # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
       - name: Build the stand-in PC
@@ -118,7 +118,7 @@ jobs:
       - name: Install the stand-in PC runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-0 libxdo3 libayatana-appindicator3-1 librsvg2-2
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libxdo3 libayatana-appindicator3-1 librsvg2-2 ffmpeg
 
       - name: Allow KVM for the runner user
         run: |
@@ -159,7 +159,7 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           chmod +x walk-build/dev-server
           pip install --quiet pillow
-          export WALK_SENDER_APK="$PWD/walk-build/sender.apk"
+          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk"
           bash scripts/emulator-walk/run.sh walk-build/app-debug.apk walk-build/dev-server ${{ matrix.part }}
 
       - name: Upload screenshots and the stand-in PC log

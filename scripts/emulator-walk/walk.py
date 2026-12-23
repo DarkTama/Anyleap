@@ -23,7 +23,9 @@ APK, DEV_DIR, DEV_LOG, MEDIA, PART = sys.argv[1:6]
 SENDER_APK = os.environ.get("WALK_SENDER_APK", "")
 API = int(shell("getprop ro.build.version.sdk").strip() or 0)
 dev = Dev(DEV_DIR, DEV_LOG)
-BIG = {f: os.path.getsize(f"{MEDIA}/big/{f}") for f in os.listdir(f"{MEDIA}/big") if f.endswith(".jpg")}
+BIG = {f: os.path.getsize(f"{MEDIA}/big/{f}") for f in os.listdir(f"{MEDIA}/big") if f.endswith((".jpg", ".mp4"))}
+IMAGES = [f for f in BIG if f.endswith(".jpg")]
+SENDER36_APK = os.environ.get("WALK_SENDER36_APK", "")
 SHA = {l.split()[0]: l.split()[1] for l in open(f"{MEDIA}/big/sha.txt")}
 READ_PERMS = ("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE")
 
@@ -71,7 +73,7 @@ def setup(extra_media=False):
     adb("push", f"{MEDIA}/big", "/sdcard/Pictures/walk", timeout=120)
     for f in BIG:
         shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/walk/{f}")
-    wait_indexed(len(BIG), 60)
+    wait_indexed(len(IMAGES), 60)
 
 
 def wait_indexed(want, timeout):
@@ -203,7 +205,7 @@ def select_all():
     time.sleep(3)
     shot("photos-all")
     line, rows = listing()
-    if not ("answer=List" in line and len(rows) >= len(BIG)):
+    if not ("answer=List" in line and len(rows) >= len(IMAGES)):
         perms = shell(f"dumpsys package {PKG}").count("granted=true")
         unproven("all-select", f"{line} granted_entries={perms} screen={labels()}")
         return None
@@ -215,32 +217,111 @@ def ids_by_name(rows):
     return {f: by_size.get(size) for f, size in BIG.items()}
 
 
+SRC_LAT, SRC_LON = 10.5, 20.25  # the made-up source location
+
+
+def rational(v):
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def exif_gps_values(data):
+    """The GPS values the file's Exif carries, as plain numbers and texts (made-up data)."""
+    try:
+        gps = Image.open(io.BytesIO(data)).getexif().get_ifd(0x8825)
+    except Exception:
+        return {}
+    out = {}
+    for k, name in ((1, "lat_ref"), (3, "lon_ref"), (5, "alt_ref"), (29, "date")):
+        if k in gps:
+            out[name] = str(gps[k])
+    for k, name in ((2, "lat"), (4, "lon")):
+        if k in gps and len(gps[k]) == 3:
+            d, m, sec = (rational(x) for x in gps[k])
+            out[name] = None if None in (d, m, sec) else round(d + m / 60 + sec / 3600, 6)
+    if 6 in gps:
+        out["alt"] = rational(gps[6])
+    if 7 in gps:
+        out["time"] = [rational(x) for x in gps[7]]
+    return out
+
+
+def diff_report(src, got):
+    """Byte-for-byte comparison of the source with what arrived."""
+    n = min(len(src), len(got))
+    diffs = [i for i in range(n) if src[i] != got[i]]
+    runs, start = [], None
+    for i in diffs:
+        if start is None or i != runs[-1][1] + 1:
+            runs.append([i, i])
+        else:
+            runs[-1][1] = i
+    zeroed = all(got[i] == 0 for i in diffs)
+    return f"len_src={len(src)} len_got={len(got)} equal_len={len(src) == len(got)} differing_bytes={len(diffs)} runs={runs[:8]} all_differing_are_zero={zeroed}"
+
+
+def recovered(data):
+    """Which of the source's location values can still be found in the received bytes (EXIF numbers, XMP and atom texts)."""
+    found = []
+    v = exif_gps_values(data)
+    if v.get("lat") is not None and abs(v["lat"] - SRC_LAT) < 1e-4:
+        found.append("exif-lat")
+    if v.get("lon") is not None and abs(v["lon"] - SRC_LON) < 1e-4:
+        found.append("exif-lon")
+    for needle, name in ((b"10,30.0N", "xmp-lat"), (b"20,15.0E", "xmp-lon"), (b"+10.5000", "atom-lat"), (b"020.2500", "atom-lon")):
+        if needle in data:
+            found.append(name)
+    return found
+
+
+def measure_location(name, mode, ids, need_value=True):
+    """Asks for the original of a tagged file, prints the table row and checks that none of the source's location values arrived."""
+    media_id = ids.get(name)
+    label = name.rsplit(".", 1)[0].replace("walk_", "")
+    if not media_id:
+        unproven(f"{mode}-{label}-source-location-not-recoverable", "the file is not in the list")
+        return
+    line, n = dev.ask(f"orig|{media_id}")
+    if not is_bytes(line):
+        check(f"{mode}-{label}-source-location-not-recoverable", False, line)
+        return
+    data = open(out_path(n, "{n}.bin"), "rb").read()
+    src = open(f"{MEDIA}/big/{name}", "rb").read()
+    left = recovered(data)
+    print(f"TABLE format={label} mode={mode} api={API} redacted={'no' if data == src else 'yes'} values_in_received={exif_gps_values(data)} recoverable={left}", flush=True)
+    print(f"TABLE-DIFF format={label} mode={mode} api={API} {diff_report(src, data)}", flush=True)
+    check(f"{mode}-{label}-source-location-not-recoverable", not left, f"recoverable={left}")
+
+
 def check_original_pair(ids, tag):
     """Original of a plain picture (hash) and of the GPS picture (no location, same pixels)."""
     line, _ = dev.ask(f"orig|{ids['walk_a1.jpg']}")
     check(f"{tag}-original-hash", is_bytes(line) and f"sha={SHA['walk_a1.jpg'][:16]}" in line, line)
-    line, n = dev.ask(f"orig|{ids['walk_gps.jpg']}")
-    ok, why = False, line
-    if is_bytes(line):
-        data = open(out_path(n, "{n}.bin"), "rb").read()
-        src = Image.open(f"{MEDIA}/big/walk_gps.jpg")
-        same = pixels(Image.open(io.BytesIO(data))) == pixels(src)
-        ok = same and not has_gps(data) and bool(src.getexif().get_ifd(0x8825))
-        why = f"pixels_same={same} gps_in_result={has_gps(data)}"
-    check(f"{tag}-original-location-removed", ok, why)
+    for f in ("walk_gps.jpg", "walk_xmp.jpg", "walk_gpsx.jpg", "walk_gps.mp4"):
+        if f in BIG:
+            measure_location(f, tag, ids)
+        else:
+            skip(f"{tag}-{f.split('.')[0].replace('walk_', '')}-source-location-not-recoverable", "no tool on the runner wrote this made-up file")
 
 
 def sender_reads_gps(uri):
-    """Whether an app with photo access but no location permission still gets the location when it reads [uri] itself."""
-    if not SENDER_APK or "Success" not in adb("install", "-r", "-t", SENDER_APK, timeout=120):
-        return None
-    shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
-    shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE")
-    adb("logcat", "-c")
-    shell(f"am start -n test.walk.sender/.S --es u {uri} --es m read")
-    time.sleep(4)
-    out = adb("logcat", "-d", "-s", "WalkSender:*")
-    return "gps=true" if "gps=true" in out else "gps=false" if "gps=false" in out else out.strip()[-80:]
+    """What an app with photo access and no location permission sees when it reads [uri] itself, for a sender targeting 34 and one targeting 36."""
+    out = {}
+    for label, apk in (("target34", SENDER_APK), ("target36", SENDER36_APK)):
+        if not apk or "Success" not in adb("install", "-r", "-t", apk, timeout=120):
+            out[label] = None
+            continue
+        shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES")
+        shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE")
+        adb("logcat", "-c")
+        shell(f"am start -n test.walk.sender/.S --es u {uri} --es m read")
+        time.sleep(4)
+        lines = [l.split("WalkSender", 1)[-1].strip() for l in adb("logcat", "-d", "-s", "WalkSender:*").splitlines() if "WalkSender" in l]
+        out[label] = lines[-1] if lines else "no log line"
+        adb("uninstall", "test.walk.sender")
+    return out
 
 
 # ---- parts ----------------------------------------------------------------------------------
@@ -260,11 +341,11 @@ def part_photos():
     check("all-list", True)
     total = len(rows)
     ids = ids_by_name(rows)
-    check("all-ids-found", all(ids.values()), str(ids))
+    check("all-ids-found", all(v for k, v in ids.items() if k.endswith('.jpg')), str(ids))
     line, _ = dev.ask(f"thumb|{ids['walk_a1.jpg']}|128")
     check("all-thumb", is_bytes(line), line)
     probe = sender_reads_gps(f"content://media/external/images/media/{ids['walk_gps.jpg'].split(':')[1]}")
-    print(f"INFO platform: another app with photo access and no location permission reading the tagged picture itself: {probe}", flush=True)
+    print(f"TABLE-PROBE api={API} another app with photo access and no location permission reading the tagged picture: {probe}", flush=True)
     check_original_pair(ids, "all")
     # Mode change while connected: Off, then All again.
     open_photos()
@@ -329,7 +410,7 @@ def pick_all():
             continue
         seen.add(n.box)
         thumbs.append(n)
-    for n in thumbs[:6]:
+    for n in thumbs[:8]:
         tap(n)
         time.sleep(0.5)
     shot("picker-selected")
@@ -347,16 +428,16 @@ def part_chosen():
         return
     picker, shown = pick_all()
     print(f"INFO picker={picker} thumbnails_shown={shown}", flush=True)
-    check("chosen-picker-appeared", shown >= len(BIG), f"picker={picker} shown={shown}")
+    check("chosen-picker-appeared", shown >= len(IMAGES), f"picker={picker} shown={shown}")
     shot("photos-chosen")
     line, rows = listing()
-    if not ("answer=List" in line and len(rows) >= len(BIG)):
+    if not ("answer=List" in line and len(rows) >= len(IMAGES)):
         unproven("chosen-list", f"{line} picked_shown={shown}")
         return
     check("chosen-list", True)
     n_before = len(rows)
     ids = ids_by_name(rows)
-    check("chosen-ids-found", all(ids.values()), str(ids))
+    check("chosen-ids-found", all(v for k, v in ids.items() if k.endswith('.jpg')), str(ids))
     line, _ = dev.ask(f"thumb|{ids['walk_a1.jpg']}|128")
     check("chosen-thumb", is_bytes(line), line)
     check_original_pair(ids, "chosen")

@@ -20,8 +20,13 @@ public class S extends Activity {
         Uri uri = Uri.parse(getIntent().getStringExtra("u"));
         if ("read".equals(getIntent().getStringExtra("m"))) {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
+                ExifInterface e = new ExifInterface(in);
                 float[] ll = new float[2];
-                Log.i("WalkSender", "gps=" + new ExifInterface(in).getLatLong(ll));
+                boolean has = e.getLatLong(ll);
+                Log.i("WalkSender", "has_latlong=" + has + " lat=" + ll[0] + " lon=" + ll[1]
+                    + " raw_lat=" + e.getAttribute(ExifInterface.TAG_GPS_LATITUDE) + " " + e.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF)
+                    + " raw_lon=" + e.getAttribute(ExifInterface.TAG_GPS_LONGITUDE) + " " + e.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF)
+                    + " alt=" + e.getAttribute(ExifInterface.TAG_GPS_ALTITUDE) + " date=" + e.getAttribute(ExifInterface.TAG_GPS_DATESTAMP));
             } catch (Exception e) {
                 Log.i("WalkSender", "read failed " + e.getClass().getSimpleName());
             }
