@@ -2,6 +2,7 @@
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
+use super::streams::{accept_streams, StreamHook};
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
@@ -11,6 +12,7 @@ use anyleap_proto::phone::{
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_config};
+use anyleap_proto::transfer::Slots;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -111,6 +113,8 @@ struct Peer {
     proto: u32,
     /// The control stream; held while `Welcome` is written so nothing overtakes it.
     send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+    /// The transfer streams open on this connection, both directions together.
+    slots: Slots,
 }
 
 pub struct LinkServer {
@@ -122,6 +126,8 @@ pub struct LinkServer {
     connected: Mutex<HashMap<String, Peer>>,
     events: broadcast::Sender<ServerEvent>,
     pending: Semaphore,
+    /// Who takes the streams a phone opens; set by `PhoneLink`.
+    streams: Mutex<StreamHook>,
 }
 
 impl LinkServer {
@@ -150,6 +156,7 @@ impl LinkServer {
             connected: Mutex::default(),
             events: broadcast::channel(32).0,
             pending: Semaphore::new(MAX_PENDING),
+            streams: Mutex::default(),
         });
         let accepting = Arc::clone(&server);
         tokio::spawn(async move {
@@ -159,6 +166,20 @@ impl LinkServer {
             }
         });
         Ok(server)
+    }
+
+    /// Hands the phones' transfer streams to this hook's handler (refused while none is set).
+    pub fn use_stream_hook(&self, hook: StreamHook) {
+        *self.streams.lock().unwrap() = hook;
+    }
+
+    /// The slots of a connected phone's transfer streams, for streams this PC opens.
+    pub fn slots(&self, device_id: &str) -> Option<Slots> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.slots.clone())
     }
 
     pub fn local_port(&self) -> u16 {
@@ -381,6 +402,7 @@ impl LinkServer {
         drop(slot);
 
         let send = Arc::new(tokio::sync::Mutex::new(send));
+        let slots = Slots::new();
         let mut writer = send.lock().await;
         // Registered before `Welcome`, so a welcomed phone is always listed.
         {
@@ -390,6 +412,7 @@ impl LinkServer {
                 name: name.clone(),
                 proto,
                 send: send.clone(),
+                slots: slots.clone(),
             };
             if let Some(older) = connected.insert(device_id.clone(), peer) {
                 older.conn.close(0u32.into(), b"replaced");
@@ -411,6 +434,8 @@ impl LinkServer {
         drop(writer);
         if welcomed {
             Arc::clone(&self).sample_rtt(conn.clone(), device_id.clone(), name);
+            let hook = self.streams.lock().unwrap().clone();
+            accept_streams(hook, device_id.clone(), proto, conn.clone(), slots);
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
                 let event = match msg {
                     PhoneMsg::Unpair {} => {

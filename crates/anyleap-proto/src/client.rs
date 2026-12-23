@@ -952,16 +952,16 @@ impl PhoneLink {
         head: FromPhone,
         file: Option<tokio::fs::File>,
     ) {
-        let session = self.session_of(&pc_id);
-        let (Some(handle), Some(session), Some(file), FromPhone::File { .. }) =
-            (self.handle(), session, file, &head)
+        let fail = |why| self.dialer.report(transfer, TransferState::Failed { why });
+        // A head that is not a file is wrong whatever the state of the link.
+        if !matches!(head, FromPhone::File { .. }) {
+            return fail(TransferAnswer::NotAllowed);
+        }
+        // No PC, no descriptor or a closed link: it can be tried again.
+        let (Some(handle), Some(session), Some(file)) =
+            (self.handle(), self.session_of(&pc_id), file)
         else {
-            return self.dialer.report(
-                transfer,
-                TransferState::Failed {
-                    why: TransferAnswer::NotAllowed,
-                },
-            );
+            return fail(TransferAnswer::Failed);
         };
         let cancel = self.dialer.begin(transfer);
         handle.spawn(Arc::clone(&self.dialer).run_push(session, transfer, head, file, cancel));
@@ -1313,6 +1313,12 @@ impl PhoneLink {
         ));
     }
 
+    /// Whether `pc_id` is connected and speaks the transfer version. Ask again on every
+    /// state change of that PC and only while it is `Online`.
+    pub fn can_transfer(&self, pc_id: String) -> bool {
+        self.session_of(&pc_id).is_some_and(|s| may_open(s.proto))
+    }
+
     /// Stop a transfer the phone started. Nothing happens when it has ended already.
     pub fn cancel_transfer(&self, transfer: u64) {
         if let Some(c) = self.dialer.transfers.cancels.lock().unwrap().get(&transfer) {
@@ -1331,8 +1337,8 @@ impl PhoneLink {
         self.dialer.reply(request, Reply::Bytes { bytes, mime });
     }
 
-    /// Answer `MediaList`. An empty `version` that equals the PC's `known` is `answer_not`
-    /// of `Unchanged`'s cousin: say `Unchanged` through `answer_not`.
+    /// Answer `MediaList` with the current `version` and all items. When the version equals
+    /// the PC's `known`, call `answer_not(Unchanged)` instead.
     pub fn answer_list(&self, request: u64, version: String, items: Vec<MediaItemWire>) {
         self.dialer.reply(request, Reply::List { version, items });
     }
@@ -2297,7 +2303,7 @@ mod tests {
             (
                 3,
                 TransferState::Failed {
-                    why: TransferAnswer::NotAllowed
+                    why: TransferAnswer::Failed
                 }
             )
         );
@@ -2305,6 +2311,105 @@ mod tests {
             .block_on(async { timeout(QUIET, conn.accept_bi()).await })
             .is_err());
         link.shutdown();
+    }
+
+    #[test]
+    fn a_file_for_a_pc_that_is_not_connected_is_failed_and_a_wrong_head_not_allowed() {
+        let (link, asked) = new_link();
+        let file = || {
+            let path = scratch("x.bin");
+            std::fs::write(&path, b"x").unwrap();
+            tokio::fs::File::from_std(std::fs::File::open(path).unwrap())
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (a, b) = rt.block_on(async { (file(), file()) });
+        link.start_file("nobody".into(), 1, file_head(None), Some(a));
+        let failed = TransferState::Failed {
+            why: TransferAnswer::Failed,
+        };
+        assert_eq!(ended(&asked), (1, failed.clone()));
+        link.send_text("nobody".into(), 2, "t".into(), false);
+        assert_eq!(ended(&asked), (2, failed));
+        // A head that is not a file is wrong whatever the state of the link.
+        let text = FromPhone::Text {
+            text: "t".into(),
+            sensitive: false,
+        };
+        let (pa, ea) = pc_endpoint(&rt);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_conn, _s, _r) = rt.block_on(welcome(&ea));
+        online(&link, "a");
+        link.start_file("a".into(), 3, text, Some(b));
+        assert_eq!(
+            ended(&asked),
+            (
+                3,
+                TransferState::Failed {
+                    why: TransferAnswer::NotAllowed
+                }
+            )
+        );
+        link.shutdown();
+    }
+
+    /// A listener that reports link states and asks the link at that moment.
+    struct Probe(std::sync::mpsc::Sender<(String, LinkState)>);
+
+    impl LinkListener for Probe {
+        fn on_state(&self, pc_id: String, state: LinkState) {
+            let _ = self.0.send((pc_id, state));
+        }
+        fn on_rtt(&self, _: String, _: u32) {}
+        fn on_adb_presence(&self, _: String, _: Option<AdbTransport>) {}
+        fn on_watch(&self, _: String, _: bool) {}
+        fn on_dismiss(&self, _: String, _: u32, _: String) {}
+        fn on_reply(&self, _: String, _: u32, _: String, _: String) {}
+        fn on_set_dnd(&self, _: String, _: u32, _: bool, _: bool) {}
+        fn on_set_forwarding(&self, _: String, _: u32, _: String, _: bool) {}
+        fn on_money_since(&self, _: String, _: Option<String>, _: u64) {}
+        fn on_set_money_sources(&self, _: String, _: u32, _: String, _: Vec<MoneySourceConfig>) {}
+        fn on_correct_money(&self, _: String, _: u32, _: MoneyOp) {}
+        fn on_transfer(&self, _: u64, _: TransferState) {}
+        fn on_pc_request(&self, _: String, _: u64, _: FromPc) {}
+        fn on_file_copied(&self, _: u64, _: bool) {}
+        fn on_request_gone(&self, _: u64) {}
+    }
+
+    /// `can_transfer` the moment `Online` is reported, for a PC that speaks `proto`.
+    fn can_transfer_when_online(proto: u32) -> (bool, bool) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (tx, states) = std::sync::mpsc::channel();
+        let phone = Identity::generate().unwrap();
+        let link = PhoneLink::new(
+            phone.cert.to_vec(),
+            phone.key,
+            "Phone".into(),
+            Box::new(Probe(tx)),
+        );
+        assert!(!link.can_transfer("a".into()));
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome_as(&ea, proto));
+        loop {
+            let (_, state) = states.recv_timeout(Duration::from_secs(10)).unwrap();
+            if state == LinkState::Online {
+                break;
+            }
+        }
+        let online = link.can_transfer("a".into());
+        // The link is lost: the PC closes and the phone reports that.
+        conn.close(0u32.into(), b"gone");
+        let (_, state) = states.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(state, LinkState::Offline { .. }));
+        let after = link.can_transfer("a".into());
+        link.shutdown();
+        (online, after)
+    }
+
+    #[test]
+    fn can_transfer_is_true_as_soon_as_a_current_pc_is_online_and_never_for_an_older_one() {
+        assert_eq!(can_transfer_when_online(PHONE_PROTO_VERSION), (true, false));
+        assert_eq!(can_transfer_when_online(6), (false, false));
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

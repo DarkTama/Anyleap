@@ -13,6 +13,9 @@ pub mod pairing;
 pub mod server;
 pub mod settings;
 pub mod store;
+pub mod streams;
+#[cfg(test)]
+mod streams_tests;
 #[cfg(test)]
 mod tests;
 
@@ -211,6 +214,8 @@ pub struct PhoneLink {
     beacon_routes: Mutex<Option<BeaconRoutes>>,
     /// Where phones' Money is kept; unset until the app, or a test, provides it.
     money: money::MoneyLink,
+    /// Who takes the streams phones open; survives a restart of the server.
+    streams: streams::StreamHook,
 }
 
 impl PhoneLink {
@@ -233,6 +238,7 @@ impl PhoneLink {
             next_action: AtomicU32::new(1),
             beacon_routes: Mutex::default(),
             money: money::MoneyLink::default(),
+            streams: streams::StreamHook::default(),
         }))
     }
 
@@ -305,6 +311,11 @@ impl PhoneLink {
         Ok(())
     }
 
+    /// Where the phones' transfer streams go. Until set, they are refused.
+    pub fn set_stream_handler(&self, handler: streams::StreamHandler) {
+        self.streams.set(handler);
+    }
+
     fn stop_server(&self, server: Arc<LinkServer>) {
         server.stop();
         *self.server.lock().unwrap() = None;
@@ -338,6 +349,7 @@ impl PhoneLink {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        server.use_stream_hook(self.streams.clone());
         self.start_money_worker();
         let (mut events, notify) = (server.subscribe(), self.notify.clone());
         let link = Arc::downgrade(self);
