@@ -385,7 +385,7 @@ private fun LimitsCard(cfg: uniffi.anyleap_proto.MoneyConfigWire, hub: MoneyHub,
             OutlinedTextField(
                 text, { text = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("Limit in $code") }, isError = !valid,
-                supportingText = { if (!valid) Text("Enter an amount, like 5000000.") },
+                supportingText = { if (!valid) Text("Enter an amount, like 5000000.") else limitHint(text, code)?.let { Text(it) } },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
             )
             OutlinedButton(

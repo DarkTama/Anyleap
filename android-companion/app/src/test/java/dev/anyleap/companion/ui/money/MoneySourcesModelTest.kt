@@ -183,4 +183,15 @@ class MoneySourcesModelTest {
     }
 
     private fun MoneySourceConfig.rule_template() = ruleTemplate
+
+    @Test
+    fun the_limit_says_what_will_be_marked_so_a_dot_is_not_a_surprise() {
+        assertEquals("Marks income of IDR 5,000 or more.", limitHint("5,000", "IDR"))
+        assertEquals("Marks income of IDR 5,000 or more.", limitHint("5000", "IDR"))
+        // A dot is a decimal point here: this is five, and the text shows it.
+        assertEquals("Marks income of IDR 5 or more.", limitHint("5.000", "IDR"))
+        assertEquals("Marks income of USD 12.50 or more.", limitHint("12.5", "usd"))
+        assertEquals(null, limitHint("abc", "IDR"))
+        assertEquals(null, limitHint("", "IDR"))
+    }
 }

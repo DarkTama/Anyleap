@@ -99,6 +99,12 @@ fun limitFromText(text: String): Long? {
     return runCatching { value.movePointRight(MONEY_SCALE).longValueExact() }.getOrNull()
 }
 
+/** What a typed limit will mark, in the app's own amount format; null while it is empty or invalid. */
+fun limitHint(text: String, currency: String): String? {
+    val minor = limitFromText(text) ?: return null
+    return "Marks income of ${formatAmount(minor, MONEY_SCALE, currency)} or more."
+}
+
 fun limitText(minor: Long): String {
     val value = BigDecimal.valueOf(minor, MONEY_SCALE).stripTrailingZeros().let { if (it.scale() < 0) it.setScale(0) else it }
     val text = value.toPlainString()

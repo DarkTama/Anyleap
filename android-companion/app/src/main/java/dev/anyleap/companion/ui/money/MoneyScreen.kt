@@ -70,6 +70,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -481,7 +482,15 @@ private fun BarsCard(s: MoneySummary) {
             }
         }
         Row(Modifier.fillMaxWidth().clearAndSetSemantics { }, Arrangement.spacedBy(6.dp)) {
-            bars.forEach { Text(it.label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = rgb(InkGold.TEXT_MUTED), maxLines = 1) }
+            // One letter for every day as soon as one full label does not fit (large text); the spoken summary keeps full names.
+            var short by remember { mutableStateOf(false) }
+            bars.forEach {
+                Text(
+                    if (short) it.label.take(1) else it.label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
+                    color = rgb(InkGold.TEXT_MUTED), maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+                    onTextLayout = { r -> if (r.hasVisualOverflow) short = true },
+                )
+            }
         }
     }
 }

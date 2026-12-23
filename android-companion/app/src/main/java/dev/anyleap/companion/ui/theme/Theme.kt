@@ -24,6 +24,10 @@ private val scheme = darkColorScheme(
     outline = rgb(InkGold.INK_700),
     outlineVariant = rgb(InkGold.INK_700),
     error = rgb(InkGold.DANGER),
+    // Snackbars: a raised ink surface with gold actions (the defaults are light with purple).
+    inverseSurface = rgb(InkGold.INK_700),
+    inverseOnSurface = rgb(InkGold.TEXT_STRONG),
+    inversePrimary = rgb(InkGold.GOLD_400),
 )
 
 /** Dark only, like the desktop. */
