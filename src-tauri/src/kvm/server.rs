@@ -2628,6 +2628,21 @@ mod tests {
             send_res1.as_ref().map_err(String::as_str),
             Err(TRANSFER_CANCELLED_ERR)
         );
+        // The sender can see the receiver's stream stop before the TransferCancel
+        // packet arrives; its registry entry is then gone and the packet handler
+        // emits nothing. The product reports the cancel itself when the send
+        // returns the cancelled error (`emit_cancelled_once`, deduplicated), so
+        // the test does the same instead of depending on packet-vs-stream order.
+        let _ = crate::kvm::files::emit_cancelled_once(
+            c.conn.stable_id(),
+            &crate::kvm::files::TransferCancelMeta {
+                id: id_rx.clone(),
+                kind: "clip".into(),
+                name: "clip-big.bin".into(),
+                size_bytes: size,
+            },
+            Some(&c.transfer_tx),
+        );
 
         let mut srv_saw_cancel = false;
         let mut cli_saw_cancel = false;
@@ -2765,6 +2780,138 @@ mod tests {
         cleanup_staging_entry(&staging_root, &id_rx);
         cleanup_staging_entry(&staging_root, &id_tx);
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+    /// Forced order: the receiver stops the stream and the sender returns the cancelled
+    /// error while no `TransferCancel` packet has arrived. The packet handler then has
+    /// nothing to report (the registry entry is gone), so the sender's cancel is reported
+    /// by `emit_cancelled_once`, exactly once, also when the late packet comes after it.
+    #[tokio::test]
+    async fn sender_cancel_is_reported_once_when_the_stream_stops_before_the_packet() {
+        use crate::kvm::files::{
+            emit_cancelled_once, global_cancel_registry, send_clip_file, TransferCancelMeta,
+            TRANSFER_CANCELLED_ERR,
+        };
+        use crate::kvm::protocol::{FileMeta, TransferEvent};
+        use crate::kvm::staging::{
+            cleanup_staging_entry, default_staging_root, register_transfer_offer, TransferKind,
+        };
+
+        let r = rig("clip-cancel-order").await;
+        let pin = r.srv.security_pin.lock().unwrap().clone();
+        let c = connect(&r, Some(pin)).await.unwrap();
+        let mut srv_pkt_rx = r.srv.incoming_tx.subscribe();
+        let mut srv_trx = r.srv.transfer_tx.subscribe();
+        let mut cli_trx = c.transfer_tx.subscribe();
+
+        let size: u64 = 128 * 1024 * 1024;
+        let src_file = r.dir.join("clip-order.bin");
+        std::fs::File::create(&src_file)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let staging_root = default_staging_root();
+        let id = format!("clip-order-{}", std::process::id());
+        c.send_packet(KvmPacket::FileClipOffer {
+            offer_id: id.clone(),
+            files: vec![FileMeta {
+                rel_path: "clip-order.bin".into(),
+                size,
+                is_dir: false,
+            }],
+        })
+        .await
+        .unwrap();
+        let files = loop {
+            match timeout(Duration::from_secs(3), srv_pkt_rx.recv()).await {
+                Ok(Ok(KvmPacket::FileClipOffer { offer_id, files })) if offer_id == id => {
+                    break files
+                }
+                Ok(Ok(_)) => continue,
+                other => panic!("expected FileClipOffer, got {other:?}"),
+            }
+        };
+        register_transfer_offer(
+            &id,
+            TransferKind::Clip,
+            &files,
+            &staging_root,
+            &r.dir.join("downloads"),
+            2048,
+        )
+        .unwrap();
+
+        let (conn, id2, src) = (c.conn.clone(), id.clone(), src_file.clone());
+        let send = tokio::spawn(async move {
+            send_clip_file(&conn, id2, "clip-order.bin".to_string(), &src, size).await
+        });
+        loop {
+            match timeout(Duration::from_secs(5), srv_trx.recv()).await {
+                Ok(Ok(TransferEvent::Progress { id: pid, .. })) if pid == id => break,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected Progress before cancel, got {other:?}"),
+            }
+        }
+
+        // Receiver side only: stops its stream. No TransferCancel packet is sent.
+        assert!(!global_cancel_registry()
+            .cancel_except_conn(c.conn.stable_id(), &id)
+            .is_empty());
+        let res = timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            res.as_ref().map_err(String::as_str),
+            Err(TRANSFER_CANCELLED_ERR)
+        );
+
+        let cancelled_on_client = |rx: &mut tokio::sync::broadcast::Receiver<TransferEvent>| {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(&ev, TransferEvent::Cancelled { id: cid, .. } if *cid == id) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            cancelled_on_client(&mut cli_trx),
+            0,
+            "without the send-side report the client sees no cancelled event"
+        );
+
+        let meta = TransferCancelMeta {
+            id: id.clone(),
+            kind: "clip".into(),
+            name: "clip-order.bin".into(),
+            size_bytes: size,
+        };
+        assert!(emit_cancelled_once(
+            c.conn.stable_id(),
+            &meta,
+            Some(&c.transfer_tx)
+        ));
+        // The late packet and a second report add nothing.
+        r.srv
+            .outgoing_tx
+            .send(Outbound::Packet(KvmPacket::TransferCancel {
+                id: id.clone(),
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!emit_cancelled_once(
+            c.conn.stable_id(),
+            &meta,
+            Some(&c.transfer_tx)
+        ));
+        assert_eq!(
+            cancelled_on_client(&mut cli_trx),
+            1,
+            "exactly one cancelled event"
+        );
+
+        cleanup_staging_entry(&staging_root, &id);
     }
     // --- end SPEC-25a ---
 }
