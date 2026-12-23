@@ -90,6 +90,39 @@ def find(nodes, label, exact=False):
     return None
 
 
+_TOUCH = []
+
+
+def touch_info():
+    """The emulator's touch screen as the kernel sees it: (device path, raw max x, raw max y, screen width, height), or None."""
+    if not _TOUCH:
+        info = None
+        size = re.search(r"(\d+)x(\d+)", shell("wm size"))
+        for block in shell("getevent -pl", timeout=30).split("add device")[1:]:
+            mx = re.search(r"ABS_MT_POSITION_X\s*:\s*value -?\d+, min -?\d+, max (\d+)", block)
+            my = re.search(r"ABS_MT_POSITION_Y\s*:\s*value -?\d+, min -?\d+, max (\d+)", block)
+            path = re.search(r"(/dev/input/event\d+)", block)
+            if size and mx and my and path:
+                info = (path.group(1), int(mx.group(1)), int(my.group(1)), int(size.group(1)), int(size.group(2)))
+                break
+        _TOUCH.append(info)
+    return _TOUCH[0]
+
+
+def raw_touch(x, y, hold=0.1):
+    """A touch the way the touch screen reports it (a finger). `input tap` carries no tool type, and some pickers only act on a finger."""
+    info = touch_info()
+    if not info:
+        return False
+    d, mx, my, w, h = info
+    rx, ry = x * mx // max(w - 1, 1), y * my // max(h - 1, 1)
+    shell(
+        f"d={d}; sendevent $d 3 57 1; sendevent $d 3 53 {rx}; sendevent $d 3 54 {ry}; sendevent $d 1 330 1; sendevent $d 0 0 0; "
+        f"sleep {hold}; sendevent $d 3 57 4294967295; sendevent $d 1 330 0; sendevent $d 0 0 0"
+    )
+    return True
+
+
 def tap(node):
     x, y = node.center
     shell(f"input tap {x} {y}")

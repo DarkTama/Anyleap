@@ -422,40 +422,36 @@ def part_photos():
     check("revoked-while-reading-serves-nothing", "Bytes" not in answers[3:], str(answers))
 
 
-def screen_state():
-    """What the app under test shows, without the system bars: a tap that selects changes it (a badge, a count, a confirm button)."""
-    return frozenset((n.text, n.desc, n.checked) for n in dump() if n.pkg != "com.android.systemui")
+SELECTION = re.compile(r"^(Add( \(\d+\))?|Done|Open|Select)$|\d+ selected|(?<!\w)selected\b|deselect", re.I)
 
 
-def stable_state():
-    """The screen's state once two looks 2 s apart agree (a picker keeps loading thumbnails at first)."""
-    last = screen_state()
-    for _ in range(8):
-        time.sleep(2)
-        now = screen_state()
-        if now == last:
-            return now
-        last = now
-    return last
+def selection_shown():
+    """The picker shows that something is selected: a confirm button, a count, or a node marked selected."""
+    return any(SELECTION.search(n.text) or SELECTION.search(n.desc) or (n.checked and "Chip" not in n.cls) for n in dump() if n.pkg != "com.android.systemui")
 
 
 def pick_tiles(tiles):
-    """Selects every tile. Which gesture selects depends on the picker (a touch, a mouse click, a long press, on the label or the picture): the first that changes the screen is used for the rest, and printed."""
-    def at(n, source, above, hold):
+    """Selects every tile. Which gesture selects depends on the picker (a finger as the touch screen reports it, `input` touches, a mouse click, a long press, on the label or the picture): the first that makes the picker show a selection is used for the rest, and printed."""
+    def at(n, how, above, hold):
         x, y = n.center
         y -= (300 if n.text else 90) if above else 0
-        shell(f"input {source} swipe {x} {y} {x} {y} {hold}" if hold else f"input {source} tap {x} {y}")
+        if how == "raw":
+            raw_touch(x, y, hold / 1000 if hold else 0.1)
+        else:
+            shell(f"input {how} swipe {x} {y} {x} {y} {hold}" if hold else f"input {how} tap {x} {y}")
 
-    ways = [(f"{source} {how}", source, above, 0)
-            for above, how in ((False, "tap"), (True, "tap-on-picture"))
-            for source in ("touchscreen", "mouse")] + [("long-press", "touchscreen", False, 900), ("long-press-on-picture", "touchscreen", True, 900)]
+    ways = [(f"{how} {name}", how, above, hold)
+            for how in ("raw", "touchscreen", "mouse")
+            for name, above, hold in (("tap", False, 0), ("tap-on-picture", True, 0), ("long-press", False, 900))]
+    print("DEBUG touch device:", touch_info(), flush=True)
     use = None
-    before = stable_state()
-    for name, source, above, hold in ways:
-        at(tiles[0], source, above, hold)
+    if selection_shown():
+        print("DEBUG something already looks selected before the first tap", flush=True)
+    for name, how, above, hold in ways:
+        at(tiles[0], how, above, hold)
         time.sleep(2)
-        if screen_state() != before:
-            use = (name, source, above, hold)
+        if selection_shown():
+            use = (name, how, above, hold)
             break
     print(f"DEBUG selecting gesture: {use[0] if use else 'none worked'}", flush=True)
     if not use:
