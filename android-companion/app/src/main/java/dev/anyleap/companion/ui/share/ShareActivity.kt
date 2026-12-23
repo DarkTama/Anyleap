@@ -110,8 +110,8 @@ class ShareActivity : ComponentActivity() {
         }.getOrDefault(false)
         if (granted) return true
         // The store gives a sender with the photo permission no grant: its permission is what counts.
-        val packages = runCatching { packageManager.getPackagesForUid(caller.uid).orEmpty() }.getOrDefault(emptyArray())
-        fun holds(permission: String) = packages.any { packageManager.checkPermission(permission, it) == PackageManager.PERMISSION_GRANTED }
+        // By uid: a package lookup is filtered by package visibility and finds nothing here.
+        fun holds(permission: String) = checkPermission(permission, android.os.Process.INVALID_PID, caller.uid) == PackageManager.PERMISSION_GRANTED
         return callerReadsMedia(
             granted = false,
             collection = mediaCollection(uri.path),

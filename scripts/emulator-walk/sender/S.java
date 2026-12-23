@@ -36,8 +36,18 @@ public class S extends Activity {
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("image/jpeg");
         i.putExtra(Intent.EXTRA_STREAM, uri);
+        if ("1".equals(getIntent().getStringExtra("c"))) {
+            // The way a gallery shares: through the system share sheet, with a read grant.
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(Intent.createChooser(i, null));
+            } catch (Exception e) {
+                Log.i("WalkSender", "chooser failed " + e.getClass().getSimpleName());
+            }
+            finish();
+            return;
+        }
         i.setClassName("dev.anyleap.companion", "dev.anyleap.companion.ui.share.ShareActivity");
-        if ("1".equals(getIntent().getStringExtra("g"))) i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             startActivity(i);
         } catch (Exception e) {
