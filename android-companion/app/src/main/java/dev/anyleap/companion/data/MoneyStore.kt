@@ -86,7 +86,11 @@ class MoneyStore(private val dir: File, private val wrapper: KeyWrapper, private
      * A file was set aside, in this process or an earlier one: read from the disk, so the user is
      * told also after a restart that came before the new book's first save.
      */
-    private fun wasSetAside() = dir.listFiles { f -> f.name.startsWith("${file.name}.bad-") }.orEmpty().isNotEmpty()
+    private fun wasSetAside() = setAsideNames().isNotEmpty()
+
+    /** The names of the files that were set aside, oldest name first. Never deleted by this app. */
+    fun setAsideNames(): List<String> =
+        dir.listFiles { f -> f.name.startsWith("${file.name}.bad-") }.orEmpty().map { it.name }.sorted()
 
     /** Whether a book has been saved here yet. */
     @Synchronized

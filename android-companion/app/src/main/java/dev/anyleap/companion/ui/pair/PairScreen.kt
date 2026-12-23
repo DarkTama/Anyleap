@@ -51,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -80,7 +81,7 @@ import uniffi.anyleap_proto.shortCode
 /** Pairing by QR or PIN. [onBack] is null when there is nowhere to go back to. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PairScreen(link: Link, onBack: (() -> Unit)?, onPaired: (PcTarget) -> Unit) {
+fun PairScreen(link: Link, onBack: (() -> Unit)?, onOpenMoney: () -> Unit, onPaired: (PcTarget) -> Unit) {
     var usePin by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -141,6 +142,13 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onPaired: (PcTarget) -> Unit) 
                 .padding(horizontal = 16.dp),
             Arrangement.spacedBy(12.dp),
         ) {
+            // Money works without a PC: with none paired it is reached from here.
+            if (onBack == null) {
+                InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = onOpenMoney)) {
+                    Text("Money", style = MaterialTheme.typography.titleSmall)
+                    Muted("Works without a PC. See spending and income from your bank and wallet apps.")
+                }
+            }
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 listOf("Scan QR", "Enter PIN").forEachIndexed { i, label ->
                     SegmentedButton(

@@ -22,6 +22,11 @@ import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.MoneyAppSources
 import uniffi.anyleap_proto.MoneyBatch
 import uniffi.anyleap_proto.MoneyConfigWire
+import uniffi.anyleap_proto.MoneyDirectionFilter
+import uniffi.anyleap_proto.MoneyFilter
+import uniffi.anyleap_proto.MoneyPeriod
+import uniffi.anyleap_proto.MoneyRow
+import uniffi.anyleap_proto.MoneySummary
 import uniffi.anyleap_proto.MoneyException
 import uniffi.anyleap_proto.MoneyNoticeWire
 import uniffi.anyleap_proto.MoneyOp
@@ -64,6 +69,7 @@ class MoneyCaptureTest {
         val ingests = mutableListOf<List<MoneyNoticeWire>>()
         val sinceCalls = mutableListOf<Pair<String?, ULong>>()
         var changes = true
+        var setConfigChanges = true
         var correct: () -> Boolean = { true }
         var top = 0uL
         override fun ingest(notices: List<MoneyNoticeWire>, nowUnix: Long): Boolean {
@@ -78,6 +84,26 @@ class MoneyCaptureTest {
         }
         override fun correct(op: MoneyOp): Boolean = correct.invoke().also { if (it) top++ }
         override fun config() = cfg
+        var readThread: String? = null
+        var readFails: Exception? = null
+        val configSets = mutableListOf<MoneyConfigWire>()
+        override fun summary(period: MoneyPeriod, currency: String?, nowMs: Long, utcOffsetMin: Int): MoneySummary {
+            readThread = Thread.currentThread().name
+            readFails?.let { throw it }
+            return MoneySummary(null, emptyList(), 0L, 0u, 0L, 0u, 0L, 0u, emptyList(), 0u, emptyList(), emptyList())
+        }
+        override fun rows(filter: MoneyFilter, offset: UInt, limit: UInt): List<MoneyRow> {
+            readThread = Thread.currentThread().name
+            readFails?.let { throw it }
+            return emptyList()
+        }
+        override fun setConfig(cfg: MoneyConfigWire): Boolean {
+            configSets += cfg
+            if (!setConfigChanges) return false
+            this.cfg = cfg.copy(revision = this.cfg.revision + 1uL)
+            top++
+            return true
+        }
         override fun setSources(pkg: String, sources: List<MoneySourceConfig>): Boolean {
             cfg = config(cfg, pkg, sources)
             top++
@@ -481,5 +507,148 @@ class MoneyCaptureTest {
         rig.settle()
         rig.wrapper.failWrap = IllegalStateException("disk full")
         assertEquals(ActionResult.FAILED, runBlocking { rig.hub.setSources(rig.manage, "com.example.wallet", listOf(source)) })
+    }
+
+    // ---- what the screen asks (step 2) ----
+
+    private val filter = MoneyFilter(MoneyPeriod.MONTH, MoneyDirectionFilter.ALL, null, null, 0L, 0)
+
+    @Test
+    fun reads_run_in_the_queue_never_on_the_calling_thread() {
+        val rig = Rig()
+        val caller = Thread.currentThread().name
+        assertEquals(emptyList<MoneyRow>(), runBlocking { rig.hub.rows(filter, 0u, 20u) })
+        assertTrue(runBlocking { rig.hub.summary(MoneyPeriod.WEEK, null, 0L, 0) } != null)
+        assertTrue(rig.ledger.readThread != null && rig.ledger.readThread != caller)
+    }
+
+    @Test
+    fun a_read_without_a_book_or_with_a_failing_book_is_null_not_a_throw() {
+        val broken = Rig()
+        broken.openFails = IllegalStateException("keystore")
+        assertNull(runBlocking { broken.hub.rows(filter, 0u, 20u) })
+        val rig = Rig()
+        rig.open()
+        rig.ledger.readFails = IllegalStateException("boom")
+        assertNull(runBlocking { rig.hub.summary(MoneyPeriod.TODAY, null, 0L, 0) })
+    }
+
+    @Test
+    fun the_phones_own_user_needs_no_manage_right_for_sources() {
+        val rig = Rig()
+        rig.manage = false
+        assertEquals(ActionResult.NOT_ALLOWED, runBlocking { rig.hub.setSources(rig.manage, "com.example.wallet", listOf(source)) })
+        assertEquals(ActionResult.OK, runBlocking { rig.hub.setSourcesHere("com.example.wallet", listOf(source)) })
+        assertTrue(rig.hub.wants("com.example.wallet"))
+    }
+
+    @Test
+    fun a_config_change_is_made_on_the_current_config_not_on_a_stale_copy() {
+        val rig = Rig()
+        rig.open()
+        // A PC adds an app after the screen read its copy.
+        runBlocking { rig.hub.setSources(true, "com.example.wallet", listOf(source)) }
+        val result = runBlocking { rig.hub.updateConfig { it.copy(retention = TransactionRetention.TWO_YEARS) } }
+        assertEquals(ActionResult.OK, result)
+        val sent = rig.ledger.configSets.last()
+        assertEquals(TransactionRetention.TWO_YEARS, sent.retention)
+        assertEquals(setOf("com.example.bank", "com.example.wallet"), sent.apps.map { it.`package` }.toSet())
+    }
+
+    @Test
+    fun a_changed_config_is_saved_then_sent_to_the_pcs_that_asked() {
+        val rig = Rig()
+        rig.open()
+        rig.hub.since("pc1", "e1", 0uL)
+        rig.settle()
+        val wraps = rig.wrapper.wraps
+        val sent = rig.sender.batches.size
+        runBlocking { rig.hub.updateConfig { it.copy(transferWindowMinutes = 30u) } }
+        assertEquals(wraps + 1, rig.wrapper.wraps)
+        assertEquals(sent + 1, rig.sender.batches.size)
+        assertEquals(30u, rig.sender.configs.last().transferWindowMinutes)
+        assertEquals(30u, rig.hub.config.value!!.transferWindowMinutes)
+    }
+
+    @Test
+    fun an_unchanged_config_saves_nothing() {
+        val rig = Rig()
+        rig.open()
+        val wraps = rig.wrapper.wraps
+        rig.ledger.setConfigChanges = false
+        assertEquals(ActionResult.OK, runBlocking { rig.hub.updateConfig { it } })
+        assertEquals(wraps, rig.wrapper.wraps)
+    }
+
+    @Test
+    fun a_failed_save_is_reported_and_shown_until_a_save_works() {
+        val rig = Rig()
+        rig.open()
+        assertFalse(rig.hub.unsaved.value)
+        rig.wrapper.failWrap = IllegalStateException("disk full")
+        val result = runBlocking { rig.hub.updateConfig { it.copy(retention = TransactionRetention.FOREVER) } }
+        assertEquals(ActionResult.FAILED, result)
+        assertTrue(rig.hub.unsaved.value)
+        // The change is in memory and the screen shows it.
+        assertEquals(TransactionRetention.FOREVER, rig.hub.config.value!!.retention)
+        rig.wrapper.failWrap = null
+        rig.hub.capture(listOf(notice(key = "later")))
+        rig.settle()
+        assertFalse(rig.hub.unsaved.value)
+    }
+
+    @Test
+    fun the_change_signal_moves_for_every_change_saved_or_not() {
+        val rig = Rig()
+        rig.open()
+        val at = rig.hub.changes.value
+        rig.hub.capture(listOf(notice(key = "a")))
+        rig.settle()
+        assertTrue(rig.hub.changes.value > at)
+        val afterIngest = rig.hub.changes.value
+        runBlocking { rig.hub.correct(MoneyOp.Classify("tx1", null)) }
+        assertTrue(rig.hub.changes.value > afterIngest)
+        val afterCorrect = rig.hub.changes.value
+        rig.wrapper.failWrap = IllegalStateException("disk full")
+        runBlocking { rig.hub.updateConfig { it.copy(transferWindowMinutes = 45u) } }
+        assertTrue(rig.hub.changes.value > afterCorrect)
+        // Nothing changed, nothing signalled.
+        val still = rig.hub.changes.value
+        rig.ledger.changes = false
+        rig.hub.capture(listOf(notice(key = "same")))
+        rig.settle()
+        assertEquals(still, rig.hub.changes.value)
+    }
+
+    @Test
+    fun an_unavailable_book_can_be_tried_again_at_once() {
+        val rig = Rig()
+        rig.openFails = IllegalStateException("keystore")
+        rig.open()
+        assertEquals(MoneyState.Unavailable, rig.store.state.value)
+        assertNull(rig.hub.config.value)
+        // Within the throttle: a button must not be dead.
+        rig.openFails = null
+        rig.hub.retryOpen()
+        rig.settle()
+        assertTrue(rig.store.state.value is MoneyState.Ready)
+        assertTrue(rig.hub.config.value != null)
+    }
+
+    @Test
+    fun a_failed_save_is_tried_again_on_request_and_the_pcs_are_told_once_it_works() {
+        val rig = Rig()
+        rig.open()
+        rig.hub.since("pc1", "e1", 0uL)
+        rig.settle()
+        rig.wrapper.failWrap = IllegalStateException("disk full")
+        runBlocking { rig.hub.updateConfig { it.copy(transferWindowMinutes = 20u) } }
+        assertTrue(rig.hub.unsaved.value)
+        val sent = rig.sender.batches.size
+        rig.wrapper.failWrap = null
+        rig.hub.retrySave()
+        rig.settle()
+        assertFalse(rig.hub.unsaved.value)
+        assertEquals(sent + 1, rig.sender.batches.size)
     }
 }

@@ -83,6 +83,7 @@ fun HomeScreen(
     debugState: StateFlow<DebugView>,
     forwardingStore: ForwardingStore,
     onOpenApps: () -> Unit,
+    onOpenMoney: () -> Unit,
     onPairAnother: () -> Unit,
 ) {
     val pcs by store.changes.collectAsStateWithLifecycle()
@@ -137,6 +138,7 @@ fun HomeScreen(
             items(pending, key = { "removing-${it.pcId}" }) { pc ->
                 InkCard { Muted(pendingRemovalText(pc.name)) }
             }
+            item(key = "money") { MoneyRow(onOpenMoney) }
             if (pcs.isNotEmpty()) {
                 item(key = "forwarding") { ForwardingCard(forwardingSummary(blocked), blocked == null, onOpenApps) }
             }
@@ -243,6 +245,19 @@ private fun PcCard(
                 }
             }
             TextButton(onOpenSettings) { Text("Open Developer options") }
+        }
+    }
+}
+
+@Composable
+private fun MoneyRow(onOpen: () -> Unit) {
+    InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = onOpen)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Money", style = MaterialTheme.typography.titleSmall)
+                Muted("Spending and income from your bank and wallet apps")
+            }
+            LineIcon(R.drawable.ic_back, Modifier.rotate(180f))
         }
     }
 }

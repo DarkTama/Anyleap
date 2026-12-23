@@ -169,4 +169,17 @@ class MoneyStoreTest {
         assertFalse(s.save("NEW".toByteArray()))
         assertArrayEquals(before, file.readBytes())
     }
+
+    @Test
+    fun the_names_of_the_set_aside_files_are_listed_and_a_normal_file_is_not() {
+        assertTrue(store().setAsideNames().isEmpty())
+        assertTrue(store().save("MONEY-BOOK".toByteArray()))
+        assertTrue(store().setAsideNames().isEmpty())
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        store().load(openAny)
+        val names = store().setAsideNames()
+        assertEquals(1, names.size)
+        assertTrue(names.single().startsWith("money.bin.bad-"))
+        assertEquals(aside().map { it.name }, names)
+    }
 }

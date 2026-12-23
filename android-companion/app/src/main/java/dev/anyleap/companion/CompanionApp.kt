@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.platform.CompanionNotificationListener
@@ -14,6 +15,7 @@ import dev.anyleap.companion.platform.BookLedger
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
+import dev.anyleap.companion.ui.money.LockSession
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,12 @@ class CompanionApp : Application() {
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
     val link by lazy { Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }) }
+
+    /** What only this phone decides about its Money screens: the lock and the dismissed notices. */
+    val moneyPrefs by lazy { MoneyPrefs(File(filesDir, "money-ui.json")) }
+
+    /** Whether Money was opened since the app last went to the background; lost with the process. */
+    val moneyLock = LockSession()
 
     /** Money has its own Keystore key and its own file; not the identity's. */
     val moneyStore by lazy { MoneyStore(filesDir, KeystoreKeyWrapper("anyleap_money"), System::currentTimeMillis) }

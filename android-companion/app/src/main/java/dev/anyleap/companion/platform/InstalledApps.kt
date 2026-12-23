@@ -53,7 +53,7 @@ fun nextAppList(
 }
 
 @Suppress("DEPRECATION")
-private fun launcherApps(context: Context): List<Pair<String, String>> {
+fun launcherApps(context: Context): List<Pair<String, String>> {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     // The `<queries>` entry for launcher apps is what makes these visible.

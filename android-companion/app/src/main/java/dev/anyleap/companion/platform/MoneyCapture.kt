@@ -7,11 +7,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.MoneyBatch
 import uniffi.anyleap_proto.MoneyBook
 import uniffi.anyleap_proto.MoneyConfigWire
+import uniffi.anyleap_proto.MoneyFilter
+import uniffi.anyleap_proto.MoneyPeriod
+import uniffi.anyleap_proto.MoneyRow
+import uniffi.anyleap_proto.MoneySummary
 import uniffi.anyleap_proto.MoneyException
 import uniffi.anyleap_proto.MoneyNoticeWire
 import uniffi.anyleap_proto.MoneyOp
@@ -28,6 +34,9 @@ interface MoneyLedger {
     fun correct(op: MoneyOp): Boolean
     fun config(): MoneyConfigWire
     fun setSources(pkg: String, sources: List<MoneySourceConfig>): Boolean
+    fun setConfig(cfg: MoneyConfigWire): Boolean
+    fun summary(period: MoneyPeriod, currency: String?, nowMs: Long, utcOffsetMin: Int): MoneySummary
+    fun rows(filter: MoneyFilter, offset: UInt, limit: UInt): List<MoneyRow>
 }
 
 class BookLedger(val book: MoneyBook) : MoneyLedger {
@@ -37,6 +46,10 @@ class BookLedger(val book: MoneyBook) : MoneyLedger {
     override fun correct(op: MoneyOp) = book.correct(op)
     override fun config() = book.config()
     override fun setSources(pkg: String, sources: List<MoneySourceConfig>) = book.setSources(pkg, sources)
+    override fun setConfig(cfg: MoneyConfigWire) = book.setConfig(cfg)
+    override fun summary(period: MoneyPeriod, currency: String?, nowMs: Long, utcOffsetMin: Int) =
+        book.summary(period, currency, nowMs, utcOffsetMin)
+    override fun rows(filter: MoneyFilter, offset: UInt, limit: UInt) = book.rows(filter, offset, limit)
 }
 
 /** What goes to the PCs. */
@@ -114,6 +127,26 @@ class MoneyHub(
     /** The apps with a source; null until the book has been opened. Read from any thread. */
     @Volatile private var packages: Set<String>? = null
 
+    private val mutableChanges = MutableStateFlow(0L)
+
+    /** Grows with every change of the book in memory, saved or not, and when it opens: the screen reads again. */
+    val changes: StateFlow<Long> = mutableChanges
+
+    private val mutableConfig = MutableStateFlow<MoneyConfigWire?>(null)
+
+    /** The settings as the book has them now; null until it is open. */
+    val config: StateFlow<MoneyConfigWire?> = mutableConfig
+
+    private val mutableUnsaved = MutableStateFlow(false)
+
+    /** A change is in memory and the last save of it failed. Cleared by the next save that works. */
+    val unsaved: StateFlow<Boolean> = mutableUnsaved
+
+    private fun touched(b: MoneyLedger) {
+        mutableConfig.value = b.config()
+        mutableChanges.value++
+    }
+
     private val pending = ArrayList<MoneyNoticeWire>()
     private var drainQueued = false
 
@@ -163,6 +196,53 @@ class MoneyHub(
         if (ledger(force = false) != null) rescanNow()
     }
 
+    /** Tries to open the book now, whatever the pause since the last try (the screen's own button). */
+    fun retryOpen() = post { if (book == null) ledger(force = true) }
+
+    /** Saves what is unsaved, now (the screen's "try again"). */
+    fun retrySave() = post { settle() }
+
+    /** Runs [block] on the book in the queue, never on the caller's thread; null without a book or when it fails. */
+    private suspend fun <T : Any> read(block: (MoneyLedger) -> T): T? = run {
+        val b = ledger(force = false) ?: return@run null
+        try {
+            block(b)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("money read failed ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    suspend fun summary(period: MoneyPeriod, currency: String?, nowMs: Long, utcOffsetMin: Int): MoneySummary? =
+        read { it.summary(period, currency, nowMs, utcOffsetMin) }
+
+    suspend fun rows(filter: MoneyFilter, offset: UInt, limit: UInt): List<MoneyRow>? =
+        read { it.rows(filter, offset, limit) }
+
+    /** The phone's own user changes sources: no right to manage is needed for one's own phone. */
+    suspend fun setSourcesHere(pkg: String, sources: List<MoneySourceConfig>): ActionResult = setSources(true, pkg, sources)
+
+    /**
+     * Changes the settings (retention, matching window, limits) from the book's current ones, in the queue, so a
+     * copy the screen read earlier never undoes what a PC changed since. `OK` once saved (or nothing changed),
+     * `FAILED` when there is no book or the save failed (the change stays in memory and is shown).
+     */
+    suspend fun updateConfig(change: (MoneyConfigWire) -> MoneyConfigWire): ActionResult = run {
+        val b = ledger(force = true) ?: return@run ActionResult.FAILED
+        val changed = try {
+            b.setConfig(change(b.config()))
+        } catch (e: Exception) {
+            return@run ActionResult.FAILED
+        }
+        if (changed) {
+            dirty = true
+            touched(b)
+        }
+        if (settle()) ActionResult.OK else ActionResult.FAILED
+    }
+
     /** A PC left (or was removed): it gets nothing unasked any more. */
     fun forget(pcId: String) = post { asked.remove(pcId) }
 
@@ -192,7 +272,10 @@ class MoneyHub(
         } catch (e: Exception) {
             return@run ActionResult.FAILED
         }
-        if (changed) dirty = true
+        if (changed) {
+            dirty = true
+            touched(b)
+        }
         if (settle()) ActionResult.OK else ActionResult.FAILED
     }
 
@@ -213,6 +296,7 @@ class MoneyHub(
         if (changed) {
             dirty = true
             packages = b.config().apps.map { it.`package` }.toSet()
+            touched(b)
         }
         if (!settle()) return@run ActionResult.FAILED
         if (changed) rescanNow()
@@ -241,7 +325,10 @@ class MoneyHub(
         if (batch.isEmpty()) return
         val changed = b.ingest(batch, now() / 1000)
         log("money ingest notices=${batch.size} changed=$changed")
-        if (changed) dirty = true
+        if (changed) {
+            dirty = true
+            touched(b)
+        }
         settle()
     }
 
@@ -272,6 +359,7 @@ class MoneyHub(
         book = opened
         val cfg = opened.config()
         packages = cfg.apps.map { it.`package` }.toSet()
+        touched(opened)
         // A PC that connects later gets this too: the link keeps the latest.
         sender.setConfig(cfg)
         // A new book is saved now, so the epoch a PC is told is the one that is on the disk.
@@ -303,6 +391,7 @@ class MoneyHub(
         val started = now()
         val ok = store.save(b.toBytes())
         log("money save ms=${now() - started} ok=$ok")
+        mutableUnsaved.value = !ok
         if (!ok) return false
         dirty = false
         val cfg = b.config()
