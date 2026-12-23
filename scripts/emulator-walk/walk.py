@@ -110,8 +110,7 @@ def pair():
         elif find(nodes, "PC address") and not typed_addr:
             edit = next((n for n in nodes if "EditText" in n.cls), None)
             if edit:
-                tap(edit)
-                shell("input text 10.0.2.2:7710")
+                type_address(edit, "10.0.2.2:7710")
                 typed_addr = True
                 time.sleep(1)
                 tap_label("Find PC", timeout=10)
@@ -132,6 +131,20 @@ def pair():
     if visible("Paired with", 20):
         tap_label("Done", timeout=10, exact=True)
     return visible("Your PCs", 20)
+
+
+def type_address(edit, text):
+    """Character by character, checked against what the field shows: a fast `input text` can drop one."""
+    for _ in range(4):
+        tap(edit)
+        for c in text:
+            shell(f"input text {c}")
+            time.sleep(0.3)
+        if any("EditText" in n.cls and n.text == text for n in dump()):
+            return
+        for _ in range(len(text) + 6):
+            shell("input keyevent 67")
+    print("DEBUG the address was not typed right", flush=True)
 
 
 def type_pin(box, pin):
@@ -410,16 +423,27 @@ def confirm_visible():
 
 
 def pick_tiles(tiles):
-    """Selects every tile. A tap selects in some pickers, others need a long press first; the way that worked is printed."""
-    tap(tiles[0])
-    time.sleep(1.5)
-    if not confirm_visible():
-        x, y = tiles[0].center
-        shell(f"input swipe {x} {y} {x} {y} 900")
+    """Selects every tile. Which gesture selects depends on the picker (a tap, a tap on the picture, a long press): the first that makes the picker offer to confirm is used for the rest, and printed."""
+    def at(n, above, hold):
+        x, y = n.center
+        y -= (300 if n.text else 90) if above else 0
+        shell(f"input swipe {x} {y} {x} {y} {hold}" if hold else f"input tap {x} {y}")
+
+    ways = [("tap", False, 0), ("tap-on-picture", True, 0), ("long-press", False, 900), ("long-press-on-picture", True, 900)]
+    use = None
+    for name, above, hold in ways:
+        at(tiles[0], above, hold)
         time.sleep(1.5)
-        print(f"DEBUG first tap selected nothing; after a long press confirm_visible={confirm_visible()} screen={labels()}", flush=True)
+        if confirm_visible():
+            use = (name, above, hold)
+            break
+    print(f"DEBUG selecting gesture: {use[0] if use else 'none worked'}", flush=True)
+    if not use:
+        save_dump("picker-none-worked")
+        print("DEBUG screen:", labels(), flush=True)
+        use = ways[0]
     for n in tiles[1:]:
-        tap(n)
+        at(n, use[1], use[2])
         time.sleep(0.6)
 
 
@@ -572,6 +596,15 @@ def part_share():
     def files_now():
         return int((re.search(r"files=(\d+)", dev.last_status()) or [0, 0])[1])
 
+    def start_sender(uri, extra=""):
+        # A clean start: the sender's earlier screens (and the share screen in its task) are gone.
+        shell("am force-stop test.walk.sender")
+        shell("input keyevent 3")
+        time.sleep(1)
+        shell(f"am start -n test.walk.sender/.S --es u {uri} {extra}")
+        time.sleep(3)
+        print("DEBUG top after sender start:", shell("dumpsys activity activities | grep -m2 -E 'topResumedActivity|mResumedActivity'").strip()[:300], flush=True)
+
     def sent_after(start, timeout=40):
         return dev.wait(lambda: files_now() > start, timeout)
 
@@ -584,7 +617,7 @@ def part_share():
         unproven("share-media-uri-from-app-without-access", f"sender install: {out.strip()[-120:]}")
         return
     start = files_now()
-    shell(f"am start -n test.walk.sender/.S --es u {uri}")
+    start_sender(uri)
     end = time.time() + 30
     while time.time() < end and not any(t in " | ".join(labels()) for t in ("not allowed to share", "Sent to", "Cancel")):
         time.sleep(2)
@@ -600,10 +633,10 @@ def part_share():
     time.sleep(2)
     # Direct start by an app that holds the photo permission, and the way a gallery shares: the share sheet.
     start = files_now()
-    shell(f"am start -n test.walk.sender/.S --es u {uri}")
+    start_sender(uri)
     check("share-media-uri-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
     start = files_now()
-    shell(f"am start -n test.walk.sender/.S --es u {uri} --es c 1")
+    start_sender(uri, "--es c 1")
     end = time.time() + 25
     while time.time() < end and files_now() == start:
         nodes = dump()

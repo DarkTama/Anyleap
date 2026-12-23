@@ -132,6 +132,14 @@ def labels():
     return sorted({n.text or n.desc for n in dump() if (n.text or n.desc)})[:30]
 
 
+def save_dump(name):
+    """The screen's element tree, next to the screenshots (made-up data only)."""
+    os.makedirs(SHOTS, exist_ok=True)
+    shell("uiautomator dump /sdcard/ui.xml")
+    with open(os.path.join(SHOTS, f"{name}.xml"), "wb") as f:
+        f.write(adb("exec-out", "cat", "/sdcard/ui.xml", text=False))
+
+
 def shot(name):
     os.makedirs(SHOTS, exist_ok=True)
     data = adb("exec-out", "screencap", "-p", text=False)

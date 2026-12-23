@@ -20,4 +20,5 @@ CODE=$?
 kill $DEV 2>/dev/null
 cp "$W/dev.log" walk-out/dev-server.log
 adb -s "$EMU_SERIAL" logcat -d -s AnyLeapFiles:* AnyLeapShare:* > walk-out/app-files-log.txt 2>&1
+adb -s "$EMU_SERIAL" logcat -d | grep -E 'walk.sender|ShareActivity|WalkSender|AnyLeapShare' > walk-out/share-log.txt 2>&1
 exit $CODE
