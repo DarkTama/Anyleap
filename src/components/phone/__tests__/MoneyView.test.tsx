@@ -213,7 +213,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
   });
 
   it("excludes transfers and debt payments from totals, switches currencies, shows large income strip, and exposes accessible summaries", async () => {
-    useAppStore.getState().setNotificationStorage(enabledStorage({ IDR: 1_000_000_00 }));
+    useAppStore.getState().setNotificationStorage(enabledStorage({ IDR: 1_000_000 }));
 
     const snap: MoneyVaultSnapshot = {
       transactions: [
