@@ -964,6 +964,22 @@ def part_share():
         check("share-media-uri-from-app-without-access-refused", refused and files_now() == start, f"refused_text={refused} files_before={start} after={files_now()}")
     else:
         skip("share-media-uri-from-app-without-access", f"API {API}: the caller is unknown below API 35, only the countdown guards (by design)")
+    # The sender asks for a read grant of a media uri for the Companion, which holds the photo permission itself
+    # (All mode): the system must refuse the start or the Companion the item. Nothing may reach the PC. The store
+    # answers "granted" to any app for the thumbnail shapes, so for those only the Companion's rule can refuse.
+    for label, target in (("photo", uri), ("thumbnail-path", f"{uri}/thumbnail"), ("thumbnail-row", f"content://media/external/images/thumbnails/{n}")):
+        shell("logcat -c")
+        start = files_now()
+        start_sender(target, "--es f 1")
+        end = time.time() + 25
+        while time.time() < end and "not allowed to share" not in " | ".join(labels()) and "start failed" not in shell("logcat -d -s WalkSender:I"):
+            time.sleep(2)
+        time.sleep(6)
+        sender_log = shell("logcat -d -s WalkSender:I")
+        system_refused = "start failed SecurityException" in sender_log
+        screen_refused = "not allowed to share" in " | ".join(labels())
+        print(f"INFO forged-grant {label}: system_refused_the_start={system_refused} companion_refused_the_item={screen_refused}", flush=True)
+        check(f"share-{label}-with-forged-read-grant-from-app-without-access-refused", (system_refused or screen_refused) and files_now() == start, f"files_before={start} after={files_now()} sender_log={sender_log.strip()[-160:]}")
     print("DEBUG grant:", shell("pm grant test.walk.sender android.permission.READ_MEDIA_IMAGES").strip()[:120], shell("pm grant test.walk.sender android.permission.READ_EXTERNAL_STORAGE").strip()[:120], flush=True)
     print("DEBUG granted:", [l.strip() for l in shell("dumpsys package test.walk.sender").splitlines() if "READ_MEDIA_IMAGES" in l and "granted" in l], flush=True)
     time.sleep(2)
@@ -979,6 +995,10 @@ def part_share():
         check("share-media-uri-without-grant-from-app-hiding-its-identity-refused", "not allowed to share" in " | ".join(labels()) and files_now() == start, f"files_before={start} after={files_now()} screen={labels()}")
     else:
         check("share-media-uri-without-grant-from-app-hiding-its-identity-sent", sent_after(start), f"files_before={start} screen={labels()}")
+    # The control for the forged cases above: with the photo permission the same start is a share that goes.
+    start = files_now()
+    start_sender(uri, "--es f 1")
+    check("share-media-uri-with-read-grant-from-app-with-photo-permission-sent", sent_after(start), f"files_before={start} screen={labels()}")
     # The same sender, saying who it is: the photo permission of its uid counts.
     start = files_now()
     start_sender(uri, "--es i 1")

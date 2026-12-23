@@ -50,6 +50,10 @@ public class S extends Activity {
         // Its own clip: without one the system adds a read grant (and refuses an app that cannot give it),
         // so this is how an app shares a uri without any grant.
         i.setClipData(android.content.ClipData.newRawUri("", uri));
+        // f=1: the sender asks for a read grant of its own for that clip, whatever it may read.
+        if ("1".equals(getIntent().getStringExtra("f"))) {
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
         i.setClassName("dev.anyleap.companion", "dev.anyleap.companion.ui.share.ShareActivity");
         try {
             // i=1: the sender lets the receiving screen know who it is (Android 14 and later).

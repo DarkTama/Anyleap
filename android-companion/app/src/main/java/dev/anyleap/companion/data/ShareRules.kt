@@ -24,6 +24,22 @@ fun uriAllowed(scheme: String?, authority: String?, ownPackage: String): Boolean
  */
 fun isMediaUri(authority: String?): Boolean = authority?.substringAfterLast('@') == "media"
 
+private val MEDIA_ID = Regex("[0-9]+|RUID[0-9a-fA-F]{32}")
+
+/**
+ * Whether a media uri's path segments name one item: a row of the store or a picker item. Only for
+ * these does the store check the sender. Android's `MediaProvider.checkUriPermission` answers
+ * "granted" to any app for most other shapes (thumbnails among them), so neither a grant nor the
+ * system's answer proves anything there, while this app could open them with its own permission.
+ */
+fun isMediaRow(segments: List<String>): Boolean {
+    if (segments.firstOrNull() == "picker" || segments.firstOrNull() == "picker_get_content") return true
+    if (segments.size < 3 || !MEDIA_ID.matches(segments.last())) return false
+    val table = segments.drop(1).dropLast(1)
+    return table == listOf("file") || table == listOf("downloads") ||
+        (table.size == 2 && table[0] in setOf("images", "video", "audio") && table[1] == "media")
+}
+
 /** The store collection a media uri's path is in: `images`, `video`, or `null` for anything else. */
 fun mediaCollection(path: String?): String? = path?.split('/')?.firstOrNull { it == "images" || it == "video" }
 
@@ -37,10 +53,11 @@ fun callerReadsMedia(granted: Boolean, collection: String?, holdsImages: Boolean
 
 /**
  * Whether the intent itself carries a read grant for [uri]. The system refuses to start a screen with a
- * grant the sender cannot give for a uri of the clip, so a uri that comes in the clip with the flag
- * was readable by the sender (a share through the system share sheet arrives like this, from an app
- * that never says who it is). A uri that only came as an extra is not covered. [readFlag] is
- * `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
+ * grant the sender cannot give for a uri of the clip (a share through the system share sheet arrives
+ * like this, from an app that never says who it is). A uri that only came as an extra is not covered.
+ * Only for the media store, and only for the uris [isMediaRow] accepts: the store forces a per-uri
+ * check, so the sender is asked even when this app already holds access. For other providers the
+ * system may skip that check. [readFlag] is `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
  */
 fun grantedByIntent(flags: Int, clipUris: List<String>, uri: String, readFlag: Int = 1): Boolean =
     flags and readFlag != 0 && uri in clipUris

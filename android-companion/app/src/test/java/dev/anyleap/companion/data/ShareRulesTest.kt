@@ -153,4 +153,26 @@ class ShareRulesTest {
         assertFalse(callerReadsMedia(false, "images", holdsImages = false, holdsVideos = false))
         assertFalse(callerReadsMedia(false, null, holdsImages = true, holdsVideos = true))
     }
+
+    @Test
+    fun `only a media row or a picker uri can show that its sender may read it`() {
+        fun row(path: String) = isMediaRow(path.split('/'))
+        assertTrue(row("external/images/media/12"))
+        assertTrue(row("external_primary/video/media/3"))
+        assertTrue(row("external/audio/media/3"))
+        assertTrue(row("external/file/9"))
+        assertTrue(row("external/downloads/9"))
+        assertTrue(row("external/images/media/RUID0123456789abcdef0123456789abcdef"))
+        assertTrue(row("picker/0/com.android.providers.media.photopicker/media/1000000001"))
+        assertTrue(row("picker_get_content/0/com.android.providers.media.photopicker/media/1"))
+        // The store answers "granted" to any app for these, so a grant of one proves nothing.
+        assertFalse(row("external/images/thumbnails/12"))
+        assertFalse(row("external/video/thumbnails/12"))
+        assertFalse(row("external/images/media/12/thumbnail"))
+        assertFalse(row("external/images/media"))
+        assertFalse(row("external/audio/albumart/4"))
+        assertFalse(row("external/images/media/x"))
+        assertFalse(isMediaRow(listOf("external/images", "media", "1", "x")))
+        assertFalse(isMediaRow(emptyList()))
+    }
 }

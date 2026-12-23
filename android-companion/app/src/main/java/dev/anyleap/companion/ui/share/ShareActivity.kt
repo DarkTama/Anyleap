@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -33,6 +32,7 @@ import dev.anyleap.companion.data.ShareablePc
 import dev.anyleap.companion.data.Source
 import dev.anyleap.companion.data.shareSummary
 import dev.anyleap.companion.data.stageFor
+import dev.anyleap.companion.data.isMediaRow
 import dev.anyleap.companion.data.isMediaUri
 import dev.anyleap.companion.data.textTooLarge
 import dev.anyleap.companion.data.uriAllowed
@@ -120,13 +120,6 @@ class ShareActivity : ComponentActivity() {
         val collection = mediaCollection(uri.path)
         val images = holds(android.Manifest.permission.READ_MEDIA_IMAGES)
         val videos = holds(android.Manifest.permission.READ_MEDIA_VIDEO)
-        // Numbers only: what the system answers for other process ids, and how many packages of that uid are visible.
-        fun raw(pid: Int) = checkPermission(android.Manifest.permission.READ_MEDIA_IMAGES, pid, caller.uid)
-        Log.i(
-            "AnyLeapShare",
-            "caller check: collection=$collection images=$images videos=$videos uid=${caller.uid} me=${android.os.Process.myUid()} " +
-                "raw(-1)=${raw(-1)} raw(1)=${raw(1)} raw(2)=${raw(2)} visible=${packageManager.getPackagesForUid(caller.uid)?.size}",
-        )
         return callerReadsMedia(granted = false, collection = collection, holdsImages = images, holdsVideos = videos)
     }
 
@@ -155,7 +148,7 @@ class ShareActivity : ComponentActivity() {
             }
             // This app may read media uris itself once the user allowed photos: the sender must be
             // able to read them too, or the share could hand over a picture the sender cannot see.
-            if (found.any { isMediaUri(it.authority) && !callerMayRead(it) }) {
+            if (found.any { isMediaUri(it.authority) && !(isMediaRow(it.pathSegments) && callerMayRead(it)) }) {
                 return Intake.Refused("Nothing was sent", "The other app is not allowed to share that picture.")
             }
             return Intake.Files(found)
