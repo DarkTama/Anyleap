@@ -675,16 +675,20 @@ def probe_modern_picker(tiles, a11y_ok, picker):
 
     Does not dismiss the onboarding banner (dismissing it reveals a second banner and shifts the grid).
     Re-dumps before every tile and matches unselected tiles live by description, falling back to the
-    freshly dumped bounds if needed. Stops once all tiles are selected or a click stops raising the count.
+    freshly dumped bounds if needed. On not_found, re-dumps and retries up to a 30 s total retry budget
+    instead of stopping at the first miss.
     """
     if not (a11y_ok and tiles):
         return "none"
     init_nodes = snap("probe-pp-0-initial")
     init_tiles = photo_tiles(init_nodes)
     want = min(len(init_tiles) if init_tiles else len(tiles), 8)
-    for step in range(want):
+    retry_budget = 30.0
+    retry_spent = 0.0
+    step = 0
+    while step < want * 3:
         if current_pkg() != picker:
-            print(f"DEBUG pp left picker before tile#{step} ({current_pkg()})", flush=True)
+            print(f"DEBUG pp left picker before step#{step} ({current_pkg()})", flush=True)
             break
         cur_nodes = dump()
         before = selected_count(cur_nodes)
@@ -693,26 +697,44 @@ def probe_modern_picker(tiles, a11y_ok, picker):
         cur_tiles = photo_tiles(cur_nodes)
         target = next((t for t in cur_tiles if not tile_is_selected(t, cur_nodes)), None)
         if not target:
-            print(f"DEBUG pp tile#{step}: no unselected tile found (before={before}, want={want})", flush=True)
-            break
-        out = a11y_run(op="act", action="click", by="media_tile", val="", index=0, auto_parent="true", only_unselected="true")
+            if retry_spent >= retry_budget:
+                print(f"DEBUG pp step#{step}: no unselected tile found after {retry_spent:.1f}s (before={before}, want={want})", flush=True)
+                snap(f"probe-pp-stuck-{step}")
+                break
+            t0 = time.time()
+            time.sleep(1.0)
+            retry_spent += time.time() - t0
+            step += 1
+            continue
+        out = a11y_run(op="act", action="click", by="media_tile", val="media", index=0, auto_parent="true", only_unselected="true")
         time.sleep(0.8)
         after = selected_count()
-        print(f"DEBUG pp tile#{step} media_tile before={before} after={after} desc={target.desc[:40]!r} act={out[-1] if out else 'empty'}", flush=True)
-        if after <= before:
-            # Retry once with the freshly dumped bounds of the same unselected tile.
-            fresh_nodes = dump()
-            fresh_target = next((t for t in photo_tiles(fresh_nodes) if not tile_is_selected(t, fresh_nodes)), None)
-            if not fresh_target:
-                break
+        print(f"DEBUG pp tile#{before} media_tile before={before} after={after} desc={target.desc[:40]!r} act={out[-1] if out else 'empty'}", flush=True)
+        if after > before:
+            step += 1
+            continue
+        # Retry with the freshly dumped bounds of the same unselected tile.
+        t_retry = time.time()
+        fresh_nodes = dump()
+        fresh_target = next((t for t in photo_tiles(fresh_nodes) if not tile_is_selected(t, fresh_nodes)), None)
+        if fresh_target:
             bstr = f"[{fresh_target.box[0]},{fresh_target.box[1]}][{fresh_target.box[2]},{fresh_target.box[3]}]"
             out2 = a11y_run(op="act", action="click", by="bounds", val=bstr, up=0, auto_parent="true", only_unselected="true")
             time.sleep(0.8)
             after2 = selected_count()
-            print(f"DEBUG pp tile#{step} bounds-retry {bstr} before={before} after={after2} act={out2[-1] if out2 else 'empty'}", flush=True)
-            if after2 <= before:
-                snap(f"probe-pp-stuck-{step}")
-                break
+            print(f"DEBUG pp tile#{before} bounds-retry {bstr} before={before} after={after2} act={out2[-1] if out2 else 'empty'}", flush=True)
+            if after2 > before:
+                step += 1
+                continue
+        retry_spent += time.time() - t_retry
+        if retry_spent >= retry_budget:
+            print(f"DEBUG pp tile#{before} exhausted {retry_spent:.1f}s retry budget (selected={selected_count()}, want={want})", flush=True)
+            snap(f"probe-pp-stuck-{before}")
+            break
+        t_sleep = time.time()
+        time.sleep(1.0)
+        retry_spent += time.time() - t_sleep
+        step += 1
     return "a11y-media-tile" if selected_count() > 0 else "none"
 
 

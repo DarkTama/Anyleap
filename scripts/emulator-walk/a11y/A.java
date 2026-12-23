@@ -182,11 +182,33 @@ public class A extends Instrumentation {
         }
         boolean onlyUnselected = "true".equals(arg("only_unselected", "false"));
         List<AccessibilityNodeInfo> matches = new ArrayList<>();
-        for (AccessibilityNodeInfo r : roots(ui, null)) {
-            collectMatches(r, by, val, onlyUnselected, 0, matches);
+        int lastWins = 0;
+        int lastRoots = 0;
+        int[] nodeCount = new int[]{0};
+        int tries = 0;
+        for (int attempt = 0; attempt < 15 && matches.size() <= index; attempt++) {
+            tries = attempt + 1;
+            matches.clear();
+            nodeCount[0] = 0;
+            List<AccessibilityWindowInfo> wins = ui.getWindows();
+            lastWins = wins != null ? wins.size() : -1;
+            List<AccessibilityNodeInfo> rs = roots(ui, null);
+            lastRoots = rs.size();
+            for (AccessibilityNodeInfo r : rs) {
+                collectMatches(r, by, val, onlyUnselected, 0, nodeCount, matches);
+            }
+            if (matches.size() <= index) {
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+            }
         }
         if (matches.size() <= index) {
-            lines.add("ACT ok=false reason=not_found matches=" + matches.size() + " by=" + by + " val=" + val);
+            lines.add("ACT ok=false reason=not_found matches=" + matches.size()
+                    + " tries=" + tries + " wins=" + lastWins + " roots=" + lastRoots
+                    + " nodes=" + nodeCount[0] + " by=" + by + " val=" + val);
             return;
         }
         AccessibilityNodeInfo target = matches.get(index);
@@ -218,8 +240,9 @@ public class A extends Instrumentation {
                 + " act=" + actions(target));
     }
 
-    private void collectMatches(AccessibilityNodeInfo n, String by, String val, boolean onlyUnselected, int depth, List<AccessibilityNodeInfo> out) {
+    private void collectMatches(AccessibilityNodeInfo n, String by, String val, boolean onlyUnselected, int depth, int[] nodeCount, List<AccessibilityNodeInfo> out) {
         if (n == null || depth > 40) return;
+        nodeCount[0]++;
         boolean hit = false;
         if ("bounds".equals(by)) {
             Rect r = new Rect();
@@ -244,7 +267,7 @@ public class A extends Instrumentation {
         if (hit) out.add(n);
         int c = n.getChildCount();
         for (int i = 0; i < c; i++) {
-            collectMatches(n.getChild(i), by, val, onlyUnselected, depth + 1, out);
+            collectMatches(n.getChild(i), by, val, onlyUnselected, depth + 1, nodeCount, out);
         }
     }
 
