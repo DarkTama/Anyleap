@@ -3,6 +3,34 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
+val repoRoot: File = rootDir.parentFile
+
+// The Companion follows the desktop: versionCode = major * 10000 + minor * 100 + patch from the
+// root package.json (the release workflow writes the tag there). Everything installed before this
+// carries code 1, so it counts as older. A suffix such as "-rc1" is left out of the numbers.
+val desktopVersion: String = Regex("\"version\"\\s*:\\s*\"([^\"]+)\"")
+    .find(File(repoRoot, "package.json").readText())?.groupValues?.get(1)
+    ?: throw GradleException("package.json has no version")
+val desktopVersionCode: Int = run {
+    val n = desktopVersion.substringBefore('-').split('.').map { it.toIntOrNull() }
+    if (n.size != 3 || n.any { it == null || it < 0 }) {
+        throw GradleException("package.json version \"$desktopVersion\" is not major.minor.patch")
+    }
+    val (major, minor, patch) = n.map { it!! }
+    if (minor > 99 || patch > 99) {
+        throw GradleException("version $desktopVersion: minor and patch must stay below 100 for the Companion's versionCode")
+    }
+    major * 10000 + minor * 100 + patch
+}
+
+// Release signing comes from the environment, only when all four are set; otherwise the release
+// APK stays unsigned. The key never lives in the repository.
+val signingEnv = listOf(
+    "ANYLEAP_ANDROID_KEYSTORE", "ANYLEAP_ANDROID_KEYSTORE_PASSWORD",
+    "ANYLEAP_ANDROID_KEY_ALIAS", "ANYLEAP_ANDROID_KEY_PASSWORD",
+).map { System.getenv(it).orEmpty() }
+val canSign = signingEnv.all { it.isNotEmpty() }
+
 android {
     namespace = "dev.anyleap.companion"
     compileSdk = 37
@@ -10,17 +38,32 @@ android {
         applicationId = "dev.anyleap.companion"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = desktopVersionCode
+        versionName = desktopVersion
         ndk { abiFilters += "arm64-v8a" }
         // Only read when minification is turned on: keeps the class the desktop starts over adb.
         proguardFiles("proguard-rules.pro")
     }
     buildFeatures { compose = true }
+    if (canSign) {
+        signingConfigs.create("release") {
+            storeFile = file(signingEnv[0])
+            storePassword = signingEnv[1]
+            keyAlias = signingEnv[2]
+            keyPassword = signingEnv[3]
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (canSign) signingConfig = signingConfigs.getByName("release")
+        }
+    }
 }
 
 // The Rust core: arm64 library into jniLibs, Kotlin bindings into build/generated/uniffi.
-val repoRoot: File = rootDir.parentFile
 val uniffiDir = layout.buildDirectory.dir("generated/uniffi")
 
 val cargoNdk = tasks.register<Exec>("cargoNdk") {

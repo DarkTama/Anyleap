@@ -91,10 +91,26 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Companion unit tests and debug APK
+      - name: Companion unit tests, debug APK and release APK (unsigned: R8 and its rules are tried)
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon
+        working-directory: android-companion
+
+      - name: Release APK keeps what is reached by name
+        run: |
+          set -e
+          test ! -e app/build/outputs/mapping/release/missing_rules.txt
+          # The versions follow package.json (1.3.0 -> 10300).
+          code=$(node -p "const [a,b,c]=require('../package.json').version.split('-')[0].split('.').map(Number);a*10000+b*100+c")
+          grep -q "\"versionCode\": $code" app/build/outputs/apk/release/output-metadata.json
+          # JNA and the bindings keep their names (the native side looks them up by name).
+          grep -q '^com.sun.jna.Structure -> com.sun.jna.Structure:' app/build/outputs/mapping/release/mapping.txt
+          grep -q '^uniffi.anyleap_proto.UniffiRustCallStatus -> uniffi.anyleap_proto.UniffiRustCallStatus:' app/build/outputs/mapping/release/mapping.txt
+          # The saved screen keeps its class name; the stored media choice keeps its names.
+          grep -q '^dev.anyleap.companion.ui.Screen -> dev.anyleap.companion.ui.Screen:' app/build/outputs/mapping/release/mapping.txt
+          unzip -p app/build/outputs/apk/release/app-release-unsigned.apk classes.dex > /tmp/classes.dex
+          for name in Off All Chosen; do strings -n 3 /tmp/classes.dex | grep -qx "$name"; done
         working-directory: android-companion
 
       - name: Upload Companion APK
