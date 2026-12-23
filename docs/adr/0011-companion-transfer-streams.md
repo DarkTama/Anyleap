@@ -21,6 +21,6 @@ Rejected: file bytes on the control stream (a video would hold up notifications)
 
 ## Consequences
 
-- **Positive:** A stalled or cancelled transfer does not touch the others. Location data is removed by Android because originals are read through the media store without the extra permission.
-- **Negative:** A transfer that is cut starts again from the beginning. Nothing is queued for a PC that is away. The whole photo list is sent when it changed.
+- **Positive:** A stalled or cancelled transfer does not touch the others. Android blanks the camera's location (Exif GPS, the MP4 location atom) because originals are read through the media store without the extra permission; measured on Android 11, 14 and 16 emulators.
+- **Negative:** Location stored as XMP, as some editing programs and drones do, is not blanked by Android and reaches the PC. A transfer that is cut starts again from the beginning. Nothing is queued for a PC that is away. The whole photo list is sent when it changed.
 - **Reversibility:** The stream format is part of protocol 7; changing it needs a new version once a release carries it.

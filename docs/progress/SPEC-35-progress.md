@@ -182,7 +182,7 @@ Tried on emulators with made-up files only. The results of the emulator walk are
 **Gallery and Apps**
 - [ ] Photos off: the PC says so. All: count and albums match the phone's gallery. Only ones I choose: only those, also after a reboot of the phone
 - [ ] Which picker this phone shows, and how many picks it keeps
-- [ ] A photo with location data that was saved on the PC has none
+- [ ] A photo taken by the phone's camera with location on, saved on the PC, shows no location there; the same for a HEIC photo (not measured on the emulator) and a video
 - [ ] Thumbnails are visible in an installed build (the unit test checks only the configuration)
 - [ ] A photo taken or deleted on the phone shows up on the PC after opening the Companion or refreshing
 - [ ] App names and icons without `adb`
