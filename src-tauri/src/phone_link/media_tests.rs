@@ -656,12 +656,21 @@ async fn thumbnails_take_at_most_four_slots_so_eight_are_shared_with_everything_
     let ninth = timeout(Duration::from_millis(300), b.rig.server.open_stream(b.id())).await;
     assert!(ninth.is_err(), "the eight slots are all in use now");
     drop(taken);
-    for _ in 0..8 {
-        b.stand.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    for ask in asks {
-        assert!(ask.await.unwrap().unwrap().is_some());
+    // `notify_one` keeps one permit at most, so a release that comes before its holder waits
+    // is lost: keep releasing until each ask is answered.
+    for mut ask in asks {
+        let answer = timeout(WAIT, async {
+            loop {
+                b.stand.release.notify_one();
+                tokio::select! {
+                    done = &mut ask => break done,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("every thumbnail is answered once released");
+        assert!(answer.unwrap().unwrap().is_some());
     }
     assert!(b.stand.thumbs_max.load(Ordering::SeqCst) <= 4);
 }
