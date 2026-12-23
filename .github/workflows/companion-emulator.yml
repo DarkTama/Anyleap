@@ -1,0 +1,125 @@
+name: companion-emulator
+
+# The Companion walked on an emulator against the stand-in PC (`dev_server`). Made-up data only:
+# the logs and artifacts of this workflow are public.
+on:
+  push:
+    branches:
+      - feat/spec35-companion
+    paths:
+      - 'scripts/emulator-walk/**'
+      - '.github/workflows/companion-emulator.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  walk:
+    name: Walk on API ${{ matrix.api }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [36]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the Companion APK
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./gradlew assembleDebug --no-daemon
+        working-directory: android-companion
+
+      # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
+      - name: Build the stand-in PC
+        run: |
+          mkdir -p dist src-tauri/binaries/dll src-tauri/binaries/vcam
+          touch dist/index.html
+          touch \
+            src-tauri/binaries/adb-x86_64-unknown-linux-gnu \
+            src-tauri/binaries/scrcpy-x86_64-unknown-linux-gnu \
+            src-tauri/binaries/scrcpy-server \
+            src-tauri/binaries/dll/placeholder.dll \
+            src-tauri/binaries/vcam/anyleap_vcam.dll \
+            src-tauri/binaries/placeholder.png
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --locked --message-format=json > build.json
+          python3 - <<'PY'
+          import json
+          for line in open("build.json"):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("kind") == ["lib"] and m.get("executable"):
+                  open("dev-server-path", "w").write(m["executable"])
+          PY
+          test -s dev-server-path
+
+      - name: Allow KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install the emulator and the system image
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "emulator" "platform-tools" "system-images;android-${{ matrix.api }};google_apis;x86_64" > /dev/null
+          echo no | avdmanager create avd -n walk -k "system-images;android-${{ matrix.api }};google_apis;x86_64" -d pixel_6 --force
+          printf 'disk.dataPartition.size=6G\nhw.ramSize=3072\n' >> ~/.android/avd/walk.avd/config.ini
+
+      - name: Boot the emulator
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          nohup emulator -avd walk -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 120); do
+            [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          adb -s emulator-5554 shell getprop ro.build.version.sdk
+          adb -s emulator-5554 shell getprop ro.product.cpu.abilist
+
+      - name: Walk
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          pip install --quiet pillow
+          scripts/emulator-walk/run.sh android-companion/app/build/outputs/apk/debug/app-debug.apk "$(cat dev-server-path)"
+
+      - name: Upload screenshots and the stand-in PC log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: walk-api-${{ matrix.api }}
+          path: walk-out/
+          if-no-files-found: ignore
