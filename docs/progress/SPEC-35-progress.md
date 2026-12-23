@@ -166,6 +166,7 @@ Phase 2b plan: `docs/superpowers/plans/2026-12-22-spec35-phase2b-forwarding.md` 
 - [x] Corrections reach the phone every time (PC end, review fixes: a choice made again is sent again, a kept correction is retried once a minute, ones carried from a twin go out when the exchange ends, bill links follow their transaction's phone id, a cut batch keeps its cursor, money commands off the main thread, "N changes wait for the phone")
 - [x] Managed Money sources from the PC (code, Task 6: card on Overview with add, name, on/off, remove and "Copy from this PC"; mixed-setup note; "Saving is off on this PC" wording; the settings page names the apps the phone reads)
 - [x] Manage switch enforced for source edits from a PC (phone side done in code, Task 4: `onSetMoneySources` needs the right; the PC editor is the Money sources card)
+- [x] Reading vault commands off the main thread (status, saved devices, saved packages, history, like the money commands). Known limit: the writing vault commands (`phone_set_notification_storage_config`, `phone_set_notification_hidden`, `phone_delete_app_notification_data`, `phone_delete_all_notification_data`) still take the vault lock on the main thread; a long phone batch can make them wait
 
 ### Phase 4 — Media & sharing
 Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.

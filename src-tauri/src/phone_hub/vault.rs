@@ -1376,76 +1376,82 @@ pub fn phone_set_notification_storage_config(
 }
 
 #[tauri::command]
-pub fn phone_get_vault_status(
-    app: AppHandle,
-    state: State<'_, PhoneHubState>,
-) -> Result<VaultStatus, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    if store.config().history_enabled {
-        let _ = store.ensure_loaded();
-    }
-    Ok(store.status())
+pub async fn phone_get_vault_status(app: AppHandle) -> Result<VaultStatus, String> {
+    crate::phone_hub::money::run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        if store.config().history_enabled {
+            let _ = store.ensure_loaded();
+        }
+        Ok(store.status())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn phone_get_saved_notification_devices(
-    app: AppHandle,
-    state: State<'_, PhoneHubState>,
-) -> Result<Vec<String>, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    if !store.config().history_enabled {
-        return Ok(Vec::new());
-    }
-    ensure_vault_dir(&app, &mut store)?;
-    store.ensure_loaded()?;
-    Ok(store.saved_hw_serials())
-}
-
-#[tauri::command]
-pub fn phone_get_saved_notification_packages(
-    app: AppHandle,
-    state: State<'_, PhoneHubState>,
-) -> Result<Vec<String>, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    if !store.loaded {
-        let hist_exists = store.history_path().map(|p| p.exists()).unwrap_or(false);
-        let tx_exists = store
-            .transactions_path()
-            .map(|p| p.exists())
-            .unwrap_or(false);
-        if !hist_exists && !tx_exists {
+pub async fn phone_get_saved_notification_devices(app: AppHandle) -> Result<Vec<String>, String> {
+    crate::phone_hub::money::run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        if !store.config().history_enabled {
             return Ok(Vec::new());
         }
+        ensure_vault_dir(&app, &mut store)?;
         store.ensure_loaded()?;
-    }
-    Ok(store.saved_packages())
+        Ok(store.saved_hw_serials())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn phone_get_notification_history(
+pub async fn phone_get_saved_notification_packages(app: AppHandle) -> Result<Vec<String>, String> {
+    crate::phone_hub::money::run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        if !store.loaded {
+            let hist_exists = store.history_path().map(|p| p.exists()).unwrap_or(false);
+            let tx_exists = store
+                .transactions_path()
+                .map(|p| p.exists())
+                .unwrap_or(false);
+            if !hist_exists && !tx_exists {
+                return Ok(Vec::new());
+            }
+            store.ensure_loaded()?;
+        }
+        Ok(store.saved_packages())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn phone_get_notification_history(
     app: AppHandle,
-    state: State<'_, PhoneHubState>,
     hw_serial: String,
     limit: Option<usize>,
     before_unix: Option<i64>,
 ) -> Result<Vec<StoredNotification>, String> {
-    let mut store = state
-        .notification_vault
-        .lock()
-        .map_err(crate::state::poison_error)?;
-    ensure_vault_dir(&app, &mut store)?;
-    store.get_history(&hw_serial, limit.unwrap_or(200), before_unix)
+    crate::phone_hub::money::run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        store.get_history(&hw_serial, limit.unwrap_or(200), before_unix)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -287,7 +287,7 @@ pub async fn phone_get_transactions(
 }
 
 /// A command's vault work, off the main thread.
-async fn run_blocking<R: Send + 'static>(
+pub(crate) async fn run_blocking<R: Send + 'static>(
     work: impl FnOnce() -> Result<R, String> + Send + 'static,
 ) -> Result<R, String> {
     tauri::async_runtime::spawn_blocking(work)
