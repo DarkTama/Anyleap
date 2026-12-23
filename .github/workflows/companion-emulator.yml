@@ -78,7 +78,7 @@ jobs:
           import json
           for line in open("build.json"):
               m = json.loads(line)
-              if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("kind") == ["lib"] and m.get("executable"):
+              if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and "lib" in m.get("target", {}).get("kind", []) and m.get("executable"):
                   open("dev-server-path", "w").write(m["executable"])
           PY
           test -s dev-server-path
