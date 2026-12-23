@@ -52,12 +52,14 @@ fun callerReadsMedia(granted: Boolean, collection: String?, holdsImages: Boolean
     granted || (collection == "images" && holdsImages) || (collection == "video" && holdsVideos)
 
 /**
- * Whether the intent itself carries a read grant for [uri]. The system refuses to start a screen with a
- * grant the sender cannot give for a uri of the clip (a share through the system share sheet arrives
- * like this, from an app that never says who it is). A uri that only came as an extra is not covered.
- * Only for the media store, and only for the uris [isMediaRow] accepts: the store forces a per-uri
- * check, so the sender is asked even when this app already holds access. For other providers the
- * system may skip that check. [readFlag] is `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
+ * Whether the intent itself carries a read grant for [uri]. From Android 12 the system refuses to start a
+ * screen with a grant the sender cannot give for a uri of the clip (a share through the system share
+ * sheet arrives like this, from an app that never says who it is). A uri that only came as an extra is
+ * not covered. Only for the media store, and only for the uris [isMediaRow] accepts: the store forces a
+ * per-uri check, so the sender is asked even when this app already holds access. For other providers
+ * the system may skip that check. On Android 11 and lower any app can grant any media uri, so this
+ * proves nothing there: call it only where [callerCheckable] is true (Android 15 and later).
+ * [readFlag] is `Intent.FLAG_GRANT_READ_URI_PERMISSION`.
  */
 fun grantedByIntent(flags: Int, clipUris: List<String>, uri: String, readFlag: Int = 1): Boolean =
     flags and readFlag != 0 && uri in clipUris
