@@ -180,9 +180,10 @@ public class A extends Instrumentation {
         } else {
             code = AccessibilityNodeInfo.ACTION_CLICK;
         }
+        boolean onlyUnselected = "true".equals(arg("only_unselected", "false"));
         List<AccessibilityNodeInfo> matches = new ArrayList<>();
         for (AccessibilityNodeInfo r : roots(ui, null)) {
-            collectMatches(r, by, val, 0, matches);
+            collectMatches(r, by, val, onlyUnselected, 0, matches);
         }
         if (matches.size() <= index) {
             lines.add("ACT ok=false reason=not_found matches=" + matches.size() + " by=" + by + " val=" + val);
@@ -217,7 +218,7 @@ public class A extends Instrumentation {
                 + " act=" + actions(target));
     }
 
-    private void collectMatches(AccessibilityNodeInfo n, String by, String val, int depth, List<AccessibilityNodeInfo> out) {
+    private void collectMatches(AccessibilityNodeInfo n, String by, String val, boolean onlyUnselected, int depth, List<AccessibilityNodeInfo> out) {
         if (n == null || depth > 40) return;
         boolean hit = false;
         if ("bounds".equals(by)) {
@@ -227,6 +228,9 @@ public class A extends Instrumentation {
         } else if ("desc".equals(by)) {
             String d = clean(n.getContentDescription());
             hit = !val.isEmpty() && d.startsWith(val);
+        } else if ("media_tile".equals(by)) {
+            String d = clean(n.getContentDescription()).toLowerCase();
+            hit = d.startsWith("photo taken") || d.startsWith("video taken");
         } else if ("text".equals(by)) {
             String t = clean(n.getText());
             hit = t.equals(val);
@@ -234,11 +238,40 @@ public class A extends Instrumentation {
             String id = n.getViewIdResourceName() != null ? n.getViewIdResourceName() : "";
             hit = !val.isEmpty() && id.contains(val);
         }
+        if (hit && onlyUnselected && isTileSelected(n)) {
+            hit = false;
+        }
         if (hit) out.add(n);
         int c = n.getChildCount();
         for (int i = 0; i < c; i++) {
-            collectMatches(n.getChild(i), by, val, depth + 1, out);
+            collectMatches(n.getChild(i), by, val, onlyUnselected, depth + 1, out);
         }
+    }
+
+    private static boolean isTileSelected(AccessibilityNodeInfo n) {
+        if (n.isSelected() || n.isChecked()) return true;
+        AccessibilityNodeInfo root = n;
+        AccessibilityNodeInfo cur = n;
+        for (int i = 0; i < 3 && cur != null; i++) {
+            if (cur.isClickable()) {
+                root = cur;
+                break;
+            }
+            cur = cur.getParent();
+        }
+        return hasSelectedMarker(root, 0);
+    }
+
+    private static boolean hasSelectedMarker(AccessibilityNodeInfo n, int depth) {
+        if (n == null || depth > 4) return false;
+        String d = clean(n.getContentDescription()).toLowerCase();
+        String t = clean(n.getText()).toLowerCase();
+        if ("selected".equals(d) || "selected".equals(t) || n.isSelected() || n.isChecked()) return true;
+        int c = n.getChildCount();
+        for (int i = 0; i < c; i++) {
+            if (hasSelectedMarker(n.getChild(i), depth + 1)) return true;
+        }
+        return false;
     }
 
     private static String bounds(Rect r) {

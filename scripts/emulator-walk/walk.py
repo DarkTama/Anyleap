@@ -430,18 +430,30 @@ SEL_COUNT = re.compile(
 
 
 def selected_count(nodes=None):
-    """Number of selected items shown by a confirm button with a count or a selected count (0 if none)."""
+    """Number of selected items shown by a confirm button with a count, a selected count, or a bare count next to Deselect all/Done (0 if none)."""
     if nodes is None:
         nodes = dump()
     best = 0
+    has_deselect = False
+    has_done = False
+    bare_nums = []
     for n in nodes:
         if n.pkg == "com.android.systemui":
             continue
         for s in (n.text, n.desc):
+            low = s.strip().lower()
+            if low == "deselect all":
+                has_deselect = True
+            elif low == "done":
+                has_done = True
             for m in SEL_COUNT.finditer(s):
                 num = int(next(g for g in m.groups() if g is not None))
                 if num > best:
                     best = num
+            if n.text.strip().isdigit() and int(n.text.strip()) > 0:
+                bare_nums.append(int(n.text.strip()))
+    if best == 0 and has_deselect and has_done and bare_nums:
+        best = max(bare_nums)
     return best
 
 
@@ -647,28 +659,49 @@ def select_rest_documentsui(how, a11y_ok):
 
 
 def probe_modern_picker(tiles, a11y_ok, picker):
-    """Selects tiles in com.google.android.photopicker using accessibility ACTION_CLICK (proven in run 51392560458)."""
-    nodes = dump()
-    dismiss = find(nodes, "Dismiss", exact=True)
-    if dismiss and a11y_ok:
-        out = a11y_run(op="act", action="click", by="text", val="Dismiss", auto_parent="true")
-        print(f"DEBUG pp dismiss via a11y: {out[-1] if out else 'empty'}", flush=True)
-        time.sleep(1.5)
-        nodes = snap("probe-pp-1-after-dismiss")
-        new_tiles = photo_tiles(nodes)
-        if new_tiles:
-            tiles = new_tiles
+    """Selects every tile in com.google.android.photopicker via live accessibility ACTION_CLICK.
 
-    if a11y_ok and tiles and current_pkg() == picker:
-        t0 = tiles[0]
-        bstr = f"[{t0.box[0]},{t0.box[1]}][{t0.box[2]},{t0.box[3]}]"
-        out = a11y_run(op="act", action="click", by="bounds", val=bstr, up=0, auto_parent="true")
-        print(f"DEBUG pp a11y click {bstr}: {out[-1] if out else 'empty'}", flush=True)
-        time.sleep(1.5)
-        nodes = snap("probe-pp-2-after-first")
-        if selected_count(nodes) > 0:
-            return "a11y-click-up0"
-    return "none"
+    Does not dismiss the onboarding banner (dismissing it reveals a second banner and shifts the grid).
+    Re-dumps before every tile and matches unselected tiles live by description, falling back to the
+    freshly dumped bounds if needed. Stops once all tiles are selected or a click stops raising the count.
+    """
+    if not (a11y_ok and tiles):
+        return "none"
+    init_nodes = snap("probe-pp-0-initial")
+    init_tiles = photo_tiles(init_nodes)
+    want = min(len(init_tiles) if init_tiles else len(tiles), 8)
+    for step in range(want):
+        if current_pkg() != picker:
+            print(f"DEBUG pp left picker before tile#{step} ({current_pkg()})", flush=True)
+            break
+        cur_nodes = dump()
+        before = selected_count(cur_nodes)
+        if before >= want:
+            break
+        cur_tiles = photo_tiles(cur_nodes)
+        target = next((t for t in cur_tiles if not tile_is_selected(t, cur_nodes)), None)
+        if not target:
+            print(f"DEBUG pp tile#{step}: no unselected tile found (before={before}, want={want})", flush=True)
+            break
+        out = a11y_run(op="act", action="click", by="media_tile", val="", index=0, auto_parent="true", only_unselected="true")
+        time.sleep(0.8)
+        after = selected_count()
+        print(f"DEBUG pp tile#{step} media_tile before={before} after={after} desc={target.desc[:40]!r} act={out[-1] if out else 'empty'}", flush=True)
+        if after <= before:
+            # Retry once with the freshly dumped bounds of the same unselected tile.
+            fresh_nodes = dump()
+            fresh_target = next((t for t in photo_tiles(fresh_nodes) if not tile_is_selected(t, fresh_nodes)), None)
+            if not fresh_target:
+                break
+            bstr = f"[{fresh_target.box[0]},{fresh_target.box[1]}][{fresh_target.box[2]},{fresh_target.box[3]}]"
+            out2 = a11y_run(op="act", action="click", by="bounds", val=bstr, up=0, auto_parent="true", only_unselected="true")
+            time.sleep(0.8)
+            after2 = selected_count()
+            print(f"DEBUG pp tile#{step} bounds-retry {bstr} before={before} after={after2} act={out2[-1] if out2 else 'empty'}", flush=True)
+            if after2 <= before:
+                snap(f"probe-pp-stuck-{step}")
+                break
+    return "a11y-media-tile" if selected_count() > 0 else "none"
 
 
 def photo_tiles(nodes):
@@ -722,6 +755,10 @@ def pick_tiles(tiles, picker=""):
     # Modern photopicker (API 36) or fallback if media.module did not respond to touchscreen tap.
     how = probe_modern_picker(tiles, a11y_ok, picker)
     print(f"DEBUG selecting method: {how}", flush=True)
+    if how == "a11y-media-tile":
+        nodes = snap("picker-after-select")
+        print(f"DEBUG after selecting count={selected_count(nodes)}: {labels()}", flush=True)
+        return
     if how.startswith("a11y-"):
         parts = how.split("-")
         action = parts[1]
