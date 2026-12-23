@@ -13,6 +13,9 @@ pub struct ForwardingAppWire {
     pub package: String,
     pub label: String,
     pub forwarded: bool,
+    /// The app has a launcher entry: its icon can be asked for (v7). Older phones say `false`.
+    #[serde(default)]
+    pub launcher: bool,
 }
 
 /// Applies the wire limits. Both ends call it: the receiver does not trust the sender.
@@ -39,6 +42,7 @@ mod tests {
             package,
             label: "L".into(),
             forwarded,
+            launcher: false,
         }
     }
 

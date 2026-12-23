@@ -7,7 +7,7 @@ import uniffi.anyleap_proto.ForwardingAppWire
 
 class InstalledAppsTest {
     private fun listed(vararg apps: Triple<String, String, Boolean>) =
-        apps.map { (p, l, f) -> ForwardingAppWire(p, l, f) }
+        apps.map { (p, l, f) -> ForwardingAppWire(p, l, f, true) }
 
     @Test
     fun the_list_is_launcher_apps_notifying_apps_and_blocked_apps() {

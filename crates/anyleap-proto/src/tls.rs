@@ -144,9 +144,11 @@ pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<String> {
 
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
-const RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+// Eight transfer streams at the stream window below must not use up what the control stream
+// needs: the connection windows stay above eight of them.
+const RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const STREAM_RECEIVE_WINDOW_BYTES: u32 = 1_250_000;
-const SEND_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+const SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();

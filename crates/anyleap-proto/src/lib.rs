@@ -9,6 +9,7 @@ pub mod phone;
 pub mod pin;
 pub mod settings;
 pub mod tls;
+pub mod transfer;
 
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();

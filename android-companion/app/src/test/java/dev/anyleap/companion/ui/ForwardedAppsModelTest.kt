@@ -7,7 +7,7 @@ import org.junit.Test
 import uniffi.anyleap_proto.ForwardingAppWire
 
 class ForwardedAppsModelTest {
-    private fun app(label: String, name: String = "p.${label.lowercase()}") = ForwardingAppWire(name, label, true)
+    private fun app(label: String, name: String = "p.${label.lowercase()}") = ForwardingAppWire(name, label, true, true)
 
     @Test
     fun the_summary_says_how_many_apps_stay_on_the_phone() {

@@ -34,6 +34,7 @@ import uniffi.anyleap_proto.DebugStateWire
 import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.LinkListener
+import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.LinkState
 import uniffi.anyleap_proto.MoneyBatch
 import uniffi.anyleap_proto.MoneyConfigWire
@@ -44,6 +45,8 @@ import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
 import uniffi.anyleap_proto.PcTarget
 import uniffi.anyleap_proto.PhoneLink
+import uniffi.anyleap_proto.TransferAnswer
+import uniffi.anyleap_proto.TransferState
 
 /** The one link client of the process. Everything that calls into Rust leaves the main thread. */
 class Link(
@@ -175,6 +178,16 @@ class Link(
 
     override fun onCorrectMoney(pcId: String, id: UInt, op: MoneyOp) =
         answerMoney("correct_money", pcId, id) { money.value.correct(op) }
+
+    // Nothing in the app serves PC requests yet: refuse at once, so a PC never waits for an answer.
+    override fun onTransfer(transfer: ULong, state: TransferState) {}
+
+    override fun onPcRequest(pcId: String, request: ULong, what: FromPc) =
+        phone.answerNot(request, TransferAnswer.NotAllowed)
+
+    override fun onFileCopied(request: ULong, complete: Boolean) = phone.confirmFile(request, false)
+
+    override fun onRequestGone(request: ULong) {}
 
     /** Exactly one answer, also when the book throws. Apart from the link's queue: a save can be slow. */
     private fun answerMoney(name: String, pcId: String, id: UInt, action: suspend () -> ActionResult) {

@@ -337,6 +337,7 @@ mod tests {
                 package: package.to_string(),
                 label: "L".into(),
                 forwarded: *forwarded,
+                launcher: false,
             })
             .collect()
     }

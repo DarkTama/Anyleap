@@ -208,6 +208,7 @@ mod tests {
                 package: package.into(),
                 label: String::new(),
                 forwarded,
+                launcher: false,
             })
             .to_vec();
         assert_eq!(blocked_of(&apps), blocked(&["p.off"]));

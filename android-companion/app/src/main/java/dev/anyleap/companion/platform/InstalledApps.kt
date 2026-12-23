@@ -26,7 +26,7 @@ fun appList(
     blocked.forEach { labels.putIfAbsent(it, null) }
     return labels.entries
         .filter { it.key != self }
-        .map { (name, label) -> ForwardingAppWire(name, label?.takeIf { it.isNotBlank() } ?: name, name !in blocked) }
+        .map { (name, label) -> ForwardingAppWire(name, label?.takeIf { it.isNotBlank() } ?: name, name !in blocked, launcher = true) }
         .sortedWith(compareBy({ it.label.lowercase() }, { it.`package` }))
 }
 

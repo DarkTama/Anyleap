@@ -5,9 +5,10 @@ use crate::money::types::MoneySourceConfig;
 use crate::money::wire::{MoneyConfigWire, MoneyItem, MoneyOp};
 use crate::notif::{ActionResult, NotifWire};
 use crate::settings::ForwardingAppWire;
+use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 6;
+pub const PHONE_PROTO_VERSION: u32 = 7;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -135,6 +136,11 @@ pub enum PhoneMsg {
     CorrectMoney {
         id: u32,
         op: MoneyOp,
+    },
+    /// Phone -> PC (v7): what the PC may browse of the phone's photos and videos. Sent after
+    /// `Welcome` and after each change; `Off` until the user chooses.
+    MediaAccess {
+        mode: MediaMode,
     },
 }
 
@@ -490,6 +496,7 @@ mod tests {
                         package: "com.example.chat".into(),
                         label: "Chat".into(),
                         forwarded: false,
+                        launcher: false,
                     }],
                 },
             ),

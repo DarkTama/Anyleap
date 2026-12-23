@@ -699,6 +699,10 @@ impl LinkListener for Recorder {
             phone.send_action_result(pc_id, id, result);
         }
     }
+    fn on_transfer(&self, _: u64, _: anyleap_proto::transfer::TransferState) {}
+    fn on_pc_request(&self, _: String, _: u64, _: anyleap_proto::transfer::FromPc) {}
+    fn on_file_copied(&self, _: u64, _: bool) {}
+    fn on_request_gone(&self, _: u64) {}
     fn on_correct_money(&self, pc_id: String, id: u32, op: anyleap_proto::money::wire::MoneyOp) {
         let h = &self.1;
         let (book, phone) = (
@@ -1983,6 +1987,7 @@ fn apps(list: &[(&str, bool)]) -> Vec<ForwardingAppWire> {
             package: package.to_string(),
             label: format!("Label of {package}"),
             forwarded: *forwarded,
+            launcher: false,
         })
         .collect()
 }

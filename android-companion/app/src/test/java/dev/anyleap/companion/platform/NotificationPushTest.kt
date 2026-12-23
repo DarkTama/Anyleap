@@ -52,16 +52,16 @@ class NotificationPushTest {
             launcher = { listOf("a.mail" to "Mail") }, self = "dev.self",
         )
         assertEquals(
-            listOf(ForwardingAppWire("a.game", "a.game", false), ForwardingAppWire("a.mail", "Mail", true)),
+            listOf(ForwardingAppWire("a.game", "a.game", false, true), ForwardingAppWire("a.mail", "Mail", true, true)),
             out,
         )
     }
 
     @Test
     fun a_changed_choice_updates_the_list_without_asking_the_system_and_no_change_returns_null() {
-        val current = listOf(ForwardingAppWire("a.mail", "Mail", true), ForwardingAppWire("a.chat", "Chat", true))
+        val current = listOf(ForwardingAppWire("a.mail", "Mail", true, true), ForwardingAppWire("a.chat", "Chat", true, true))
         val flipped = nextAppList(current, stale = false, seen = emptyMap(), blocked = setOf("a.chat"), launcher = { error("not asked") }, self = "dev.self")
-        assertEquals(listOf(ForwardingAppWire("a.mail", "Mail", true), ForwardingAppWire("a.chat", "Chat", false)), flipped)
+        assertEquals(listOf(ForwardingAppWire("a.mail", "Mail", true, true), ForwardingAppWire("a.chat", "Chat", false, true)), flipped)
         assertNull(nextAppList(current, stale = false, seen = mapOf("a.mail" to "Mail"), blocked = emptySet(), launcher = { error("not asked") }, self = "dev.self"))
     }
 }
