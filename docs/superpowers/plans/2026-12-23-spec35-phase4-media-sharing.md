@@ -94,22 +94,22 @@ fn on_file_copied(&self, request: u64, complete: bool);
 fn on_request_gone(&self, request: u64);                                        // cancelled or link lost
 ```
 
-- [ ] **Step 0, before any protocol change, own commit and report.** `dev_server`: an ignored test that starts the real `PhoneLink` server on a port from `ANYLEAP_DEV_PORT`, bound to 127.0.0.1, with a temporary folder and a temporary Money vault. It announces nothing on the LAN, prints the PIN, prints counts of what arrives for `ANYLEAP_DEV_SECONDS`, and never touches the app's data folder. On the emulator, pair the Companion with it through `10.0.2.2` and the PIN. Record: link up, Overview received, and the Phase 3 sync with made-up transactions (rows equal on both sides, one correction made on the PC side taken by the phone, a link cut in between). If QUIC does not work over `10.0.2.2`, stop and report. Commit `test(companion): add a stand-in PC for the emulator (SPEC-35)`.
-- [ ] Tests first, over a real loopback connection: a file with known and with unknown size; 3 files at once; a sender that resets halfway gives `Failed`, not `Saved`; a known size that does not match gives `Failed`; cancel from each side; the ninth stream waits; 8 streams whose readers have stopped, and the control stream still answers within 1 s; a version 6 peer is never sent a stream; a head over the frame limit closes that stream only; the control stream answers within 1 s while 200 MB is moving; list cut short.
-- [ ] Implement. Streams get `set_priority(-1)`. Progress at most four times a second.
-- [ ] Commit `feat(companion): add transfer streams to the phone protocol (SPEC-35)`
+- [x] **Step 0, before any protocol change, own commit and report.** `dev_server`: an ignored test that starts the real `PhoneLink` server on a port from `ANYLEAP_DEV_PORT`, bound to 127.0.0.1, with a temporary folder and a temporary Money vault. It announces nothing on the LAN, prints the PIN, prints counts of what arrives for `ANYLEAP_DEV_SECONDS`, and never touches the app's data folder. On the emulator, pair the Companion with it through `10.0.2.2` and the PIN. Record: link up, Overview received, and the Phase 3 sync with made-up transactions (rows equal on both sides, one correction made on the PC side taken by the phone, a link cut in between). If QUIC does not work over `10.0.2.2`, stop and report. Commit `test(companion): add a stand-in PC for the emulator (SPEC-35)`.
+- [x] Tests first, over a real loopback connection: a file with known and with unknown size; 3 files at once; a sender that resets halfway gives `Failed`, not `Saved`; a known size that does not match gives `Failed`; cancel from each side; the ninth stream waits; 8 streams whose readers have stopped, and the control stream still answers within 1 s; a version 6 peer is never sent a stream; a head over the frame limit closes that stream only; the control stream answers within 1 s while 200 MB is moving; list cut short.
+- [x] Implement. Streams get `set_priority(-1)`. Progress at most four times a second.
+- [x] Commit `feat(companion): add transfer streams to the phone protocol (SPEC-35)`
 
 ### Task 2: Share to PC and the clipboard tile on the phone (worker B, after Task 1)
 
 **Files:** Create `platform/Transfers.kt`, `platform/ClipboardTile.kt`, `ui/share/{ShareActivity,ShareModel,ShareScreen}.kt`, `ui/share/ClipboardActivity.kt`. Modify the manifest, `Link.kt`, `LinkService.kt`.
 
-- [ ] `ShareActivity` takes `ACTION_SEND` and `ACTION_SEND_MULTIPLE` for any type and `text/plain`; `content://` uris only, never `file://` or this app's own provider. At most 100 files. Opens all descriptors before anything else; one that cannot be opened is listed as not sent.
-- [ ] The activity is exported, so any app can start it. Load `android-intent-security` and write down the result: a start without a user's own share (no grant on the uri, extras of the wrong type, huge lists) sends nothing. With one connected PC the send starts after 2 seconds, in which the screen shows the PC's name and Cancel.
-- [ ] One connected PC: as above. Several: choose. None: the waiting state. Mockup section 1.
-- [ ] `Transfers` runs outside the activity, two files at a time per PC, one progress notification per batch with Cancel, a result notification only when something failed or the app is not visible.
-- [ ] Tile: opens `ClipboardActivity`, reads once it has window focus, sends to the one connected PC or asks which, closes. Empty and non-text clipboard: mockup section 3. A "Add the tile" button on Home from Android 13 through `requestAddTileService`.
-- [ ] Unit tests for the model (0/1/many PCs, mixed results, cancel, retry only the failed ones). Emulator walk with `dev_server`: 3 files, a 500 MB file with the app closed, a pipe source, link cut halfway, locked phone with the tile.
-- [ ] Commit `feat(companion): share files and text to the PC (SPEC-35)`
+- [x] `ShareActivity` takes `ACTION_SEND` and `ACTION_SEND_MULTIPLE` for any type and `text/plain`; `content://` uris only, never `file://` or this app's own provider. At most 100 files. Opens all descriptors before anything else; one that cannot be opened is listed as not sent.
+- [x] The activity is exported, so any app can start it. Load `android-intent-security` and write down the result: a start without a user's own share (no grant on the uri, extras of the wrong type, huge lists) sends nothing. With one connected PC the send starts after 2 seconds, in which the screen shows the PC's name and Cancel.
+- [x] One connected PC: as above. Several: choose. None: the waiting state. Mockup section 1.
+- [x] `Transfers` runs outside the activity, two files at a time per PC, one progress notification per batch with Cancel, a result notification only when something failed or the app is not visible.
+- [x] Tile: opens `ClipboardActivity`, reads once it has window focus, sends to the one connected PC or asks which, closes. Empty and non-text clipboard: mockup section 3. A "Add the tile" button on Home from Android 13 through `requestAddTileService`.
+- [x] Unit tests for the model (0/1/many PCs, mixed results, cancel, retry only the failed ones). Emulator walk with `dev_server`: 3 files, a 500 MB file with the app closed, a pipe source, link cut halfway, locked phone with the tile.
+- [x] Commit `feat(companion): share files and text to the PC (SPEC-35)`
 
 ### Task 3: The PC side of sharing, both directions (worker A, after Task 1)
 
@@ -117,35 +117,35 @@ fn on_request_gone(&self, request: u64);                                        
 
 **Interfaces — Consumes:** Task 1. **Produces:** `LinkServer::request(device_id, FromPc) -> Result<(TransferAnswer, RecvStream), String>`; commands `phone_link_send_files(serial, paths)`, `phone_link_cancel_transfer(id)`; event `phone-link-transfer`.
 
-- [ ] Streams from the phone arrive through the handler hook Task 2 adds in `server.rs`. Streams the PC opens take a slot from the same `Slots` in `Peer`; the PC opens none towards a phone below version 7.
-- [ ] Receive: free-space check when the size is known, write to a hidden partial name in the receive folder, `unique_dest_path`, rename, then answer `Saved`. Partial files from a crash are removed at the next start (only this feature's own name pattern). Do not use `kvm::files::receive*`: those follow the shared-mouse clipboard and drag settings.
-- [ ] One notice per batch with "Open folder" (the last known batch wins after 2 s of quiet), one Activity Timeline entry. Text: decision 7, in `kvm/clipboard.rs` (`set_clipboard_text` variant with `ExcludeClipboardContentFromMonitorProcessing`; the sync loop skips a clipboard that has it), with a unit test for the skip decision. The two-PC check goes on the manual list.
-- [ ] Send: files only, folders are refused with a message; each reports its own result. A drop goes over the Companion when it is connected with version 7, else over `adb` as today.
-- [ ] Tests over the real link with temporary folders for every Review Focus line that concerns the PC.
-- [ ] Commit `feat(companion): receive shared files and send files to the phone (SPEC-35)`
+- [x] Streams from the phone arrive through the handler hook Task 2 adds in `server.rs`. Streams the PC opens take a slot from the same `Slots` in `Peer`; the PC opens none towards a phone below version 7.
+- [x] Receive: free-space check when the size is known, write to a hidden partial name in the receive folder, `unique_dest_path`, rename, then answer `Saved`. Partial files from a crash are removed at the next start (only this feature's own name pattern). Do not use `kvm::files::receive*`: those follow the shared-mouse clipboard and drag settings.
+- [x] One notice per batch with "Open folder" (the last known batch wins after 2 s of quiet), one Activity Timeline entry. Text: decision 7, in `kvm/clipboard.rs` (`set_clipboard_text` variant with `ExcludeClipboardContentFromMonitorProcessing`; the sync loop skips a clipboard that has it), with a unit test for the skip decision. The two-PC check goes on the manual list.
+- [x] Send: files only, folders are refused with a message; each reports its own result. A drop goes over the Companion when it is connected with version 7, else over `adb` as today.
+- [x] Tests over the real link with temporary folders for every Review Focus line that concerns the PC.
+- [x] Commit `feat(companion): receive shared files and send files to the phone (SPEC-35)`
 
 ### Task 4: Files from the PC, photos and icons on the phone (worker B, after Task 2)
 
 **Files:** Create `platform/{Downloads,Media}.kt`, `data/MediaChoice.kt`, `ui/photos/{PhotosModel,PhotosScreen}.kt`. Modify the manifest, `Link.kt`, `InstalledApps.kt`, Home.
 
-- [ ] Downloads: insert pending, `accept_file`, then publish or delete, then `confirm_file`. Own pending leftovers are deleted when the service starts. A notification per batch opens Download.
-- [ ] Photos screen: mockup section 5. Permissions per Android version: `READ_EXTERNAL_STORAGE` up to 12L, `READ_MEDIA_IMAGES`/`VIDEO` from 13, plus `READ_MEDIA_VISUAL_USER_SELECTED` from 14. The state is read again on every resume and before every request; it is never stored as granted.
-- [ ] Media: list, thumbnail (`loadThumbnail`, JPEG) and original by id (`img:<n>`, `vid:<n>`, and `pick:<hash of the uri>`, never a list position: the PC caches by id); at most 4 thumbnails at once; an id outside what is allowed now is `NotAllowed`, a deleted one `Gone`.
-- [ ] Icons only for packages in the list the PC already has.
-- [ ] Unit tests for the state table and id checks; emulator walk: all three modes, limited access, off while the PC reads, 2,000 generated pictures (list time and size), a reboot.
-- [ ] Commit `feat(companion): serve photos, files and app icons from the phone (SPEC-35)`
+- [x] Downloads: insert pending, `accept_file`, then publish or delete, then `confirm_file`. Own pending leftovers are deleted when the service starts. A notification per batch opens Download.
+- [x] Photos screen: mockup section 5. Permissions per Android version: `READ_EXTERNAL_STORAGE` up to 12L, `READ_MEDIA_IMAGES`/`VIDEO` from 13, plus `READ_MEDIA_VISUAL_USER_SELECTED` from 14. The state is read again on every resume and before every request; it is never stored as granted.
+- [x] Media: list, thumbnail (`loadThumbnail`, JPEG) and original by id (`img:<n>`, `vid:<n>`, and `pick:<hash of the uri>`, never a list position: the PC caches by id); at most 4 thumbnails at once; an id outside what is allowed now is `NotAllowed`, a deleted one `Gone`.
+- [x] Icons only for packages in the list the PC already has.
+- [x] Unit tests for the state table and id checks; emulator walk: all three modes, limited access, off while the PC reads, 2,000 generated pictures (list time and size), a reboot.
+- [x] Commit `feat(companion): serve photos, files and app icons from the phone (SPEC-35)`
 
 ### Task 5: Gallery and Apps on the PC (worker A, after Task 3; can start against a stand-in phone)
 
 **Files:** Create `src-tauri/src/phone_link/media.rs`. Modify `phone_hub/{media,thumbs,apps}.rs` (choose the road), `linking.rs`, `GalleryView.tsx`, `AppsView.tsx`, `AppAvatar.tsx`.
 
-- [ ] `phone_list_albums`, `phone_list_media`, `phone_media_thumbnail`, `phone_open_media` answer from the Companion by decision 10; new `phone_save_media(serial, id, dest)` replaces `pullDeviceFile` in the Gallery for both roads. Ids of the two roads never share a cache entry.
-- [ ] Video thumbnails, which the `adb` road does not have, are shown on the Companion road.
-- [ ] States: mockup section 6; the card reacts to `MediaAccess` at once.
-- [ ] Apps: list and icons from the Companion; "Open in Flex/Mirror" stays off with its reason while `adb` is not connected.
-- [ ] Commit `feat(companion): show the phone's gallery and apps over the Companion (SPEC-35)`
+- [x] `phone_list_albums`, `phone_list_media`, `phone_media_thumbnail`, `phone_open_media` answer from the Companion by decision 10; new `phone_save_media(serial, id, dest)` replaces `pullDeviceFile` in the Gallery for both roads. Ids of the two roads never share a cache entry.
+- [x] Video thumbnails, which the `adb` road does not have, are shown on the Companion road.
+- [x] States: mockup section 6; the card reacts to `MediaAccess` at once.
+- [x] Apps: list and icons from the Companion; "Open in Flex/Mirror" stays off with its reason while `adb` is not connected.
+- [x] Commit `feat(companion): show the phone's gallery and apps over the Companion (SPEC-35)`
 
 ### Task 6: Proof and documents (coordinator)
 
-- [ ] Emulator against `dev_server`: every Review Focus line, results in the tracker.
-- [ ] Tracker, manual phone checklist (API 29 paths, the test phone's picker and share sheet, a real 1 GB video over Wi-Fi, battery), `CONTEXT.md`, README, ADR for the transfer streams.
+- [x] Emulator against `dev_server`: every Review Focus line, results in the tracker.
+- [x] Tracker, manual phone checklist (API 29 paths, the test phone's picker and share sheet, a real 1 GB video over Wi-Fi, battery), `CONTEXT.md`, README, ADR for the transfer streams.
