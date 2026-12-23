@@ -586,6 +586,7 @@ mod tests {
         cli_id: Identity,
         cli_trust: TrustStore,
         dir: PathBuf,
+        _guard: crate::test_dir::TempDir,
     }
 
     fn default_mons() -> Vec<MonitorDisplay> {
@@ -601,8 +602,8 @@ mod tests {
     }
 
     async fn rig(tag: &str) -> Rig {
-        let dir = std::env::temp_dir().join(format!("anyleap-quic-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new(&format!("anyleap-quic-{tag}"));
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let srv_trust = Arc::new(TrustStore::load(None));
@@ -623,6 +624,7 @@ mod tests {
             cli_id,
             cli_trust: TrustStore::load(None),
             dir,
+            _guard: guard,
         }
     }
 
@@ -662,8 +664,8 @@ mod tests {
 
     #[tokio::test]
     async fn pair_ack_carries_monitor_layout_at_pairing_time() {
-        let dir = std::env::temp_dir().join(format!("anyleap-quic-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-quic-fresh");
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let mon = |w: i32, h: i32| MonitorDisplay {
@@ -931,8 +933,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_transfer_paths_update_changes_file_destination_without_restart() {
-        let dir = std::env::temp_dir().join(format!("anyleap-live-dl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-live-dl");
+        let dir = guard.path().to_path_buf();
         let dir_a = dir.join("dest-a");
         let dir_b = dir.join("dest-b");
         std::fs::create_dir_all(&dir_a).unwrap();
@@ -1262,9 +1264,8 @@ mod tests {
         ];
         let origin = Point { x: 0, y: 1080 };
 
-        let dir =
-            std::env::temp_dir().join(format!("anyleap-quic-spec24_seams-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-quic-spec24_seams");
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let srv_trust = Arc::new(TrustStore::load(None));

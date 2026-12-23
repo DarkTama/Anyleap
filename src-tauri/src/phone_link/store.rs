@@ -260,8 +260,8 @@ impl PhoneTrustStore {
 mod tests {
     use super::*;
 
-    pub(crate) fn temp_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("anyleap-phone-link-{}", uuid::Uuid::new_v4()))
+    pub(crate) fn temp_dir() -> crate::test_dir::TempDir {
+        crate::test_dir::TempDir::new("anyleap-phone-link")
     }
 
     fn phone(id: &str, fp: &str) -> PairedPhone {

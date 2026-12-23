@@ -2458,10 +2458,32 @@ mod tests {
         assert_eq!(can_transfer_when_online(6), (false, false));
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
+    /// A file path in a folder of its own; the folder is removed when this drops, also after a panic.
+    struct Scratch(std::path::PathBuf, std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.1
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.1
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("anyleap-client-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
+        Scratch(dir.clone(), dir.join(name))
     }
 
     fn file_head(size: Option<u64>) -> FromPhone {
