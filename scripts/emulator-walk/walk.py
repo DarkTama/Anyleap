@@ -323,6 +323,13 @@ def measure_location(name, mode, ids, need_value=True):
         if not xmp:
             print(f"INFO known-limit {mode}-{label} api={API}: the XMP location no longer arrives: Android's behaviour changed", flush=True)
         return
+    # Android 11 does not redact what the system file picker hands over: accepted and documented, for Exif only.
+    exif = [f for f in left if f.startswith("exif")]
+    if mode == "chosen" and API <= 30 and exif:
+        print(f"INFO known-limit {mode}-{label} api={API}: a picture picked through the system file picker keeps its Exif location: {exif} values={exif_gps_values(data)}", flush=True)
+        left = [f for f in left if f not in exif]
+        if not left:
+            return
     check(f"{mode}-{label}-source-location-not-recoverable", not left, f"recoverable={left}")
 
 
