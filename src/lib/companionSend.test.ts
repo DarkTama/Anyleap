@@ -7,7 +7,6 @@ import {
   progressLine,
   receivedNotice,
   resultLine,
-  routeDrop,
   mergeAnswer,
   announceReceived,
   whyText,
@@ -26,20 +25,6 @@ const ev = (over: Partial<PhoneTransferEvent>): PhoneTransferEvent => ({
   done: 0,
   why: null,
   ...over,
-});
-
-describe("routeDrop", () => {
-  it("sends over the Companion when it can", () => {
-    expect(routeDrop({ isFilesTab: false, canSend: true, adbSerial: "x" })).toBe("companion");
-    expect(routeDrop({ isFilesTab: false, canSend: true, adbSerial: null })).toBe("companion");
-  });
-  it("keeps the Files tab on adb", () => {
-    expect(routeDrop({ isFilesTab: true, canSend: true, adbSerial: "x" })).toBe("adb-folder");
-  });
-  it("falls back to adb, then to nothing", () => {
-    expect(routeDrop({ isFilesTab: false, canSend: false, adbSerial: "x" })).toBe("adb");
-    expect(routeDrop({ isFilesTab: false, canSend: false, adbSerial: null })).toBe("none");
-  });
 });
 
 describe("send rows", () => {

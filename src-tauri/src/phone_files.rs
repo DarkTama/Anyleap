@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 use crate::commands::adb_cmd;
 use crate::phone_hub::apps::{ensure_labels_for_packages, resolve_app_label_for_identity};
@@ -18,18 +18,6 @@ pub struct PullResult {
 }
 
 pub(crate) const DEVICE_ROOT: &str = "/storage/emulated/0";
-const PHOTO_CACHE_CAP_BYTES: u64 = 500 * 1024 * 1024;
-const PHOTO_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "heic"];
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DeviceEntry {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified_unix: i64,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PhoneNotification {
     pub key: String,
@@ -135,55 +123,6 @@ pub(crate) fn sanitize_pc_filename(device_path: &str) -> Result<String, String> 
     Ok(component.to_string())
 }
 
-/// Parse toybox `stat -c '%F|%s|%Y|%n'` output.
-pub(crate) fn parse_stat_output(output: &str, parent_dir: &str) -> Vec<DeviceEntry> {
-    let empty_glob = format!("{}/{}", parent_dir.trim_end_matches('/'), "*");
-    let mut entries = Vec::new();
-
-    for raw in output.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with("stat:") {
-            continue;
-        }
-        let mut parts = line.splitn(4, '|');
-        let (Some(ftype), Some(size_str), Some(mtime_str), Some(full_path)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-
-        if full_path == empty_glob {
-            continue;
-        }
-        let Ok(size) = size_str.trim().parse::<u64>() else {
-            continue;
-        };
-        let Ok(modified_unix) = mtime_str.trim().parse::<i64>() else {
-            continue;
-        };
-        let name = full_path.rsplit('/').next().unwrap_or("").to_string();
-        if name.is_empty() || name == "." || name == ".." || name == "*" {
-            continue;
-        }
-        let is_dir = ftype.trim() == "directory";
-        entries.push(DeviceEntry {
-            name,
-            path: full_path.to_string(),
-            is_dir,
-            size,
-            modified_unix,
-        });
-    }
-
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    entries
-}
-
 /// Pure eviction planner: given `(path, size, last_used)`, return oldest paths to delete
 /// so that remaining bytes are `<= cap_bytes`. The newest entry is never deleted, even when it
 /// alone is over the cap: it is the file that was just written for someone who is about to
@@ -256,10 +195,6 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) {
             out.push((path, meta.len(), used));
         }
     }
-}
-
-fn evict_photo_cache_if_needed(cache_root: &Path) {
-    evict_dir_to_cap(cache_root, PHOTO_CACHE_CAP_BYTES);
 }
 
 // --- SPEC-27a ---
@@ -895,29 +830,6 @@ pub(crate) fn parse_dumpsys_notifications_rich(output: &str) -> Vec<ParsedNotifi
 }
 // --- end SPEC-27a ---
 
-async fn run_adb_shell(app: &AppHandle, serial: &str, shell_cmd: &str) -> Result<String, String> {
-    let out = adb_cmd(app)
-        .await?
-        .args(["-s", serial, "shell", shell_cmd])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run adb shell: {e}"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-#[tauri::command]
-pub async fn list_device_dir(
-    app: AppHandle,
-    serial: String,
-    path: String,
-) -> Result<Vec<DeviceEntry>, String> {
-    validate_serial(&serial)?;
-    let norm = normalize_device_path(&path)?;
-    let cmd = format!("stat -c '%F|%s|%Y|%n' {}/*", sh_quote(&norm));
-    let stdout = run_adb_shell(&app, &serial, &cmd).await?;
-    Ok(parse_stat_output(&stdout, &norm))
-}
-
 #[tauri::command]
 pub async fn pull_device_file(
     app: AppHandle,
@@ -956,166 +868,6 @@ pub async fn pull_device_file(
             .fallback_from
             .map(|p| p.to_string_lossy().into_owned()),
     })
-}
-
-#[tauri::command]
-pub async fn push_to_device(
-    app: AppHandle,
-    serial: String,
-    local_paths: Vec<String>,
-    device_dir: String,
-) -> Result<(), String> {
-    validate_serial(&serial)?;
-    let norm_dir = crate::transfer_paths::normalize_phone_upload_dir(&device_dir)?;
-    if !local_paths.is_empty() {
-        let mkdir_cmd = format!("mkdir -p {}", sh_quote(&norm_dir));
-        let _ = run_adb_shell(&app, &serial, &mkdir_cmd).await;
-    }
-    for local in local_paths {
-        if !Path::new(&local).exists() {
-            return Err(format!("Local path does not exist: {local}"));
-        }
-        let target = format!("{norm_dir}/");
-        let out = adb_cmd(&app)
-            .await?
-            .args(["-s", &serial, "push", &local, &target])
-            .output()
-            .await
-            .map_err(|e| format!("Failed to run adb push: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(format!("adb push failed: {stderr} {stdout}")
-                .trim()
-                .to_string());
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn delete_device_path(
-    app: AppHandle,
-    serial: String,
-    device_path: String,
-) -> Result<(), String> {
-    validate_serial(&serial)?;
-    let norm = normalize_device_path(&device_path)?;
-    if norm == DEVICE_ROOT {
-        return Err("Cannot delete internal storage root".to_string());
-    }
-    let cmd = format!("rm -r {}", sh_quote(&norm));
-    let out = adb_cmd(&app)
-        .await?
-        .args(["-s", &serial, "shell", &cmd])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run rm: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Delete failed: {}", stderr.trim()));
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn list_device_photos(
-    app: AppHandle,
-    serial: String,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<DeviceEntry>, String> {
-    validate_serial(&serial)?;
-    let camera_dir = "/storage/emulated/0/DCIM/Camera";
-    let screenshots_dir = "/storage/emulated/0/Pictures/Screenshots";
-
-    let cmd_cam = format!("stat -c '%F|%s|%Y|%n' {}/*", sh_quote(camera_dir));
-    let cmd_scr = format!("stat -c '%F|%s|%Y|%n' {}/*", sh_quote(screenshots_dir));
-
-    let (cam_out, scr_out) = tokio::join!(
-        run_adb_shell(&app, &serial, &cmd_cam),
-        run_adb_shell(&app, &serial, &cmd_scr),
-    );
-
-    let mut photos = Vec::new();
-    if let Ok(out) = cam_out {
-        photos.extend(parse_stat_output(&out, camera_dir));
-    }
-    if let Ok(out) = scr_out {
-        photos.extend(parse_stat_output(&out, screenshots_dir));
-    }
-
-    photos.retain(|entry| {
-        if entry.is_dir {
-            return false;
-        }
-        let ext = entry
-            .name
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        PHOTO_EXTENSIONS.contains(&ext.as_str())
-    });
-
-    photos.sort_by(|a, b| {
-        b.modified_unix
-            .cmp(&a.modified_unix)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    Ok(photos.into_iter().skip(offset).take(limit).collect())
-}
-
-#[tauri::command]
-pub async fn cache_device_photo(
-    app: AppHandle,
-    serial: String,
-    device_path: String,
-    modified_unix: Option<i64>,
-) -> Result<String, String> {
-    validate_serial(&serial)?;
-    let norm = normalize_device_path(&device_path)?;
-    let filename = sanitize_pc_filename(&norm)?;
-    let ext = Path::new(&filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .filter(|e| PHOTO_EXTENSIONS.contains(&e.as_str()))
-        .ok_or_else(|| "Unsupported image extension".to_string())?;
-
-    let cache_root = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve app cache dir: {e}"))?
-        .join("photos");
-    let serial_dir = cache_root.join(sanitize_serial_dir(&serial));
-    std::fs::create_dir_all(&serial_dir)
-        .map_err(|e| format!("Failed to create photo cache dir: {e}"))?;
-
-    let hash_input = format!("{norm}:{}", modified_unix.unwrap_or(0));
-    let target = serial_dir.join(format!("{}.{ext}", fnv1a_hex(&hash_input)));
-
-    if target.exists() && target.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        return Ok(target.to_string_lossy().to_string());
-    }
-
-    let target_str = target.to_string_lossy().to_string();
-    let out = adb_cmd(&app)
-        .await?
-        .args(["-s", &serial, "pull", &norm, &target_str])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to pull photo: {e}"))?;
-
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&target);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Photo pull failed: {}", stderr.trim()));
-    }
-
-    evict_photo_cache_if_needed(&cache_root);
-    Ok(target_str)
 }
 
 #[tauri::command]
@@ -1210,26 +962,6 @@ mod tests {
             "'/storage/emulated/0/a b'"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
-    }
-
-    #[test]
-    fn stat_parser_handles_files_dirs_pipes_spaces_empty_and_perm_denied() {
-        let sample = "\
-regular file|1234|1700000100|/storage/emulated/0/Download/my file | v2.txt\n\
-directory|4096|1700000200|/storage/emulated/0/Download/Work Docs\n\
-stat: cannot stat '/storage/emulated/0/Download/secret': Permission denied\n\
-regular empty file|0|1700000000|/storage/emulated/0/Download/*\n\
-";
-        let entries = parse_stat_output(sample, "/storage/emulated/0/Download");
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].is_dir);
-        assert_eq!(entries[0].name, "Work Docs");
-        assert!(!entries[1].is_dir);
-        assert_eq!(entries[1].name, "my file | v2.txt");
-        assert_eq!(entries[1].size, 1234);
-
-        let empty = "stat: '/storage/emulated/0/Empty/*': No such file or directory\n";
-        assert!(parse_stat_output(empty, "/storage/emulated/0/Empty").is_empty());
     }
 
     #[test]

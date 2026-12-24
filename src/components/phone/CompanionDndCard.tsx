@@ -1,60 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { phoneLinkDnd, phoneLinkSetDnd, type CompanionDnd } from "@/lib/tauri";
+import { phoneLinkSetDnd } from "@/lib/tauri";
+import { DND_ACCESS_LINE, DND_ASKED_LINE, useCompanionDnd } from "./useCompanionDnd";
 
-const REFRESH_EVENTS = ["phone-link-dnd", "phone-link-status", "phone-link-changed"];
 const ASKED_MS = 60_000;
-const ASKED_LINE =
-  "Android only lets you turn this off on the phone. We sent it a notification that opens the setting.";
 
 interface CompanionDndCardProps {
   serial: string;
-  /** True while the card can switch it (connected, access granted): the adb switch is then redundant. */
-  onShownChange?: (shown: boolean) => void;
 }
 
 /** The phone's Do Not Disturb: shows what the phone reports and asks it to change. */
-export function CompanionDndCard({ serial, onShownChange }: CompanionDndCardProps) {
-  const [dnd, setDnd] = useState<CompanionDnd | null>(null);
+export function CompanionDndCard({ serial }: CompanionDndCardProps) {
+  const dnd = useCompanionDnd(serial);
   const [busy, setBusy] = useState(false);
   const [asked, setAsked] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Only the newest reload for the phone now shown may write; an older or other answer is late.
-  const newest = useRef(0);
   const currentSerial = useRef(serial);
-
-  const reload = useCallback(async () => {
-    const mine = ++newest.current;
-    let next: CompanionDnd | null = null;
-    try {
-      next = (await phoneLinkDnd(serial)) ?? null;
-    } catch {
-      // No card without an answer.
-    }
-    if (mine === newest.current) setDnd(next);
-  }, [serial]);
 
   useEffect(() => {
     currentSerial.current = serial;
-    setDnd(null);
     setBusy(false);
     setAsked(false);
     setError(null);
-    void reload();
-    let gone = false;
-    const unlisten: Array<() => void> = [];
-    for (const name of REFRESH_EVENTS) {
-      // Without the app runtime there is nothing to listen to.
-      listen(name, () => void reload())
-        .then((un) => (gone ? un() : unlisten.push(un)))
-        .catch(() => {});
-    }
-    return () => {
-      gone = true;
-      unlisten.forEach((un) => un());
-    };
-  }, [reload, serial]);
+  }, [serial]);
 
   // The asked line ends when the phone reports it off, or after a minute.
   useEffect(() => {
@@ -65,12 +33,6 @@ export function CompanionDndCard({ serial, onShownChange }: CompanionDndCardProp
     const t = setTimeout(() => setAsked(false), ASKED_MS);
     return () => clearTimeout(t);
   }, [asked]);
-
-  const actionable = dnd?.connected === true && dnd.canSet;
-  useEffect(() => {
-    onShownChange?.(actionable);
-    return () => onShownChange?.(false);
-  }, [actionable, onShownChange]);
 
   const change = useCallback(async () => {
     if (!dnd) return;
@@ -106,7 +68,7 @@ export function CompanionDndCard({ serial, onShownChange }: CompanionDndCardProp
             Do Not Disturb
           </h2>
           <p className="mt-0.5 text-xs text-text-muted">
-            {needsAccess ? "Allow notification access in AnyLeap on the phone first." : status}
+            {needsAccess ? DND_ACCESS_LINE : status}
           </p>
         </div>
         <button
@@ -139,7 +101,7 @@ export function CompanionDndCard({ serial, onShownChange }: CompanionDndCardProp
           )}
           {asked && (
             <p role="status" className="text-xs text-text-muted">
-              {ASKED_LINE}
+              {DND_ASKED_LINE}
             </p>
           )}
         </div>

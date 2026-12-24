@@ -20,8 +20,7 @@ function makeCtx(overrides: Partial<CommandPaletteContext> = {}): CommandPalette
     stopMirroring: vi.fn(),
     toggleRecording: vi.fn(),
     openLinkOnPhone: vi.fn(),
-    togglePhoneWifi: vi.fn(),
-    togglePhoneBluetooth: vi.fn(),
+    hasCompanion: false,
     togglePhoneDnd: vi.fn(),
     takeScreenshot: vi.fn(),
     openPair: vi.fn(),
@@ -60,9 +59,14 @@ describe("filterAndRankCommands", () => {
     expect(stop?.disabled).toBe("No active session");
     expect(cmds.find((c) => c.id === "toggle-recording")?.disabled).toBe("No device selected");
     expect(cmds.find((c) => c.id === "open-link-on-phone")?.disabled).toBe("No device selected");
-    expect(cmds.find((c) => c.id === "toggle-phone-wifi")?.disabled).toBe("No device selected");
-    expect(cmds.find((c) => c.id === "toggle-phone-bluetooth")?.disabled).toBe("No device selected");
-    expect(cmds.find((c) => c.id === "toggle-phone-dnd")?.disabled).toBe("No device selected");
+    expect(cmds.find((c) => c.id === "toggle-phone-dnd")).toBeUndefined();
+  });
+
+  it("offers Do Not Disturb only with a connected Companion, and no radio toggles", () => {
+    const ids = (ctx: Parameters<typeof buildCommands>[0]) => buildCommands(ctx).map((c) => c.id);
+    expect(ids(makeCtx({ hasCompanion: true }))).toContain("toggle-phone-dnd");
+    expect(ids(makeCtx({}))).not.toContain("toggle-phone-dnd");
+    expect(ids(makeCtx({ hasCompanion: true })).join()).not.toMatch(/wifi|bluetooth/);
   });
 
   it("toggles KVM server label based on kvmRunning", () => {

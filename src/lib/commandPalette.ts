@@ -82,8 +82,8 @@ export interface CommandPaletteContext {
   stopMirroring: () => void;
   toggleRecording: () => void;
   openLinkOnPhone: (url?: string) => void | Promise<void>;
-  togglePhoneWifi: () => void;
-  togglePhoneBluetooth: () => void;
+  /** The selected phone has a connected Companion. */
+  hasCompanion: boolean;
   togglePhoneDnd: () => void;
   takeScreenshot: () => void;
   openPair: () => void;
@@ -115,7 +115,7 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       id: "tab-phone",
       label: "Switch to Phone tab",
       group: "Navigation",
-      keywords: ["files", "photos", "notifications", "storage", "phone"],
+      keywords: ["photos", "notifications", "storage", "phone"],
       run: () => ctx.switchTab("phone"),
     },
     {
@@ -212,30 +212,18 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       run: () => ctx.openLinkOnPhone(),
       runWithUrl: (url) => ctx.openLinkOnPhone(url),
     },
-    {
-      id: "toggle-phone-wifi",
-      label: "Toggle phone Wi-Fi",
-      group: "Device",
-      keywords: ["wifi", "wireless", "network"],
-      disabled: noDeviceReason,
-      run: () => ctx.togglePhoneWifi(),
-    },
-    {
-      id: "toggle-phone-bluetooth",
-      label: "Toggle phone Bluetooth",
-      group: "Device",
-      keywords: ["bluetooth", "bt"],
-      disabled: noDeviceReason,
-      run: () => ctx.togglePhoneBluetooth(),
-    },
-    {
-      id: "toggle-phone-dnd",
-      label: "Toggle phone Do Not Disturb",
-      group: "Device",
-      keywords: ["dnd", "mute", "silent", "notifications"],
-      disabled: noDeviceReason,
-      run: () => ctx.togglePhoneDnd(),
-    },
+    ...(ctx.hasCompanion
+      ? [
+          {
+            id: "toggle-phone-dnd",
+            label: "Toggle phone Do Not Disturb",
+            group: "Device" as const,
+            keywords: ["dnd", "mute", "silent", "notifications"],
+            disabled: noDeviceReason,
+            run: () => ctx.togglePhoneDnd(),
+          },
+        ]
+      : []),
     {
       id: "take-screenshot",
       label: "Take screenshot",

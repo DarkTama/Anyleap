@@ -98,8 +98,6 @@ pub fn run() {
             commands::reset_device_display,
             commands::open_url_on_device,
             commands::launch_app_window,
-            commands::get_phone_toggles,
-            commands::set_phone_toggle,
             commands::start_recording,
             commands::stop_recording,
             commands::place_call,
@@ -146,12 +144,7 @@ pub fn run() {
             kvm::dragdrop::kvm_set_files_settings,
             kvm::commands::kvm_fetch_clip,
             // --- end SPEC-25a ---
-            phone_files::list_device_dir,
             phone_files::pull_device_file,
-            phone_files::push_to_device,
-            phone_files::delete_device_path,
-            phone_files::list_device_photos,
-            phone_files::cache_device_photo,
             phone_files::get_device_notifications,
             // --- SPEC-27a ---
             phone_hub::poller::phone_hub_watch,

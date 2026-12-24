@@ -16,13 +16,7 @@ import {
   TriangleAlert,
   Volume2,
 } from "lucide-react";
-import {
-  getPhoneToggles,
-  setPhoneToggle,
-  startMirror,
-  stopMirror,
-} from "@/lib/tauri";
-import type { PhoneToggleKey, PhoneToggles } from "@/lib/types";
+import { startMirror, stopMirror } from "@/lib/tauri";
 import {
   phoneAudioStart,
   phoneAudioStop,
@@ -34,13 +28,11 @@ import { CompanionDndCard } from "./CompanionDndCard";
 import { CompanionInstallCard } from "./CompanionInstallCard";
 import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
-import { logActivity } from "@/stores/activityStore";
 import { isCompanionSerial } from "@/lib/deviceStatus";
 import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
 
 interface OverviewViewProps {
   serial: string;
-  isWireless: boolean;
   onOpenPair?: () => void;
 }
 
@@ -140,7 +132,7 @@ function ProgressBar({
   );
 }
 
-export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewProps) {
+export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
   const overview: PhoneOverview | undefined = usePhoneHubStore(
     (s) => s.overviewsBySerial[serial],
   );
@@ -151,38 +143,18 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
   const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
 
-  // SPEC-35: without adb there is nothing to mirror, toggle or poll.
+  // SPEC-35: without adb there is nothing to mirror or poll.
   const noAdb = isCompanionSerial(serial);
-  const [dndCardShown, setDndCardShown] = useState(false);
 
   const sessions = useAppStore((s) => s.sessions);
   const activeSession = sessions.find((s) => s.serial === serial);
 
-  const [toggles, setToggles] = useState<PhoneToggles | null>(null);
-  const [togglingKey, setTogglingKey] = useState<PhoneToggleKey | null>(null);
-  const [confirmWifiOff, setConfirmWifiOff] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [audioBusy, setAudioBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    setConfirmWifiOff(false);
     setActionError(null);
-    setToggles(null);
-
-    if (isCompanionSerial(serial)) return;
-    getPhoneToggles(serial)
-      .then((res) => {
-        if (!cancelled) setToggles(res);
-      })
-      .catch(() => {
-        if (!cancelled) setToggles(null);
-      });
-
-    return () => {
-      cancelled = true;
-    };
   }, [serial]);
 
   const handleRefresh = useCallback(async () => {
@@ -229,40 +201,6 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
     }
   }, [audioPlaying, serial, applyAudioState]);
 
-  const executeToggle = useCallback(
-    async (key: PhoneToggleKey, nextValue: boolean) => {
-      setTogglingKey(key);
-      setActionError(null);
-      try {
-        await setPhoneToggle(serial, key, nextValue);
-        setToggles((prev) => (prev ? { ...prev, [key]: nextValue } : prev));
-        logActivity({
-          kind: "device",
-          title: `${key === "wifi" ? "Wi-Fi" : key === "bluetooth" ? "Bluetooth" : "Do Not Disturb"} ${nextValue ? "enabled" : "disabled"}`,
-          detail: serial,
-        });
-      } catch (e) {
-        setActionError(String(e));
-      } finally {
-        setTogglingKey(null);
-      }
-    },
-    [serial],
-  );
-
-  const handleSwitchClick = useCallback(
-    (key: PhoneToggleKey) => {
-      if (!toggles || togglingKey !== null) return;
-      const nextValue = !toggles[key];
-      if (key === "wifi" && !nextValue && isWireless) {
-        setConfirmWifiOff(true);
-        return;
-      }
-      void executeToggle(key, nextValue);
-    },
-    [toggles, togglingKey, isWireless, executeToggle],
-  );
-
   const battery = overview?.battery ?? null;
   const storage = overview?.storage ?? null;
   const ram = overview?.ram ?? null;
@@ -275,14 +213,6 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
       : 0;
   const ramPct =
     ram && ram.totalBytes > 0 ? (ram.usedBytes / ram.totalBytes) * 100 : 0;
-
-  // While the phone link can switch Do Not Disturb its card does; one switch is enough. Without
-  // the link, or without notification access on the phone, the adb switch stays.
-  const switchItems: Array<{ key: PhoneToggleKey; label: string }> = [
-    { key: "wifi", label: "Wi-Fi" },
-    { key: "bluetooth", label: "Bluetooth" },
-    ...(dndCardShown ? [] : [{ key: "dnd" as const, label: "Do Not Disturb" }]),
-  ];
 
   return (
     <div className="p-4">
@@ -353,45 +283,6 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
               {audioPlaying ? "Stop audio" : "Audio only"}
             </button>
 
-            <div className="flex-1" />
-
-            <div className="flex flex-wrap items-center gap-2">
-              {switchItems.map(({ key, label }) => {
-                const checked = toggles ? toggles[key] : false;
-                const disabled = !toggles || togglingKey !== null;
-                return (
-                  <div
-                    key={key}
-                    className="flex items-center gap-2 rounded-lg border border-ink-700 bg-ink-950 px-2.5 py-1"
-                  >
-                    <span className="text-xs font-medium text-text-strong">
-                      {label}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={checked}
-                      aria-label={label}
-                      disabled={disabled}
-                      onClick={() => handleSwitchClick(key)}
-                      className={`btn-tactile relative inline-block h-[18px] w-8 shrink-0 rounded-full border-2 border-transparent transition-colors duration-150 ease-out cursor-pointer disabled:opacity-50 ${
-                        checked
-                          ? "bg-gold-400"
-                          : "bg-ink-800 ring-1 ring-inset ring-ink-700"
-                      }`}
-                    >
-                      <span
-                        className={`block h-3.5 w-3.5 rounded-full transition-transform duration-150 ease-out ${
-                          checked
-                            ? "translate-x-3.5 bg-ink-950"
-                            : "translate-x-0 bg-text-muted"
-                        }`}
-                      />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
           </div>
 
           {audioPlaying && (
@@ -401,37 +292,6 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
             </div>
           )}
 
-          {confirmWifiOff && (
-            <div
-              role="alert"
-              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-warning/45 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
-            >
-              <span className="flex items-center gap-2">
-                <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-                This phone is connected over Wi-Fi. Turning Wi-Fi off will disconnect it from AnyLeap.
-              </span>
-              <span className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmWifiOff(false);
-                    void executeToggle("wifi", false);
-                  }}
-                  className="btn-tactile rounded-md border border-ink-700 bg-ink-800 px-2.5 py-1 text-[11px] font-medium text-text-strong hover:border-text-muted cursor-pointer"
-                >
-                  Turn off &amp; disconnect
-                </button>
-                <button
-                  type="button"
-                  autoFocus
-                  onClick={() => setConfirmWifiOff(false)}
-                  className="btn-tactile rounded-md border border-ink-700 bg-ink-800 px-2.5 py-1 text-[11px] font-medium text-text-strong hover:border-text-muted cursor-pointer"
-                >
-                  Keep on
-                </button>
-              </span>
-            </div>
-          )}
         </section>
         )}
 
@@ -662,7 +522,7 @@ export function OverviewView({ serial, isWireless, onOpenPair }: OverviewViewPro
         </div>
 
         <CompanionInstallCard serial={serial} onPair={onOpenPair} />
-        <CompanionDndCard serial={serial} onShownChange={setDndCardShown} />
+        <CompanionDndCard serial={serial} />
         <CompanionSettingsCard serial={serial} />
         <CompanionMoneySourcesCard serial={serial} />
 

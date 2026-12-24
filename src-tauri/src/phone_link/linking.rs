@@ -446,8 +446,8 @@ mod tests {
         for (command, args) in [
             ("start_mirror", json!({"serial": "companion-a"})),
             (
-                "set_phone_toggle",
-                json!({"serial": "companion-a", "key": "wifi"}),
+                "open_url_on_device",
+                json!({"serial": "companion-a", "url": "https://example.com"}),
             ),
             ("any_command", json!({"targetSerial": "companion-a"})),
             ("any_command", json!({"serials": ["USB1", "companion-a"]})),

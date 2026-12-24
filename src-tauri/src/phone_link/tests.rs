@@ -2445,7 +2445,7 @@ fn the_guard_lets_the_settings_commands_serve_a_companion_serial() {
         assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
     }
     // An adb command is still refused for the same serial.
-    assert!(companion_guard("get_phone_toggles", &args).is_err());
+    assert!(companion_guard("start_mirror", &args).is_err());
 }
 
 // --- SPEC-35 Phase 2b: Do Not Disturb on the desktop ---

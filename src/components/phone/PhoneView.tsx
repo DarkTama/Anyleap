@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
   Bell,
-  FolderOpen,
   Images,
   LayoutDashboard,
   MessageSquare,
@@ -13,11 +12,9 @@ import {
   Wallet,
   Wifi,
   WifiOff,
-  X,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { pushToDevice } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { isCompanionSerial, isWifiSerial } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
@@ -35,8 +32,6 @@ import {
   getTotalUnreadMessages,
   usePhoneHubStore,
 } from "@/stores/phoneHubStore";
-import { logActivity } from "@/stores/activityStore";
-import { routeDrop } from "@/lib/companionSend";
 import { CompanionTransfers, useCompanionSend } from "./CompanionTransfers";
 import type { PhoneHubNotification } from "@/types/phone";
 import { OverviewView } from "./OverviewView";
@@ -45,7 +40,6 @@ import { IconSerial } from "./useAppIcon";
 import { NotificationsView } from "./NotificationsView";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
-import { FilesView } from "./FilesView";
 import { AppsView } from "./AppsView";
 import { countActiveMoneyApps } from "@/lib/moneySummary";
 
@@ -55,7 +49,6 @@ export type PhoneSubTab =
   | "notifications"
   | "money"
   | "gallery"
-  | "files"
   | "apps";
 
 interface PhoneViewProps {
@@ -81,7 +74,6 @@ const NAV_ITEMS: Array<{
   { id: "notifications", label: "Notifications", Icon: Bell },
   { id: "money", label: "Money", Icon: Wallet },
   { id: "gallery", label: "Gallery", Icon: Images },
-  { id: "files", label: "Files", Icon: FolderOpen },
   { id: "apps", label: "Apps", Icon: AppWindow },
 ];
 
@@ -91,7 +83,6 @@ const SECTION_TITLES: Record<PhoneSubTab, string> = {
   notifications: "Notifications",
   money: "Money",
   gallery: "Gallery",
-  files: "Files",
   apps: "Apps",
 };
 
@@ -190,8 +181,7 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  // Without adb the Companion provides everything but Files; a phone once seen over adb
-  // also keeps its money history.
+  // Without adb a phone keeps its money history only once it was seen over adb.
   const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
   const navItems = noAdb
     ? NAV_ITEMS.filter(
@@ -224,18 +214,8 @@ export function PhoneView({
 
   const [galleryAlbumLabel, setGalleryAlbumLabel] = useState("All albums");
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const phoneUploadDir = useAppStore((s) => s.transferFolders.phoneUploadDir);
-  const [filesCurrentPath, setFilesCurrentPath] = useState("/storage/emulated/0");
-  const [filesReloadKey, setFilesReloadKey] = useState(0);
   const [dragOver, setDragOver] = useState(false);
-  const [dropUploading, setDropUploading] = useState<string | null>(null);
-  const [dropToast, setDropToast] = useState<{
-    text: string;
-    tone: "success" | "error";
-  } | null>(null);
-  const dropToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const dropDestination = subTab === "files" ? filesCurrentPath : phoneUploadDir;
   // Files to the phone over the Companion, when it is connected and new enough.
   const companionSend = useCompanionSend(
     isOffline ? null : activeSerial,
@@ -243,56 +223,19 @@ export function PhoneView({
   );
   const sendRef = useRef(companionSend.send);
   sendRef.current = companionSend.send;
-  const dropTargetRef = useRef<{
-    serial: string | null;
-    destDir: string;
-    isFilesTab: boolean;
-    canSend: boolean;
-  }>({
-    serial: noAdb ? null : activeSerial,
-    destDir: dropDestination,
-    isFilesTab: subTab === "files",
-    canSend: companionSend.canSend,
-  });
-  dropTargetRef.current = {
-    serial: noAdb || isOffline ? null : activeSerial,
-    destDir: dropDestination,
-    isFilesTab: subTab === "files",
-    canSend: companionSend.canSend,
-  };
-  const dropRoad = routeDrop({
-    isFilesTab: subTab === "files",
-    canSend: companionSend.canSend,
-    adbSerial: noAdb || isOffline ? null : activeSerial,
-  });
+  const canSendRef = useRef(companionSend.canSend);
+  canSendRef.current = companionSend.canSend;
 
-  useEffect(() => {
-    setFilesCurrentPath("/storage/emulated/0");
-  }, [activeSerial]);
-
-  // Single OS drag-and-drop listener for the entire Phone tab so drops work on
-  // Overview, Gallery, etc. (phoneUploadDir) and Files (currentPath) without double uploads.
+  // Single OS drag-and-drop listener for the entire Phone tab.
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-
-    const showToast = (text: string, tone: "success" | "error") => {
-      setDropToast({ text, tone });
-      if (dropToastTimerRef.current) clearTimeout(dropToastTimerRef.current);
-      dropToastTimerRef.current = setTimeout(() => setDropToast(null), 4500);
-    };
 
     try {
       void getCurrentWebview()
         .onDragDropEvent((event) => {
           if (cancelled) return;
-          const target = dropTargetRef.current;
-          const road = routeDrop({
-            isFilesTab: target.isFilesTab,
-            canSend: target.canSend,
-            adbSerial: target.serial,
-          });
-          if (road === "none") {
+          if (!canSendRef.current) {
             setDragOver(false);
             return;
           }
@@ -303,34 +246,7 @@ export function PhoneView({
           } else if (event.payload.type === "drop") {
             setDragOver(false);
             const paths = event.payload.paths;
-            if (!paths || paths.length === 0) return;
-            if (road === "companion") {
-              void sendRef.current(paths);
-              return;
-            }
-            const { serial, destDir, isFilesTab } = target;
-            if (!serial) return;
-            setDropUploading(`Uploading ${paths.length} item(s) to ${destDir}…`);
-            void pushToDevice(serial, paths, destDir)
-              .then(() => {
-                if (cancelled) return;
-                logActivity({
-                  kind: "files",
-                  title: `Sent ${paths.length} file(s) to phone`,
-                  detail: `${serial} → ${destDir}`,
-                });
-                showToast(`Uploaded ${paths.length} item(s) to ${destDir}`, "success");
-                if (isFilesTab) {
-                  setFilesReloadKey((k) => k + 1);
-                }
-              })
-              .catch((e) => {
-                if (cancelled) return;
-                showToast(`Upload failed: ${String(e)}`, "error");
-              })
-              .finally(() => {
-                if (!cancelled) setDropUploading(null);
-              });
+            if (paths && paths.length > 0) void sendRef.current(paths);
           }
         })
         .then((fn) => {
@@ -347,7 +263,6 @@ export function PhoneView({
 
     return () => {
       cancelled = true;
-      if (dropToastTimerRef.current) clearTimeout(dropToastTimerRef.current);
       if (unlisten) unlisten();
     };
   }, []);
@@ -414,7 +329,7 @@ export function PhoneView({
         <Smartphone className="mb-3 h-10 w-10 text-ink-700" />
         <p className="text-sm font-medium text-text-strong">No phone connected</p>
         <p className="mt-1 text-xs text-text-muted">
-          Connect an Android device via USB or wireless ADB to view overview, messages, notifications, gallery, files, and apps.
+          Connect an Android device via USB or wireless ADB to view overview, messages, notifications, gallery, and apps.
         </p>
       </div>
     );
@@ -442,8 +357,6 @@ export function PhoneView({
     subtitle = `Estimate from banking and wallet notifications · ${activeApps} ${activeApps === 1 ? "app" : "apps"}`;
   } else if (subTab === "gallery") {
     subtitle = galleryAlbumLabel;
-  } else if (subTab === "files") {
-    subtitle = "Internal storage";
   } else if (subTab === "apps") {
     subtitle = "Cached per device";
   }
@@ -610,7 +523,7 @@ export function PhoneView({
             ) : (
               <>
                 {subTab === "overview" && (
-                  <OverviewView serial={activeSerial} isWireless={isWireless} onOpenPair={onOpenPair} />
+                  <OverviewView serial={activeSerial} onOpenPair={onOpenPair} />
                 )}
                 {subTab === "messages" && (
                   <MessagesView
@@ -623,13 +536,6 @@ export function PhoneView({
                   <GalleryView
                     serial={activeSerial}
                     onAlbumChange={setGalleryAlbumLabel}
-                  />
-                )}
-                {subTab === "files" && (
-                  <FilesView
-                    serial={activeSerial}
-                    onCurrentPathChange={setFilesCurrentPath}
-                    reloadKey={filesReloadKey}
                   />
                 )}
                 {subTab === "apps" && <AppsView serial={activeSerial} />}
@@ -645,37 +551,10 @@ export function PhoneView({
           className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-gold-400 bg-ink-950/90 p-6 text-center"
         >
           <UploadCloud className="h-10 w-10 text-gold-400" />
-          <p className="text-sm font-semibold text-text-strong">
-            {dropRoad === "companion" ? "Drop files to send to the phone" : "Drop files to upload to phone"}
-          </p>
+          <p className="text-sm font-semibold text-text-strong">Drop files to send to the phone</p>
           <p className="rounded-md border border-ink-700 bg-ink-900 px-2.5 py-1 font-mono text-xs text-gold-400">
-            {dropRoad === "companion" ? "They land in the phone's Download folder" : `Destination: ${dropDestination}`}
+            They land in the phone's Download folder
           </p>
-        </div>
-      )}
-
-      {(dropUploading || dropToast) && (
-        <div
-          role={dropToast?.tone === "error" ? "alert" : "status"}
-          className={`popover-panel absolute bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-elevated ${
-            dropToast?.tone === "error"
-              ? "border-status-danger/40 bg-status-danger-bg text-status-danger"
-              : "border-gold-400/50 bg-ink-800 text-gold-400"
-          }`}
-        >
-          <span className="max-w-md truncate">
-            {dropUploading ?? dropToast?.text}
-          </span>
-          {!dropUploading && dropToast && (
-            <button
-              type="button"
-              aria-label="Dismiss upload notification"
-              onClick={() => setDropToast(null)}
-              className="text-text-muted hover:text-text-strong cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
       )}
     </div>

@@ -30,14 +30,12 @@ const NO_ACCESS = "Allow notification access in AnyLeap on the phone first.";
 describe("CompanionDndCard (SPEC-35 Phase 2b)", () => {
   let container: HTMLDivElement;
   let root: Root;
-  const shown = vi.fn<(shown: boolean) => void>();
-
   const text = () => container.textContent ?? "";
   const tick = () => act(async () => void (await Promise.resolve()));
   const sw = () => container.querySelector<HTMLButtonElement>("[role=switch]");
   const render = async (serial = "companion-abc") => {
     await act(async () =>
-      root.render(<CompanionDndCard serial={serial} onShownChange={shown} />),
+      root.render(<CompanionDndCard serial={serial} />),
     );
     await tick();
     await tick();
@@ -71,7 +69,6 @@ describe("CompanionDndCard (SPEC-35 Phase 2b)", () => {
     await render();
     expect(load).toHaveBeenCalledWith("companion-abc");
     expect(container.innerHTML).toBe("");
-    expect(shown).toHaveBeenLastCalledWith(false);
   });
 
   it("shows the reported state and only that", async () => {
@@ -94,7 +91,6 @@ describe("CompanionDndCard (SPEC-35 Phase 2b)", () => {
     expect(text()).toContain("Phone is offline");
     expect(sw()!.disabled).toBe(true);
     expect(sw()!.getAttribute("aria-checked")).toBe("true");
-    expect(shown).toHaveBeenLastCalledWith(false);
   });
 
   it("asks for notification access when the phone cannot set it", async () => {
@@ -102,21 +98,6 @@ describe("CompanionDndCard (SPEC-35 Phase 2b)", () => {
     await render();
     expect(text()).toContain(NO_ACCESS);
     expect(sw()!.disabled).toBe(true);
-  });
-
-  it("reports itself shown only while the phone is connected", async () => {
-    await render();
-    expect(shown).toHaveBeenLastCalledWith(true);
-    dnd = { on: false, canSet: true, connected: false };
-    await emit("phone-link-status");
-    expect(shown).toHaveBeenLastCalledWith(false);
-  });
-
-  it("does not count as shown while the phone cannot set it", async () => {
-    dnd = { on: false, canSet: false, connected: true };
-    await render();
-    expect(shown).toHaveBeenLastCalledWith(false);
-    expect(shown).not.toHaveBeenCalledWith(true);
   });
 
   it("sends the request for the opposite of the reported state and waits for the phone", async () => {

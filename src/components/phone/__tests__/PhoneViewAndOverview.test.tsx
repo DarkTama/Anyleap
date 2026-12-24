@@ -5,7 +5,6 @@ import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { DEFAULT_TRANSFER_FOLDERS } from "@/lib/transferFolders";
 import { DEFAULT_NOTIFICATION_STORAGE } from "@/lib/notificationStorage";
-import type { DeviceEntry } from "@/lib/types";
 import type { PhoneOverview } from "@/types/phone";
 
 const mockPhoneHubWatch = vi.fn((..._args: unknown[]) => Promise.resolve());
@@ -33,15 +32,9 @@ const mockPhoneGetSavedNotificationDevices = vi.fn<() => Promise<string[]>>(() =
 const mockPhoneGetNotificationHistory = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(() =>
   Promise.resolve([]),
 );
-const mockGetPhoneToggles = vi.fn((..._args: unknown[]) =>
-  Promise.resolve({ wifi: true, bluetooth: false, dnd: false }),
-);
-const mockSetPhoneToggle = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneLinkDnd = vi.fn<(...args: unknown[]) => Promise<unknown>>(() => Promise.resolve(null));
-const mockPushToDevice = vi.fn((..._args: unknown[]) => Promise.resolve());
-const mockListDeviceDir = vi.fn<(...args: unknown[]) => Promise<DeviceEntry[]>>(() =>
-  Promise.resolve([]),
-);
+const mockCanSendFiles = vi.fn<(serial: string) => Promise<boolean>>(() => Promise.resolve(false));
+const mockSendFiles = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(() => Promise.resolve([]));
 
 type DragEventPayload =
   | { type: "enter"; paths: string[] }
@@ -108,22 +101,16 @@ vi.mock("@/services/phoneHubService", () => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
-  getPhoneToggles: (...args: unknown[]) => mockGetPhoneToggles(...args),
-  setPhoneToggle: (...args: unknown[]) => mockSetPhoneToggle(...args),
   phoneLinkDnd: (...args: unknown[]) => mockPhoneLinkDnd(...args),
   startMirror: vi.fn(() => Promise.resolve()),
   stopMirror: vi.fn(() => Promise.resolve()),
-  pushToDevice: (...args: unknown[]) => mockPushToDevice(...args),
-  listDeviceDir: (...args: unknown[]) => mockListDeviceDir(...args),
-  pullDeviceFile: vi.fn(() => Promise.resolve({ savedPath: "C:\\Downloads\\AnyLeap\\f.txt", fallbackFrom: null })),
-  deleteDevicePath: vi.fn(() => Promise.resolve()),
-  phoneLinkCanSendFiles: vi.fn(() => Promise.resolve(false)),
-  phoneLinkSendFiles: vi.fn(() => Promise.resolve([])),
+  phoneLinkCanSendFiles: (serial: string) => mockCanSendFiles(serial),
+  phoneLinkSendFiles: (...args: unknown[]) => mockSendFiles(...args),
   phoneLinkCancelTransfer: vi.fn(() => Promise.resolve()),
   onPhoneLinkTransfer: vi.fn(() => Promise.resolve(() => {})),
 }));
 
-import { PhoneView } from "../PhoneView";
+import { PhoneView, type PhoneSubTab } from "../PhoneView";
 import { OverviewView } from "../OverviewView";
 
 describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
@@ -140,13 +127,11 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     mockPhoneGetSavedNotificationDevices.mockResolvedValue([]);
     mockPhoneGetNotificationHistory.mockReset();
     mockPhoneGetNotificationHistory.mockResolvedValue([]);
-    mockGetPhoneToggles.mockClear();
-    mockSetPhoneToggle.mockClear();
     mockPhoneLinkDnd.mockReset();
     mockPhoneLinkDnd.mockResolvedValue(null);
-    mockPushToDevice.mockClear();
-    mockListDeviceDir.mockReset();
-    mockListDeviceDir.mockResolvedValue([]);
+    mockCanSendFiles.mockReset();
+    mockCanSendFiles.mockResolvedValue(false);
+    mockSendFiles.mockClear();
     dragListeners = [];
     mockOnDragDropEvent.mockClear();
     usePhoneHubStore.getState().reset();
@@ -240,7 +225,8 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     await act(async () => {
       root.render(
         <PhoneView
-          subTab="files"
+          // A tab saved by an older version.
+          subTab={"files" as PhoneSubTab}
           onSubTabChange={() => {}}
           selectedSerial="companion-abc"
           onSelectSerial={() => {}}
@@ -257,7 +243,6 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     for (const adbOnly of ["Quick actions", "Mirror", "Audio only", "Bluetooth", "Refresh now"]) {
       expect(container.textContent).not.toContain(adbOnly);
     }
-    expect(mockGetPhoneToggles).not.toHaveBeenCalled();
     expect(mockPhoneGetConversations).toHaveBeenCalledWith("companion-abc");
   });
 
@@ -368,7 +353,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(matches).toHaveLength(1);
   });
 
-  it("renders em-dash for null leaves, hidden Wi-Fi name, and confirms wireless Wi-Fi off", async () => {
+  it("renders em-dash for null leaves and the hidden Wi-Fi name, without radio switches", async () => {
     usePhoneHubStore.getState().applyOverview("192.168.1.50:5555", {
       model: "Work phone",
       brand: null,
@@ -385,40 +370,14 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     });
 
     await act(async () => {
-      root.render(<OverviewView serial="192.168.1.50:5555" isWireless={true} />);
+      root.render(<OverviewView serial="192.168.1.50:5555" />);
     });
 
     expect(container.textContent).toContain("Battery details unavailable.");
     expect(container.textContent).toContain("Wi-Fi (name hidden)");
     expect(container.textContent).toContain("—");
-
-    const wifiSwitch = container.querySelector<HTMLButtonElement>(
-      'button[role="switch"][aria-label="Wi-Fi"]',
-    );
-    expect(wifiSwitch).not.toBeNull();
-    expect(wifiSwitch?.disabled).toBe(false);
-
-    await act(async () => {
-      wifiSwitch?.click();
-    });
-
-    expect(container.textContent).toContain(
-      "This phone is connected over Wi-Fi. Turning Wi-Fi off will disconnect it from AnyLeap.",
-    );
-    expect(mockSetPhoneToggle).not.toHaveBeenCalled();
-
-    const confirmBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Turn off & disconnect"),
-    );
-    await act(async () => {
-      confirmBtn?.click();
-    });
-
-    expect(mockSetPhoneToggle).toHaveBeenCalledWith(
-      "192.168.1.50:5555",
-      "wifi",
-      false,
-    );
+    expect(container.querySelectorAll('button[role="switch"]')).toHaveLength(0);
+    expect(container.textContent).not.toContain("Bluetooth");
   });
 
   describe("Do Not Disturb switch", () => {
@@ -426,128 +385,76 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       container.querySelectorAll('button[role="switch"][aria-label="Do Not Disturb"]');
     const renderOverview = async () => {
       await act(async () => {
-        root.render(<OverviewView serial="192.168.1.50:5555" isWireless={true} />);
+        root.render(<OverviewView serial="192.168.1.50:5555" />);
       });
       await act(async () => void (await Promise.resolve()));
     };
 
-    it("keeps the adb switch when the phone link has no state", async () => {
+    it("is not offered without a Companion", async () => {
       await renderOverview();
-      expect(dndSwitches()).toHaveLength(1);
+      expect(dndSwitches()).toHaveLength(0);
       expect(container.textContent).toContain("Quick actions");
     });
 
-    it("keeps the adb switch while the linked phone is offline", async () => {
-      mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: true, connected: false });
-      await renderOverview();
-      // The card is drawn (offline text) but the adb switch is still the way to act.
-      expect(container.textContent).toContain("Phone is offline");
-      expect(dndSwitches()).toHaveLength(2);
-    });
-
-    it("keeps the adb switch while the card cannot act", async () => {
-      mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: false, connected: true });
-      await renderOverview();
-      expect(container.textContent).toContain(
-        "Allow notification access in AnyLeap on the phone first.",
-      );
-      expect(dndSwitches()).toHaveLength(2);
-    });
-
-    it("shows one switch, the card's, while the linked phone is connected", async () => {
+    it("is the card's one switch while the linked phone is connected", async () => {
       mockPhoneLinkDnd.mockResolvedValue({ on: false, canSet: true, connected: true });
       await renderOverview();
       expect(dndSwitches()).toHaveLength(1);
       expect(container.querySelector('[aria-labelledby="ov-companion-dnd"]')).not.toBeNull();
-      // The other quick switches stay.
-      expect(container.querySelector('button[role="switch"][aria-label="Wi-Fi"]')).not.toBeNull();
     });
   });
 
-  it("handles OS drag-drop once in PhoneView: uploads to phoneUploadDir off Files and currentPath on Files", async () => {
-    useAppStore.getState().setTransferFolders({
-      ...DEFAULT_TRANSFER_FOLDERS,
-      phoneUploadDir: "/sdcard/Documents",
-    });
-    mockListDeviceDir
-      .mockResolvedValueOnce([
-        {
-          name: "Work",
-          path: "/storage/emulated/0/Work",
-          is_dir: true,
-          size: 0,
-          modified_unix: 100,
-        },
-      ])
-      .mockResolvedValue([]);
-
-    const renderWithTab = async (subTab: "overview" | "files") => {
-      await act(async () => {
-        root.render(
-          <PhoneView
-            subTab={subTab}
-            onSubTabChange={() => {}}
-            selectedSerial="192.168.1.50:5555"
-            onSelectSerial={() => {}}
-            notifications={[]}
-            notificationsLoading={false}
-            notificationsError={null}
-            onRefreshNotifications={() => {}}
-          />,
-        );
-      });
-    };
-
-    await renderWithTab("overview");
+  it("sends a dropped file over the Companion only, never over adb", async () => {
+    const view = (
+      <PhoneView
+        subTab="overview"
+        onSubTabChange={() => {}}
+        selectedSerial="192.168.1.50:5555"
+        onSelectSerial={() => {}}
+        notifications={[]}
+        notificationsLoading={false}
+        notificationsError={null}
+        onRefreshNotifications={() => {}}
+      />
+    );
+    await act(async () => root.render(view));
     expect(mockOnDragDropEvent).toHaveBeenCalledTimes(1);
-    expect(dragListeners).toHaveLength(1);
 
-    // Drag enter on Overview shows drop overlay naming phoneUploadDir
+    // No Companion that can take it: nothing is offered and nothing happens.
+    await act(async () => {
+      dragListeners[0]({ payload: { type: "enter", paths: ["C:\\a.txt"] } });
+      dragListeners[0]({ payload: { type: "drop", paths: ["C:\\a.txt"] } });
+    });
+    expect(container.textContent).not.toContain("Drop files to send");
+    expect(mockSendFiles).not.toHaveBeenCalled();
+
+    mockCanSendFiles.mockResolvedValue(true);
+    useAppStore.setState({
+      devices: useAppStore.getState().devices.map((d) => ({
+        ...d,
+        companion: {
+          deviceId: "abc",
+          name: "Phone",
+          connected: true,
+          rttMs: null,
+          debug: null,
+          foreignAdb: false,
+          linkQuestion: null,
+        },
+      })),
+    });
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(view));
+    await act(async () => void (await Promise.resolve()));
     await act(async () => {
       dragListeners[0]({ payload: { type: "enter", paths: ["C:\\a.txt"] } });
     });
-    expect(container.textContent).toContain("Drop files to upload to phone");
-    expect(container.textContent).toContain("Destination: /sdcard/Documents");
-
-    // Drop uploads once to phoneUploadDir and shows completion toast
+    expect(container.textContent).toContain("Drop files to send to the phone");
     await act(async () => {
-      dragListeners[0]({ payload: { type: "drop", paths: ["C:\\a.txt", "C:\\b.jpg"] } });
+      dragListeners[0]({ payload: { type: "drop", paths: ["C:\\a.txt"] } });
     });
-    expect(mockPushToDevice).toHaveBeenCalledTimes(1);
-    expect(mockPushToDevice).toHaveBeenCalledWith(
-      "192.168.1.50:5555",
-      ["C:\\a.txt", "C:\\b.jpg"],
-      "/sdcard/Documents",
-    );
-    expect(container.textContent).toContain("Uploaded 2 item(s) to /sdcard/Documents");
-
-    // Switch to Files sub-tab and navigate into /storage/emulated/0/Work
-    mockPushToDevice.mockClear();
-    await renderWithTab("files");
-    expect(mockOnDragDropEvent).toHaveBeenCalledTimes(1);
-
-    const workCell = Array.from(container.querySelectorAll("td")).find((td) =>
-      td.textContent?.includes("Work"),
-    )!;
-    await act(async () => {
-      workCell.click();
-    });
-
-    await act(async () => {
-      dragListeners[0]({ payload: { type: "over" } });
-    });
-    expect(container.textContent).toContain("Destination: /storage/emulated/0/Work");
-
-    await act(async () => {
-      dragListeners[0]({ payload: { type: "drop", paths: ["C:\\report.pdf"] } });
-    });
-    expect(mockPushToDevice).toHaveBeenCalledTimes(1);
-    expect(mockPushToDevice).toHaveBeenCalledWith(
-      "192.168.1.50:5555",
-      ["C:\\report.pdf"],
-      "/storage/emulated/0/Work",
-    );
-    expect(container.textContent).toContain("Uploaded 1 item(s) to /storage/emulated/0/Work");
+    expect(mockSendFiles).toHaveBeenCalledWith("192.168.1.50:5555", ["C:\\a.txt"]);
   });
 
   it("shows saved offline notification history for a known device when persistence is enabled", async () => {

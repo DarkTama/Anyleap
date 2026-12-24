@@ -8,15 +8,12 @@ import type {
   CameraSettings,
   CoreSettings,
   DeviceDetails,
-  DeviceEntry,
   DeviceInfo,
   DoctorCheck,
   MdnsService,
   OpenAppResult,
   MirrorRect,
   PhoneNotification,
-  PhoneToggleKey,
-  PhoneToggles,
   ReconnectResult,
   ReconnectTarget,
   SessionExited,
@@ -326,26 +323,11 @@ export const runConnectionDoctor = (serial?: string | null) =>
 
 // --- Phone Tab (SPEC-21) ---
 
-export const listDeviceDir = (serial: string, path: string) =>
-  invoke<DeviceEntry[]>("list_device_dir", { serial, path });
 
-export const pullDeviceFile = (
-  serial: string,
-  devicePath: string,
-  destDir?: string | null,
-) => invoke<PullResult>("pull_device_file", { serial, devicePath, destDir: destDir ?? null });
 
-export const pushToDevice = (serial: string, localPaths: string[], deviceDir: string) =>
-  invoke<void>("push_to_device", { serial, localPaths, deviceDir });
 
-export const deleteDevicePath = (serial: string, devicePath: string) =>
-  invoke<void>("delete_device_path", { serial, devicePath });
 
-export const listDevicePhotos = (serial: string, offset: number, limit: number) =>
-  invoke<DeviceEntry[]>("list_device_photos", { serial, offset, limit });
 
-export const cacheDevicePhoto = (serial: string, devicePath: string, modifiedUnix?: number) =>
-  invoke<string>("cache_device_photo", { serial, devicePath, modifiedUnix });
 
 export const getDeviceNotifications = (serial: string) =>
   invoke<PhoneNotification[]>("get_device_notifications", { serial });
@@ -361,11 +343,7 @@ export const launchAppWindow = (
   settings: CoreSettings = resolveSelectedLaunchSettings(),
 ) => invoke<OpenAppResult>("launch_app_window", { serial, package: packageName, settings });
 
-export const getPhoneToggles = (serial: string) =>
-  invoke<PhoneToggles>("get_phone_toggles", { serial });
 
-export const setPhoneToggle = (serial: string, toggle: PhoneToggleKey, on: boolean) =>
-  invoke<void>("set_phone_toggle", { serial, toggle, on });
 
 export const startRecording = (serial: string) =>
   invoke<SessionInfo>("start_recording", { serial });

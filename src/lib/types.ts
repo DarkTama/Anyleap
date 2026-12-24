@@ -66,14 +66,6 @@ export interface OpenAppResult {
   session?: SessionInfo | null;
 }
 
-export interface PhoneToggles {
-  wifi: boolean;
-  bluetooth: boolean;
-  dnd: boolean;
-}
-
-export type PhoneToggleKey = "wifi" | "bluetooth" | "dnd";
-
 export interface SessionExited {
   id: string;
   serial: string;
@@ -274,14 +266,6 @@ export interface DoctorCheck {
 }
 
 // --- Phone Tab (SPEC-21) ---
-
-export interface DeviceEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
-  modified_unix: number;
-}
 
 export interface PhoneNotification {
   key: string;

@@ -1,22 +1,5 @@
 import type { OutgoingFile, PhoneReceived, PhoneTransferEvent } from "@/lib/tauri";
 
-/** Where a file dropped on the Phone tab goes. */
-export type DropRoad = "companion" | "adb" | "adb-folder" | "none";
-
-/**
- * The Companion takes a drop when it can send; on the Files tab a drop keeps going to the
- * folder shown there over `adb`; otherwise `adb` as before; otherwise nothing.
- */
-export function routeDrop(opts: {
-  isFilesTab: boolean;
-  canSend: boolean;
-  adbSerial: string | null;
-}): DropRoad {
-  if (opts.isFilesTab && opts.adbSerial) return "adb-folder";
-  if (opts.canSend) return "companion";
-  return opts.adbSerial ? "adb" : "none";
-}
-
 export interface SendRow {
   id: number;
   deviceId: string;

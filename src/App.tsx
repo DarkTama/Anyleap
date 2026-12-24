@@ -27,8 +27,8 @@ import {
   startRecording,
   stopRecording,
   openUrlOnDevice,
-  getPhoneToggles,
-  setPhoneToggle,
+  phoneLinkDnd,
+  phoneLinkSetDnd,
   setScrollFeel,
   onPhoneLinkReceived,
   onPhoneLinkTransfer,
@@ -78,6 +78,7 @@ import {
   phoneSetNotificationStorageConfig,
 } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { DND_ACCESS_LINE, DND_ASKED_LINE } from "@/components/phone/useCompanionDnd";
 import type { PhoneHubNotification } from "@/types/phone";
 import { UpdateModal } from "@/components/shell/UpdateModal";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
@@ -1031,11 +1032,10 @@ function App() {
       selectedSerial && sessions.some((s) => s.serial === selectedSerial && !!s.recording_path),
     );
 
-    const togglePhone = (key: "wifi" | "bluetooth" | "dnd") => {
-      if (!selectedSerial) return;
-      void getPhoneToggles(selectedSerial)
-        .then((t) => setPhoneToggle(selectedSerial, key, !t[key]))
-        .catch((err) => setError(String(err)));
+    const toggleDnd = async (serial: string) => {
+      const dnd = await phoneLinkDnd(serial);
+      if (!dnd?.connected || !dnd.canSet) return setError(DND_ACCESS_LINE);
+      if ((await phoneLinkSetDnd(serial, !dnd.on)) === "asked_on_phone") setError(DND_ASKED_LINE);
     };
 
     return buildCommands({
@@ -1085,9 +1085,12 @@ function App() {
           logActivity({ kind: "device", title: "Opened link on phone", detail: url });
         })().catch((err) => setError(String(err)));
       },
-      togglePhoneWifi: () => togglePhone("wifi"),
-      togglePhoneBluetooth: () => togglePhone("bluetooth"),
-      togglePhoneDnd: () => togglePhone("dnd"),
+      hasCompanion: Boolean(
+        devices.find((d) => d.serial === selectedSerial)?.companion?.connected,
+      ),
+      togglePhoneDnd: () => {
+        if (selectedSerial) void toggleDnd(selectedSerial).catch((e) => setError(String(e)));
+      },
       takeScreenshot: () => {
         if (!selectedSerial) return;
         void (async () => {
