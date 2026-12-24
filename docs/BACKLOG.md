@@ -52,6 +52,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 
 - ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).
 - **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
+- **Two people with the same name in a chat app that gives its chats no id** share one conversation on the PC (key = package + name), and a reply goes to the newer notification of the two, so it can reach the wrong one. Predates the 2026-12-24 fix of chat names. Idea: when two live notifications share such a key, refuse the reply and say to answer on the phone, or tell the two apart by notification key.
 - **Phases 2–4:** offline Money sync; Gallery, Files and Share Sheet; camera and view-only mirror.
 
 ## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)

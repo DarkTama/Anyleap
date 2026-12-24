@@ -185,7 +185,9 @@ Tried on emulators with made-up files only. The results of the emulator walk are
 - [ ] With all photos allowed, a photo taken by the phone's camera with location on, saved on the PC, shows no location there; the same for a HEIC photo (not measured on the emulator) and a video
 - [ ] Thumbnails are visible in an installed build (the unit test checks only the configuration)
 - [ ] A photo taken or deleted on the phone shows up on the PC after opening the Companion or refreshing
-- [ ] App names and icons without `adb`
+- [x] (2026-12-24, wireless debugging off) App names and icons without `adb`
+- [ ] Copy in the Gallery (button and Ctrl+C): the photo pastes into a chat app and an editor the right way up, and as a file in Explorer. The clipboard write was only unit-tested around, never run
+- [ ] App icons show in Notifications, Messages and Money
 
 **PC to phone**
 - [ ] Files dropped on the Phone tab are in Download; two with the same name are both kept; the notice opens the folder
@@ -196,9 +198,9 @@ Tried on emulators with made-up files only. The results of the emulator walk are
 
 
 ### Phase 5a — Manual checklist (maintainer; no real phone was used in Phase 5a)
-- [ ] First: create the signing key and the four secrets (`docs/RELEASING.md`). The app now on the phone is signed with the debug key and must be uninstalled once; do this before real Money history is on it
-- [ ] The install card shows for the phone; Install shows progress, opens the app, and the phone's own prompts are understandable
-- [ ] Onboarding through the phone's Settings screens, then pairing
+- [x] (2026-12-24) First: create the signing key and the four secrets (`docs/RELEASING.md`). The app now on the phone is signed with the debug key and must be uninstalled once; do this before real Money history is on it
+- [x] (2026-12-24, TECNO CM7, Android 16) The install card shows for the phone; Install shows progress, opens the app, and the phone's own prompts are understandable
+- [x] (2026-12-24) Onboarding through the phone's Settings screens, then pairing
 - [ ] After a version bump the card offers Update; pairing, settings and Money history are still there
 - [ ] The release workflow run by hand with the secrets: no warning, and the installer brings the Companion
 
