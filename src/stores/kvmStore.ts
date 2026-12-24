@@ -491,6 +491,8 @@ function reconcileTopologyOnStatus(params: {
 }
 
 let eventListening = false;
+/** The message a failed status poll showed: only that one goes with the next good poll. */
+let pollError: string | null = null;
 
 export const useKvmStore = create<KvmState>((set, get) => {
   /**
@@ -598,6 +600,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
       topology: nextTopology,
       selectedPeer: { ...peer, id: peerId, name: peerName },
       monitorChangeNotice: null,
+      error: null,
       // A try must not touch the flags of a link being made by hand.
       ...(expectedId === undefined ? { isLoading: false } : {}),
     });
@@ -610,7 +613,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
       [peerId]: { enabled: prefs[peerId]?.enabled ?? false, lastLinked: Date.now() },
     };
     saveAutoLink(autoLink);
-    set({ autoLink });
+    set({ error: null, autoLink });
     logActivity({
       kind: "kvm",
       title: `Connected KVM peer ${peerName}`,
@@ -948,7 +951,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
 
         return {
           status,
-          error: null,
+          error: state.error === pollError ? null : state.error,
           selectedPeer: selectedStillPresent ? state.selectedPeer : null,
           topology: reconciled.topology,
           ...(reconciled.didMonitorFallback
@@ -962,7 +965,8 @@ export const useKvmStore = create<KvmState>((set, get) => {
         await kvmUpdateTopology(fallbackTopology).catch(() => {});
       }
     } catch (e) {
-      set({ error: e instanceof Error ? e.message : String(e) });
+      pollError = e instanceof Error ? e.message : String(e);
+      set({ error: pollError });
     }
   },
 
@@ -1110,7 +1114,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
   },
 
   disconnectPeer: async () => {
-    set({ isLoading: true });
+    set({ isLoading: true, error: null });
     try {
       const prevPeer = get().selectedPeer;
       // Before the call: a tick during it must already see the Unlink.
@@ -1220,6 +1224,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
     } else if (topology.links[0]?.from_edge) {
       savePlacement(topology.links[0].from_edge);
     }
+    if (opts?.userChoice) set({ error: null });
     try {
       await kvmUpdateTopology(topology);
       const status = await kvmGetStatus().catch(() => null);
@@ -1242,6 +1247,7 @@ export const useKvmStore = create<KvmState>((set, get) => {
   },
 
   sendFile: async (filePath: string) => {
+    set({ error: null });
     try {
       await kvmSendFile(filePath);
     } catch (e) {
@@ -1258,7 +1264,8 @@ export const useKvmStore = create<KvmState>((set, get) => {
   setError: (err) => set({ error: err }),
 
   updateSettings: (partial) => {
-    const next = { ...get().settings, ...partial };
+    const prev = get().settings;
+    const next = { ...prev, ...partial };
     set({ settings: next });
     saveSettings(next);
 
@@ -1321,7 +1328,10 @@ export const useKvmStore = create<KvmState>((set, get) => {
     }
 
     const currentTopology = get().topology;
-    if (currentTopology.links.length > 0) {
+    const linkSettingsChanged =
+      next.cornerDeadzonePx !== prev.cornerDeadzonePx ||
+      next.edgeResistanceMs !== prev.edgeResistanceMs;
+    if (linkSettingsChanged && currentTopology.links.length > 0) {
       const updatedLinks = currentTopology.links.map((link) => ({
         ...link,
         deadzone_px: next.cornerDeadzonePx,
