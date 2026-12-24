@@ -2839,3 +2839,143 @@ mod tests {
         assert!(is_valid_placement(&prev_main, &next_linked, top_fallback));
     }
 }
+
+/// A portrait monitor beside the primary that starts above it, so the Main PC's union does
+/// not begin where its primary does.
+#[cfg(test)]
+mod tall_neighbour_layout_tests {
+    use super::*;
+
+    fn mon(id: &str, x: i32, y: i32, width: i32, height: i32) -> MonitorDisplay {
+        MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x,
+            y,
+            width,
+            height,
+            is_primary: x == 0 && y == 0,
+        }
+    }
+
+    /// Both ways across one seam. `left_of_main` puts the Linked PC on that side of the Main
+    /// monitor `onto`; `height` is a global y on the seam.
+    fn crosses_at_the_same_height(
+        main: &[MonitorDisplay],
+        onto: &str,
+        origin: Point,
+        left_of_main: bool,
+        height: i32,
+    ) {
+        let linked = [mon("L", 0, 0, 1920, 1200)];
+        let target = main.iter().find(|m| m.id == onto).unwrap();
+        let (main_x, out_x, out_dx, back_side) = if left_of_main {
+            (target.x, 1919, 10, Edge::Right)
+        } else {
+            (target.x + target.width - 1, 0, -10, Edge::Left)
+        };
+
+        // Main -> Linked.
+        let seams = compute_seams(main, &linked, origin);
+        let hit = detect_controller_edge_seams((main_x, height), main, &linked, origin, &seams, 0)
+            .unwrap_or_else(|| panic!("no seam at height {height}"));
+        let entry = if left_of_main {
+            Edge::Right
+        } else {
+            Edge::Left
+        };
+        let landed = map_cursor_enter_spec24(
+            &linked,
+            entry,
+            hit.relative_y,
+            Some(&hit.target_monitor),
+            Some(hit.along_px),
+        );
+        assert_eq!(
+            landed.1,
+            height - origin.y,
+            "onto the Linked PC at {height}"
+        );
+
+        // Linked -> Main.
+        let linked_seams = compute_linked_seams(main, &linked, origin);
+        let step = receiver_step_with_seams(
+            (out_x, height - origin.y),
+            (out_dx, 0),
+            &linked,
+            &linked_seams,
+            0,
+            0,
+            &mut None,
+            &mut None,
+            0,
+        );
+        let ReceiverSeamStep::Return {
+            edge,
+            relative_y,
+            target_monitor,
+            along_px,
+        } = step
+        else {
+            panic!("no return at height {height}: {step:?}");
+        };
+        assert_eq!(edge, back_side);
+        let back = map_controller_return_pos(
+            main,
+            target_monitor.as_deref(),
+            edge,
+            along_px,
+            &main[0],
+            &union_rect(&linked),
+            edge.opposite(),
+            0,
+            0,
+            relative_y,
+        );
+        let x = if left_of_main {
+            target.x + 2
+        } else {
+            target.x + target.width - 3
+        };
+        assert_eq!(back, (x, height), "back onto the Main PC at {height}");
+    }
+
+    #[test]
+    fn linked_left_of_the_primary() {
+        let main = [mon("A", 0, 0, 1920, 1080), mon("B", 1920, -500, 1080, 1920)];
+        for (origin_y, heights) in [
+            (-60, [0, 540, 1079]),
+            (-700, [0, 250, 499]),
+            (900, [900, 1000, 1079]),
+        ] {
+            for height in heights {
+                let origin = Point {
+                    x: -1920,
+                    y: origin_y,
+                };
+                crosses_at_the_same_height(&main, "A", origin, true, height);
+            }
+        }
+    }
+
+    #[test]
+    fn linked_right_of_the_tall_monitor() {
+        let main = [mon("A", 0, 0, 1920, 1080), mon("B", 1920, -500, 1080, 1920)];
+        for height in [-500, -1, 0, 699] {
+            let origin = Point { x: 3000, y: -500 };
+            crosses_at_the_same_height(&main, "B", origin, false, height);
+        }
+    }
+
+    #[test]
+    fn tall_monitor_on_the_left_at_negative_coordinates() {
+        let main = [
+            mon("A", 0, 0, 1920, 1080),
+            mon("B", -1080, -500, 1080, 1920),
+        ];
+        for height in [-500, -1, 0, 699] {
+            let origin = Point { x: -3000, y: -500 };
+            crosses_at_the_same_height(&main, "B", origin, true, height);
+        }
+    }
+}

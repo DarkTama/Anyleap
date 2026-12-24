@@ -3,6 +3,8 @@ import { useKvmStore } from "../kvmStore";
 import * as kvmService from "@/services/kvmService";
 import type { KvmStatus, MonitorDisplay, TopologyConfig } from "@/types/kvm";
 
+import { applySavedLayout, saveLayout } from "../kvmLayouts";
+import { computeSeams } from "@/components/computers/topologyLayout";
 const mon = (name: string, x = 0, width = 1920): MonitorDisplay => ({
   id: name,
   device_name: name,
@@ -191,4 +193,35 @@ describe("saved screen layout", () => {
       expect(lastOrigin()).toEqual(PRESET);
     }
   );
+});
+
+describe("a portrait monitor that starts above the primary", () => {
+  const rect = (id: string, x: number, y: number, width: number, height: number): MonitorDisplay => ({
+    id,
+    device_name: id,
+    x,
+    y,
+    width,
+    height,
+    is_primary: x === 0 && y === 0,
+  });
+  const main = [rect("A", 0, 0, 1920, 1080), rect("B", 1920, -500, 1080, 1920)];
+  const linked = [rect("L", 0, 0, 1920, 1200)];
+
+  beforeEach(() => localStorage.clear());
+
+  it("keeps a negative origin and its seam across a relink", () => {
+    const origin = { x: -1920, y: -700 };
+    saveLayout("tall", main, linked, origin, "left");
+    expect(applySavedLayout("tall", main, linked)).toEqual({ origin, side: "left" });
+    expect(computeSeams(main, linked, origin)).toEqual([
+      { main_monitor_id: "A", linked_monitor_id: "L", side: "left", start: 0, end: 500 },
+    ]);
+  });
+
+  it("finds the seam on the tall monitor above the primary", () => {
+    expect(computeSeams(main, linked, { x: 3000, y: -500 })).toEqual([
+      { main_monitor_id: "B", linked_monitor_id: "L", side: "right", start: -500, end: 700 },
+    ]);
+  });
 });
