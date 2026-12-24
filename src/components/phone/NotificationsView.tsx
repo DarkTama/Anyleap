@@ -58,6 +58,8 @@ interface NotificationsViewProps {
   isOffline?: boolean;
   /** Only the Companion reaches the phone, so nothing that needs adb is offered. */
   noAdb?: boolean;
+  /** Why only saved history is shown, when the phone is not simply offline. */
+  offlineNote?: string;
   notifications: PhoneHubNotification[];
   onRefresh: () => void;
   onOpenSettings?: () => void;
@@ -248,6 +250,7 @@ export function NotificationsView({
   hwSerial,
   isOffline = false,
   noAdb = false,
+  offlineNote,
   notifications,
   onRefresh,
   onOpenSettings,
@@ -764,7 +767,7 @@ export function NotificationsView({
           className="flex items-center gap-2 border-b border-ink-700 bg-ink-900 px-4 py-2 text-xs text-mist-300"
         >
           <WifiOff className="h-3.5 w-3.5 shrink-0" />
-          <span>Offline — showing saved history</span>
+          <span>{offlineNote ?? "Offline — showing saved history"}</span>
         </div>
       )}
 

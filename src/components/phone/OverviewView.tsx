@@ -22,6 +22,7 @@ import {
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { companionNeededLine } from "./CompanionNeeded";
 import { CompanionDndCard } from "./CompanionDndCard";
 import { CompanionInstallCard } from "./CompanionInstallCard";
 import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
@@ -144,6 +145,7 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
   const noAdb = isCompanionSerial(serial);
 
   const sessions = useAppStore((s) => s.sessions);
+  const companion = useAppStore((s) => s.devices.find((d) => d.serial === serial)?.companion);
   const activeSession = sessions.find((s) => s.serial === serial);
 
   const [audioBusy, setAudioBusy] = useState(false);
@@ -184,6 +186,8 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
     }
   }, [audioPlaying, serial, applyAudioState]);
 
+  // On adb without a connected Companion and nothing sent before: no empty cards.
+  const waiting = !noAdb && !overview && !companion?.connected;
   const battery = overview?.battery ?? null;
   const storage = overview?.storage ?? null;
   const ram = overview?.ram ?? null;
@@ -278,7 +282,14 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
         </section>
         )}
 
+        {waiting && (
+          <p role="status" className="text-xs text-text-muted">
+            {companionNeededLine(Boolean(companion))}
+          </p>
+        )}
+
         {/* 2x2 Status Cards (Variant A) */}
+        {!waiting && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {/* Battery */}
           <section
@@ -503,6 +514,7 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
             </div>
           </section>
         </div>
+        )}
 
         <CompanionInstallCard serial={serial} onPair={onOpenPair} />
         <CompanionDndCard serial={serial} />
@@ -510,9 +522,11 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
         <CompanionMoneySourcesCard serial={serial} />
 
         {/* Footer */}
-        <div className="text-xs text-text-muted">
-          Sent by the Companion, every 30 s while this tab is open.
-        </div>
+        {!waiting && (
+          <div className="text-xs text-text-muted">
+            Sent by the Companion, every 30 s while this tab is open.
+          </div>
+        )}
       </div>
     </div>
   );

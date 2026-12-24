@@ -32,6 +32,7 @@ import {
 } from "@/stores/phoneHubStore";
 import { CompanionTransfers, useCompanionSend } from "./CompanionTransfers";
 import type { PhoneHubNotification } from "@/types/phone";
+import { CompanionNeeded, companionNeededLine } from "./CompanionNeeded";
 import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
 import { IconSerial } from "./useAppIcon";
@@ -110,8 +111,18 @@ export function PhoneView({
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
 
+  const activeDevice =
+    (selectedSerial && onlineDevices.find((d) => d.serial === selectedSerial)) ||
+    onlineDevices[0] ||
+    null;
+
+  // On adb, but no Companion is connected: only what this PC already has can be shown.
+  const unlinked = Boolean(
+    activeDevice && !isCompanionSerial(activeDevice.serial) && !activeDevice.companion?.connected,
+  );
+
   useEffect(() => {
-    if (!notificationStorage.historyEnabled || onlineDevices.length > 0) return;
+    if (!notificationStorage.historyEnabled || (onlineDevices.length > 0 && !unlinked)) return;
     let cancelled = false;
     void phoneGetSavedNotificationDevices()
       .then((serials) => {
@@ -123,12 +134,7 @@ export function PhoneView({
     return () => {
       cancelled = true;
     };
-  }, [notificationStorage.historyEnabled, onlineDevices.length]);
-
-  const activeDevice =
-    (selectedSerial && onlineDevices.find((d) => d.serial === selectedSerial)) ||
-    onlineDevices[0] ||
-    null;
+  }, [notificationStorage.historyEnabled, onlineDevices.length, unlinked]);
 
   const offlineDevices = (() => {
     if (onlineDevices.length > 0 || !notificationStorage.historyEnabled) return [];
@@ -205,6 +211,21 @@ export function PhoneView({
   const applyConversations = usePhoneHubStore((s) => s.applyConversations);
 
   const unreadMessages = getTotalUnreadMessages(conversations);
+  // A link lost while this view is open is not "never linked": Gallery and Apps stay as they are.
+  const linked = useRef(new Set<string>());
+  if (activeDevice?.companion?.connected) linked.current.add(activeDevice.serial);
+  // What a lost link leaves in memory is still shown; with nothing there, say what to do.
+  const savedOnly = unlinked && notifications.length === 0;
+  const needsCompanion =
+    unlinked &&
+    (((subTab === "gallery" || subTab === "apps") && !linked.current.has(activeSerial ?? "")) ||
+      (subTab === "messages" && !conversations?.length) ||
+      (subTab === "notifications" &&
+        savedOnly &&
+        !(
+          notificationStorage.historyEnabled &&
+          savedHistorySerials.includes(activeHwSerial ?? "")
+        )));
 
   const [galleryAlbumLabel, setGalleryAlbumLabel] = useState("All albums");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -273,6 +294,17 @@ export function PhoneView({
   useEffect(() => {
     if (!activeSerial || isOffline) return;
     let cancelled = false;
+    // Without a Companion there is no one to ask; the store keeps what was sent before.
+    if (unlinked) {
+      phoneGetConversations(activeSerial)
+        .then((convs) => {
+          if (!cancelled) applyConversations(activeSerial, convs);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
 
     void phoneRepublishNotifications(activeSerial).catch(() => {});
     phoneGetOverview(activeSerial)
@@ -289,7 +321,7 @@ export function PhoneView({
     return () => {
       cancelled = true;
     };
-  }, [activeSerial, isOffline, applyOverview, applyConversations]);
+  }, [activeSerial, isOffline, unlinked, applyOverview, applyConversations]);
 
   // Subscribe to phone hub events while PhoneView is mounted
   useEffect(() => {
@@ -330,6 +362,10 @@ export function PhoneView({
     subtitle = "Offline — showing saved history";
   } else if (isOffline) {
     subtitle = "Offline — connect phone for live data";
+  } else if (needsCompanion || (subTab === "overview" && unlinked && !overview)) {
+    subtitle = "Companion not connected";
+  } else if (subTab === "notifications" && savedOnly) {
+    subtitle = "Showing saved history";
   } else if (subTab === "overview") {
     subtitle = isStale
       ? "Stale — phone disconnected"
@@ -346,7 +382,7 @@ export function PhoneView({
   } else if (subTab === "gallery") {
     subtitle = galleryAlbumLabel;
   } else if (subTab === "apps") {
-    subtitle = "Cached per device";
+    subtitle = "From the Companion";
   }
 
   return (
@@ -473,11 +509,19 @@ export function PhoneView({
         {/* An offline view shows what is saved and asks the phone for nothing. */}
         <IconSerial.Provider value={isOffline ? undefined : activeSerial}>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-            {subTab === "notifications" ? (
+            {needsCompanion ? (
+              <CompanionNeeded
+                paired={Boolean(activeDevice?.companion)}
+                onOverview={() => onSubTabChange("overview")}
+              />
+            ) : subTab === "notifications" ? (
               <NotificationsView
                 serial={activeSerial}
                 hwSerial={activeHwSerial ?? activeSerial}
-                isOffline={isOffline}
+                isOffline={isOffline || savedOnly}
+                offlineNote={
+                  savedOnly ? companionNeededLine(Boolean(activeDevice?.companion)) : undefined
+                }
                 noAdb={noAdb}
                 notifications={notifications}
                 onRefresh={onRefreshNotifications}
@@ -486,7 +530,7 @@ export function PhoneView({
             ) : subTab === "money" ? (
               <MoneyView
                 hwSerial={activeHwSerial ?? activeSerial}
-                isOffline={isOffline || noAdb}
+                isOffline={isOffline || noAdb || unlinked}
                 onOpenSettings={onOpenSettings}
               />
             ) : isOffline ? (

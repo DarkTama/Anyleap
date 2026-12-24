@@ -79,6 +79,8 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneSetNotificationHidden: vi.fn(() => Promise.resolve()),
   phoneDeleteAllNotificationData: vi.fn(() => Promise.resolve({})),
   phoneOpenApp: vi.fn(() => Promise.resolve({})),
+  onPhoneLinkMedia: vi.fn(() => Promise.resolve(() => {})),
+  phoneListApps: vi.fn(() => Promise.reject(new Error("Waiting for the phone"))),
   phoneAudioStart: vi.fn(() => Promise.resolve()),
   phoneAudioStop: vi.fn(() => Promise.resolve()),
   onPhoneOverview: vi.fn(() => Promise.resolve(() => {})),
@@ -162,7 +164,39 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     container.remove();
   });
 
+  const linkCompanion = () =>
+    useAppStore.setState({
+      devices: useAppStore.getState().devices.map((d) => ({
+        ...d,
+        companion: {
+          deviceId: "abc",
+          name: "Phone",
+          connected: true,
+          rttMs: null,
+          debug: null,
+          foreignAdb: false,
+          linkQuestion: null,
+        },
+      })),
+    });
+
+  const renderPhone = async (subTab: PhoneSubTab, onSubTabChange = (_: PhoneSubTab) => {}) => {
+    await act(async () => {
+      root.render(
+        <PhoneView
+          subTab={subTab}
+          onSubTabChange={onSubTabChange}
+          selectedSerial="192.168.1.50:5555"
+          onSelectSerial={() => {}}
+          notifications={[]}
+          onRefreshNotifications={() => {}}
+        />,
+      );
+    });
+  };
+
   it("asks for the pushed list and the overview on mount", async () => {
+    linkCompanion();
     usePhoneHubStore.getState().applyConversations("192.168.1.50:5555", [
       {
         package: "app.example.chat",
@@ -268,6 +302,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
   });
 
   it("renders resolved overview data immediately on mount without waiting for poll tick", async () => {
+    linkCompanion();
     mockPhoneGetOverview.mockResolvedValueOnce({
       model: "Pixel 8",
       brand: "Google",
@@ -405,20 +440,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(mockSendFiles).not.toHaveBeenCalled();
 
     mockCanSendFiles.mockResolvedValue(true);
-    useAppStore.setState({
-      devices: useAppStore.getState().devices.map((d) => ({
-        ...d,
-        companion: {
-          deviceId: "abc",
-          name: "Phone",
-          connected: true,
-          rttMs: null,
-          debug: null,
-          foreignAdb: false,
-          linkQuestion: null,
-        },
-      })),
-    });
+    linkCompanion();
     await act(async () => root.unmount());
     root = createRoot(container);
     await act(async () => root.render(view));
@@ -485,6 +507,85 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(mockRepublish).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Offline — showing saved history");
     expect(container.textContent).toContain("Still encrypted locally");
+  });
+
+  describe("a phone on adb without a connected Companion", () => {
+    const line = "This phone's data comes through the Companion";
+
+    it("shows one line on Overview instead of empty cards, and asks the phone nothing", async () => {
+      await renderPhone("overview");
+      expect(container.textContent).toContain(line);
+      expect(container.textContent).toContain("pair it with this PC");
+      expect(container.textContent).toContain("Quick actions");
+      expect(container.textContent).not.toContain("Waiting for phone data");
+      expect(container.textContent).not.toContain("Sent by the Companion");
+      expect(mockRepublish).not.toHaveBeenCalled();
+      expect(mockPhoneGetOverview).not.toHaveBeenCalled();
+    });
+
+    it.each(["messages", "notifications", "gallery", "apps"] as const)(
+      "shows the shared empty state on %s, with a way to Overview",
+      async (tab) => {
+        const onSubTabChange = vi.fn();
+        await renderPhone(tab, onSubTabChange);
+        expect(container.textContent).toContain("Companion not connected");
+        expect(container.textContent).toContain(line);
+        const go = Array.from(container.querySelectorAll("button")).find(
+          (b) => b.textContent === "Go to Overview",
+        );
+        await act(async () => go!.click());
+        expect(onSubTabChange).toHaveBeenCalledWith("overview");
+        expect(mockRepublish).not.toHaveBeenCalled();
+        expect(mockPhoneGetOverview).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps the history saved on this PC readable", async () => {
+      useAppStore.setState({
+        savedDevices: [
+          {
+            id: "HW1",
+            hw_serial: "HW1",
+            label: "Saved",
+            host: "192.168.1.50",
+            port: 5555,
+            lastSerial: "192.168.1.50:5555",
+          },
+        ],
+        notificationStorage: {
+          ...DEFAULT_NOTIFICATION_STORAGE,
+          historyEnabled: true,
+          largeIncomeThresholdByCurrency: {},
+          perApp: {},
+        },
+      });
+      mockPhoneGetSavedNotificationDevices.mockResolvedValue(["HW1"]);
+      await renderPhone("notifications");
+      await act(async () => void (await Promise.resolve()));
+      expect(container.textContent).toContain("Showing saved history");
+      expect(container.textContent).toContain(line);
+      expect(container.textContent).not.toContain("Offline — showing saved history");
+      expect(mockPhoneGetNotificationHistory).toHaveBeenCalled();
+    });
+
+    it("keeps the Apps view when the link drops while it is open", async () => {
+      linkCompanion();
+      await renderPhone("apps");
+      await act(async () => {
+        useAppStore.setState({
+          devices: useAppStore.getState().devices.map((d) => ({
+            ...d,
+            companion: { ...d.companion!, connected: false },
+          })),
+        });
+      });
+      expect(container.textContent).not.toContain("Companion not connected");
+    });
+
+    it("opens Overview for a saved Files tab", async () => {
+      await renderPhone("files" as PhoneSubTab);
+      expect(container.textContent).toContain("Quick actions");
+    });
   });
 
   it("renders Money tab below Notifications and wires Settings navigation from setup state", async () => {
