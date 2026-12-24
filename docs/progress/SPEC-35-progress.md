@@ -188,6 +188,7 @@ Tried on emulators with made-up files only. The results of the emulator walk are
 - [x] (2026-12-24, wireless debugging off) App names and icons without `adb`
 - [ ] Copy in the Gallery (button and Ctrl+C): the photo pastes into a chat app and an editor the right way up, and as a file in Explorer. The clipboard write was only unit-tested around, never run
 - [ ] App icons show in Notifications, Messages and Money
+- [ ] Messages after 78c75c0: two replies in a row from the PC reach the same person, the chat keeps its name, and "Passed to <app>" goes away once the app shows the reply
 
 **PC to phone**
 - [ ] Files dropped on the Phone tab are in Download; two with the same name are both kept; the notice opens the folder
