@@ -493,7 +493,6 @@ function App() {
     loadControlConfig().then(setControlConfig).catch(() => {});
   }, [setControlConfig]);
 
-  // Load persisted quality settings + app prefs on launch; run the update check.
   // SPEC-37: automatic link, in the main window only. The tick comes from the backend
   // because WebView timers slow to once a minute while the window is hidden.
   useEffect(() => {
@@ -501,6 +500,7 @@ function App() {
     return () => void unlisten.then((stop) => stop()).catch(() => {});
   }, []);
 
+  // Load persisted quality settings + app prefs on launch; run the update check.
   useEffect(() => {
     loadModeDefaults()
       .then((m) => {

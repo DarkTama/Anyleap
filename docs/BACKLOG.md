@@ -31,8 +31,6 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Cursor smoothness on Linked PC during large outbound transfers**: pointer motion feels less smooth when the Linked PC sends large files to the Main PC than in the Main→Linked direction; profile QUIC pacing / datagram scheduling under load.
 - **Windows 11 top-level Explorer context menu entry**: add a packaged shell extension / sparse package so **Open on Linked PC** appears directly in the Windows 11 top-level context menu instead of under *Show more options*.
 - **Strict stream-to-offer binding**: bind incoming `DragFile` and `ClipFile` unidirectional QUIC streams strictly to active offer IDs and declared file sizes.
-- **Monitor position of a linked PC is lost on every reconnect** (reported 2026-12-24): only the side is saved (`anyleap_kvm_placement`, one value for all PCs); the exact position (`remote_origin`) is dropped on disconnect, and `connectPeer` in `src/stores/kvmStore.ts` computes a preset position again. Fix: save `remote_origin` per PC and restore it on connect, falling back to the side when a monitor layout changed. Found by reading the code; needs a two-PC test.
-- **Connect automatically to a known PC**: a per-PC setting, off by default, only for PCs already paired.
 - **Intermittent receiver-side Cancel**: investigate rare cases where transfer **Cancel** only took effect from the sender (could not reproduce during SPEC-25 verification).
 
 ## Settings redesign (SPEC-28)
@@ -54,6 +52,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
 - **Notice on the phone when debugging is turned off** (from Phase 1c): today only a row inside the Companion and a message on the PC say so.
 - **Suggest a mirror quality from the measured latency** (from Phase 1c): latency is shown, nothing suggests a preset yet.
+- **Old photo caches of the removed adb Gallery** (`photos/`, `phone_hub_thumbs/` in the app cache) are no longer used, capped or cleaned: delete them once after the update.
 - **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
 - **Phases 2–4:** offline Money sync; Gallery and Share Sheet; camera and view-only mirror. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
