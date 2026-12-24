@@ -161,9 +161,10 @@ export function CompanionInstallCard({
     }
   }, [serial, state]);
 
-  // Without adb there is nothing to press: only an outdated app is worth saying.
+  // Without adb there is nothing to press: only the version is worth saying.
   const noAdb = isCompanionSerial(serial);
-  if (noAdb && state?.state !== "outdated") return null;
+  const upToDate = state?.state === "current" || state?.state === "newer";
+  if (noAdb && state?.state !== "outdated" && !upToDate) return null;
 
   const name = deviceName || "this phone";
   const heading = (text: string, tone = "text-text-strong") => (
@@ -237,6 +238,13 @@ export function CompanionInstallCard({
             : "Your data on the phone stays."}
         </p>
         {!noAdb && button("Update", () => void install())}
+      </>
+    );
+  } else if (upToDate && !inPairing) {
+    content = (
+      <>
+        {heading("Companion is up to date")}
+        <p className="mt-0.5 text-xs text-text-muted">Version {state.installed}</p>
       </>
     );
   } else if (state?.state === "unsupported" && !inPairing) {

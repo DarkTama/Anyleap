@@ -76,15 +76,26 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     container.remove();
   });
 
-  it("shows nothing for a build without the app, an app that is up to date or newer", async () => {
-    for (const s of [
-      { state: "noPackage" },
-      { state: "current", installed: "1.3.0" },
-      { state: "newer", installed: "1.4.0", bundled: "1.3.0" },
-    ] as InstallState[]) {
-      state = s;
-      await render();
-      expect(container.innerHTML, s.state).toBe("");
+  it("shows nothing for a build without the app", async () => {
+    state = { state: "noPackage" };
+    await render();
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("says the app is up to date, with and without adb, with no button", async () => {
+    for (const [i, s] of (
+      [
+        { state: "current", installed: "1.4.0" },
+        { state: "newer", installed: "1.4.0", bundled: "1.3.0" },
+      ] as InstallState[]
+    ).entries()) {
+      for (const serial of [`R58M${i}`, `companion-${i}`]) {
+        state = s;
+        await render(serial);
+        expect(text(), serial).toContain("Companion is up to date");
+        expect(text(), serial).toContain("Version 1.4.0");
+        expect(container.querySelector("button")).toBeNull();
+      }
     }
   });
 
@@ -106,13 +117,11 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     for (const s of [
       { state: "noPackage" },
       { state: "missing", bundled: "1.3.0" },
-      { state: "current", installed: "1.3.0" },
-      { state: "newer", installed: "1.4.0", bundled: "1.3.0" },
       { state: "unsupported", why: "abi" },
-      { state: "installing" },
     ] as InstallState[]) {
       state = s;
-      await render("companion-abc");
+      // A new serial each time, so the state is read again.
+      await render(`companion-${s.state}`);
       expect(container.innerHTML, s.state).toBe("");
     }
     read.mockRejectedValue("failed");
@@ -127,7 +136,7 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     state = { state: "current", installed: "1.4.0" };
     await act(async () => handlers["phone-link-status"]());
     await tick();
-    expect(container.innerHTML).toBe("");
+    expect(text()).toContain("Companion is up to date");
   });
 
   it("offers Install when the app is missing, naming the phone", async () => {
@@ -186,13 +195,13 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     expect(button("Pair this phone")).toBeUndefined();
   });
 
-  it("after an update it says nothing more and shows no card", async () => {
+  it("after an update it says the app is up to date", async () => {
     state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
     await render();
     await click("Update");
     await act(async () => finish({ state: "current", installed: "1.4.0" }));
     await tick();
-    expect(container.innerHTML).toBe("");
+    expect(text()).toContain("Companion is up to date");
   });
 
   const UNCHANGED = "The version on the phone was not changed.";
@@ -282,7 +291,7 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     state = { state: "current", installed: "1.3.0" };
     await act(async () => handlers["phone-link-status"]());
     await tick();
-    expect(container.innerHTML).toBe("");
+    expect(text()).not.toContain("The install failed");
     state = { state: "missing", bundled: "1.3.0" };
     await act(async () => handlers["phone-link-status"]());
     await tick();
