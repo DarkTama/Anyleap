@@ -78,6 +78,8 @@ Settled: `transferFolders` in `settings.json` + `src-tauri/src/transfer_paths.rs
 
 ## Optional Android Companion (SPEC-35)
 
+Cutover (2026-12-24, on `feat/spec35-companion`, unreleased): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection.
+
 Settled: zero-install ADB stays the default; an optional **AnyLeap Companion** app shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008). Phase 0 (crate and Android `arm64-v8a` build pipeline) is implemented; Phases 1–4 are open.
 
 ## Milestones

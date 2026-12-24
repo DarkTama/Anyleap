@@ -1,6 +1,6 @@
 # ADR-0009: Companion-Primary Phone Hub
 
-- **Status:** Accepted (2026-12-04)
+- **Status:** Accepted (2026-12-04); cutover implemented 2026-12-24 on the integration branch, not yet released
 - **Deciders:** AnyLeap maintainers
 - **Related:** [ADR-0008](0008-android-companion-shared-rust-proto.md) (partially superseded), [ADR-0007](0007-dpapi-encrypted-notification-store.md), [SPEC-35](../specs/SPEC-35-android-companion.md), [design](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md)
 

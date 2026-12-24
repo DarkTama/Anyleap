@@ -275,10 +275,16 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Companion install over `adb` from the desktop — plan `docs/superpowers/plans/2026-12-23-spec35-phase5a-companion-install.md`. Before the first build that keeps real Money history on the phone: the maintainer settles the signing key, because another key cannot replace the installed app without losing that history
 - [x] Emulator proof of the install (Phase 5a Task 4, release build, API 36, 34 and 30, runs 51411786578 and 51412403749): an emulator without the app gets the bundled version from the PC code, the PC opens it, it pairs and the PC shows it connected; an APK with another key is refused and the installed app stays unchanged (path, install times, signature; the files inside could not be read in a release build). The walk granted the onboarding permissions with shell commands, not through the Settings screens; the install card itself was not clicked.
 - [x] Guide for the signing key and the four secrets: `docs/RELEASING.md` (the release workflow with real secrets has not run)
-- [ ] Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `phone_link/end_dnd.rs`, which the Do Not Disturb card uses to end what the user turned on or a running schedule (only while `adb` is already connected)
-- [ ] Remove the integration-branch CI push triggers
-- [ ] Docs sync (README, CONTEXT, PLAN/BACKLOG, QUEUE)
+- [x] (2026-12-24, automated tests only) Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `phone_link/end_dnd.rs`, which the Do Not Disturb card uses to end what the user turned on or a running schedule (only while `adb` is already connected). Messages, Notifications, Gallery and Apps of a phone without a connected Companion show one shared line on how to connect it; saved history and Money stay readable
+- [ ] Remove the integration-branch CI push triggers (made as a separate commit; pushed only with the final PR, CI has to run on the branch until then)
+- [x] (2026-12-24) Docs sync (README, CONTEXT, PLAN/BACKLOG, privacy audit, manual checklist)
 - [ ] Final PR to `main`
+
+### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)
+- [ ] With the Companion connected: Overview, Messages, Notifications, Gallery and Apps fill from the phone alone
+- [ ] A phone on `adb` without a connected Companion: the Overview line and the empty state read correctly; saved history and Money are still there
+- [ ] Mirror, Flex, Audio only, Camera Studio and file drop on a mirror window work as before, with and without the Companion
+- [ ] Do Not Disturb: the card, the control bar and the command palette switch it through the Companion
 
 ### v2
 - [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (`StreamKind::VideoH264`)

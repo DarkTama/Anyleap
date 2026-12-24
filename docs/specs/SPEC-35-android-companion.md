@@ -1,6 +1,6 @@
 # SPEC-35: Android Companion App & Companion-Primary Phone Hub
 
-> **Status:** Accepted — revised 2026-12-04 (Companion-primary); Phase 0 implemented
+> **Status:** Accepted — revised 2026-12-04 (Companion-primary); cutover implemented 2026-12-24 on `feat/spec35-companion`, not yet released
 > **Scope:** `crates/anyleap-proto/`, `android-companion/`, `src-tauri/src/phone_link/`, `src-tauri/src/phone_hub/`, `src/components/phone/`, `.github/workflows/android-ci.yml`
 > **Design (detail):** [Companion-primary Phone Hub design](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md)
 > **Related:** [ADR-0009](../adr/0009-companion-primary-phone-hub.md), [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md), [ADR-0003](../adr/0003-quic-transport-for-computer-link.md), [ADR-0007](../adr/0007-dpapi-encrypted-notification-store.md), [SPEC-19](SPEC-19-computer-link-pairing.md), [SPEC-31](SPEC-31-default-transfer-folders.md), [SPEC-32](SPEC-32-native-virtual-camera.md), [SPEC-33](SPEC-33-notifications-and-money.md)

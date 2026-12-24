@@ -1,6 +1,6 @@
 # SPEC-33: Notification Tidy-Up, Per-App Retention, and Money Dashboard
 
-> **Status:** Phases 1–3 Implemented (2026-11-26); Phase 4 Draft
+> **Status:** Phases 1–3 Implemented (2026-11-26); Phase 4 Draft. SPEC-35 removed the `adb` poll, and with it `N-02` and `N-03`; notifications now come from the Companion
 > **Scope:** Phone Hub notifications (`src/components/phone/NotificationsView.tsx`, `src/components/phone/MoneyView.tsx`, `src/components/phone/PhoneView.tsx`, `src/stores/phoneHubStore.ts`), backend notification store, DPAPI vault, transaction parser & transfer matcher (`src-tauri/src/phone_files.rs`, `src-tauri/src/phone_hub/`), and Settings (`src/components/settings/`).
 > **Related:** SPEC-21 (Phone Files & Notifications), SPEC-26 (Ink & Gold Theme), SPEC-27 (Phone Hub), SPEC-28 (Settings Redesign), SPEC-31 (Default Transfer Folders), ADR-0007 (DPAPI Encrypted Notification Store).
 > **Plan:** `docs/superpowers/plans/2026-11-25-spec33-notifications-money.md`
