@@ -52,6 +52,16 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
 - **Phases 2–4:** offline Money sync; Gallery, Files and Share Sheet; camera and view-only mirror.
 
+## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)
+
+Not decided yet; brainstorm and mock up first. The rule packs (generic rules plus the user's own rules file) already exist.
+
+- **Semi-automatic learning**: mark a notification that has an amount but matches no rule ("New format"); suggest amount, direction and merchant; the user corrects or confirms. The new rule is tried on that app's other notifications before it is used. Never fully automatic: a promotion read as income is worse than an unread row.
+- **Submit a format (opt-in, per submission)**: only the pattern is sent, never the notification. Sanitising works by allow-list: everything becomes a placeholder except known common words. The user sees exactly what is sent and sends it themselves.
+- **Suggested road**: a prefilled GitHub issue, so no server is needed. It is public, needs an account and shows which app the user has; the screen must say so.
+- Submissions are reviewed before they reach everyone. Limit and check submitted patterns.
+- **Open**: the no-third-party-names rule against rules bound to one app; whether store policy allows it for notification data.
+
 ## Dependencies
 
 Planned manual major upgrades (require two-PC testing and/or release verification):
