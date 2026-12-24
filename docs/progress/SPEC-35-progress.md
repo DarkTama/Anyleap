@@ -152,8 +152,8 @@ Tried on an Android 16 emulator with made-up rows only. Nothing below was checke
 
 **Before a Phase 3 desktop build is installed** (the first connection changes the real Money vault):
 - [ ] One real notification read over `adb` and through the Companion gives the same identity (compare ids only)
-- [ ] The merge is run on a copy of the vault in a temporary folder; only counts are compared
-- [ ] A copy of the vault is kept
+- [x] The merge is run on a copy of the vault in a temporary folder; only counts are compared (2026-12-24: load and save, an empty phone, one new row, a twin of every row, the same twins again; nothing lost or doubled. The copy had no bills, nicknames or hand edits, and the twins were built from the rows, so the identity check above is still needed)
+- [x] A copy of the vault is kept (2026-12-24)
 
 **With the phone:**
 - [ ] Notification text of each configured Money app is the same over both roads. **This gates the cutover**
