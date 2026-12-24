@@ -61,6 +61,14 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
 - **Phases 2–4:** offline Money sync; Gallery and Share Sheet; camera and view-only mirror. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
 
+## KVM (from the audit, SPEC-37)
+
+- **Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.
+- **Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).
+- **UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.
+- **Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.
+- **Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.
+
 ## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)
 
 Not decided yet; brainstorm and mock up first. The rule packs (generic rules plus the user's own rules file) already exist.
