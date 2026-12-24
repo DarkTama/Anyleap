@@ -6,7 +6,7 @@ use super::protocol::{
     TransferEvent, UdpMouseDelta,
 };
 use rand::{rngs::OsRng, Rng};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
@@ -48,9 +48,44 @@ struct ServerContext {
     audio_out_tx: broadcast::Sender<bytes::Bytes>,
     // --- /SPEC-25b ---
     unlinked: Arc<Mutex<HashSet<String>>>,
+    /// Newest connection of each controller, by `stable_id`.
+    current: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl ServerContext {
+    /// Makes `conn_id` the session of `computer_id`. A controller that restarted is back
+    /// before its dead session times out: that one ends here, so that its late end cannot
+    /// take the new session down with it.
+    fn begin_session(&self, computer_id: &str, conn_id: usize, hello: Option<KvmPacket>) {
+        let mut current = self.current.lock().unwrap();
+        if current.insert(computer_id.to_string(), conn_id).is_some() {
+            self.unlinked.lock().unwrap().remove(computer_id);
+            let _ = self.incoming_tx.send(KvmPacket::PeerDisconnected {
+                computer_id: computer_id.to_string(),
+            });
+        }
+        if let Some(hello) = hello {
+            let _ = self.incoming_tx.send(hello);
+        }
+    }
+
+    /// Reports the end of a session unless a newer one has replaced it.
+    fn end_session(&self, computer_id: String, conn_id: usize, unlinked: bool) {
+        let mut current = self.current.lock().unwrap();
+        if current.get(&computer_id) != Some(&conn_id) {
+            return;
+        }
+        current.remove(&computer_id);
+        if unlinked {
+            self.unlinked.lock().unwrap().insert(computer_id.clone());
+        } else {
+            self.unlinked.lock().unwrap().remove(&computer_id);
+        }
+        let _ = self
+            .incoming_tx
+            .send(KvmPacket::PeerDisconnected { computer_id });
+    }
+
     fn check_pin(&self, attempt: &str) -> bool {
         // Whole check runs under the PIN lock so parallel attempts cannot exceed the limit.
         let mut pin = self.security_pin.lock().unwrap();
@@ -170,6 +205,7 @@ pub async fn start_kvm_server(
         audio_out_tx: audio_out_tx.clone(),
         // --- /SPEC-25b ---
         unlinked: Arc::clone(&unlinked),
+        current: Arc::default(),
     };
 
     tokio::spawn(async move {
@@ -275,15 +311,22 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                     address: remote_ip,
                 });
             }
-            let _ = ctx.incoming_tx.send(KvmPacket::Pair {
-                computer_id,
-                name,
-                pin: String::new(),
-                monitors,
-            });
+            ctx.begin_session(
+                &computer_id.clone(),
+                conn.stable_id(),
+                Some(KvmPacket::Pair {
+                    computer_id,
+                    name,
+                    pin: String::new(),
+                    monitors,
+                }),
+            );
         }
         other if trusted => {
             peer_computer_id = trusted_entry.as_ref().map(|p| p.computer_id.clone());
+            if let Some(id) = &peer_computer_id {
+                ctx.begin_session(id, conn.stable_id(), None);
+            }
             if let Some(mut entry) = trusted_entry {
                 if entry.address != remote_ip {
                     entry.address = remote_ip;
@@ -606,14 +649,7 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
     };
     conn.close(0u32.into(), reason);
     if let Some(computer_id) = peer_computer_id {
-        if unlinked_by_peer {
-            ctx.unlinked.lock().unwrap().insert(computer_id.clone());
-        } else {
-            ctx.unlinked.lock().unwrap().remove(&computer_id);
-        }
-        let _ = ctx
-            .incoming_tx
-            .send(KvmPacket::PeerDisconnected { computer_id });
+        ctx.end_session(computer_id, conn.stable_id(), unlinked_by_peer);
     } else {
         let _ = ctx.incoming_tx.send(KvmPacket::SessionDisconnect);
     }
@@ -1317,6 +1353,45 @@ mod tests {
         drop(c);
         let id = peer_gone(&mut rx).await;
         assert!(!r.srv.take_unlinked(&id));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn the_late_end_of_a_replaced_session_leaves_the_new_one_alone() {
+        let r = rig("replaced-session").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let old = connect(&r, Some(r.srv.pin())).await.unwrap();
+        old.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        // The controller restarted: it is back while the dead session still counts.
+        let new = connect(&r, None).await.unwrap();
+        new.send_packet(key(2)).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Ok(KvmPacket::PeerDisconnected { .. })) => seen.push("gone"),
+                Ok(Ok(KvmPacket::Pair { .. })) => seen.push("here"),
+                Ok(Ok(KvmPacket::KeyEvent { .. })) => break,
+                Ok(Ok(_)) => {}
+                other => panic!("expected the new session, got {other:?}"),
+            }
+        }
+        assert_eq!(seen, ["gone", "here"]);
+
+        drop(old);
+        let late = timeout(Duration::from_millis(500), async {
+            loop {
+                if let Ok(KvmPacket::PeerDisconnected { .. }) = rx.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(late.is_err(), "the old session must end silently");
+
+        drop(new);
+        peer_gone(&mut rx).await;
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
