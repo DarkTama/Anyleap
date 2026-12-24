@@ -2239,6 +2239,13 @@ async fn settings_arrive_and_survive_link_loss() {
     .await;
 }
 
+/// The apps the phone behind `serial` has turned off.
+fn turned_off(link: &PhoneLink, serial: &str) -> Vec<String> {
+    let settings = link.settings(serial).expect("a stored list");
+    let off = settings.apps.into_iter().filter(|a| !a.forwarded);
+    off.map(|a| a.package).collect()
+}
+
 #[tokio::test]
 async fn no_list_yet_means_no_settings() {
     let (desk, _phone, _states, _paired) = paired_desk().await;
@@ -2254,10 +2261,7 @@ async fn settings_survive_restart() {
     let s = again.settings(&serial).expect("stored list");
     assert_eq!(s.apps.len(), 2);
     assert!(!s.can_manage && !s.connected);
-    assert_eq!(
-        again.blocked_packages(&serial),
-        ["p.off".to_string()].into()
-    );
+    assert_eq!(turned_off(&again, &serial), ["p.off"]);
     assert!(desk.dir.join("forwarding.json").exists());
     // After a restart adb is listed again, and its alias leads to the same list.
     again
@@ -2269,7 +2273,7 @@ async fn settings_survive_restart() {
         state: "device".into(),
         ..Default::default()
     }]);
-    assert_eq!(again.blocked_packages("USB1"), ["p.off".to_string()].into());
+    assert_eq!(turned_off(&again, "USB1"), ["p.off"]);
 }
 
 #[tokio::test]
@@ -2278,7 +2282,7 @@ async fn unpair_deletes_the_stored_list() {
     desk.link.unpair(&id).await.unwrap();
     assert_eq!(desk.link.settings(&serial), None);
     let again = PhoneLink::new(&desk.dir, free_port(), |_| {}).unwrap();
-    assert!(again.blocked_packages(&serial).is_empty());
+    assert_eq!(again.settings(&serial), None);
     assert!(!std::fs::read_to_string(desk.dir.join("forwarding.json"))
         .unwrap_or_default()
         .contains("p.off"));
@@ -2359,7 +2363,7 @@ async fn nothing_is_stored_optimistically() {
 }
 
 #[tokio::test]
-async fn blocked_packages_resolves_adb_alias_while_offline() {
+async fn settings_resolve_every_adb_alias_while_offline() {
     let (desk, phone, _states, _paired, id, _serial) = with_settings(false).await;
     desk.link
         .store
@@ -2376,12 +2380,11 @@ async fn blocked_packages_resolves_adb_alias_while_offline() {
     }]);
     phone.shutdown();
     until("offline", || !desk.link.phones()[0].connected).await;
-    let blocked: std::collections::HashSet<String> = ["p.off".to_string()].into();
     for alias in ["USB1", "HW1", "10.0.0.9:5555", &format!("companion-{id}")] {
-        assert_eq!(desk.link.blocked_packages(alias), blocked, "{alias}");
+        assert_eq!(turned_off(&desk.link, alias), ["p.off"], "{alias}");
     }
     // A phone that is not paired is unaffected.
-    assert!(desk.link.blocked_packages("OTHER").is_empty());
+    assert_eq!(desk.link.settings("OTHER"), None);
 }
 
 #[tokio::test]

@@ -1,4 +1,3 @@
-import { reportDeviceError } from "@/lib/deviceHealth";
 import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
@@ -25,8 +24,7 @@ import {
   phoneGetConversations,
   phoneGetOverview,
   phoneGetSavedNotificationDevices,
-  phoneHubUnwatch,
-  phoneHubWatch,
+  phoneRepublishNotifications,
 } from "@/services/phoneHubService";
 import {
   getTotalUnreadMessages,
@@ -57,8 +55,6 @@ interface PhoneViewProps {
   selectedSerial: string | null;
   onSelectSerial: (serial: string) => void;
   notifications: PhoneHubNotification[];
-  notificationsLoading: boolean;
-  notificationsError: string | null;
   onRefreshNotifications: () => void;
   onOpenSettings?: () => void;
   onOpenPair?: () => void;
@@ -101,8 +97,6 @@ export function PhoneView({
   selectedSerial,
   onSelectSerial,
   notifications,
-  notificationsLoading,
-  notificationsError,
   onRefreshNotifications,
   onOpenSettings,
   onOpenPair,
@@ -275,18 +269,13 @@ export function PhoneView({
     return () => clearInterval(id);
   }, [subTab]);
 
-  // Watch/unwatch backend phone hub + hydrate initial overview & conversations
+  // Hydrate from what the phone's Companion last sent.
   useEffect(() => {
     if (!activeSerial || isOffline) return;
     let cancelled = false;
 
-    void phoneHubWatch(activeSerial, ["overview", "notifications"]).catch(() => {});
-    phoneGetOverview(activeSerial, true)
-      .catch(async (firstErr) => {
-        // Dropped wireless transport: reconnect via mDNS, then retry once.
-        if (!(await reportDeviceError(firstErr, activeSerial))) throw firstErr;
-        return phoneGetOverview(activeSerial, true);
-      })
+    void phoneRepublishNotifications(activeSerial).catch(() => {});
+    phoneGetOverview(activeSerial)
       .then((ov) => {
         if (!cancelled) applyOverview(activeSerial, ov);
       })
@@ -299,7 +288,6 @@ export function PhoneView({
 
     return () => {
       cancelled = true;
-      void phoneHubUnwatch(activeSerial).catch(() => {});
     };
   }, [activeSerial, isOffline, applyOverview, applyConversations]);
 
@@ -492,8 +480,6 @@ export function PhoneView({
                 isOffline={isOffline}
                 noAdb={noAdb}
                 notifications={notifications}
-                loading={notificationsLoading}
-                error={notificationsError}
                 onRefresh={onRefreshNotifications}
                 onOpenSettings={onOpenSettings}
               />

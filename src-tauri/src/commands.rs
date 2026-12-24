@@ -784,7 +784,7 @@ async fn list_devices_with_mdns(
     };
     if raw.is_empty() {
         // --- SPEC-27a ---
-        crate::phone_hub::poller::reconcile_connected_serials(app, &[]);
+        crate::phone_hub::feed::reconcile_connected_serials(app, &[]);
         // --- end SPEC-27a ---
         return Ok((Vec::new(), mdns));
     }
@@ -820,8 +820,7 @@ async fn list_devices_with_mdns(
         .filter(|d| d.state == "device")
         .map(|d| d.serial.clone())
         .collect();
-    crate::phone_hub::poller::reconcile_connected_serials(app, &live_serials);
-    crate::phone_hub::apps::trigger_apps_prefetch_for_serials(app, &live_serials);
+    crate::phone_hub::feed::reconcile_connected_serials(app, &live_serials);
     // --- end SPEC-27a ---
     for dead in &merged.dead_serials {
         let targets = disconnect_candidates(dead, &mdns, &live_transports);
@@ -3045,7 +3044,7 @@ pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Resul
     let targets = disconnect_candidates(&target, &mdns, &[]);
     adb_disconnect(&target, targets, |t| run_adb_disconnect(app.clone(), t)).await?;
     // --- SPEC-27a ---
-    crate::phone_hub::poller::on_disconnect(&app, &target);
+    crate::phone_hub::feed::on_disconnect(&app, &target);
     // --- end SPEC-27a ---
     Ok(())
 }
@@ -5794,12 +5793,6 @@ mod call_state_tests {
 }
 
 // --- SPEC-27a ---
-pub(crate) async fn spec27_adb_cmd(
-    app: &AppHandle,
-) -> Result<tauri_plugin_shell::process::Command, String> {
-    adb_cmd(app).await
-}
-
 pub(crate) async fn spec27_scrcpy_cmd(
     app: &AppHandle,
 ) -> Result<tauri_plugin_shell::process::Command, String> {

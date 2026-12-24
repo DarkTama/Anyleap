@@ -11,7 +11,6 @@ import { TimelineDrawer } from "@/components/deck/TimelinePanel";
 import { PairDialog } from "@/components/PairDialog";
 import { useAppStore } from "@/store/useAppStore";
 import {
-  getDeviceNotifications,
   getDefaultTransferFolders,
   listSessions,
   onMirrorNotice,
@@ -39,7 +38,7 @@ import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDe
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
-import { deviceHealth, reportDeviceError } from "@/lib/deviceHealth";
+import { deviceHealth } from "@/lib/deviceHealth";
 import {
   isPermissionGranted,
   requestPermission,
@@ -72,9 +71,7 @@ import {
 import {
   onPhoneNotifications,
   phoneGetSavedNotificationPackages,
-  phoneHubSetSettings,
-  phoneHubUnwatch,
-  phoneHubWatch,
+  phoneRepublishNotifications,
   phoneSetNotificationStorageConfig,
 } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -130,8 +127,6 @@ function App() {
   const [phoneSubTab, setPhoneSubTab] = useState<PhoneSubTab>("overview");
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<SettingsFocusTarget | null>(null);
   const [selectedPhoneSerial, setSelectedPhoneSerial] = useState<string | null>(null);
-  const [notificationsLoading, setNotificationsLoading] = useState(false);
-  const [notificationsError, setNotificationsError] = useState<string | null>(null);
   const seenNotifKeysBySerialRef = useRef<Map<string, Set<string>>>(new Map());
   const prevOnlineSerialsRef = useRef<Set<string>>(new Set());
   const [pairOpen, setPairOpen] = useState(false);
@@ -155,8 +150,6 @@ function App() {
     (s) => s.status.allow_control ?? s.status.is_host_running
   );
 
-  const desktopNotifications = useAppStore((s) => s.appPrefs.desktopNotifications);
-  const notificationStorage = useAppStore((s) => s.notificationStorage);
   const onlineDevices = devices.filter((d) => d.state === "device");
   // SPEC-35: a Companion-only phone has notifications too. The cleanup below stays on adb
   // devices, so a link that reconnects does not announce its notifications again.
@@ -173,36 +166,6 @@ function App() {
   );
   const applyNotifications = usePhoneHubStore((s) => s.applyNotifications);
   const markSerialDisconnected = usePhoneHubStore((s) => s.markSerialDisconnected);
-  const notificationPollSecs = usePhoneHubStore((s) => s.notificationPollSecs);
-
-  const fetchPhoneNotifications = useCallback(async () => {
-    if (!activePhoneSerial) return;
-    setNotificationsLoading(true);
-    setNotificationsError(null);
-    try {
-      let list;
-      try {
-        list = await getDeviceNotifications(activePhoneSerial);
-      } catch (firstErr) {
-        if (!(await reportDeviceError(firstErr, activePhoneSerial))) throw firstErr;
-        list = await getDeviceNotifications(activePhoneSerial);
-      }
-      const normalized: PhoneHubNotification[] = list.map((n) => ({
-        key: n.key,
-        package: n.package,
-        appLabel: n.app_label || n.package,
-        title: n.title,
-        text: n.text,
-        postedUnix: n.posted_unix,
-        dismissable: n.dismissable,
-      }));
-      applyNotifications(activePhoneSerial, normalized);
-    } catch (e) {
-      setNotificationsError(String(e));
-    } finally {
-      setNotificationsLoading(false);
-    }
-  }, [activePhoneSerial, applyNotifications]);
 
   // Clear per-serial memory-only state when a phone disconnects
   useEffect(() => {
@@ -216,16 +179,12 @@ function App() {
     prevOnlineSerialsRef.current = current;
   }, [onlineDevices, markSerialDisconnected]);
 
-  // Load persisted Phone Hub settings and push poll interval to backend
+  // Load persisted Phone Hub settings
   useEffect(() => {
     void usePhoneHubStore.getState().loadPersistedSettings();
   }, []);
 
-  useEffect(() => {
-    void phoneHubSetSettings(notificationPollSecs).catch(() => {});
-  }, [notificationPollSecs]);
-
-  // Subscribe to backend phone-notifications events (replaces frontend 10s polling)
+  // What the Companions push: the list, and a toast for what is new.
   useEffect(() => {
     const unlistenPromise = onPhoneNotifications(async ({ serial, items }) => {
       applyNotifications(serial, items);
@@ -283,25 +242,6 @@ function App() {
   useCompanionEvents(
     activeTab === "devices" || (activeTab === "phone" && phoneSubTab === "overview"),
   );
-
-  // Keep notification polling active in background when desktopNotifications OR (historyEnabled && backgroundCapture) is enabled and Phone tab is closed
-  useEffect(() => {
-    const backgroundCaptureActive =
-      notificationStorage.historyEnabled && notificationStorage.backgroundCapture;
-    if (!activePhoneSerial || (!desktopNotifications && !backgroundCaptureActive) || activeTab === "phone") {
-      return;
-    }
-    void phoneHubWatch(activePhoneSerial, ["notifications"]).catch(() => {});
-    return () => {
-      void phoneHubUnwatch(activePhoneSerial).catch(() => {});
-    };
-  }, [
-    activePhoneSerial,
-    desktopNotifications,
-    notificationStorage.historyEnabled,
-    notificationStorage.backgroundCapture,
-    activeTab,
-  ]);
 
   // Event listeners + initial hydrate.
   useEffect(() => {
@@ -1238,9 +1178,9 @@ function App() {
             selectedSerial={selectedPhoneSerial ?? activePhoneSerial}
             onSelectSerial={setSelectedPhoneSerial}
             notifications={phoneNotifications}
-            notificationsLoading={notificationsLoading}
-            notificationsError={notificationsError}
-            onRefreshNotifications={() => void fetchPhoneNotifications()}
+            onRefreshNotifications={() => {
+              if (activePhoneSerial) void phoneRepublishNotifications(activePhoneSerial).catch(() => {});
+            }}
             onOpenPair={() => setPairOpen(true)}
             onOpenSettings={() => {
               setSettingsFocusTarget({

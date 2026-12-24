@@ -124,7 +124,6 @@ export interface PhoneAudioStateEvent {
   playing: boolean;
 }
 
-export type PhoneHubSection = "overview" | "notifications";
 
 export interface StoredNotification {
   dedupeId: string;

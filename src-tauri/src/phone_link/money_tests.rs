@@ -1,8 +1,8 @@
 //! The merge rules, on made-up rows and without a disk.
 use super::*;
 use crate::phone_files::parse_dumpsys_notifications_rich;
+use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::money::{load_rules_for_dir, parse_notification_for_sources};
-use crate::phone_hub::poller::PhoneHubNotification;
 use anyleap_proto::money::book::MoneyBook;
 use anyleap_proto::money::parse::ParsedMoneyOutcome;
 use anyleap_proto::money::types::{

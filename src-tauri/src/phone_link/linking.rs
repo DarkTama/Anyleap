@@ -24,13 +24,11 @@ pub fn companion_serial(device_id: &str) -> String {
 /// Commands that answer for a `companion-` serial without running adb.
 const SERVES_COMPANION: &[&str] = &[
     "phone_get_overview",
-    "phone_hub_watch",
-    "phone_hub_unwatch",
-    "get_device_notifications",
     "phone_get_conversations",
     "phone_mark_conversation_read",
     "phone_get_notification_history",
     "phone_link_dismiss",
+    "phone_link_republish",
     "phone_link_reply",
     "phone_link_settings",
     "phone_link_set_forwarding",
@@ -495,7 +493,7 @@ mod tests {
     fn companion_serial_guard_lets_notification_commands_through() {
         use serde_json::json;
         for command in [
-            "get_device_notifications",
+            "phone_link_republish",
             "phone_get_conversations",
             "phone_mark_conversation_read",
             "phone_link_dismiss",

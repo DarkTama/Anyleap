@@ -13,7 +13,6 @@ import type {
   MdnsService,
   OpenAppResult,
   MirrorRect,
-  PhoneNotification,
   ReconnectResult,
   ReconnectTarget,
   SessionExited,
@@ -329,8 +328,6 @@ export const runConnectionDoctor = (serial?: string | null) =>
 
 
 
-export const getDeviceNotifications = (serial: string) =>
-  invoke<PhoneNotification[]>("get_device_notifications", { serial });
 
 // --- ADB Quick Actions Pack (SPEC-20) ---
 

@@ -144,12 +144,8 @@ pub fn run() {
             kvm::dragdrop::kvm_set_files_settings,
             kvm::commands::kvm_fetch_clip,
             // --- end SPEC-25a ---
-            phone_files::get_device_notifications,
             // --- SPEC-27a ---
-            phone_hub::poller::phone_hub_watch,
-            phone_hub::poller::phone_hub_unwatch,
-            phone_hub::poller::phone_hub_set_settings,
-            phone_hub::poller::phone_get_overview,
+            phone_hub::feed::phone_get_overview,
             phone_hub::apps::phone_list_apps,
             phone_hub::apps::phone_open_app,
             phone_hub::apps::phone_get_pinned_apps,
@@ -208,6 +204,7 @@ pub fn run() {
             phone_link::transfers::phone_link_cancel_transfer,
             phone_link::transfers::phone_link_can_send_files,
             phone_link::notifs::phone_link_dismiss,
+            phone_link::notifs::phone_link_republish,
             phone_link::notifs::phone_link_reply,
             phone_link::dnd::phone_link_dnd,
             phone_link::install::phone_link_install_state,

@@ -8,17 +8,8 @@ import type {
 
 const KEY_MUTED_PACKAGES = "phoneHubMutedPackages";
 const KEY_SENSITIVE_PACKAGES = "phoneHubSensitivePackages";
-const KEY_POLL_SECS = "phoneHubNotificationPollSecs";
 const KEY_GALLERY_DOWNLOAD_DIR = "phoneHubLastGalleryDownloadDir";
 const KEY_GALLERY_BLUR_THUMBS = "phoneHubBlurThumbnails";
-
-export const DEFAULT_NOTIFICATION_POLL_SECS = 10;
-export const MIN_NOTIFICATION_POLL_SECS = 5;
-
-export function clampPollSecs(secs: number): number {
-  if (!Number.isFinite(secs)) return DEFAULT_NOTIFICATION_POLL_SECS;
-  return Math.max(MIN_NOTIFICATION_POLL_SECS, Math.round(secs));
-}
 
 async function persistValue<T>(key: string, value: T): Promise<void> {
   try {
@@ -39,7 +30,6 @@ export interface PhoneHubState {
   mutedPackages: string[];
   sensitivePackages: string[];
   hiddenNotificationIds: string[];
-  notificationPollSecs: number;
   lastGalleryDownloadDir: string | null;
   blurThumbnails: boolean;
   settingsLoaded: boolean;
@@ -64,7 +54,6 @@ export interface PhoneHubState {
   hideNotificationLocal: (id: string) => void;
   hideNotificationsLocal: (ids: string[]) => void;
   unhideAllLocal: () => void;
-  setNotificationPollSecs: (secs: number) => void;
   setLastGalleryDownloadDir: (dir: string | null) => void;
   setBlurThumbnails: (blur: boolean) => void;
   loadPersistedSettings: () => Promise<void>;
@@ -82,7 +71,6 @@ const initialDataState = {
   mutedPackages: [] as string[],
   sensitivePackages: [] as string[],
   hiddenNotificationIds: [] as string[],
-  notificationPollSecs: DEFAULT_NOTIFICATION_POLL_SECS,
   lastGalleryDownloadDir: null as string | null,
   blurThumbnails: false,
   settingsLoaded: false,
@@ -225,12 +213,6 @@ export const usePhoneHubStore = create<PhoneHubState>((set, get) => ({
 
   unhideAllLocal: () => set({ hiddenNotificationIds: [] }),
 
-  setNotificationPollSecs: (secs) => {
-    const clamped = clampPollSecs(secs);
-    set({ notificationPollSecs: clamped });
-    void persistValue(KEY_POLL_SECS, clamped);
-  },
-
   setLastGalleryDownloadDir: (dir) => {
     set({ lastGalleryDownloadDir: dir });
     void persistValue(KEY_GALLERY_DOWNLOAD_DIR, dir);
@@ -246,7 +228,6 @@ export const usePhoneHubStore = create<PhoneHubState>((set, get) => ({
       const store = await getSharedStore();
       const muted = await store.get<string[]>(KEY_MUTED_PACKAGES);
       const sensitive = await store.get<string[]>(KEY_SENSITIVE_PACKAGES);
-      const pollSecs = await store.get<number>(KEY_POLL_SECS);
       const downloadDir = await store.get<string | null>(KEY_GALLERY_DOWNLOAD_DIR);
       const blur = await store.get<boolean>(KEY_GALLERY_BLUR_THUMBS);
       set({
@@ -254,8 +235,6 @@ export const usePhoneHubStore = create<PhoneHubState>((set, get) => ({
         sensitivePackages: Array.isArray(sensitive)
           ? Array.from(new Set(sensitive.filter(Boolean)))
           : [],
-        notificationPollSecs:
-          typeof pollSecs === "number" ? clampPollSecs(pollSecs) : DEFAULT_NOTIFICATION_POLL_SECS,
         lastGalleryDownloadDir: typeof downloadDir === "string" && downloadDir ? downloadDir : null,
         blurThumbnails: typeof blur === "boolean" ? blur : false,
         settingsLoaded: true,

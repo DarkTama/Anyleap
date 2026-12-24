@@ -3,11 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
-
-use crate::commands::adb_cmd;
-use crate::phone_hub::apps::{ensure_labels_for_packages, resolve_app_label_for_identity};
-use crate::phone_hub::{resolve_device_identity, validate_serial, PhoneHubState};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -226,15 +221,6 @@ fn is_extras_key_line(trimmed: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((key, &trimmed[eq + 1..]))
-}
-
-/// Parse `adb shell dumpsys notification --noredact` output into read-only notifications.
-/// Unknown formats return an empty list, never an error.
-pub(crate) fn parse_dumpsys_notifications(output: &str) -> Vec<PhoneNotification> {
-    parse_dumpsys_notifications_rich(output)
-        .into_iter()
-        .map(|r| r.base)
-        .collect()
 }
 
 // --- SPEC-27a ---
@@ -708,90 +694,16 @@ pub(crate) fn parse_dumpsys_notifications_rich(output: &str) -> Vec<ParsedNotifi
 }
 // --- end SPEC-27a ---
 
-#[tauri::command]
-pub async fn get_device_notifications(
-    app: AppHandle,
-    state: State<'_, PhoneHubState>,
-    serial: String,
-) -> Result<Vec<PhoneNotification>, String> {
-    validate_serial(&serial)?;
-    // SPEC-35: while the Companion provides them, its snapshot is the answer.
-    if let Some(answer) = crate::phone_link::notifs::snapshot(&app, &state, &serial) {
-        return answer;
-    }
-    let out = adb_cmd(&app)
-        .await?
-        .args([
-            "-s",
-            &serial,
-            "shell",
-            "dumpsys",
-            "notification",
-            "--noredact",
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to query notifications: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("dumpsys notification failed: {}", stderr.trim()));
-    }
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut items = parse_dumpsys_notifications(&stdout);
-    crate::phone_link::settings::drop_blocked(
-        &mut items,
-        &crate::phone_link::blocked_packages(&app, &serial),
-        |n| &n.package,
-    );
-    if !items.is_empty() {
-        let identity = resolve_device_identity(&app, &state, &serial).await;
-        let unique_pkgs: Vec<String> = {
-            let mut seen = HashSet::new();
-            items
-                .iter()
-                .filter_map(|n| seen.insert(n.package.clone()).then_some(n.package.clone()))
-                .collect()
-        };
-        let pkg_refs: Vec<&str> = unique_pkgs.iter().map(String::as_str).collect();
-        ensure_labels_for_packages(&app, &state, &serial, &identity, &pkg_refs).await;
-        for item in &mut items {
-            let resolved = resolve_app_label_for_identity(
-                &app,
-                &state,
-                &identity,
-                &item.package,
-                item.app_label.as_deref(),
-            );
-            item.app_label = Some(resolved);
-        }
-        let vault_items: Vec<crate::phone_hub::poller::PhoneHubNotification> = items
-            .iter()
-            .map(|n| crate::phone_hub::poller::PhoneHubNotification {
-                key: n.key.clone(),
-                package: n.package.clone(),
-                app_label: n.app_label.clone().unwrap_or_else(|| n.package.clone()),
-                title: n.title.clone(),
-                text: n.text.clone(),
-                posted_unix: n.posted_unix,
-                identity_unix: n.posted_unix,
-                dismissable: false,
-            })
-            .collect();
-        crate::phone_hub::vault::ingest_notifications_into_vault(
-            &app,
-            &state,
-            &identity,
-            &vault_items,
-        );
-    }
-    Ok(items)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_dumpsys_notifications(output: &str) -> Vec<PhoneNotification> {
+        parse_dumpsys_notifications_rich(output)
+            .into_iter()
+            .map(|r| r.base)
+            .collect()
+    }
 
     #[test]
     fn sh_quote_escapes_single_quotes() {

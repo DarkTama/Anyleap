@@ -36,7 +36,6 @@ import {
   phoneDeleteAllNotificationData,
   phoneDeleteAppNotificationData,
   phoneGetSavedNotificationPackages,
-  phoneHubSetSettings,
   phoneListApps,
   phoneSetNotificationStorageConfig,
 } from "@/services/phoneHubService";
@@ -46,12 +45,6 @@ import { Panel } from "./Panel";
 import { SegmentedControl } from "./SegmentedControl";
 import { SwitchRow } from "./SwitchRow";
 import type { ShowFn } from "./SettingsShell";
-
-const POLL_INTERVAL_SEGMENTS = [
-  { value: 5, label: "5 s" },
-  { value: 10, label: "10 s" },
-  { value: 30, label: "30 s" },
-];
 
 const TX_RETENTION_SEGMENTS: Array<{ value: TransactionRetention; label: string }> = [
   { value: "1y", label: "1 year" },
@@ -106,8 +99,6 @@ export function GeneralSection({ show }: { show: ShowFn }) {
   const vaultError = useAppStore((s) => s.vaultError);
   const setVaultError = useAppStore((s) => s.setVaultError);
 
-  const notificationPollSecs = usePhoneHubStore((s) => s.notificationPollSecs);
-  const setNotificationPollSecs = usePhoneHubStore((s) => s.setNotificationPollSecs);
   const notificationsBySerial = usePhoneHubStore((s) => s.notificationsBySerial);
   const sensitivePackages = usePhoneHubStore((s) => s.sensitivePackages);
   const setPackageSensitive = usePhoneHubStore((s) => s.setPackageSensitive);
@@ -921,39 +912,6 @@ export function GeneralSection({ show }: { show: ShowFn }) {
               hint={entry("N-01").helper}
               checked={notificationStorage.historyEnabled}
               onChange={(v) => commitStorage({ ...notificationStorage, historyEnabled: v })}
-            />
-          )}
-
-          {show("N-02") && (
-            <SegmentedControl
-              label={entry("N-02").label}
-              hint={entry("N-02").helper}
-              segments={POLL_INTERVAL_SEGMENTS}
-              value={
-                POLL_INTERVAL_SEGMENTS.some((s) => s.value === notificationPollSecs)
-                  ? notificationPollSecs
-                  : null
-              }
-              customLabel={
-                POLL_INTERVAL_SEGMENTS.some((s) => s.value === notificationPollSecs)
-                  ? undefined
-                  : `${notificationPollSecs} s`
-              }
-              onChange={(secs) => {
-                setNotificationPollSecs(secs);
-                void phoneHubSetSettings(secs).catch(() => {});
-              }}
-            />
-          )}
-
-          {show("N-03") && (
-            <SwitchRow
-              label={entry("N-03").label}
-              hint={entry("N-03").helper}
-              checked={notificationStorage.backgroundCapture}
-              disabled={!notificationStorage.historyEnabled}
-              disabledReason="Turn on notification saving above first."
-              onChange={(v) => commitStorage({ ...notificationStorage, backgroundCapture: v })}
             />
           )}
 

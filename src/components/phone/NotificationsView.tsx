@@ -59,8 +59,6 @@ interface NotificationsViewProps {
   /** Only the Companion reaches the phone, so nothing that needs adb is offered. */
   noAdb?: boolean;
   notifications: PhoneHubNotification[];
-  loading: boolean;
-  error: string | null;
   onRefresh: () => void;
   onOpenSettings?: () => void;
 }
@@ -251,8 +249,6 @@ export function NotificationsView({
   isOffline = false,
   noAdb = false,
   notifications,
-  loading,
-  error,
   onRefresh,
   onOpenSettings,
 }: NotificationsViewProps) {
@@ -381,7 +377,8 @@ export function NotificationsView({
     () => mergedNotifications.filter((n) => !dismissedIds.has(getNotificationHideId(n))),
     [mergedNotifications, dismissedIds],
   );
-  const isCompanion = noAdb || notifications.some((n) => n.dismissable);
+  // What is live comes from the Companion; an offline view is saved history.
+  const isCompanion = !isOffline;
 
   // Re-mask ephemeral reveal state and reset per-device transient UI state on device switch.
   useEffect(() => {
@@ -750,14 +747,12 @@ export function NotificationsView({
           )}
           <button
             type="button"
-            disabled={loading || isOffline}
+            disabled={isOffline}
             title={isOffline ? "Connect phone to refresh live notifications" : undefined}
             onClick={onRefresh}
             className="btn-tactile inline-flex items-center gap-1.5 rounded-md border border-ink-700 bg-ink-800 px-2.5 py-1 text-xs text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? "animate-spin motion-reduce:animate-none" : ""}`}
-            />
+            <RefreshCw className="h-3.5 w-3.5" />
             Refresh
           </button>
         </div>
@@ -792,12 +787,6 @@ export function NotificationsView({
           >
             Delete &amp; reinitialize
           </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="border-b border-status-danger/40 bg-status-danger-bg px-4 py-2 text-xs text-status-danger">
-          {error}
         </div>
       )}
 

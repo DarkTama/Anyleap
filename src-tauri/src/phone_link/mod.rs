@@ -29,8 +29,8 @@ mod transfers_tests;
 
 use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
+use crate::phone_hub::feed::PhoneOverviewEvent;
 use crate::phone_hub::overview::PhoneOverview;
-use crate::phone_hub::poller::PhoneOverviewEvent;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
 use anyleap_proto::dnd::DndWire;
@@ -1078,19 +1078,6 @@ async fn companion_dump(app: AppHandle, serial: String) -> Option<String> {
 /// The Overview the Companion provides for this phone, if it does.
 pub(crate) fn companion_overview(app: &AppHandle, serial: &str) -> Option<PhoneOverview> {
     state(app).ok()?.companion_overview(serial)
-}
-
-/// The apps the phone does not send to this PC, for adb to leave out too. Empty for a phone
-/// that is not paired or has sent no list.
-pub(crate) fn blocked_packages(app: &AppHandle, serial: &str) -> HashSet<String> {
-    state(app)
-        .map(|l| l.blocked_packages(serial))
-        .unwrap_or_default()
-}
-
-/// While `true`, the adb poller leaves this phone's notifications alone.
-pub(crate) fn provides_notifications(app: &AppHandle, serial: &str) -> bool {
-    state(app).is_ok_and(|l| l.provides_notifications(serial))
 }
 
 pub(crate) fn message_key_for(app: &AppHandle, serial: &str) -> Option<String> {

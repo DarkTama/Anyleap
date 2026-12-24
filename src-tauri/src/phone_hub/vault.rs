@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use crate::phone_hub::poller::PhoneHubNotification;
+use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::PhoneHubState;
 use crate::phone_link::money::{self as phone_money, PhoneSyncs};
 
@@ -64,8 +64,6 @@ pub struct NotificationStorageConfig {
     #[serde(default)]
     pub history_enabled: bool,
     #[serde(default)]
-    pub background_capture: bool,
-    #[serde(default)]
     pub transaction_retention: TransactionRetention,
     #[serde(default = "default_transfer_window")]
     pub transfer_match_window_minutes: u32,
@@ -80,7 +78,6 @@ impl Default for NotificationStorageConfig {
         Self {
             version: 2,
             history_enabled: false,
-            background_capture: false,
             transaction_retention: TransactionRetention::OneYear,
             transfer_match_window_minutes: default_transfer_window(),
             large_income_threshold_by_currency: HashMap::new(),

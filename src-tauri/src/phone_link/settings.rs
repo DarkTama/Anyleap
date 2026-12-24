@@ -8,7 +8,6 @@ use anyleap_proto::notif::ActionResult;
 use anyleap_proto::phone::PhoneMsg;
 use anyleap_proto::settings::ForwardingAppWire;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::time::Duration;
 use tauri::AppHandle;
 
@@ -27,26 +26,6 @@ pub struct CompanionSettings {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsChanged {
     pub device_id: String,
-}
-
-/// The packages of the apps turned off.
-pub(crate) fn blocked_of(apps: &[ForwardingAppWire]) -> HashSet<String> {
-    apps.iter()
-        .filter(|a| !a.forwarded)
-        .map(|a| a.package.clone())
-        .collect()
-}
-
-/// Remove what the phone does not send to this PC from a list adb read. Both adb roads
-/// (the poller and the direct listing) go through here.
-pub(crate) fn drop_blocked<T>(
-    items: &mut Vec<T>,
-    blocked: &HashSet<String>,
-    package: impl Fn(&T) -> &str,
-) {
-    if !blocked.is_empty() {
-        items.retain(|item| !blocked.contains(package(item)));
-    }
 }
 
 impl PhoneLink {
@@ -82,15 +61,6 @@ impl PhoneLink {
             can_manage,
             connected: phone.connected,
         })
-    }
-
-    /// The apps adb must leave out for the phone behind `serial`, whatever alias adb uses
-    /// and whether or not its Companion is connected.
-    pub(crate) fn blocked_packages(&self, serial: &str) -> HashSet<String> {
-        self.phone_for(serial)
-            .and_then(|phone| self.forwarding.get(&phone.device_id))
-            .map(|apps| blocked_of(&apps))
-            .unwrap_or_default()
     }
 
     /// Ask the phone to turn an app on or off. Nothing is stored here: the phone's next list
@@ -136,81 +106,4 @@ pub async fn phone_link_set_forwarding(
     state(&app)?
         .set_forwarding(&serial, &package, forwarded, ACTION_TIMEOUT)
         .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::phone_files::PhoneNotification;
-    use crate::phone_link::notifs::to_records;
-    use anyleap_proto::notif::NotifWire;
-    use std::collections::HashSet;
-
-    fn blocked(list: &[&str]) -> HashSet<String> {
-        list.iter().map(|p| p.to_string()).collect()
-    }
-
-    fn wire(package: &str) -> NotifWire {
-        NotifWire {
-            key: format!("key-{package}"),
-            package: package.into(),
-            app_label: None,
-            title: "T".into(),
-            text: "B".into(),
-            posted_ms: 1,
-            when_ms: 0,
-            shortcut: None,
-            conversation_title: None,
-            is_group: false,
-            is_messaging: false,
-            messages: Vec::new(),
-            can_reply: false,
-            clearable: true,
-        }
-    }
-
-    #[test]
-    fn adb_records_of_blocked_apps_are_dropped() {
-        let mut records = to_records(&[wire("p.on"), wire("p.off"), wire("p.on")]);
-        drop_blocked(&mut records, &blocked(&["p.off"]), |r| &r.base.package);
-        let left: Vec<_> = records.iter().map(|r| r.base.package.as_str()).collect();
-        assert_eq!(left, ["p.on", "p.on"]);
-    }
-
-    #[test]
-    fn direct_listing_of_blocked_apps_is_dropped() {
-        let item = |package: &str| PhoneNotification {
-            key: format!("key-{package}"),
-            package: package.into(),
-            app_label: None,
-            title: "T".into(),
-            text: "B".into(),
-            posted_unix: 1,
-            dismissable: false,
-        };
-        let mut items = vec![item("p.off"), item("p.on")];
-        drop_blocked(&mut items, &blocked(&["p.off"]), |n| &n.package);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].package, "p.on");
-    }
-
-    #[test]
-    fn nothing_blocked_drops_nothing() {
-        let mut records = to_records(&[wire("p.on")]);
-        drop_blocked(&mut records, &HashSet::new(), |r| &r.base.package);
-        assert_eq!(records.len(), 1);
-    }
-
-    #[test]
-    fn blocked_set_is_the_apps_turned_off() {
-        let apps = [("p.on", true), ("p.off", false)]
-            .map(|(package, forwarded)| ForwardingAppWire {
-                package: package.into(),
-                label: String::new(),
-                forwarded,
-                launcher: false,
-            })
-            .to_vec();
-        assert_eq!(blocked_of(&apps), blocked(&["p.off"]));
-    }
 }

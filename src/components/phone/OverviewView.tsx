@@ -8,7 +8,6 @@ import {
   Lock,
   Moon,
   Play,
-  RefreshCw,
   Signal,
   Smartphone,
   Square,
@@ -20,7 +19,6 @@ import { startMirror, stopMirror } from "@/lib/tauri";
 import {
   phoneAudioStart,
   phoneAudioStop,
-  phoneGetOverview,
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -140,35 +138,20 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
   const audioPlaying = usePhoneHubStore((s) =>
     Boolean(s.audioPlayingBySerial[serial]),
   );
-  const applyOverview = usePhoneHubStore((s) => s.applyOverview);
   const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
 
-  // SPEC-35: without adb there is nothing to mirror or poll.
+  // SPEC-35: without adb there is nothing to mirror.
   const noAdb = isCompanionSerial(serial);
 
   const sessions = useAppStore((s) => s.sessions);
   const activeSession = sessions.find((s) => s.serial === serial);
 
-  const [refreshing, setRefreshing] = useState(false);
   const [audioBusy, setAudioBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     setActionError(null);
   }, [serial]);
-
-  const handleRefresh = useCallback(async () => {
-    setRefreshing(true);
-    setActionError(null);
-    try {
-      const next = await phoneGetOverview(serial, true);
-      applyOverview(serial, next);
-    } catch (e) {
-      setActionError(String(e));
-    } finally {
-      setRefreshing(false);
-    }
-  }, [serial, applyOverview]);
 
   const handleMirror = useCallback(async () => {
     setActionError(null);
@@ -527,23 +510,8 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
         <CompanionMoneySourcesCard serial={serial} />
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="text-text-muted">
-            {noAdb
-              ? "Sent by the Companion, every 30 s while this tab is open."
-              : "Fast values refresh every 30 s while this tab is open; storage and RAM every 5 min."}
-          </span>
-          {!noAdb && (
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void handleRefresh()}
-            className="btn-tactile inline-flex items-center gap-1.5 rounded-md border border-ink-700 bg-ink-800 px-2.5 py-1 text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-            Refresh now
-          </button>
-          )}
+        <div className="text-xs text-text-muted">
+          Sent by the Companion, every 30 s while this tab is open.
         </div>
       </div>
     </div>

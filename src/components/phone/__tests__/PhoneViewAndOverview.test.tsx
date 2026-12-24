@@ -7,8 +7,7 @@ import { DEFAULT_TRANSFER_FOLDERS } from "@/lib/transferFolders";
 import { DEFAULT_NOTIFICATION_STORAGE } from "@/lib/notificationStorage";
 import type { PhoneOverview } from "@/types/phone";
 
-const mockPhoneHubWatch = vi.fn((..._args: unknown[]) => Promise.resolve());
-const mockPhoneHubUnwatch = vi.fn((..._args: unknown[]) => Promise.resolve());
+const mockRepublish = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneGetOverview = vi.fn<(...args: unknown[]) => Promise<PhoneOverview>>((..._args: unknown[]) =>
   Promise.resolve({
     model: null,
@@ -71,8 +70,7 @@ vi.mock("@tauri-apps/api/path", () => ({
 }));
 
 vi.mock("@/services/phoneHubService", () => ({
-  phoneHubWatch: (...args: unknown[]) => mockPhoneHubWatch(...args),
-  phoneHubUnwatch: (...args: unknown[]) => mockPhoneHubUnwatch(...args),
+  phoneRepublishNotifications: (...args: unknown[]) => mockRepublish(...args),
   phoneGetOverview: (...args: unknown[]) => mockPhoneGetOverview(...args),
   phoneGetConversations: (...args: unknown[]) => mockPhoneGetConversations(...args),
   phoneGetSavedNotificationDevices: () => mockPhoneGetSavedNotificationDevices(),
@@ -119,8 +117,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
 
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-    mockPhoneHubWatch.mockClear();
-    mockPhoneHubUnwatch.mockClear();
+    mockRepublish.mockClear();
     mockPhoneGetOverview.mockClear();
     mockPhoneGetConversations.mockClear();
     mockPhoneGetSavedNotificationDevices.mockReset();
@@ -165,7 +162,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     container.remove();
   });
 
-  it("calls phone_hub_watch on mount and phone_hub_unwatch on unmount", async () => {
+  it("asks for the pushed list and the overview on mount", async () => {
     usePhoneHubStore.getState().applyConversations("192.168.1.50:5555", [
       {
         package: "app.example.chat",
@@ -186,28 +183,17 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
           selectedSerial="192.168.1.50:5555"
           onSelectSerial={() => {}}
           notifications={[]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
     });
 
-    expect(mockPhoneHubWatch).toHaveBeenCalledWith("192.168.1.50:5555", [
-      "overview",
-      "notifications",
-    ]);
-    expect(mockPhoneGetOverview).toHaveBeenCalledWith("192.168.1.50:5555", true);
+    expect(mockRepublish).toHaveBeenCalledWith("192.168.1.50:5555");
+    expect(mockPhoneGetOverview).toHaveBeenCalledWith("192.168.1.50:5555");
     expect(container.textContent).toContain("Overview");
     expect(container.textContent).toContain("Messages");
     expect(container.textContent).toContain("3");
     expect(container.textContent).toContain("Wireless");
-
-    act(() => {
-      root.unmount();
-    });
-
-    expect(mockPhoneHubUnwatch).toHaveBeenCalledWith("192.168.1.50:5555");
   });
 
   it("offers a Companion-only phone its pushed sections, without adb controls", async () => {
@@ -231,8 +217,6 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
           selectedSerial="companion-abc"
           onSelectSerial={() => {}}
           notifications={[]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
@@ -240,7 +224,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     const nav = container.querySelector('nav[aria-label="Phone sections"]')!;
     expect(nav.textContent).toBe("PhoneOverviewMessagesNotificationsGalleryApps");
     expect(container.textContent).toContain("Battery");
-    for (const adbOnly of ["Quick actions", "Mirror", "Audio only", "Bluetooth", "Refresh now"]) {
+    for (const adbOnly of ["Quick actions", "Mirror", "Audio only"]) {
       expect(container.textContent).not.toContain(adbOnly);
     }
     expect(mockPhoneGetConversations).toHaveBeenCalledWith("companion-abc");
@@ -275,8 +259,6 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
               postedUnix: Math.floor(Date.now() / 1000),
             },
           ]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
@@ -309,14 +291,12 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
           selectedSerial="192.168.1.50:5555"
           onSelectSerial={() => {}}
           notifications={[]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
     });
 
-    expect(mockPhoneGetOverview).toHaveBeenCalledWith("192.168.1.50:5555", true);
+    expect(mockPhoneGetOverview).toHaveBeenCalledWith("192.168.1.50:5555");
     expect(container.textContent).toContain("Pixel 8");
     expect(container.textContent).toContain("82%");
   });
@@ -341,15 +321,13 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
               postedUnix: 100,
             },
           ]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
     });
 
     expect(container.textContent).toContain("1 notification · 2 apps muted");
-    const matches = container.textContent?.match(/Read-only — replies need the phone/g) ?? [];
+    const matches = container.textContent?.match(/Companion · live/g) ?? [];
     expect(matches).toHaveLength(1);
   });
 
@@ -412,8 +390,6 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
         selectedSerial="192.168.1.50:5555"
         onSelectSerial={() => {}}
         notifications={[]}
-        notificationsLoading={false}
-        notificationsError={null}
         onRefreshNotifications={() => {}}
       />
     );
@@ -501,14 +477,12 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
           selectedSerial={null}
           onSelectSerial={() => {}}
           notifications={[]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
         />,
       );
     });
 
-    expect(mockPhoneHubWatch).not.toHaveBeenCalled();
+    expect(mockRepublish).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Offline — showing saved history");
     expect(container.textContent).toContain("Still encrypted locally");
   });
@@ -523,8 +497,6 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
           selectedSerial="192.168.1.50:5555"
           onSelectSerial={() => {}}
           notifications={[]}
-          notificationsLoading={false}
-          notificationsError={null}
           onRefreshNotifications={() => {}}
           onOpenSettings={onOpenSettings}
         />,

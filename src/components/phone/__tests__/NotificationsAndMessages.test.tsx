@@ -106,8 +106,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
               postedUnix: Math.floor(Date.now() / 1000),
             },
           ]}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -135,8 +133,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
           serial="companion-abc"
           noAdb
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -393,8 +389,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -441,8 +435,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -505,8 +497,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -576,8 +566,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -640,8 +628,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -669,8 +655,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -722,8 +706,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -799,7 +781,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     useAppStore.getState().setNotificationStorage({
       version: 2,
       historyEnabled: true,
-      backgroundCapture: true,
       transactionRetention: "1y",
       transferMatchWindowMinutes: 15,
       largeIncomeThresholdByCurrency: {},
@@ -841,8 +822,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
           hwSerial="HW1"
           isOffline={true}
           notifications={[]}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );

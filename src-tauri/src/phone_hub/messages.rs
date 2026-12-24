@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::phone_files::ParsedNotificationRecord;
-use crate::phone_hub::apps::resolve_app_label_cached;
 use crate::phone_hub::{validate_serial, PhoneHubState};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -433,26 +432,7 @@ impl MessageStore {
         self.known.clear();
     }
 
-    pub(crate) fn refresh_app_labels(
-        &mut self,
-        serial: &str,
-        labels: &HashMap<String, String>,
-    ) -> Vec<String> {
-        let Some(map) = self.by_serial.get_mut(serial) else {
-            return Vec::new();
-        };
-        let mut changed = Vec::new();
-        for conv in map.values_mut() {
-            if let Some(label) = labels.get(&conv.package) {
-                if conv.app_label != *label {
-                    conv.app_label = label.clone();
-                    changed.push(conv.key.clone());
-                }
-            }
-        }
-        changed
-    }
-
+    #[cfg(test)]
     pub(crate) fn tracked_serials(&self) -> Vec<String> {
         self.by_serial.keys().cloned().collect()
     }
@@ -465,7 +445,7 @@ pub fn phone_get_conversations(
     serial: String,
 ) -> Result<Vec<Conversation>, String> {
     validate_serial(&serial)?;
-    let key = crate::phone_hub::poller::message_key(&app, &serial);
+    let key = crate::phone_hub::feed::message_key(&app, &serial);
     let mut convs = {
         let store = state.messages.lock().map_err(crate::state::poison_error)?;
         store.conversations(&key)
@@ -473,12 +453,6 @@ pub fn phone_get_conversations(
     let replyable = crate::phone_link::notifs::replyable(&app, &state.messages, &serial);
     for conv in &mut convs {
         conv.can_reply = replyable.contains(&conv.key);
-        if conv.app_label.is_empty() || conv.app_label == conv.package {
-            let resolved = resolve_app_label_cached(&app, &state, &serial, &conv.package, None);
-            if resolved != conv.package {
-                conv.app_label = resolved;
-            }
-        }
     }
     Ok(convs)
 }
@@ -491,7 +465,7 @@ pub fn phone_mark_conversation_read(
     key: String,
 ) -> Result<(), String> {
     validate_serial(&serial)?;
-    let device = crate::phone_hub::poller::message_key(&app, &serial);
+    let device = crate::phone_hub::feed::message_key(&app, &serial);
     let mut store = state.messages.lock().map_err(crate::state::poison_error)?;
     store.mark_read(&device, &key);
     Ok(())
@@ -592,7 +566,7 @@ mod tests {
 
     #[test]
     fn companion_conversations_survive_adb_cleanup() {
-        use crate::phone_hub::poller::disconnect_cleanup_state;
+        use crate::phone_hub::feed::disconnect_cleanup_state;
         let raw = include_str!("../../tests/fixtures/phone_hub/notif_messaging_style.txt");
         let records = parse_dumpsys_notifications_rich(raw);
         let state = PhoneHubState::default();
@@ -1142,32 +1116,5 @@ mod tests {
 
         store.ingest("SER2", &extra_recs, &labels);
         assert_eq!(store.conversations("SER2").len(), 2);
-    }
-
-    #[test]
-    fn label_refresh_updates_conversation_and_reports_changed() {
-        let raw = include_str!("../../tests/fixtures/phone_hub/notif_messaging_style.txt");
-        let records = parse_dumpsys_notifications_rich(raw);
-        let mut store = MessageStore::default();
-        store.ingest("SER1", &records, &HashMap::new());
-        assert_eq!(store.conversations("SER1")[0].app_label, "Example Chat");
-
-        // Simulate missing appName so package ID was initially used.
-        let mut no_label_recs = records.clone();
-        for rec in &mut no_label_recs {
-            rec.base.app_label = None;
-        }
-        let mut store2 = MessageStore::default();
-        store2.ingest("SER1", &no_label_recs, &HashMap::new());
-        assert_eq!(
-            store2.conversations("SER1")[0].app_label,
-            "com.example.chat"
-        );
-
-        let mut labels = HashMap::new();
-        labels.insert("com.example.chat".to_string(), "Example Chat".to_string());
-        let changed = store2.refresh_app_labels("SER1", &labels);
-        assert_eq!(changed.len(), 1);
-        assert_eq!(store2.conversations("SER1")[0].app_label, "Example Chat");
     }
 }

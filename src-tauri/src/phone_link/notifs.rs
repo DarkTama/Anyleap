@@ -1,13 +1,12 @@
 //! Notifications the Companion pushes (SPEC-35 Phase 2a), fed into the same pipeline as
 //! the adb poller's. Titles and texts are never logged.
-use super::linking::{companion_serial, SERIAL_PREFIX};
+use super::linking::companion_serial;
 use super::store::now_ms;
 use crate::phone_files::{ParsedChatEntry, ParsedNotificationRecord, PhoneNotification};
-use crate::phone_hub::apps::resolve_app_label_for_identity;
-use crate::phone_hub::messages::MessageStore;
-use crate::phone_hub::poller::{
+use crate::phone_hub::feed::{
     publish_notifications, PhoneMessagesUpdatedEvent, PhoneNotificationsEvent,
 };
+use crate::phone_hub::messages::MessageStore;
 use crate::phone_hub::PhoneHubState;
 use anyleap_proto::notif::{ActionResult, NotifWire, MAX_REPLY_CHARS};
 use anyleap_proto::phone::PhoneMsg;
@@ -277,18 +276,6 @@ pub(crate) fn to_records(items: &[NotifWire]) -> Vec<ParsedNotificationRecord> {
         .collect()
 }
 
-/// The phone's own label wins; the desktop's app list fills the gaps.
-fn label(
-    app: &AppHandle,
-    state: &PhoneHubState,
-    identity: &str,
-    record: &ParsedNotificationRecord,
-) -> String {
-    record.base.app_label.clone().unwrap_or_else(|| {
-        resolve_app_label_for_identity(app, state, identity, &record.base.package, None)
-    })
-}
-
 /// Put the stored snapshot of `device_id` through the pipeline, under `serial`.
 pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
     let (Ok(link), Some(state)) = (super::state(app), app.try_state::<PhoneHubState>()) else {
@@ -314,7 +301,9 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
                 .get(r.base.key.as_str())
                 .copied()
                 .unwrap_or(r.base.posted_unix);
-            (label(app, &state, &identity, r), when)
+            // The phone's own label; a snapshot without one shows the package.
+            let label = r.base.app_label.clone();
+            (label.unwrap_or_else(|| r.base.package.clone()), when)
         },
     );
     // What can be answered may have changed without a new message.
@@ -323,7 +312,7 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
 
 /// A view asked about `serial`. The phone sends only changes, and the entry serial changes
 /// when adb comes or goes, so the stored snapshot is sent again.
-pub(crate) fn republish(app: &AppHandle, serial: &str) {
+fn republish(app: &AppHandle, serial: &str) {
     if let Some(device_id) = super::state(app)
         .ok()
         .and_then(|l| l.connected_device_for(serial))
@@ -332,32 +321,10 @@ pub(crate) fn republish(app: &AppHandle, serial: &str) {
     }
 }
 
-/// The answer to a one-off fetch: `None` when adb is the source for `serial`.
-pub(crate) fn snapshot(
-    app: &AppHandle,
-    state: &PhoneHubState,
-    serial: &str,
-) -> Option<Result<Vec<PhoneNotification>, String>> {
-    let link = super::state(app).ok()?;
-    let provided = link.connected_device_for(serial).and_then(|id| {
-        let items = link.notifications(&id)?;
-        Some((link.identity_for(&id), items))
-    });
-    let Some((identity, items)) = provided else {
-        return serial
-            .starts_with(SERIAL_PREFIX)
-            .then(|| Err("Waiting for the phone".to_string()));
-    };
-    Some(Ok(to_records(&items)
-        .into_iter()
-        .map(|r| {
-            let app_label = Some(label(app, state, &identity, &r));
-            PhoneNotification {
-                app_label,
-                ..r.base
-            }
-        })
-        .collect()))
+/// The view asks for the list the Companion last sent, again.
+#[tauri::command]
+pub fn phone_link_republish(app: AppHandle, serial: String) {
+    republish(&app, &serial);
 }
 
 /// The link is gone: its list goes with it. Conversations stay.
@@ -471,7 +438,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn one_notification_over_adb_and_the_wire_is_one_history_entry() {
-        use crate::phone_hub::poller::PhoneHubNotification;
+        use crate::phone_hub::feed::PhoneHubNotification;
         use crate::phone_hub::vault::{
             AppNotificationPolicy, NotificationStorageConfig, RetentionPolicy, VaultStore,
         };

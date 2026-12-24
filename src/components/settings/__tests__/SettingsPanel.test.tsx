@@ -460,14 +460,14 @@ describe("relabelled controls keep writing the same stored key", () => {
     await mount();
 
     const saveSwitch = sw("Save notification history & transactions on this PC");
-    const bgSwitch = sw("Capture notifications while Phone tab is closed");
     expect(saveSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(bgSwitch.hasAttribute("disabled")).toBe(true);
+    // The two settings of the removed adb poll.
+    expect(el.textContent).not.toContain("Notification check interval");
+    expect(el.textContent).not.toContain("Capture notifications while Phone tab is closed");
 
     await act(async () => saveSwitch.click());
     expect(useAppStore.getState().notificationStorage.historyEnabled).toBe(true);
     expect(mockPhoneSetNotificationStorageConfig).toHaveBeenCalled();
-    expect(sw("Capture notifications while Phone tab is closed").hasAttribute("disabled")).toBe(false);
 
     // Add an app row via the "Add an app that isn't listed" disclosure
     const disclosureBtn = Array.from(el.querySelectorAll("button")).find((b) =>

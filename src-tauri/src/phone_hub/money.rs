@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::phone_files::parse_dumpsys_notifications_rich;
-use crate::phone_hub::poller::PhoneHubNotification;
+use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::vault::{
     ensure_vault_dir, AppNotificationPolicy, LiabilityEvent, LiabilityEventStatus, MoneySourceType,
     NotificationStorageConfig, RetentionPolicy, StoredTransaction, TransactionsVault,
@@ -837,7 +837,6 @@ NotificationRecord(0x4: pkg=com.example.wallet user=UserHandle{0} id=4 tag=null 
         let sources_json = r#"{
             "version": 2,
             "historyEnabled": true,
-            "backgroundCapture": false,
             "transactionRetention": "1y",
             "transferMatchWindowMinutes": 15,
             "largeIncomeThresholdByCurrency": {},

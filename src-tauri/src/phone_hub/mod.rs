@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
@@ -7,21 +7,21 @@ pub mod apps;
 pub mod audio_only;
 #[cfg(test)]
 mod e2e_tests;
+pub mod feed;
 pub mod media;
 pub mod media_copy;
 pub mod messages;
 pub mod money;
 pub mod overview;
-pub mod poller;
 pub mod vault;
 
 #[derive(Default)]
 pub struct PhoneHubState {
-    pub apps_cache: Mutex<Option<apps::AppLabelCache>>,
-    pub apps_sync: Mutex<apps::AppsSyncState>,
+    pub pins: Mutex<Option<apps::PinnedApps>>,
+    /// What adb listed last, to notice what left.
+    pub live_serials: Mutex<HashSet<String>>,
     pub serial_identities: Mutex<HashMap<String, String>>,
     pub messages: Mutex<messages::MessageStore>,
-    pub poller: Mutex<poller::PollerState>,
     pub audio_only: Mutex<audio_only::AudioOnlyState>,
     pub notification_vault: Mutex<vault::VaultStore>,
 }
@@ -32,10 +32,6 @@ pub(crate) fn validate_serial(serial: &str) -> Result<(), String> {
         return Err("Invalid device serial".to_string());
     }
     Ok(())
-}
-
-pub(crate) async fn adb(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, String> {
-    crate::commands::spec27_adb_cmd(app).await
 }
 
 pub(crate) async fn scrcpy(
@@ -66,12 +62,6 @@ pub(crate) async fn resolve_device_identity(
 pub fn on_app_exit(app: &AppHandle) {
     audio_only::stop_all(app);
     if let Some(state) = app.try_state::<PhoneHubState>() {
-        if let Ok(mut poller) = state.poller.lock() {
-            let serials: Vec<String> = poller.entries.keys().cloned().collect();
-            for serial in serials {
-                poller.unwatch(&serial);
-            }
-        }
         if let Ok(mut msgs) = state.messages.lock() {
             msgs.clear_all();
         }

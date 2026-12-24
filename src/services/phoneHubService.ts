@@ -15,7 +15,6 @@ import type {
   MoneyVaultSnapshot,
   PhoneApp,
   PhoneAudioStateEvent,
-  PhoneHubSection,
   PhoneMessagesUpdatedEvent,
   PhoneNotificationsEvent,
   PhoneOverview,
@@ -25,17 +24,12 @@ import type {
   VaultStatus,
 } from "@/types/phone";
 
-export const phoneHubWatch = (serial: string, sections: PhoneHubSection[]) =>
-  invoke<void>("phone_hub_watch", { serial, sections });
+/** Ask for the notification list the phone's Companion last sent, again. */
+export const phoneRepublishNotifications = (serial: string) =>
+  invoke<void>("phone_link_republish", { serial });
 
-export const phoneHubUnwatch = (serial: string) =>
-  invoke<void>("phone_hub_unwatch", { serial });
-
-export const phoneGetOverview = (serial: string, refresh = false) =>
-  invoke<PhoneOverview>("phone_get_overview", { serial, refresh });
-
-export const phoneHubSetSettings = (notificationPollSecs: number) =>
-  invoke<void>("phone_hub_set_settings", { notificationPollSecs });
+export const phoneGetOverview = (serial: string) =>
+  invoke<PhoneOverview>("phone_get_overview", { serial });
 
 export const phoneListApps = (serial: string, refresh = false) =>
   invoke<PhoneApp[]>("phone_list_apps", { serial, refresh });
