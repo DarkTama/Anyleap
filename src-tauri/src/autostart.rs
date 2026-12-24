@@ -181,8 +181,10 @@ mod registry {
     pub fn read_string(key: &str) -> Result<Option<String>, String> {
         Ok(read(key, RRF_RT_REG_SZ)?.map(|bytes| {
             let wide: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&c| c != 0)
                 .collect();
             String::from_utf16_lossy(&wide)
