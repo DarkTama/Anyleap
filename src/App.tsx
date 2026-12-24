@@ -494,6 +494,13 @@ function App() {
   }, [setControlConfig]);
 
   // Load persisted quality settings + app prefs on launch; run the update check.
+  // SPEC-37: automatic link, in the main window only. The tick comes from the backend
+  // because WebView timers slow to once a minute while the window is hidden.
+  useEffect(() => {
+    const unlisten = listen("kvm-tick", () => void useKvmStore.getState().autoLinkTick());
+    return () => void unlisten.then((stop) => stop()).catch(() => {});
+  }, []);
+
   useEffect(() => {
     loadModeDefaults()
       .then((m) => {

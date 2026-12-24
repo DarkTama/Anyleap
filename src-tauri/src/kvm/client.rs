@@ -28,6 +28,8 @@ pub struct KvmClientHandle {
     pub peer_name: String,
     pub peer_monitors: Vec<MonitorDisplay>,
     pub is_connected: Arc<AtomicBool>,
+    /// Set when the other PC ended the session on purpose, not when the link broke.
+    pub unlinked_by_peer: Arc<AtomicBool>,
     pub send_packet_tx: mpsc::Sender<KvmPacket>,
     pub incoming_tx: broadcast::Sender<KvmPacket>,
     pub transfer_tx: broadcast::Sender<TransferEvent>,
@@ -188,12 +190,14 @@ impl KvmClientHandle {
             }
         });
 
+        let unlinked_by_peer = Arc::new(AtomicBool::new(false));
         let (in_tx, in_connected, in_xfer_tx, in_conn_id) = (
             incoming_tx.clone(),
             Arc::clone(&is_connected),
             transfer_tx.clone(),
             conn.stable_id(),
         );
+        let (in_unlinked, in_conn) = (Arc::clone(&unlinked_by_peer), conn.clone());
         tokio::spawn(async move {
             while let Ok(Some(packet)) = read_frame_skip_unknown::<_, KvmPacket>(&mut recv).await {
                 if let KvmPacket::TransferCancel { ref id } = packet {
@@ -210,7 +214,13 @@ impl KvmClientHandle {
                     }
                     super::open_on_linked::cancel_pending_open(id);
                 }
+                if matches!(packet, KvmPacket::SessionDisconnect) {
+                    in_unlinked.store(true, Ordering::Relaxed);
+                }
                 let _ = in_tx.send(packet);
+            }
+            if super::server::closed_as_unlink(in_conn.close_reason()) {
+                in_unlinked.store(true, Ordering::Relaxed);
             }
             in_connected.store(false, Ordering::Relaxed);
             let _ = in_tx.send(KvmPacket::SessionDisconnect);
@@ -267,6 +277,7 @@ impl KvmClientHandle {
             peer_name: peer_info.name,
             peer_monitors: peer_info.monitors,
             is_connected,
+            unlinked_by_peer,
             send_packet_tx,
             incoming_tx,
             transfer_tx,

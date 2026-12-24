@@ -1,6 +1,6 @@
 # SPEC-37: Automatic link to a known PC, and a screen layout that is kept
 
-Status: Approved (maintainer, 2026-12-24)
+Status: Implemented (maintainer approval 2026-12-24; two-PC check pending)
 
 ## Problem
 1. The exact position of the Linked PC's monitors is lost on every new link and every restart: only the side is saved (`anyleap_kvm_placement`, one value for all PCs), and `connectPeer` computes a side preset again.

@@ -53,6 +53,9 @@ export function ComputersView() {
   );
   const updateSettings = useKvmStore((s) => s.updateSettings);
   const audioState = useKvmStore((s) => s.audioState);
+  const autoLink = useKvmStore((s) => s.autoLink);
+  const autoLinkBlocked = useKvmStore((s) => s.autoLinkBlocked);
+  const setAutoLink = useKvmStore((s) => s.setAutoLink);
 
   const [manualIp, setManualIp] = useState("");
 
@@ -114,6 +117,18 @@ export function ComputersView() {
     remotePeer?.name ||
     status.connected_peers[0] ||
     "the other PC";
+
+  const autoLinkCheckbox = (computerId: string) => (
+    <label className="flex items-center gap-1.5 text-[11px] text-text-muted cursor-pointer">
+      <input
+        type="checkbox"
+        checked={autoLink[computerId]?.enabled ?? false}
+        onChange={(e) => setAutoLink(computerId, e.target.checked)}
+        className="accent-gold-400 cursor-pointer"
+      />
+      <span>Link automatically</span>
+    </label>
+  );
 
   const [linkTone, linkMessage] =
     role === "main"
@@ -227,6 +242,8 @@ export function ComputersView() {
               )}
             </span>
           </div>
+
+          {role === "main" && status.linked_peer && autoLinkCheckbox(status.linked_peer.computer_id)}
 
           {sections.showBringCursorBack && (
             <button
@@ -447,6 +464,14 @@ export function ComputersView() {
                       <div className="font-mono text-[10px] text-text-muted">
                         {peer.ip}:{peer.port}
                       </div>
+                      {trustedPeers.some((t) => t.computer_id === peer.id) && (
+                        <div className="mt-1.5">{autoLinkCheckbox(peer.id)}</div>
+                      )}
+                      {autoLinkBlocked[peer.id] && (
+                        <div className="mt-1 text-[11px] text-status-danger">
+                          Automatic link stopped: {autoLinkBlocked[peer.id]}
+                        </div>
+                      )}
                     </div>
                   </div>
 

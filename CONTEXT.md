@@ -38,6 +38,11 @@ The spatial transition mechanism that lets a cursor move seamlessly between PCs 
 - **Remote Origin (`remote_origin`)**: Optional `Point { x, y }` placement of the Linked PC's virtual-desktop origin `(0, 0)` inside the Main PC's virtual-desktop coordinates (physical px). Supersedes single-edge `TopologyLink` offsets (and auto-migrates from legacy links when absent).
 - **Seam (`Seam` / `LinkedSeam`)**: A strictly positive overlapping segment where a Main PC monitor edge touches a Linked PC monitor edge with zero gap and zero overlap. Controller leaps (`CursorEnter`) and receiver returns (`CursorReturn`) trigger only across active seams (with per-seam `dwell_ms` and end-of-seam `deadzone_px`) and carry `target_monitor` (`device_name`) and `along_px` (local pixel coordinate along the target monitor's entry edge). Crossing an uncovered edge clamps inside the local desktop.
 
+### Saved Layout & Automatic Link (`SPEC-37`)
+- **Saved layout**: the `remote_origin` and side the user chose (drag or preset), kept on the Main PC per Linked PC and per monitor geometry of both PCs (`anyleap_kvm_layouts`, 8 per PC). Device names are not part of the key. Automatic changes never write it.
+- **Automatic link**: the per-PC **Link automatically** choice (`anyleap_kvm_auto_link`). Paced by the backend `kvm-tick` event; it dials a discovered, paired PC through the same path as **Link** and gives way to a link made by hand.
+- **Unlinked vs lost**: a session ended by a user (the `SessionDisconnect` frame, or the QUIC close reason `unlinked`, `disconnect` or `shutdown`) raises `kvm-peer-unlinked` and stops automatic tries; any other end is a lost link and is retried.
+
 ### Continuity (`SPEC-25`)
 Cross-PC workstation continuity features layered over the authenticated QUIC link (Windows):
 - **Staging**: Receiving incoming cross-PC file transfers into a sanitized temporary staging directory over unidirectional QUIC streams before committing them to the local clipboard (`CF_HDROP`), OLE drop target, or shell-open handler.

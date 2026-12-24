@@ -6,6 +6,7 @@ use super::protocol::{
     TransferEvent, UdpMouseDelta,
 };
 use rand::{rngs::OsRng, Rng};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
@@ -46,6 +47,7 @@ struct ServerContext {
     // --- SPEC-25b ---
     audio_out_tx: broadcast::Sender<bytes::Bytes>,
     // --- /SPEC-25b ---
+    unlinked: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ServerContext {
@@ -86,9 +88,25 @@ pub struct KvmServerHandle {
     // --- SPEC-25b ---
     pub audio_out_tx: broadcast::Sender<bytes::Bytes>,
     // --- /SPEC-25b ---
+    /// Controllers whose last session ended because their user unlinked.
+    unlinked: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Whether the peer's close reason says a user ended the link. Anything else (timeout,
+/// app exit, sleep) is a lost link. "shutdown" is this PC's "Allow other PCs" switch.
+pub(crate) fn closed_as_unlink(reason: Option<quinn::ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if matches!(&close.reason[..], b"unlinked" | b"disconnect" | b"shutdown")
+    )
 }
 
 impl KvmServerHandle {
+    pub fn take_unlinked(&self, computer_id: &str) -> bool {
+        self.unlinked.lock().unwrap().remove(computer_id)
+    }
+
     pub fn pin(&self) -> String {
         self.security_pin.lock().unwrap().clone()
     }
@@ -132,6 +150,8 @@ pub async fn start_kvm_server(
         .map_err(|e| format!("Failed to bind UDP port {port}: {e}"))?;
     let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
 
+    let unlinked = Arc::new(Mutex::new(HashSet::new()));
+
     let ctx = ServerContext {
         security_pin: Arc::clone(&security_pin),
         failures: Arc::new(AtomicU32::new(0)),
@@ -149,6 +169,7 @@ pub async fn start_kvm_server(
         // --- SPEC-25b ---
         audio_out_tx: audio_out_tx.clone(),
         // --- /SPEC-25b ---
+        unlinked: Arc::clone(&unlinked),
     };
 
     tokio::spawn(async move {
@@ -158,8 +179,10 @@ pub async fn start_kvm_server(
                     Some(inc) => { tokio::spawn(handle_connection(inc, ctx.clone())); }
                     None => break,
                 },
-                _ = shutdown_rx.changed() => {
-                    endpoint.close(0u32.into(), b"shutdown");
+                changed = shutdown_rx.changed() => {
+                    // Only the switch reads as an Unlink, not a handle that is dropped.
+                    let reason: &[u8] = if changed.is_ok() { b"shutdown" } else { b"bye" };
+                    endpoint.close(0u32.into(), reason);
                     break;
                 }
             }
@@ -179,6 +202,7 @@ pub async fn start_kvm_server(
         // --- SPEC-25b ---
         audio_out_tx,
         // --- /SPEC-25b ---
+        unlinked,
     })
 }
 
@@ -344,6 +368,9 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         });
     }
 
+    let mut disconnected_by_server = false;
+    // The controller's own Unlink (frame here, close reason below).
+    let mut unlink_frame = disconnected_early;
     if !disconnected_early {
         // Authorised session from here on.
         let mut tasks = Vec::new();
@@ -512,12 +539,12 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         }));
 
         let conn_id = conn.stable_id();
-        let mut disconnected_by_server = false;
         loop {
             tokio::select! {
                 res = read_frame_skip_unknown::<_, KvmPacket>(&mut recv) => match res {
                     Ok(Some(packet)) => {
                         if matches!(packet, KvmPacket::SessionDisconnect) {
+                            unlink_frame = true;
                             break;
                         }
                         if let KvmPacket::TransferCancel { ref id } = packet {
@@ -569,8 +596,21 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         }
     }
 
-    conn.close(0u32.into(), b"bye");
+    let unlinked_by_peer =
+        !disconnected_by_server && (unlink_frame || closed_as_unlink(conn.close_reason()));
+    // The reason reaches the peer even when the SessionDisconnect frame does not.
+    let reason: &[u8] = if disconnected_by_server {
+        b"unlinked"
+    } else {
+        b"bye"
+    };
+    conn.close(0u32.into(), reason);
     if let Some(computer_id) = peer_computer_id {
+        if unlinked_by_peer {
+            ctx.unlinked.lock().unwrap().insert(computer_id.clone());
+        } else {
+            ctx.unlinked.lock().unwrap().remove(&computer_id);
+        }
         let _ = ctx
             .incoming_tx
             .send(KvmPacket::PeerDisconnected { computer_id });
@@ -1189,6 +1229,114 @@ mod tests {
         assert_eq!(next_key(&mut srv_in_rx).await, Some(77));
 
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// The client's view of how its session ended.
+    async fn ended_by_unlink(c: &KvmClientHandle) -> bool {
+        timeout(Duration::from_secs(3), async {
+            while c.is_connected.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session should end");
+        c.unlinked_by_peer.load(Ordering::Relaxed)
+    }
+
+    async fn peer_gone(rx: &mut broadcast::Receiver<KvmPacket>) -> String {
+        loop {
+            match timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Ok(KvmPacket::PeerDisconnected { computer_id })) => return computer_id,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected PeerDisconnected, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlink_on_the_server_is_told_to_the_client() {
+        let r = rig("unlink-by-server").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        r.srv.disconnect_sessions(None);
+        assert!(ended_by_unlink(&c).await);
+        // The side that unlinked learns it from its own button, not from the session.
+        let id = peer_gone(&mut rx).await;
+        assert!(!r.srv.take_unlinked(&id));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn switching_the_server_off_counts_as_an_unlink() {
+        let r = rig("unlink-by-stop").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        r.srv.shutdown_tx.send(true).unwrap();
+        assert!(ended_by_unlink(&c).await);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_just_goes_away_is_a_lost_link() {
+        let r = rig("lost-by-drop").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        // The process is torn down without anyone using the switch.
+        drop(r.srv);
+        assert!(!ended_by_unlink(&c).await);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn the_server_tells_an_unlinking_client_from_a_lost_one() {
+        let r = rig("unlink-vs-lost").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+        // What the Unlink button does: the frame may not leave before the close.
+        let _ = c.send_packet_tx.try_send(KvmPacket::SessionDisconnect);
+        c.conn.close(0u32.into(), b"disconnect");
+        drop(c);
+        let id = peer_gone(&mut rx).await;
+        assert!(r.srv.take_unlinked(&id));
+
+        let c = connect(&r, None).await.unwrap();
+        c.send_packet(key(2)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(2));
+        drop(c);
+        let id = peer_gone(&mut rx).await;
+        assert!(!r.srv.take_unlinked(&id));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn only_a_deliberate_close_reads_as_unlink() {
+        let closed = |reason: &'static [u8]| {
+            Some(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: 0u32.into(),
+                    reason: bytes::Bytes::from_static(reason),
+                },
+            ))
+        };
+        for reason in [b"unlinked".as_slice(), b"disconnect", b"shutdown"] {
+            assert!(closed_as_unlink(closed(reason)));
+        }
+        assert!(!closed_as_unlink(closed(b"bye")));
+        assert!(!closed_as_unlink(closed(b"superseded")));
+        assert!(!closed_as_unlink(Some(quinn::ConnectionError::TimedOut)));
+        assert!(!closed_as_unlink(None));
     }
 
     #[tokio::test]

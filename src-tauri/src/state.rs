@@ -19,6 +19,8 @@ pub struct KvmState {
     pub hooks: HookController,
     pub topology: TopologyConfig,
     pub connected_peers: Vec<String>,
+    /// Links started by hand so far: an automatic one gives way to any newer one.
+    pub manual_dials: u64,
     /// Lazily created on first KVM use (needs the app data dir).
     pub security: Option<(Arc<Identity>, Arc<TrustStore>)>,
 }

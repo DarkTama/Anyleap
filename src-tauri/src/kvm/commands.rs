@@ -2411,6 +2411,15 @@ async fn start_server_inner(
                     );
                     cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
                     // --- end SPEC-25a ---
+                    if app_h.try_state::<AppState>().is_some_and(|s| {
+                        s.kvm.lock().is_ok_and(|kvm| {
+                            kvm.server
+                                .as_ref()
+                                .is_some_and(|srv| srv.take_unlinked(&computer_id))
+                        })
+                    }) {
+                        let _ = app_h.emit("kvm-peer-unlinked", &computer_id);
+                    }
                     let _ = app_h.emit("kvm-peer-disconnected", &computer_id);
                 }
                 KvmPacket::MouseButton { button, is_down } => {
@@ -2987,10 +2996,27 @@ pub async fn kvm_forget_peer(
     Ok(())
 }
 
+/// Why an automatic link must be dropped once the other PC has answered, if at all.
+fn auto_link_refusal(
+    expected_id: &str,
+    answered_id: &str,
+    manual_since: bool,
+    already_linked: bool,
+) -> Option<&'static str> {
+    if expected_id != answered_id {
+        Some("Automatic link refused: another PC answered")
+    } else if manual_since || already_linked {
+        Some("Automatic link skipped: a link was made meanwhile")
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn kvm_connect_peer(
     ip: String,
     port: Option<u16>,
+    expected_id: Option<String>,
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
@@ -3011,6 +3037,14 @@ pub async fn kvm_connect_peer(
     );
     // --- end SPEC-25a ---
 
+    let manual_dials = {
+        let mut kvm = state.kvm.lock().unwrap();
+        if expected_id.is_none() {
+            kvm.manual_dials += 1;
+        }
+        kvm.manual_dials
+    };
+
     let client = KvmClientHandle::connect(
         &ip,
         port.unwrap_or(KVM_PORT),
@@ -3023,6 +3057,25 @@ pub async fn kvm_connect_peer(
         None,
     )
     .await?;
+
+    if let Some(expected) = expected_id.as_deref() {
+        let refusal = {
+            let kvm = state.kvm.lock().unwrap();
+            auto_link_refusal(
+                expected,
+                &client.peer_id,
+                kvm.manual_dials != manual_dials,
+                kvm.client.is_some() || !kvm.connected_peers.is_empty(),
+            )
+        };
+        if let Some(why) = refusal {
+            client
+                .is_connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            client.conn.close(0u32.into(), b"superseded");
+            return Err(why.to_string());
+        }
+    }
 
     let (clip_tx, mut clip_rx) = tokio::sync::mpsc::channel::<Outbound>(32);
     let peer_flag = Arc::clone(&client.is_connected);
@@ -3143,6 +3196,7 @@ pub async fn kvm_connect_peer(
 
     let peer_id_for_rx = client.peer_id.clone();
     let client_connected_flag = Arc::clone(&client.is_connected);
+    let client_unlinked_flag = Arc::clone(&client.unlinked_by_peer);
     let mut in_rx = client.incoming_tx.subscribe();
     let app_h = app_handle.clone();
     tokio::spawn(async move {
@@ -3263,6 +3317,9 @@ pub async fn kvm_connect_peer(
                                 // --- end SPEC-25a ---
                             }
                         }
+                    }
+                    if client_unlinked_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = app_h.emit("kvm-peer-unlinked", &peer_id_for_rx);
                     }
                     let _ = app_h.emit("kvm-peer-disconnected", &peer_id_for_rx);
                 }
@@ -4521,6 +4578,14 @@ mod tests {
         let notice = notice.expect("should emit layout notice on monitor change");
         assert_eq!(notice["reason"], "monitors_changed");
         assert_eq!(notice["side"], "right");
+    }
+
+    #[test]
+    fn an_automatic_link_gives_way_and_checks_who_answered() {
+        assert_eq!(auto_link_refusal("a", "a", false, false), None);
+        assert!(auto_link_refusal("a", "b", false, false).is_some());
+        assert!(auto_link_refusal("a", "a", true, false).is_some());
+        assert!(auto_link_refusal("a", "a", false, true).is_some());
     }
 
     #[test]

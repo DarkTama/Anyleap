@@ -23,7 +23,7 @@ mod wheel_swipe;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Bring the main window back to the foreground (from tray / minimized).
 fn show_main(app: &tauri::AppHandle) {
@@ -252,6 +252,16 @@ pub fn run() {
                 kvm::open_on_linked::handle_cli_open_on_linked(app.handle(), resolved);
             }
             // --- end SPEC-25c ---
+
+            // SPEC-37: paces the automatic link. WebView timers slow to once a minute
+            // while the window is hidden in the tray; events are not slowed.
+            let tick_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let _ = tick_app.emit("kvm-tick", ());
+                }
+            });
 
             // System-tray icon: left-click restores the window; the menu offers
             // Show / Quit. Pairs with the frontend's close-to-tray handler.
