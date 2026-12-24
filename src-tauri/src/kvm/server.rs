@@ -114,6 +114,7 @@ pub fn generate_pin() -> String {
 
 pub struct KvmServerHandle {
     pub port: u16,
+    pub endpoint: quinn::Endpoint,
     pub security_pin: Arc<Mutex<String>>,
     pub is_running: Arc<AtomicBool>,
     pub incoming_tx: broadcast::Sender<KvmPacket>,
@@ -210,6 +211,8 @@ pub async fn start_kvm_server(
         current: Arc::default(),
     };
 
+    let exit_endpoint = endpoint.clone();
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -229,6 +232,7 @@ pub async fn start_kvm_server(
 
     Ok(KvmServerHandle {
         port,
+        endpoint: exit_endpoint,
         security_pin,
         is_running,
         incoming_tx,

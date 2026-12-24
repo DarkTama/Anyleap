@@ -385,6 +385,7 @@ pub fn run() {
                 // --- SPEC-27a ---
                 phone_hub::on_app_exit(app_handle);
                 // --- end SPEC-27a ---
+                kvm::commands::on_app_exit(app_handle);
                 kvm::audio::on_app_exit();
                 kvm::debug_log::flush();
                 vcam::on_app_exit(app_handle);

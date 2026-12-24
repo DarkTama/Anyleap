@@ -38,7 +38,7 @@ pub struct KvmClientHandle {
     // --- /SPEC-25b ---
     pub conn: quinn::Connection,
     pub delta_seq: Arc<AtomicU32>,
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
 }
 
 pub fn send_delta(conn: &quinn::Connection, d: &UdpMouseDelta) {
@@ -286,8 +286,12 @@ impl KvmClientHandle {
             // --- /SPEC-25b ---
             conn,
             delta_seq: Arc::new(AtomicU32::new(0)),
-            _endpoint: endpoint,
+            endpoint,
         })
+    }
+
+    pub fn endpoint(&self) -> quinn::Endpoint {
+        self.endpoint.clone()
     }
 
     pub async fn send_packet(&self, packet: KvmPacket) -> Result<(), String> {

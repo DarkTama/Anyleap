@@ -1754,6 +1754,50 @@ fn build_status(
     }
 }
 
+/// How long quitting may wait for the goodbyes to leave.
+const EXIT_CLOSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Closes both roles for a quitting process. The reason is not one of the Unlink reasons, so
+/// the other PC sees a lost link and links again by itself. Returns the endpoints to flush.
+fn close_for_exit(kvm: &mut KvmState) -> Vec<quinn::Endpoint> {
+    let mut endpoints = Vec::new();
+    if let Some(ref client) = kvm.client {
+        // Hooks and cursor first: nothing may stay captured while the process goes away.
+        kvm.hooks.stop_hooks();
+        client
+            .is_connected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        client.conn.close(0u32.into(), b"exit");
+        endpoints.push(client.endpoint());
+    }
+    if let Some(ref srv) = kvm.server {
+        srv.endpoint.close(0u32.into(), b"exit");
+        endpoints.push(srv.endpoint.clone());
+    }
+    endpoints
+}
+
+/// Called on `RunEvent::Exit`.
+pub fn on_app_exit(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let endpoints = match state.kvm.lock() {
+        Ok(mut kvm) => close_for_exit(&mut kvm),
+        Err(_) => return,
+    };
+    // A controller's pointer images must not outlive the app.
+    super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
+    tauri::async_runtime::block_on(async {
+        let flush = async {
+            for endpoint in &endpoints {
+                endpoint.wait_idle().await;
+            }
+        };
+        let _ = tokio::time::timeout(EXIT_CLOSE, flush).await;
+    });
+}
+
 /// Stops the receiver server without touching any active controller client or hooks.
 fn stop_server_in_state(kvm: &mut KvmState) {
     if let Some(srv) = kvm.server.take() {
@@ -4226,6 +4270,86 @@ mod tests {
             height: 1080,
             is_primary: true,
         }]
+    }
+
+    #[tokio::test]
+    async fn exit_ends_both_links_at_once_without_reading_as_unlink() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-exit");
+        let dir = tmp.path().to_path_buf();
+        let local_id = Identity::load_or_create(&dir.join("local")).unwrap();
+        let remote_id = Identity::load_or_create(&dir.join("remote")).unwrap();
+        let mut srvs = Vec::new();
+        for (id, key) in [("local", &local_id), ("remote", &remote_id)] {
+            let srv = start_kvm_server(
+                0,
+                key,
+                Arc::new(TrustStore::load(None)),
+                id.into(),
+                id.into(),
+                Arc::new(test_mons),
+                Some(dir.join(format!("dl-{id}"))),
+            )
+            .await
+            .unwrap();
+            srvs.push(srv);
+        }
+        let remote_srv = srvs.pop().unwrap();
+        let local_srv = srvs.pop().unwrap();
+        async fn link(
+            srv: &crate::kvm::server::KvmServerHandle,
+            id: &str,
+            key: &Identity,
+            dl: std::path::PathBuf,
+        ) -> KvmClientHandle {
+            KvmClientHandle::connect(
+                "127.0.0.1",
+                srv.port,
+                id.into(),
+                id.into(),
+                test_mons(),
+                Some(srv.pin()),
+                key,
+                &TrustStore::load(None),
+                Some(dl),
+            )
+            .await
+            .unwrap()
+        }
+        let outgoing = link(&remote_srv, "local", &local_id, dir.join("cli-local")).await;
+        let incoming = link(&local_srv, "remote", &remote_id, dir.join("cli-remote")).await;
+        let mut remote_in = remote_srv.incoming_tx.subscribe();
+        let mut incoming_in = incoming.incoming_tx.subscribe();
+        let mut kvm = KvmState {
+            server: Some(local_srv),
+            ..Default::default()
+        };
+        kvm.client = Some(outgoing);
+
+        let started = std::time::Instant::now();
+        for endpoint in close_for_exit(&mut kvm) {
+            let _ = tokio::time::timeout(EXIT_CLOSE, endpoint.wait_idle()).await;
+        }
+        let wait = std::time::Duration::from_secs(1);
+        // The PC this one controlled.
+        tokio::time::timeout(wait, async {
+            while !matches!(
+                remote_in.recv().await,
+                Ok(KvmPacket::PeerDisconnected { .. })
+            ) {}
+        })
+        .await
+        .expect("the controlled PC heard the goodbye");
+        assert!(!remote_srv.take_unlinked("local"), "not an Unlink");
+        // The PC that controlled this one.
+        tokio::time::timeout(wait, async {
+            while !matches!(incoming_in.recv().await, Ok(KvmPacket::SessionDisconnect)) {}
+        })
+        .await
+        .expect("the controlling PC heard the goodbye");
+        assert!(!incoming
+            .unlinked_by_peer
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(started.elapsed() < wait);
     }
 
     #[tokio::test]
