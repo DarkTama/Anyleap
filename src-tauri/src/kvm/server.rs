@@ -422,6 +422,26 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         let (disc_done_tx, mut disc_done_rx) = tokio::sync::oneshot::channel::<()>();
         let out_peer_id = peer_computer_id.clone();
 
+        // The controller's pointer is over here: it may have keys and buttons held.
+        let holding = Arc::new(AtomicBool::new(false));
+        let (silent_holding, silent_tx) = (holding.clone(), ctx.incoming_tx.clone());
+        tasks.push(tokio::spawn(super::link_watch::watch(
+            conn.clone(),
+            Arc::new(AtomicBool::new(true)),
+            super::link_watch::LINKED_SILENT_TICKS,
+            {
+                let holding = holding.clone();
+                move || holding.load(Ordering::Relaxed)
+            },
+            move |change| {
+                if change == super::link_watch::Change::WentSilent {
+                    silent_holding.store(false, Ordering::Relaxed);
+                    let _ = silent_tx.send(KvmPacket::ReleaseAll);
+                }
+            },
+        )));
+
+        let out_holding = holding.clone();
         let mut out_rx = ctx.outgoing_tx.subscribe();
         let out_conn = conn.clone();
         let out_xfer_tx = ctx.transfer_tx.clone();
@@ -432,6 +452,9 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                 tokio::select! {
                     res = out_rx.recv() => match res {
                         Ok(Outbound::Packet(p)) => {
+                            if matches!(p, KvmPacket::CursorReturn { .. }) {
+                                out_holding.store(false, Ordering::Relaxed);
+                            }
                             if write_frame(&mut send, &p).await.is_err() {
                                 break;
                             }
@@ -603,6 +626,13 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                                 });
                             }
                             super::open_on_linked::cancel_pending_open(id);
+                        }
+                        match packet {
+                            KvmPacket::CursorEnter { .. } => holding.store(true, Ordering::Relaxed),
+                            KvmPacket::EmergencyRelease | KvmPacket::ReleaseAll => {
+                                holding.store(false, Ordering::Relaxed)
+                            }
+                            _ => {}
                         }
                         if !matches!(
                             packet,

@@ -321,6 +321,9 @@ impl TrapState {
 }
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The peer stopped answering (`link_watch`): no leap until it answers again.
+static PEER_SILENT: AtomicBool = AtomicBool::new(false);
+
 static TRAP_STATE_WORD: AtomicU64 = AtomicU64::new(TrapState::new().encode());
 static PENDING_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static RETURN_MAIN_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
@@ -1357,6 +1360,7 @@ impl HookController {
             self.emergency_release();
         }
         HAS_ACTIVE_LINK.store(false, Ordering::Release);
+        set_peer_silent(false);
         reset_trapped_runtime_state();
         clear_post_return_hysteresis();
         LAST_HANDOFF_MS.store(0, Ordering::Relaxed);
@@ -1845,6 +1849,22 @@ fn check_dwell_resistance(resistance_ms: u64) -> bool {
     }
 }
 
+/// True while the pointer is on the other PC, or about to be.
+pub fn is_remote_active() -> bool {
+    load_trap_state().phase.is_trapped_like()
+}
+
+pub fn set_peer_silent(silent: bool) {
+    PEER_SILENT.store(silent, Ordering::Release);
+}
+
+/// The same release as the emergency keys, for a peer that stopped answering.
+pub fn release_for_silent_peer() {
+    set_peer_silent(true);
+    HookController::default().emergency_release();
+    super::dragdrop::hide_edge_catcher();
+}
+
 /// Callback-safe leap transition: updates atomics and posts `WM_KVM_ENGAGE` to
 /// the hook thread so Win32 cursor/SendInput work runs outside hook callbacks.
 #[cfg(windows)]
@@ -1859,6 +1879,9 @@ fn request_engage_leap(
     relative_y: f32,
     seam_target: Option<(String, i32)>,
 ) -> bool {
+    if PEER_SILENT.load(Ordering::Acquire) {
+        return false;
+    }
     let (_, effect) = apply_trap_event(TrapEvent::RequestEngage);
     let TrapEffect::Accepted { new_gen, .. } = effect else {
         return false;
@@ -3353,6 +3376,25 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_leap_toward_a_peer_that_stopped_answering() {
+        set_peer_silent(true);
+        let before = load_trap_state().generation;
+        assert!(!request_engage_leap(
+            0,
+            0,
+            1920,
+            1080,
+            Edge::Right,
+            Edge::Left,
+            0.5,
+            None
+        ));
+        assert_eq!(load_trap_state().generation, before, "never even requested");
+        assert!(!is_remote_active());
+        set_peer_silent(false);
+    }
 
     #[test]
     fn compute_trap_center_handles_origin_and_offset_monitors() {

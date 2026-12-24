@@ -3084,6 +3084,23 @@ pub async fn kvm_connect_peer(
         Arc::clone(&client.is_connected),
         Arc::new(move || peer_flag.load(std::sync::atomic::Ordering::Relaxed)),
     );
+    let watch_app = app_handle.clone();
+    tokio::spawn(super::link_watch::watch(
+        client.conn.clone(),
+        Arc::clone(&client.is_connected),
+        super::link_watch::SILENT_TICKS,
+        super::hooks::is_remote_active,
+        move |change| match change {
+            super::link_watch::Change::WentSilent => {
+                super::hooks::release_for_silent_peer();
+                emit_continuity_notice(
+                    &watch_app,
+                    "The other PC stopped answering. Your cursor is back here.",
+                );
+            }
+            super::link_watch::Change::Answered => super::hooks::set_peer_silent(false),
+        },
+    ));
     let client_send = client.send_packet_tx.clone();
     let clip_conn = client.conn.clone();
     let clip_app = app_handle.clone();
