@@ -240,7 +240,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     await act(async () => {
       root.render(
         <PhoneView
-          subTab="gallery"
+          subTab="files"
           onSubTabChange={() => {}}
           selectedSerial="companion-abc"
           onSelectSerial={() => {}}
@@ -252,7 +252,7 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       );
     });
     const nav = container.querySelector('nav[aria-label="Phone sections"]')!;
-    expect(nav.textContent).toBe("PhoneOverviewMessagesNotifications");
+    expect(nav.textContent).toBe("PhoneOverviewMessagesNotificationsGalleryApps");
     expect(container.textContent).toContain("Battery");
     for (const adbOnly of ["Quick actions", "Mirror", "Audio only", "Bluetooth", "Refresh now"]) {
       expect(container.textContent).not.toContain(adbOnly);

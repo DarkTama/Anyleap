@@ -2,6 +2,7 @@ import { useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { phoneLinkAnswer, phoneLinkUnpair } from "@/lib/tauri";
 import { useCompanionLatency } from "@/lib/companionLatency";
+import { MSG_DEBUGGING_OFF } from "@/lib/deviceStatus";
 import { syncDevicesAndMigrate } from "@/lib/deviceSync";
 import type { CompanionInfo, DeviceInfo } from "@/lib/types";
 
@@ -194,7 +195,7 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
           className="flex items-center gap-2 rounded-lg border border-status-warning/40 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
         >
           <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-          Wireless debugging is off, turn it on on the phone.
+          {MSG_DEBUGGING_OFF}
         </p>
       )}
 

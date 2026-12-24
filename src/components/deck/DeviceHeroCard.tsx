@@ -146,9 +146,13 @@ export function DeviceHeroCard({
     : connectionType === "wifi"
     ? "wifi"
     : "usb";
+  // Reached by the Companion while adb is not connected: online, only without Mirror.
+  const overCompanion =
+    !isLive && "companion" in activeDevice && Boolean(activeDevice.companion?.connected);
+  const detailsSerial = overCompanion ? activeDevice.serial : selectedSerial;
   const status: DeviceStatus = activeSession
     ? "mirroring"
-    : isLive
+    : isLive || overCompanion
     ? "connected"
     : "offline";
   const needsRepairMsg =
@@ -193,16 +197,16 @@ export function DeviceHeroCard({
 
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-text-muted">
               <span className="truncate">{selectedSerial ?? "—"}</span>
-              {isLive ? (
+              {isLive || overCompanion ? (
                 <>
                   <span className="text-ink-700">·</span>
                   <BatteryChip battery={batteryChip} showUnknown={true} />
-                  {selectedSerial && (
+                  {detailsSerial && (
                     <>
                       <span className="text-ink-700">·</span>
                       <button
                         type="button"
-                        onClick={() => onViewPhoneDetails?.(selectedSerial)}
+                        onClick={() => onViewPhoneDetails?.(detailsSerial)}
                         className="btn-tactile inline-flex items-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-0.5 font-sans text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong cursor-pointer"
                       >
                         <span>View phone details</span>

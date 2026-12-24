@@ -166,6 +166,43 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
     expect(onViewPhoneDetails).toHaveBeenCalledWith("192.168.1.24:5555");
   });
 
+  it("shows a phone only the Companion reaches as connected, with its details", async () => {
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "companion-abc",
+          state: "companion",
+          model: "Model",
+          product: null,
+          hw_serial: "HW1",
+          companion: {
+            deviceId: "abc",
+            name: "Phone",
+            connected: true,
+            rttMs: 5,
+            debug: null,
+            foreignAdb: false,
+            linkQuestion: null,
+          },
+        },
+      ],
+      batteryMap: {},
+      selectedSerial: "companion-abc",
+    });
+    const onViewPhoneDetails = vi.fn();
+    await act(async () => {
+      root.render(<StudioDeck onViewPhoneDetails={onViewPhoneDetails} />);
+    });
+    expect(container.textContent).not.toContain("Offline");
+    expect(container.textContent).not.toContain("Phone details need a connection");
+    act(() => {
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("View phone details"))
+        ?.click();
+    });
+    expect(onViewPhoneDetails).toHaveBeenCalledWith("companion-abc");
+  });
+
   it("shows Activity as a tab with red failed count and switches tabpanel", async () => {
     useActivityStore.setState({
       activities: [

@@ -3,6 +3,15 @@ import type { DeviceInfo, MdnsService, SavedDevice, SessionInfo } from "./types"
 export type DeviceStatus = "offline" | "connected" | "mirroring";
 
 export const MSG_NEEDS_REPAIR = "This phone needs to be paired again";
+export const MSG_DEBUGGING_OFF = "Wireless debugging is off, turn it on on the phone.";
+
+/** The Companion says wireless debugging is off: adb not connecting is then no pairing problem. */
+export function debuggingOff(device: DeviceInfo): boolean {
+  const c = device.companion;
+  return Boolean(
+    device.state !== "device" && c?.connected && c.debug && !c.debug.wifi_enabled,
+  );
+}
 
 export function parseHostPort(serial: string): { host: string; port: number } | null {
   const idx = serial.lastIndexOf(":");

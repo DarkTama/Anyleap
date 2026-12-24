@@ -7,7 +7,9 @@ import {
   isGenericDeviceLabel,
   matchConnected,
   migrateSavedDevices,
+  MSG_DEBUGGING_OFF,
   MSG_NEEDS_REPAIR,
+  debuggingOff,
   resolveDeviceTarget,
   savedHardwareKey,
 } from "./deviceStatus";
@@ -83,7 +85,7 @@ function clearLiveRepairFlags(
 ): void {
   if (Object.keys(repairNeeded).length === 0) return;
   for (const d of devices) {
-    if (d.state !== "device") continue;
+    if (d.state !== "device" && !debuggingOff(d)) continue;
     const keys = new Set<string>();
     keys.add(deviceHardwareKey(d));
     keys.add(d.serial);
@@ -282,8 +284,11 @@ async function reconnectSavedDeviceInner(
       return res;
     }
 
-    const msg = res.message || MSG_NEEDS_REPAIR;
-    store.setRepairNeeded(key, msg);
+    const off = store.devices.some(
+      (d) => debuggingOff(d) && Boolean(saved.hw_serial) && d.hw_serial === saved.hw_serial,
+    );
+    const msg = off ? MSG_DEBUGGING_OFF : res.message || MSG_NEEDS_REPAIR;
+    store.setRepairNeeded(key, off ? null : msg);
     if (!silent) {
       store.setError(msg);
     }

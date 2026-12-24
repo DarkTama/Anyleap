@@ -114,18 +114,19 @@ fn owns_hw(phone: &CompanionPhone, all: &[CompanionPhone]) -> bool {
 }
 
 /// Add the paired phones to adb's list: a linked phone joins its adb entry, any other
-/// phone is an entry of its own. A replaced pairing loses its `hw_serial` here, so it
-/// stays a separate, removable row.
+/// phone is an entry of its own. A replaced pairing (the app was installed again) is left
+/// out; the pairing panel still lists it. Should it be connected, it is a row without
+/// `hw_serial`.
 pub fn merge_companions(
     mut devices: Vec<DeviceInfo>,
     phones: &[CompanionPhone],
 ) -> Vec<DeviceInfo> {
     for phone in phones {
-        let hw = phone
-            .record
-            .hw_serial
-            .clone()
-            .filter(|_| owns_hw(phone, phones));
+        let owns = owns_hw(phone, phones);
+        if phone.record.hw_serial.is_some() && !owns && !phone.info.connected {
+            continue;
+        }
+        let hw = phone.record.hw_serial.clone().filter(|_| owns);
         let adb = hw.as_deref().and_then(|hw| {
             devices
                 .iter_mut()
@@ -394,14 +395,21 @@ mod tests {
             phone("new", Some("HW1"), 2, true),
         ];
         let out = merge_companions(vec![adb("USB1", "HW1", "device")], &phones);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 1, "the replaced pairing is no second phone");
         assert_eq!(out[0].companion.as_ref().unwrap().device_id, "new");
-        let old = &out[1];
-        assert_eq!(old.serial, "companion-old");
-        assert_eq!(
-            (old.hw_serial.as_deref(), old.state.as_str()),
-            (None, "offline")
-        );
+        // Also without adb.
+        let out = merge_companions(vec![], &phones);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].serial, "companion-new");
+        // One that is connected all the same is shown, without the serial.
+        let both = [
+            phone("old", Some("HW1"), 1, true),
+            phone("new", Some("HW1"), 2, true),
+        ];
+        let out = merge_companions(vec![adb("USB1", "HW1", "device")], &both);
+        assert_eq!(out.len(), 2);
+        let old = out.iter().find(|d| d.serial == "companion-old").unwrap();
+        assert_eq!(old.hw_serial, None);
         // A reinstall is matched against a phone that already has a link.
         let fresh = [
             phone("old", Some("HW1"), 1, false),

@@ -31,6 +31,7 @@
 
     <application
         android:name=".CompanionApp"
+        android:icon="@drawable/ic_launcher"
         android:label="AnyLeap"
         android:theme="@style/Theme.AnyLeap"
         android:allowBackup="false"

@@ -189,8 +189,8 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  // Without adb the Companion provides the Overview, Messages and Notifications; a phone
-  // once seen over adb also keeps its money history.
+  // Without adb the Companion provides everything but Files; a phone once seen over adb
+  // also keeps its money history.
   const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
   const navItems = noAdb
     ? NAV_ITEMS.filter(
@@ -198,6 +198,8 @@ export function PhoneView({
           id === "overview" ||
           id === "messages" ||
           id === "notifications" ||
+          id === "gallery" ||
+          id === "apps" ||
           (Boolean(activeDevice?.hw_serial) && id === "money"),
       )
     : NAV_ITEMS;
