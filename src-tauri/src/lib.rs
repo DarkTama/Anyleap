@@ -274,8 +274,13 @@ pub fn run() {
             // while the window is hidden in the tray; events are not slowed.
             let tick_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut monitors = kvm::monitors::get_local_monitors();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let now = kvm::monitors::get_local_monitors();
+                    if kvm::monitors::layout_changed(&mut monitors, now) {
+                        let _ = tick_app.emit("kvm-monitors-changed", ());
+                    }
                     let _ = tick_app.emit("kvm-tick", ());
                 }
             });
