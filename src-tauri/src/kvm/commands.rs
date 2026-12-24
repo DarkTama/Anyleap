@@ -1756,6 +1756,10 @@ const EXIT_CLOSE: std::time::Duration = std::time::Duration::from_millis(300);
 /// Closes both roles for a quitting process. The reason is not one of the Unlink reasons, so
 /// the other PC sees a lost link and links again by itself. Returns the endpoints to flush.
 fn close_for_exit(kvm: &mut KvmState) -> Vec<quinn::Endpoint> {
+    // Keys and buttons injected for a controller: nothing later would release them.
+    if let Some(release) = &kvm.release_receiver {
+        release();
+    }
     let mut endpoints = Vec::new();
     if let Some(ref client) = kvm.client {
         // Hooks and cursor first: nothing may stay captured while the process goes away.
@@ -1792,6 +1796,61 @@ pub fn on_app_exit(app: &AppHandle) {
         };
         let _ = tokio::time::timeout(EXIT_CLOSE, flush).await;
     });
+}
+
+/// Forgets what the ended incoming session of `computer_id` added. True while this PC still
+/// holds its own link to that PC.
+fn drop_incoming_session(kvm: &mut KvmState, computer_id: &str) -> bool {
+    let outgoing = kvm
+        .client
+        .as_ref()
+        .filter(|c| c.peer_id == computer_id)
+        .map(|c| c.peer_name.clone());
+    let name = kvm
+        .topology
+        .computers
+        .iter()
+        .find(|c| !c.is_local && c.id == computer_id)
+        .map(|c| c.name.clone())
+        .or_else(|| outgoing.clone());
+    if outgoing.is_none() {
+        kvm.topology
+            .computers
+            .retain(|c| c.is_local || c.id != computer_id);
+        kvm.topology
+            .links
+            .retain(|l| l.from_id != computer_id && l.to_id != computer_id);
+    }
+    if let Some(name) = name {
+        let same_name_elsewhere = kvm
+            .topology
+            .computers
+            .iter()
+            .any(|c| !c.is_local && c.id != computer_id && c.name == name);
+        if !same_name_elsewhere {
+            kvm.connected_peers.retain(|p| p != &name);
+        }
+    }
+    // --- SPEC-25b ---
+    super::audio::on_linked_peer_disconnected(kvm.connected_peers.len());
+    // --- /SPEC-25b ---
+    outgoing.is_some()
+}
+
+/// Why a PIN pairing must wait. Its short session would end as the linked PC's own does and
+/// take that link's state with it.
+fn pairing_refusal(kvm: &KvmState) -> Option<&'static str> {
+    (kvm.client.is_some() || !kvm.connected_peers.is_empty())
+        .then_some("Unlink first: pairing is not possible while a PC is linked.")
+}
+
+/// Whether `ended` belongs to a client that another one has taken over from: its end is then
+/// not news.
+fn is_replaced(
+    current: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ended: &Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    current.is_some_and(|c| !Arc::ptr_eq(c, ended))
 }
 
 /// Stops the receiver server without touching any active controller client or hooks.
@@ -1853,8 +1912,14 @@ fn disconnect_client_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
 /// Role-aware unlink: if this PC has an outgoing client link, close it and stop
 /// hooks; otherwise close every incoming controller session on the server.
 fn disconnect_peer_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
-    if kvm.client.is_some() {
+    if let Some(client) = kvm.client.as_ref() {
+        let (id, name) = (client.peer_id.clone(), client.peer_name.clone());
         disconnect_client_in_state(kvm, app);
+        // A mutual link ends in both directions.
+        if let Some(ref srv) = kvm.server {
+            srv.disconnect_sessions(Some(&id));
+            kvm.connected_peers.retain(|p| p != &name);
+        }
     } else if let Some(ref srv) = kvm.server {
         srv.disconnect_sessions(None);
         // --- SPEC-25b ---
@@ -2095,6 +2160,7 @@ async fn start_server_inner(
     });
 
     let rx_state = Arc::new(Mutex::new(ReceiverSessionState::new(monitors.clone())));
+    let rx_state_exit = Arc::clone(&rx_state);
     let rx_state_pkt = Arc::clone(&rx_state);
     let pkt_out_tx = outgoing_tx.clone();
     {
@@ -2420,49 +2486,36 @@ async fn start_server_inner(
                         st.drag_edge_hold_until = None;
                         // --- end SPEC-25a ---
                     }
-                    if let Some(app_state) = app_h.try_state::<AppState>() {
-                        if let Ok(mut kvm) = app_state.kvm.lock() {
-                            let removed_name = kvm
-                                .topology
-                                .computers
-                                .iter()
-                                .find(|c| !c.is_local && c.id == computer_id)
-                                .map(|c| c.name.clone());
-                            kvm.topology
-                                .computers
-                                .retain(|c| c.is_local || c.id != computer_id);
-                            kvm.topology
-                                .links
-                                .retain(|l| l.from_id != computer_id && l.to_id != computer_id);
-                            if let Some(name) = removed_name {
-                                let still_present = kvm
-                                    .topology
-                                    .computers
-                                    .iter()
-                                    .any(|c| !c.is_local && c.name == name);
-                                if !still_present {
-                                    kvm.connected_peers.retain(|p| p != &name);
-                                }
-                            }
-                            // --- SPEC-25b ---
-                            super::audio::on_linked_peer_disconnected(kvm.connected_peers.len());
-                            // --- /SPEC-25b ---
-                        }
+                    // In a mutual link the outgoing direction to the same PC lives on: its
+                    // node, hooks, cursor and transfers are not this session's to drop.
+                    let outgoing_lives = app_h.try_state::<AppState>().is_some_and(|state| {
+                        state
+                            .kvm
+                            .lock()
+                            .is_ok_and(|mut kvm| drop_incoming_session(&mut kvm, &computer_id))
+                    });
+                    if !super::hooks::is_remote_active() {
+                        super::hooks::restore_cursor_visibility();
                     }
-                    super::hooks::restore_cursor_visibility();
                     // --- SPEC-25a ---
                     super::cursor_scheme::restore_system_cursors(
                         &super::staging::default_staging_root(),
                     );
-                    cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
+                    if !outgoing_lives {
+                        cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
+                    }
                     // --- end SPEC-25a ---
-                    if app_h.try_state::<AppState>().is_some_and(|s| {
+                    let unlinked = app_h.try_state::<AppState>().is_some_and(|s| {
                         s.kvm.lock().is_ok_and(|kvm| {
                             kvm.server
                                 .as_ref()
                                 .is_some_and(|srv| srv.take_unlinked(&computer_id))
                         })
-                    }) {
+                    });
+                    if outgoing_lives {
+                        continue;
+                    }
+                    if unlinked {
                         let _ = app_h.emit("kvm-peer-unlinked", &computer_id);
                     }
                     let _ = app_h.emit("kvm-peer-disconnected", &computer_id);
@@ -2937,6 +2990,9 @@ async fn start_server_inner(
 
     let mut kvm = state.kvm.lock().unwrap();
     kvm.server = Some(server_handle);
+    kvm.release_receiver = Some(Arc::new(move || {
+        release_receiver_inputs(&rx_state_exit, "app_exit")
+    }));
 
     // Ensure discovery is broadcasting
     kvm.discovery.start(id.clone(), name.clone(), port, sw, sh);
@@ -2998,6 +3054,9 @@ pub async fn kvm_pair_peer(
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    if let Some(why) = pairing_refusal(&state.kvm.lock().unwrap()) {
+        return Err(why.to_string());
+    }
     let (id, name, _sw, _sh, monitors) = get_local_machine_info(&app_handle, &state)?;
     let (identity, trust) = get_security(&app_handle, &state)?;
     let (_ep, conn, _send, _recv, _peer_info) = handshake(
@@ -3360,8 +3419,13 @@ pub async fn kvm_connect_peer(
                     );
                 }
                 KvmPacket::SessionDisconnect => {
+                    let mut replaced = false;
                     if let Some(app_state) = app_h.try_state::<AppState>() {
                         if let Ok(mut kvm) = app_state.kvm.lock() {
+                            replaced = is_replaced(
+                                kvm.client.as_ref().map(|c| &c.is_connected),
+                                &client_connected_flag,
+                            );
                             if kvm.client.as_ref().is_some_and(|c| {
                                 Arc::ptr_eq(&c.is_connected, &client_connected_flag)
                             }) {
@@ -3382,6 +3446,9 @@ pub async fn kvm_connect_peer(
                                 // --- end SPEC-25a ---
                             }
                         }
+                    }
+                    if replaced {
+                        continue;
                     }
                     if client_unlinked_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         let _ = app_h.emit("kvm-peer-unlinked", &peer_id_for_rx);
@@ -4354,6 +4421,179 @@ mod tests {
             .unlinked_by_peer
             .load(std::sync::atomic::Ordering::Relaxed));
         assert!(started.elapsed() < wait);
+    }
+
+    async fn outgoing_link(
+        dir: &std::path::Path,
+    ) -> (crate::kvm::server::KvmServerHandle, KvmClientHandle) {
+        let remote_id = Identity::load_or_create(&dir.join("remote")).unwrap();
+        let local_id = Identity::load_or_create(&dir.join("local")).unwrap();
+        let srv = start_kvm_server(
+            0,
+            &remote_id,
+            Arc::new(TrustStore::load(None)),
+            "remote".into(),
+            "Remote".into(),
+            Arc::new(test_mons),
+            Some(dir.join("dl")),
+        )
+        .await
+        .unwrap();
+        let client = KvmClientHandle::connect(
+            "127.0.0.1",
+            srv.port,
+            "local".into(),
+            "Local".into(),
+            test_mons(),
+            Some(srv.pin()),
+            &local_id,
+            &TrustStore::load(None),
+            Some(dir.join("dl-cli")),
+        )
+        .await
+        .unwrap();
+        (srv, client)
+    }
+
+    fn remote_node() -> ComputerNode {
+        ComputerNode {
+            id: "remote".into(),
+            name: "Remote".into(),
+            is_local: false,
+            address: None,
+            bounds: union_rect(&test_mons()),
+            monitors: test_mons(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_waits_until_no_pc_is_linked() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-pair");
+        let mut kvm = KvmState::default();
+        assert_eq!(pairing_refusal(&kvm), None);
+        kvm.connected_peers.push("Remote".into());
+        assert!(pairing_refusal(&kvm).is_some(), "a PC controls this one");
+        kvm.connected_peers.clear();
+        let (_srv, client) = outgoing_link(tmp.path()).await;
+        kvm.client = Some(client);
+        assert!(pairing_refusal(&kvm).is_some(), "this PC controls another");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_an_incoming_session_leaves_the_outgoing_link_to_that_pc() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-incoming");
+        let (_srv, client) = outgoing_link(tmp.path()).await;
+        let mut kvm = KvmState::default();
+        kvm.topology.computers.push(remote_node());
+        kvm.connected_peers.push("Remote".into());
+        kvm.client = Some(client);
+
+        assert!(
+            drop_incoming_session(&mut kvm, "remote"),
+            "still linked out"
+        );
+        assert_eq!(kvm.topology.computers.len(), 1, "the node stays");
+        assert!(
+            kvm.connected_peers.is_empty(),
+            "but nobody controls this PC"
+        );
+
+        kvm.client = None;
+        kvm.connected_peers.push("Remote".into());
+        assert!(!drop_incoming_session(&mut kvm, "remote"));
+        assert!(kvm.topology.computers.is_empty());
+        assert!(kvm.connected_peers.is_empty());
+    }
+
+    #[test]
+    fn only_the_current_client_reports_its_end() {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let newer = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(!is_replaced(None, &ended));
+        assert!(!is_replaced(Some(&ended), &ended));
+        assert!(is_replaced(Some(&newer), &ended));
+    }
+
+    #[test]
+    fn quitting_releases_the_input_injected_for_a_controller() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = released.clone();
+        let mut kvm = KvmState {
+            release_receiver: Some(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed)
+            })),
+            ..Default::default()
+        };
+        close_for_exit(&mut kvm);
+        assert!(released.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // Both PCs linked to each other: one Unlink ends the whole link.
+    #[tokio::test]
+    async fn unlink_ends_both_directions() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-audit-unlink");
+        let dir = tmp.path().to_path_buf();
+        let local_id = Identity::load_or_create(&dir.join("local")).unwrap();
+        let remote_id = Identity::load_or_create(&dir.join("remote")).unwrap();
+        let mut srvs = Vec::new();
+        for (id, key) in [("local", &local_id), ("remote", &remote_id)] {
+            let srv = start_kvm_server(
+                0,
+                key,
+                Arc::new(TrustStore::load(None)),
+                id.into(),
+                id.into(),
+                Arc::new(test_mons),
+                Some(dir.join(format!("dl-{id}"))),
+            )
+            .await
+            .unwrap();
+            srvs.push(srv);
+        }
+        let remote_srv = srvs.pop().unwrap();
+        let local_srv = srvs.pop().unwrap();
+        let client = KvmClientHandle::connect(
+            "127.0.0.1",
+            remote_srv.port,
+            "local".into(),
+            "Local".into(),
+            test_mons(),
+            Some(remote_srv.pin()),
+            &local_id,
+            &TrustStore::load(None),
+            Some(dir.join("dl-cli")),
+        )
+        .await
+        .unwrap();
+        let mut kvm = KvmState {
+            server: Some(local_srv),
+            ..Default::default()
+        };
+        // The other PC links back to this one.
+        let incoming = KvmClientHandle::connect(
+            "127.0.0.1",
+            kvm.server.as_ref().unwrap().port,
+            "remote".into(),
+            "Remote".into(),
+            test_mons(),
+            Some(kvm.server.as_ref().unwrap().pin()),
+            &remote_id,
+            &TrustStore::load(None),
+            Some(dir.join("dl-in")),
+        )
+        .await
+        .unwrap();
+        kvm.client = Some(client);
+        kvm.connected_peers
+            .push(kvm.client.as_ref().unwrap().peer_name.clone());
+
+        disconnect_peer_in_state(&mut kvm, None);
+
+        assert!(kvm.client.is_none());
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(3), incoming.conn.closed()).await;
+        assert!(closed.is_ok(), "incoming link survives Unlink");
+        assert!(kvm.connected_peers.is_empty());
     }
 
     #[tokio::test]

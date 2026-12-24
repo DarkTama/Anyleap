@@ -250,6 +250,8 @@ pub fn run() {
                 kvm::staging::STAGING_MAX_AGE,
                 std::time::SystemTime::now(),
             );
+            // A crash may have left a controller's pointer images; "Allow" may be off now.
+            kvm::cursor_scheme::restore_if_crash_marker(&kvm::staging::default_staging_root());
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---
