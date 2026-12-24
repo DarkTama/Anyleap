@@ -31,7 +31,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Cursor smoothness on Linked PC during large outbound transfers**: pointer motion feels less smooth when the Linked PC sends large files to the Main PC than in the Main→Linked direction; profile QUIC pacing / datagram scheduling under load.
 - **Windows 11 top-level Explorer context menu entry**: add a packaged shell extension / sparse package so **Open on Linked PC** appears directly in the Windows 11 top-level context menu instead of under *Show more options*.
 - **Strict stream-to-offer binding**: bind incoming `DragFile` and `ClipFile` unidirectional QUIC streams strictly to active offer IDs and declared file sizes.
-- **Linked PC settings are lost on every reconnect** (reported 2026-12-24): find out which ones and keep them per PC. First lead: the placement links of a peer are dropped on `kvm-peer-disconnected`.
+- **Monitor position of a linked PC is lost on every reconnect** (reported 2026-12-24): only the side is saved (`anyleap_kvm_placement`, one value for all PCs); the exact position (`remote_origin`) is dropped on disconnect, and `connectPeer` in `src/stores/kvmStore.ts` computes a preset position again. Fix: save `remote_origin` per PC and restore it on connect, falling back to the side when a monitor layout changed. Found by reading the code; needs a two-PC test.
 - **Connect automatically to a known PC**: a per-PC setting, off by default, only for PCs already paired.
 - **Intermittent receiver-side Cancel**: investigate rare cases where transfer **Cancel** only took effect from the sender (could not reproduce during SPEC-25 verification).
 
