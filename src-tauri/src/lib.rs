@@ -1,3 +1,4 @@
+mod autostart;
 mod commands;
 mod device_identity;
 mod embed;
@@ -47,7 +48,7 @@ pub fn run() {
             if let Some(raw_path) = kvm::open_on_linked::parse_open_on_linked_arg(&args) {
                 let resolved = kvm::open_on_linked::resolve_cli_file_path(&raw_path, &cwd);
                 kvm::open_on_linked::handle_cli_open_on_linked(app, resolved);
-            } else {
+            } else if !autostart::has_flag(&args) {
                 show_main(app);
             }
         }))
@@ -220,6 +221,9 @@ pub fn run() {
             phone_link::settings::phone_link_set_forwarding,
             // --- end SPEC-35 ---
             show_main_window,
+            autostart::autostart_state,
+            autostart::autostart_set,
+            autostart::show_on_next_start,
         ]))
         .setup(|app| {
             transfer_paths::init_defaults(app.path().download_dir().ok());
@@ -229,6 +233,11 @@ pub fn run() {
                     kvm::debug_log::MAX_LOG_AGE,
                     std::time::SystemTime::now(),
                 );
+            }
+            // The window is created hidden (tauri.conf.json), so a start in the tray
+            // never flashes; every other start shows it here.
+            if !autostart::init(app.handle()) {
+                show_main(app.handle());
             }
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());

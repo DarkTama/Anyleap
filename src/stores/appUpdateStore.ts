@@ -7,6 +7,7 @@ import {
   getCurrentAppVersion,
   type ReleaseItem,
 } from "../services/updateChecker";
+import { showOnNextStart } from "@/lib/tauri";
 
 export type InstallPhase = "idle" | "checking" | "downloading" | "ready" | "error";
 
@@ -104,7 +105,7 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
       let total = 0;
       let received = 0;
 
-      await pendingTauriUpdate.downloadAndInstall((event) => {
+      await pendingTauriUpdate.download((event) => {
         if (event.event === "Started") {
           total = event.data.contentLength ?? 0;
           set({ progress: total ? 0 : null });
@@ -115,6 +116,9 @@ export const useAppUpdateStore = create<AppUpdateState>((set, get) => ({
           }
         }
       });
+      // The installer restarts the app with its old arguments, `--autostart` among them.
+      await showOnNextStart().catch(() => {});
+      await pendingTauriUpdate.install();
 
       set({ phase: "ready", progress: 1 });
     } catch (err) {

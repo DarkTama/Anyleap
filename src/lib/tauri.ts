@@ -131,6 +131,16 @@ export const onMirrorScrollStep = (
 
 export const showMainWindow = () => invoke<void>("show_main_window");
 
+export interface AutostartState {
+  /** The Windows `Run` entry exists and starts this exe. */
+  enabled: boolean;
+  disabledByWindows: boolean;
+}
+export const autostartState = () => invoke<AutostartState>("autostart_state");
+export const autostartSet = (on: boolean) => invoke<AutostartState>("autostart_set", { on });
+/** Before an update the user asked for: the restarted app shows its window. */
+export const showOnNextStart = () => invoke<void>("show_on_next_start");
+
 export interface MirrorNoticeEvent {
   serial: string;
   text: string;

@@ -43,6 +43,8 @@ vi.mock("@/services/phoneHubService", () => ({
 const mockSetTransferFoldersConfig = vi.fn(async () => {});
 const mockMoneyCovered = vi.fn(async () => [] as string[]);
 vi.mock("@/lib/tauri", () => ({
+  autostartState: vi.fn(async () => ({ enabled: false, disabledByWindows: false })),
+  autostartSet: vi.fn(),
   phoneLinkMoneyCovered: () => mockMoneyCovered(),
   getSystemResolution: vi.fn(async () => [1920, 1080]),
   getScrollMultiplier: vi.fn(async () => null),

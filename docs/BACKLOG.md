@@ -46,6 +46,10 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - ~~**Phase 2:** optional smooth scrolling (eased step interpolation, touchpad bypass).~~ (SPEC-30 phase 2, code done; manual device feel/CPU check pending).
 - ~~**Touchpad follow-up & Phase 3:**~~ separate touchpad classification (`LLMHF_INJECTED` or non-120 delta) with per-mode **Touchpad speed** (`0.5x–3x`, default `1x`) and 1:1 bypass done; Phase 3 synthetic inertia stays unbuilt because the driver already supplies flick momentum.
 
+## Start with Windows
+
+- Shipped on `feat/spec35-companion` (2026-12-24, unreleased). To check on a real install: sign in starts in the tray without a window flash; the switch in Windows Startup apps is shown; an update keeps the entry and an uninstall removes it.
+
 ## Android Companion (SPEC-35)
 
 - ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).

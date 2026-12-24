@@ -43,6 +43,7 @@ const e = (
 export const REGISTRY: SettingEntry[] = [
   // General
   e("M-25", "general", "Minimize to tray when closing the window", undefined, ["tray", "close", "background"]),
+  e("M-30", "general", "Start with Windows", "AnyLeap starts in the tray when you sign in.", ["startup", "autostart", "boot", "sign in", "login", "tray"]),
   e("M-26", "general", "Check for updates on launch", undefined, ["update", "version"]),
   e("M-27", "general", "Show phone notifications on this PC", undefined, ["notification", "popup", "toast"]),
   e("M-28", "general", "Battery alerts", "Alerts at 20% and when full.", ["battery", "charge", "low"]),

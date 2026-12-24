@@ -43,6 +43,7 @@ import { selectClass, optionClass } from "@/lib/styles";
 import { entry } from "./registry";
 import { Panel } from "./Panel";
 import { SegmentedControl } from "./SegmentedControl";
+import { AutostartRow } from "./AutostartRow";
 import { SwitchRow } from "./SwitchRow";
 import type { ShowFn } from "./SettingsShell";
 
@@ -89,7 +90,7 @@ interface AppPolicyRow {
   isConfigured: boolean;
 }
 
-/** General (M-25..M-29, N-01..N-08): tray, updates, notifications, battery alerts, notification storage & Money setup. */
+/** General (M-25..M-30, N-01..N-08): tray, updates, notifications, battery alerts, notification storage & Money setup. */
 export function GeneralSection({ show }: { show: ShowFn }) {
   const appPrefs = useAppStore((s) => s.appPrefs);
   const setAppPrefs = useAppStore((s) => s.setAppPrefs);
@@ -471,7 +472,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
   };
 
   const showTopPanel =
-    show("M-25") || show("M-26") || show("M-27") || show("M-28") || show("M-29");
+    show("M-25") || show("M-26") || show("M-27") || show("M-28") || show("M-29") || show("M-30");
   const showStoragePanel =
     show("N-01") ||
     show("N-02") ||
@@ -826,6 +827,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       {showTopPanel && (
         <Panel>
           {row("M-25", "minimizeToTrayOnClose")}
+          {show("M-30") && <AutostartRow />}
           {row("M-26", "checkUpdates")}
           {row("M-27", "desktopNotifications")}
           {row("M-28", "batteryAlerts")}

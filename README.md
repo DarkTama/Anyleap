@@ -51,6 +51,8 @@ AnyLeap connects your Android phone and Windows PCs over USB or local Wi-Fi in a
 - **Connection Doctor** — Step-by-step diagnostics for `adb`, `scrcpy`, device authorization, wireless TCP reachability, shell responsiveness, and Android version, with fix hints and report copy.
 
 ### App
+
+- **Start with Windows** (**Settings → General**, off by default): AnyLeap starts in the tray when you sign in, with no administrator rights. Windows' own Startup apps switch is respected and shown.
 - **In-App Updater** — Background update checks and downloads verified with Minisign Ed25519 signatures, commit changelog viewer, and one-click relaunch.
 - **Ink & Gold Theme** — Flat, high-contrast dark surface hierarchy (`#12141F` / `#1B1E2E` / `#2A2D40`) with restrained gold accents, tactile press physics, keyboard focus rings, and `prefers-reduced-motion` support.
 

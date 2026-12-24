@@ -38,6 +38,7 @@
 | **Clipboard Image Temp File** | `paste_<ts>.png` written transiently before `adb push` | `%TEMP%\paste_<ts>.png` | Deleted immediately after `adb push` | Transient only (pasted image) | `src-tauri/src/commands.rs:3140-3169` |
 | **User Downloads, Screenshots & Recordings** | Pulled phone files, screenshots, large KVM files (`> stagingLimitMb`), MP4 recordings | `receiveDir` (default `%USERPROFILE%\Downloads\AnyLeap`); `%USERPROFILE%\Videos\AnyLeap\` | Permanent under user control | Yes (user-saved files/media) | `src-tauri/src/transfer_paths.rs:46-53`, `src-tauri/src/commands.rs:2585-2605,4277-4300`, `src-tauri/src/phone_files.rs:913-939` |
 | **Windows Registry Entry (opt-in)** | `AnyLeapOpenOnLinked` command pointing to `anyleap.exe` | `HKCU\Software\Classes\*\shell\AnyLeapOpenOnLinked` | Removed when setting disabled or on NSIS uninstall | No (executable path only) | `src-tauri/src/kvm/open_on_linked.rs:13-14,276-362`, `src-tauri/nsis/hooks.nsh:38-42` |
+| **Start with Windows (opt-in)** | `AnyLeap` value holding the quoted exe path and `--autostart` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Removed when switched off or on uninstall (kept on update) | No (executable path only) | `src-tauri/src/autostart.rs` |
 | **Crash Dumps** | None written by AnyLeap | None | N/A | No | Verified via grep (`minidump` / `crash` — only `audio_mute_marker.json`, `_cursors/.applied`, and optional `PANIC` log line) |
 
 ---
@@ -64,6 +65,7 @@
 | **Elevation / UAC** | AnyLeap runs un-elevated (no UAC elevation manifest/paths). Reads `TokenElevation` on foreground window only to **block** input/leap across UIPI boundaries | Read-only `PROCESS_QUERY_LIMITED_INFORMATION` + `TokenElevation` | `src-tauri/src/kvm/hooks.rs:2589-2600`, `src-tauri/src/kvm/debug_log.rs:680-758` |
 | **Firewall / Network Ports** | Listens on UDP 4177 (QUIC) and UDP 4179 (LAN discovery) when enabled; does **not** invoke `netsh` or alter firewall rules automatically | OS prompts user via standard Windows Defender Firewall dialog if needed | `src-tauri/src/kvm/server.rs:123-126`, `src-tauri/src/kvm/discovery.rs:8,123` |
 | **HKCU Registry** | Registers `Open on Linked PC` Explorer context menu entry | Current user (`HKCU`) only, non-elevated; cleaned up on disable or uninstall | `src-tauri/src/kvm/open_on_linked.rs:276-362`, `src-tauri/nsis/hooks.nsh:38-42` |
+| **HKCU Run (opt-in)** | **Start with Windows** writes one `Run` value; switching on also clears Windows' own `StartupApproved\Run` value of the same name | Current user (`HKCU`) only, non-elevated; removed on switch-off or uninstall | `src-tauri/src/autostart.rs` |
 
 ---
 
