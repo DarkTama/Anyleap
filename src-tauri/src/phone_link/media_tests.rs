@@ -325,21 +325,17 @@ fn jpeg() -> Vec<u8> {
 fn the_road_is_chosen_per_call() {
     use MediaMode::*;
     let table = [
-        // (companion: proto + last mode, adb connected) -> road
-        (Some((7, Some(All))), false, Road::Companion),
-        (Some((7, Some(Limited))), true, Road::Companion),
-        (Some((7, Some(Chosen))), false, Road::Companion),
-        (Some((7, Some(Off))), true, Road::Adb),
-        (Some((7, Some(Off))), false, Road::Off),
-        (Some((7, None)), true, Road::Adb),
-        (Some((7, None)), false, Road::Off),
-        (Some((6, Some(All))), true, Road::Adb),
-        (Some((6, Some(All))), false, Road::Nothing),
-        (None, true, Road::Adb),
-        (None, false, Road::Nothing),
+        // companion: proto + last mode -> road
+        (Some((7, Some(All))), Road::Companion),
+        (Some((7, Some(Limited))), Road::Companion),
+        (Some((7, Some(Chosen))), Road::Companion),
+        (Some((7, Some(Off))), Road::Off),
+        (Some((7, None)), Road::Off),
+        (Some((6, Some(All))), Road::Nothing),
+        (None, Road::Nothing),
     ];
-    for (companion, adb, want) in table {
-        assert_eq!(choose_road(companion, adb), want, "{companion:?} adb={adb}");
+    for (companion, want) in table {
+        assert_eq!(choose_road(companion), want, "{companion:?}");
     }
 }
 

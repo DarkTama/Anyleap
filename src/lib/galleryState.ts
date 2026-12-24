@@ -1,7 +1,7 @@
 /** Where the Gallery gets its pictures from, as the PC decides per call. */
-export type GalleryRoad = "companion" | "adb" | "off" | "nothing";
+export type GalleryRoad = "companion" | "off" | "nothing";
 
-/** What the phone lets this PC see; only known on the Companion road. */
+/** What the phone lets this PC see; only known while its Companion is connected. */
 export type MediaMode = "off" | "all" | "limited" | "chosen";
 
 export interface GalleryState {
@@ -41,6 +41,3 @@ export function describeGallery(state: GalleryState, allCount: number | null): G
       : null,
   };
 }
-
-/** Whether videos get thumbnails: only the Companion road has them. */
-export const videoThumbnails = (state: GalleryState) => state.road === "companion";

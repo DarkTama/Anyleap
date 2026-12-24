@@ -43,7 +43,7 @@ const mockPullDeviceFile = vi.fn((..._args: unknown[]) =>
 const mockOpenDialog = vi.fn((..._args: unknown[]) => Promise.resolve("C:\\Downloads"));
 const mockRevealItemInDir = vi.fn((..._args: unknown[]) => Promise.resolve());
 
-let gstate: { road: string; mode: string | null } = { road: "adb", mode: null };
+let gstate: { road: string; mode: string | null } = { road: "companion", mode: "all" };
 const mockPhoneGalleryState = vi.fn(() => Promise.resolve(gstate));
 let mediaChanged: () => void = () => {};
 const mockPhoneAppIcon = vi.fn<(...args: unknown[]) => Promise<string | null>>(() =>
@@ -137,7 +137,7 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
     mockPhoneSaveMedia.mockClear();
     mockPhoneAppIcon.mockClear();
     mockPhoneAppIcon.mockResolvedValue(null);
-    gstate = { road: "adb", mode: null };
+    gstate = { road: "companion", mode: "all" };
     mockOpenDialog.mockClear();
     mockRevealItemInDir.mockClear();
     usePhoneHubStore.getState().reset();
@@ -732,7 +732,7 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
       );
       expect(container.textContent).not.toContain("the 24 photos");
       const before = mockPhoneListMedia.mock.calls.length;
-      gstate = { road: "adb", mode: null };
+      gstate = { road: "companion", mode: "all" };
       await act(async () => {
         mediaChanged();
       });

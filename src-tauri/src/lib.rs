@@ -144,7 +144,6 @@ pub fn run() {
             kvm::dragdrop::kvm_set_files_settings,
             kvm::commands::kvm_fetch_clip,
             // --- end SPEC-25a ---
-            phone_files::pull_device_file,
             phone_files::get_device_notifications,
             // --- SPEC-27a ---
             phone_hub::poller::phone_hub_watch,

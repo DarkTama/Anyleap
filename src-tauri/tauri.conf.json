@@ -24,8 +24,6 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPCACHE/photos/**",
-          "$APPCACHE/phone_hub_thumbs/**",
           "$APPCACHE/phone_link_media/thumbs/**"
         ]
       }

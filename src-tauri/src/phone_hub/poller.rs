@@ -188,9 +188,6 @@ pub fn disconnect_cleanup_state(state: &PhoneHubState, serial: &str) {
             msgs.clear(serial);
         }
     }
-    if let Ok(mut media) = state.media_cache.lock() {
-        media.remove(serial);
-    }
     if let Ok(mut sync) = state.apps_sync.lock() {
         sync.prefetched_serials.remove(serial);
     }

@@ -85,7 +85,7 @@ export const phoneCopyMedia = (serial: string, id: string, name: string) =>
 export const phoneGalleryState = (serial: string) =>
   invoke<GalleryState>("phone_gallery_state", { serial });
 
-/** Saves into `dest` (a folder) or the receive folder; the same result as `pullDeviceFile`. */
+/** Saves into `dest` (a folder) or the receive folder. */
 export const phoneSaveMedia = (serial: string, id: string, dest: string | null) =>
   invoke<{ savedPath: string; fallbackFrom: string | null }>("phone_save_media", {
     serial,

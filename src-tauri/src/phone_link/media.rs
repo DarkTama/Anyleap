@@ -38,31 +38,28 @@ const LIST_WAIT: Duration = Duration::from_secs(180);
 const MAX_ITEMS: u32 = 100_000;
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_CHARS: usize = 255;
-/// What opened originals may use on disk, as for the `adb` road.
+/// What opened originals may use on disk.
 const ORIGINALS_CAP_BYTES: u64 = 500 * 1024 * 1024;
+const THUMB_CAP_BYTES: u64 = 100 * 1024 * 1024;
 const REFUSED: quinn::VarInt = quinn::VarInt::from_u32(2);
 
 /// Where the Gallery gets its pictures from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Road {
     Companion,
-    Adb,
     /// The phone is reached over the Companion and photos are off: nothing to show.
     Off,
     Nothing,
 }
 
 /// The road for one call. `companion` is the protocol version and the last announced mode of a
-/// connected Companion. The Companion is used when it speaks version 7 and photos are not off;
-/// otherwise `adb` while it is connected; otherwise the empty state.
-pub fn choose_road(companion: Option<(u32, Option<MediaMode>)>, adb: bool) -> Road {
+/// connected Companion. The Companion is used when it speaks version 7 and photos are not off.
+pub fn choose_road(companion: Option<(u32, Option<MediaMode>)>) -> Road {
     match companion {
         Some((proto, mode)) if may_open(proto) => match mode {
             Some(MediaMode::All | MediaMode::Limited | MediaMode::Chosen) => Road::Companion,
-            Some(MediaMode::Off) | None if adb => Road::Adb,
             Some(MediaMode::Off) | None => Road::Off,
         },
-        _ if adb => Road::Adb,
         _ => Road::Nothing,
     }
 }
@@ -915,7 +912,6 @@ fn done_event(device_id: &str, id: &str, state: &'static str) -> MediaProgress {
 
 // --- The app: where it all lives, which road a call takes, the commands ---------------------
 
-use super::linking::SERIAL_PREFIX;
 use super::PhoneLink;
 use crate::phone_files::PullResult;
 use crate::phone_hub::apps::PhoneApp;
@@ -938,7 +934,7 @@ pub fn app_env(app: &AppHandle) -> MediaEnv {
     let (changed, progress) = (app.clone(), app.clone());
     MediaEnv {
         cache_root,
-        thumb_cap: crate::phone_hub::thumbs::THUMB_CACHE_CAP_BYTES,
+        thumb_cap: THUMB_CAP_BYTES,
         original_cap: ORIGINALS_CAP_BYTES,
         free_space: Arc::new(super::transfers::free_bytes),
         changed: Arc::new(move |device_id| {
@@ -962,20 +958,15 @@ pub enum Pick {
         hub: Arc<MediaHub>,
         device_id: String,
     },
-    Adb,
     Off,
     Nothing,
 }
 
-/// The road for this serial, now: `adb` is there for a serial that is not `companion-`.
+/// The road for this serial, now.
 pub fn pick(app: &AppHandle, serial: &str) -> Pick {
-    let adb = !serial.starts_with(SERIAL_PREFIX);
     let link = super::state(app).ok();
     let companion = link.as_ref().and_then(|l| l.companion_media(serial));
-    let road = choose_road(
-        companion.as_ref().map(|(_, proto, mode)| (*proto, *mode)),
-        adb,
-    );
+    let road = choose_road(companion.as_ref().map(|(_, proto, mode)| (*proto, *mode)));
     match (road, link, companion) {
         (Road::Companion, Some(link), Some((device_id, _, _))) => match link.server() {
             Some(server) => Pick::Companion {
@@ -985,7 +976,6 @@ pub fn pick(app: &AppHandle, serial: &str) -> Pick {
             },
             None => Pick::Nothing,
         },
-        (Road::Adb, ..) => Pick::Adb,
         (Road::Off, ..) => Pick::Off,
         _ => Pick::Nothing,
     }
@@ -994,7 +984,7 @@ pub fn pick(app: &AppHandle, serial: &str) -> Pick {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GalleryState {
-    /// `companion`, `adb`, `off` or `nothing`.
+    /// `companion`, `off` or `nothing`.
     road: &'static str,
     mode: Option<MediaMode>,
 }
@@ -1008,7 +998,6 @@ pub fn phone_gallery_state(app: AppHandle, serial: String) -> GalleryState {
         .and_then(|(_, _, m)| m);
     let road = match pick(&app, &serial) {
         Pick::Companion { .. } => "companion",
-        Pick::Adb => "adb",
         Pick::Off => "off",
         Pick::Nothing => "nothing",
     };

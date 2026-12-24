@@ -7,8 +7,7 @@ use tauri::{AppHandle, State};
 
 use crate::commands::adb_cmd;
 use crate::phone_hub::apps::{ensure_labels_for_packages, resolve_app_label_for_identity};
-use crate::phone_hub::{resolve_device_identity, PhoneHubState};
-use crate::transfer_paths::{prepare_receive_dir, prepare_receive_dir_at, unique_dest_path};
+use crate::phone_hub::{resolve_device_identity, validate_serial, PhoneHubState};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +16,6 @@ pub struct PullResult {
     pub fallback_from: Option<String>,
 }
 
-pub(crate) const DEVICE_ROOT: &str = "/storage/emulated/0";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PhoneNotification {
     pub key: String,
@@ -34,93 +32,6 @@ pub struct PhoneNotification {
 /// Single-quote a string for the Android `sh` shell.
 pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn validate_serial(serial: &str) -> Result<(), String> {
-    let trimmed = serial.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("Invalid device serial".to_string());
-    }
-    Ok(())
-}
-
-/// Normalize a device path and ensure it stays under `/storage/emulated/0`.
-pub(crate) fn normalize_device_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-    {
-        return Err("Invalid device path".to_string());
-    }
-    if !trimmed.starts_with('/') {
-        return Err("Device path must be absolute".to_string());
-    }
-
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => return Err("Path traversal ('..') is not allowed".to_string()),
-            other => segments.push(other),
-        }
-    }
-
-    let normalized = format!("/{}", segments.join("/"));
-    if normalized != DEVICE_ROOT && !normalized.starts_with(&format!("{DEVICE_ROOT}/")) {
-        return Err(format!("Path must stay under {DEVICE_ROOT}"));
-    }
-    Ok(normalized)
-}
-
-/// Extract and validate a safe PC filename from the final component of a device path.
-pub(crate) fn sanitize_pc_filename(device_path: &str) -> Result<String, String> {
-    let trimmed = device_path.trim().trim_end_matches('/');
-    let component = trimmed.rsplit('/').next().unwrap_or("");
-    if component.is_empty() || component == "." || component == ".." {
-        return Err("Invalid destination filename".to_string());
-    }
-    if component.chars().any(|c| {
-        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-    }) {
-        return Err("Filename contains invalid characters".to_string());
-    }
-    let stem_upper = component
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let is_reserved = matches!(
-        stem_upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    );
-    if is_reserved {
-        return Err(format!("Reserved Windows filename: {component}"));
-    }
-    Ok(component.to_string())
 }
 
 /// Pure eviction planner: given `(path, size, last_used)`, return oldest paths to delete
@@ -146,28 +57,6 @@ pub(crate) fn select_evictions(entries: &[(PathBuf, u64, u64)], cap_bytes: u64) 
         to_delete.push(path.clone());
     }
     to_delete
-}
-
-fn fnv1a_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in input.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-fn sanitize_serial_dir(serial: &str) -> String {
-    serial
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>) {
@@ -206,17 +95,6 @@ pub(crate) fn evict_dir_to_cap(cache_root: &Path, cap_bytes: u64) {
     }
 }
 
-pub(crate) fn cache_key_hash(norm_path: &str, stamp: i64) -> String {
-    fnv1a_hex(&format!("{norm_path}:{stamp}"))
-}
-
-pub(crate) fn safe_serial_subdir(serial: &str) -> String {
-    sanitize_serial_dir(serial)
-}
-
-pub(crate) fn serial_cache_hash(serial: &str) -> String {
-    fnv1a_hex(serial)
-}
 // --- end SPEC-27a ---
 
 fn parse_flags_value(s: &str) -> Option<u32> {
@@ -831,46 +709,6 @@ pub(crate) fn parse_dumpsys_notifications_rich(output: &str) -> Vec<ParsedNotifi
 // --- end SPEC-27a ---
 
 #[tauri::command]
-pub async fn pull_device_file(
-    app: AppHandle,
-    serial: String,
-    device_path: String,
-    dest_dir: Option<String>,
-) -> Result<PullResult, String> {
-    validate_serial(&serial)?;
-    let norm = normalize_device_path(&device_path)?;
-    let filename = sanitize_pc_filename(&norm)?;
-    let trimmed_dest = dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let resolved = match trimmed_dest {
-        Some(explicit) => prepare_receive_dir_at(Path::new(explicit))?,
-        None => prepare_receive_dir()?,
-    };
-    let final_path = unique_dest_path(&resolved.path, &filename);
-    let final_str = final_path.to_string_lossy().to_string();
-
-    let out = adb_cmd(&app)
-        .await?
-        .args(["-s", &serial, "pull", &norm, &final_str])
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run adb pull: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(format!("adb pull failed: {stderr} {stdout}")
-            .trim()
-            .to_string());
-    }
-    Ok(PullResult {
-        saved_path: final_str,
-        fallback_from: resolved
-            .fallback_from
-            .map(|p| p.to_string_lossy().into_owned()),
-    })
-}
-
-#[tauri::command]
 pub async fn get_device_notifications(
     app: AppHandle,
     state: State<'_, PhoneHubState>,
@@ -962,35 +800,6 @@ mod tests {
             "'/storage/emulated/0/a b'"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
-    }
-
-    #[test]
-    fn path_normaliser_rejects_traversal_and_other_roots() {
-        assert_eq!(
-            normalize_device_path("/storage/emulated/0/Download/").unwrap(),
-            "/storage/emulated/0/Download"
-        );
-        assert_eq!(
-            normalize_device_path("/storage/emulated/0//DCIM/./Camera").unwrap(),
-            "/storage/emulated/0/DCIM/Camera"
-        );
-        assert!(normalize_device_path("/storage/emulated/0/../other").is_err());
-        assert!(normalize_device_path("/data/local/tmp").is_err());
-        assert!(normalize_device_path("Download/file.txt").is_err());
-    }
-
-    #[test]
-    fn pc_filename_sanitiser_rejects_reserved_and_invalid() {
-        assert_eq!(
-            sanitize_pc_filename("/storage/emulated/0/Download/photo.jpg").unwrap(),
-            "photo.jpg"
-        );
-        assert!(sanitize_pc_filename("/storage/emulated/0/Download/.").is_err());
-        assert!(sanitize_pc_filename("/storage/emulated/0/Download/..").is_err());
-        assert!(sanitize_pc_filename("/storage/emulated/0/Download/CON").is_err());
-        assert!(sanitize_pc_filename("/storage/emulated/0/Download/nul.txt").is_err());
-        assert!(sanitize_pc_filename("/storage/emulated/0/Download/com1").is_err());
-        assert!(sanitize_pc_filename("").is_err());
     }
 
     #[test]

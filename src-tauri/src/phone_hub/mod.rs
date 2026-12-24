@@ -13,7 +13,6 @@ pub mod messages;
 pub mod money;
 pub mod overview;
 pub mod poller;
-pub mod thumbs;
 pub mod vault;
 
 #[derive(Default)]
@@ -21,7 +20,6 @@ pub struct PhoneHubState {
     pub apps_cache: Mutex<Option<apps::AppLabelCache>>,
     pub apps_sync: Mutex<apps::AppsSyncState>,
     pub serial_identities: Mutex<HashMap<String, String>>,
-    pub media_cache: Mutex<HashMap<String, Vec<media::MediaItem>>>,
     pub messages: Mutex<messages::MessageStore>,
     pub poller: Mutex<poller::PollerState>,
     pub audio_only: Mutex<audio_only::AudioOnlyState>,

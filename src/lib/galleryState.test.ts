@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeGallery, videoThumbnails } from "./galleryState";
+import { describeGallery } from "./galleryState";
 
 describe("describeGallery (mockup section 6)", () => {
   it("says photos are off, and where to turn them on", () => {
@@ -27,13 +27,7 @@ describe("describeGallery (mockup section 6)", () => {
     });
   });
 
-  it("keeps the adb road as it is, and shows an empty state with no road", () => {
-    expect(describeGallery({ road: "adb", mode: null }, 9)).toEqual({ kind: "ready", banner: null });
+  it("shows an empty state with no road", () => {
     expect(describeGallery({ road: "nothing", mode: null }, 0).kind).toBe("nothing");
-  });
-
-  it("asks for video thumbnails only over the Companion", () => {
-    expect(videoThumbnails({ road: "companion", mode: "all" })).toBe(true);
-    expect(videoThumbnails({ road: "adb", mode: null })).toBe(false);
   });
 });

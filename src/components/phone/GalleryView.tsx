@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { describeGallery, videoThumbnails, type GalleryState } from "@/lib/galleryState";
+import { describeGallery, type GalleryState } from "@/lib/galleryState";
 import {
   applyRangeSelection,
   emptyRangeSelection,
@@ -220,7 +220,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
 
   // Which road the pictures come from and what the phone allows; read again whenever the
   // phone says it changed, and the list is then loaded again by itself.
-  const [gstate, setGstate] = useState<GalleryState>({ road: "adb", mode: null });
+  const [gstate, setGstate] = useState<GalleryState>({ road: "companion", mode: null });
   const [reloadKey, setReloadKey] = useState(0);
   const [saveProgress, setSaveProgress] = useState<{ done: number; size: number | null } | null>(
     null,
@@ -254,7 +254,6 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
 
   const queryGenerationRef = useRef(0);
 
-  const videoThumbs = videoThumbnails(gstate);
   useEffect(() => {
     let gone = false;
     const read = () =>
@@ -505,7 +504,6 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     const baseIndex = startRow * cols;
     for (let idx = 0; idx < visibleItems.length; idx += 1) {
       const item = visibleItems[idx];
-      if (item.kind !== "photo" && !videoThumbs) continue;
       const globalIdx = baseIndex + idx;
       const row = Math.floor(globalIdx / cols);
       let priority: number;
@@ -528,7 +526,6 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     coreEndRow,
     cols,
     fetchThumbnail,
-    videoThumbs,
   ]);
 
   const totalAllAlbums = useMemo(
