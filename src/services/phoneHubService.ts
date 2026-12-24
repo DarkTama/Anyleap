@@ -77,6 +77,10 @@ export const phoneMediaThumbnail = (serial: string, id: string) =>
 export const phoneOpenMedia = (serial: string, id: string) =>
   invoke<void>("phone_open_media", { serial, id });
 
+/** Puts one item on the clipboard; `name` is what the copied file is called. */
+export const phoneCopyMedia = (serial: string, id: string, name: string) =>
+  invoke<void>("phone_copy_media", { serial, id, name });
+
 /** Which road the Gallery takes for this phone and what the phone allows. */
 export const phoneGalleryState = (serial: string) =>
   invoke<GalleryState>("phone_gallery_state", { serial });

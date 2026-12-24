@@ -17,6 +17,7 @@ const mockPhoneMediaThumbnail = vi.fn<(...args: unknown[]) => Promise<string | n
   Promise.resolve(null),
 );
 const mockPhoneOpenMedia = vi.fn((..._args: unknown[]) => Promise.resolve());
+const mockPhoneCopyMedia = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneListApps = vi.fn<(...args: unknown[]) => Promise<PhoneApp[]>>(() =>
   Promise.resolve([
     { package: "app.example.chat", label: "Chat", system: false },
@@ -66,6 +67,7 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneListMedia: (...args: unknown[]) => mockPhoneListMedia(...args),
   phoneMediaThumbnail: (...args: unknown[]) => mockPhoneMediaThumbnail(...args),
   phoneOpenMedia: (...args: unknown[]) => mockPhoneOpenMedia(...args),
+  phoneCopyMedia: (...args: unknown[]) => mockPhoneCopyMedia(...args),
   phoneListApps: (...args: unknown[]) => mockPhoneListApps(...args),
   phoneGetPinnedApps: (...args: unknown[]) => mockPhoneGetPinnedApps(...args),
   phoneSetAppPinned: (...args: unknown[]) =>
@@ -128,6 +130,7 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
     mockPhoneMediaThumbnail.mockReset();
     mockPhoneMediaThumbnail.mockResolvedValue(null);
     mockPhoneOpenMedia.mockClear();
+    mockPhoneCopyMedia.mockClear();
     mockPhoneListApps.mockClear();
     mockPhoneOpenApp.mockClear();
     mockPullDeviceFile.mockClear();
@@ -301,6 +304,70 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
       showBtn?.click();
     });
     expect(mockRevealItemInDir).toHaveBeenCalledWith("C:\\Downloads\\AnyLeap\\IMG_1.jpg");
+  });
+
+  it("copies the open or the one selected item, by button and Ctrl+C", async () => {
+    mockPhoneListMedia.mockResolvedValue({
+      items: [makeMediaItem(1), makeMediaItem(2, "video")],
+      total: 2,
+    });
+    await act(async () => {
+      root.render(<GalleryView serial="serial-1" />);
+    });
+    const ctrlC = (target: EventTarget = document.body) =>
+      act(async () => {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true }),
+        );
+      });
+    const tiles = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-label]")).filter(
+        (b) => /^(Photo|Video) /.test(b.getAttribute("aria-label")!),
+      );
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent === label)!;
+
+    // Nothing chosen: the keys are left alone.
+    await ctrlC();
+    expect(mockPhoneCopyMedia).not.toHaveBeenCalled();
+
+    // One selected video, then two.
+    await act(async () => {
+      tiles()[1].dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+    });
+    await ctrlC();
+    expect(mockPhoneCopyMedia).toHaveBeenLastCalledWith("serial-1", "m-2", "VID_2.mp4");
+    expect(container.textContent).toContain("Copied");
+    await act(async () => {
+      tiles()[0].dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+    });
+    mockPhoneCopyMedia.mockClear();
+    await ctrlC();
+    expect(mockPhoneCopyMedia).not.toHaveBeenCalled();
+    await act(async () => button("Clear").click());
+
+    // The viewer: the button, a text field and selected text.
+    await act(async () => tiles()[0].click());
+    await act(async () => button("Copy").click());
+    expect(mockPhoneCopyMedia).toHaveBeenLastCalledWith("serial-1", "m-1", "IMG_1.jpg");
+    expect(container.querySelector('[role="dialog"]')!.textContent).toContain("Copied");
+    mockPhoneCopyMedia.mockClear();
+    const field = document.body.appendChild(document.createElement("input"));
+    await ctrlC(field);
+    field.remove();
+    const selected = vi
+      .spyOn(window, "getSelection")
+      .mockReturnValue({ toString: () => "picked words" } as Selection);
+    await ctrlC();
+    selected.mockRestore();
+    expect(mockPhoneCopyMedia).not.toHaveBeenCalled();
+
+    // A failure says why.
+    mockPhoneCopyMedia.mockRejectedValueOnce("The phone did not answer");
+    await ctrlC();
+    expect(container.querySelector('[role="dialog"]')!.textContent).toContain(
+      "The phone did not answer",
+    );
   });
 
   it("prompts for folder when askWhereToSave is enabled and aborts cleanly on cancel", async () => {

@@ -616,27 +616,56 @@ pub async fn phone_open_media(
     serial: String,
     id: String,
 ) -> Result<(), String> {
-    validate_serial(&serial)?;
-    match companion::pick(&app, &serial) {
+    let path = fetch_original(&app, &state, &serial, &id).await?;
+    app.opener()
+        .open_path(path.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed to open media: {e}"))
+}
+
+/// Puts one item on the clipboard. `name` is only what the copy is called.
+#[tauri::command]
+pub async fn phone_copy_media(
+    app: AppHandle,
+    state: State<'_, PhoneHubState>,
+    serial: String,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    let path = fetch_original(&app, &state, &serial, &id).await?;
+    let root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache dir: {e}"))?
+        .join("phone_clipboard");
+    tokio::task::spawn_blocking(move || super::media_copy::copy_to_clipboard(&root, &path, &name))
+        .await
+        .map_err(|e| format!("Copy failed: {e}"))?
+}
+
+/// The original of one item as a file on this PC, on whichever road the phone takes.
+async fn fetch_original(
+    app: &AppHandle,
+    state: &PhoneHubState,
+    serial: &str,
+    id: &str,
+) -> Result<std::path::PathBuf, String> {
+    validate_serial(serial)?;
+    match companion::pick(app, serial) {
         Pick::Companion {
             server,
             hub,
             device_id,
         } => {
-            let path = hub
-                .original(&server, &device_id, &id)
+            return hub
+                .original(&server, &device_id, id)
                 .await
-                .map_err(|e| e.message())?;
-            return app
-                .opener()
-                .open_path(path.to_string_lossy().as_ref(), None::<&str>)
-                .map_err(|e| format!("Failed to open media: {e}"));
+                .map_err(|e| e.message());
         }
         Pick::Adb => {}
         Pick::Off => return Err(companion::MediaError::Off.message()),
         Pick::Nothing => return Err("The phone is not connected".to_string()),
     }
-    let item = resolve_media_item(&app, &state, &serial, &id).await?;
+    let item = resolve_media_item(app, state, serial, id).await?;
     let norm = normalize_device_path(&item.path)?;
     let filename = sanitize_pc_filename(&norm)?;
     let ext = allowed_media_extension(&filename, &item.kind)
@@ -647,7 +676,7 @@ pub async fn phone_open_media(
         .app_cache_dir()
         .map_err(|e| format!("Failed to resolve app cache dir: {e}"))?
         .join("phone_hub_media");
-    let serial_dir = cache_root.join(safe_serial_subdir(&serial));
+    let serial_dir = cache_root.join(safe_serial_subdir(serial));
     std::fs::create_dir_all(&serial_dir)
         .map_err(|e| format!("Failed to create media cache dir: {e}"))?;
 
@@ -658,9 +687,9 @@ pub async fn phone_open_media(
 
     if !target.exists() || target.metadata().map(|m| m.len() == 0).unwrap_or(true) {
         let target_str = target.to_string_lossy().to_string();
-        let out = adb(&app)
+        let out = adb(app)
             .await?
-            .args(["-s", &serial, "pull", &norm, &target_str])
+            .args(["-s", serial, "pull", &norm, &target_str])
             .output()
             .await
             .map_err(|e| format!("Failed to pull media: {e}"))?;
@@ -672,9 +701,7 @@ pub async fn phone_open_media(
         evict_dir_to_cap(&cache_root, MEDIA_CACHE_CAP_BYTES);
     }
 
-    app.opener()
-        .open_path(target.to_string_lossy().as_ref(), None::<&str>)
-        .map_err(|e| format!("Failed to open media: {e}"))
+    Ok(target)
 }
 
 #[cfg(test)]

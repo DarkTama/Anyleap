@@ -8,6 +8,7 @@ pub mod audio_only;
 #[cfg(test)]
 mod e2e_tests;
 pub mod media;
+pub mod media_copy;
 pub mod messages;
 pub mod money;
 pub mod overview;

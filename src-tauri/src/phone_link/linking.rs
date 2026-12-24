@@ -48,6 +48,7 @@ const SERVES_COMPANION: &[&str] = &[
     "phone_list_media",
     "phone_media_thumbnail",
     "phone_open_media",
+    "phone_copy_media",
     "phone_save_media",
     "phone_cancel_media",
     "phone_list_apps",

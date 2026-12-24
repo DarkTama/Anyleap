@@ -307,9 +307,9 @@ fn clip_plan(sensitive: bool) -> Vec<ClipPart> {
 
 /// Sets every part, emptying the clipboard first and again when one cannot be set: what was
 /// set so far is never left behind without the rest.
-fn fill_clipboard(
-    plan: &[ClipPart],
-    mut put: impl FnMut(&ClipPart) -> bool,
+fn fill_clipboard<T>(
+    plan: &[T],
+    mut put: impl FnMut(&T) -> bool,
     mut empty: impl FnMut(),
 ) -> Option<()> {
     empty();
@@ -322,6 +322,57 @@ fn fill_clipboard(
     Some(())
 }
 
+/// Sets one format on the open clipboard.
+#[cfg(windows)]
+unsafe fn put_clipboard(format: u32, bytes: &[u8]) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::*;
+
+    let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else {
+        return false;
+    };
+    let ptr = GlobalLock(h);
+    if ptr.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    let _ = GlobalUnlock(h);
+    SetClipboardData(format, Some(HANDLE(h.0))).is_ok()
+}
+
+/// A file the user copied in the app, with its picture when it has one, both at once. Like
+/// any copy on this PC it ignores the computer-to-computer switches and sets no echo
+/// suppression.
+pub fn set_clipboard_media(file: &std::path::Path, dib: Option<&[u8]>) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::DataExchange::EmptyClipboard;
+
+        let drop_files = build_dropfiles_bytes(&[file.to_path_buf()]);
+        let mut plan: Vec<(u32, &[u8])> = Vec::new();
+        if let Some(dib) = dib {
+            plan.push((8, dib)); // CF_DIB
+        }
+        plan.push((15, &drop_files)); // CF_HDROP
+        let ok = with_clipboard_retry(|| {
+            fill_clipboard(
+                &plan,
+                |(format, bytes)| put_clipboard(*format, bytes),
+                || {
+                    let _ = EmptyClipboard();
+                },
+            )
+        });
+        if ok.is_none() {
+            return Err("Failed to open clipboard".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (file, dib);
+    Ok(())
+}
+
 /// Text a phone shared. Unlike `set_clipboard_text` it ignores the computer-to-computer
 /// switches and sets no echo suppression: it is passed on like a text copied on this PC.
 /// Sensitive text carries the public formats that keep it out of clipboard history and the
@@ -331,22 +382,8 @@ pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), 
     #[cfg(windows)]
     unsafe {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::DataExchange::*;
-        use windows::Win32::System::Memory::*;
 
-        let put = |format: u32, bytes: &[u8]| -> bool {
-            let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else {
-                return false;
-            };
-            let ptr = GlobalLock(h);
-            if ptr.is_null() {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-            let _ = GlobalUnlock(h);
-            SetClipboardData(format, Some(HANDLE(h.0))).is_ok()
-        };
         let utf16: Vec<u8> = text
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -357,7 +394,7 @@ pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), 
             fill_clipboard(
                 &plan,
                 |part| match part {
-                    ClipPart::Text => put(13, &utf16),
+                    ClipPart::Text => put_clipboard(13, &utf16),
                     ClipPart::Named(name) => {
                         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
                         let id = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
@@ -367,7 +404,7 @@ pub fn set_clipboard_text_from_phone(text: &str, sensitive: bool) -> Result<(), 
                         } else {
                             &[0, 0, 0, 0]
                         };
-                        id != 0 && put(id, value)
+                        id != 0 && put_clipboard(id, value)
                     }
                 },
                 || {

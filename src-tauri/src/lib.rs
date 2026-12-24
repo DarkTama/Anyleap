@@ -168,6 +168,7 @@ pub fn run() {
             phone_hub::media::phone_list_media,
             phone_hub::media::phone_media_thumbnail,
             phone_hub::media::phone_open_media,
+            phone_hub::media::phone_copy_media,
             phone_hub::media::phone_save_media,
             phone_link::media::phone_gallery_state,
             phone_link::media::phone_cancel_media,

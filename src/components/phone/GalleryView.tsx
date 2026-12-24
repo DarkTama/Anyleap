@@ -4,6 +4,7 @@ import { downloadDir } from "@tauri-apps/api/path";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  Copy,
   Check,
   Download,
   Eye,
@@ -31,6 +32,7 @@ import {
   onPhoneLinkMedia,
   onPhoneLinkMediaProgress,
   phoneCancelMedia,
+  phoneCopyMedia,
   phoneGalleryState,
   phoneListAlbums,
   phoneListMedia,
@@ -241,6 +243,8 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     fallbackNotice?: string;
   }>({ state: "idle", message: "" });
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [copy, setCopy] = useState<{ id: string; note: string; failed?: boolean } | null>(null);
+  const copyingRef = useRef(false);
 
   // Virtualization / windowing state
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -543,6 +547,49 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     },
     [serial],
   );
+
+  const handleCopy = useCallback(
+    async (item: MediaItem) => {
+      // One at a time: an earlier copy that ends later must not win the clipboard.
+      if (copyingRef.current) return;
+      copyingRef.current = true;
+      setError(null);
+      const say = (note: string, failed = false) => {
+        setCopy({ id: item.id, note, failed });
+        setStatusToast(failed ? null : note);
+      };
+      say("Copying…");
+      try {
+        await phoneCopyMedia(serial, item.id, item.name);
+        say("Copied");
+        setTimeout(() => setStatusToast((t) => (t === "Copied" ? null : t)), 2500);
+      } catch (e) {
+        say(String(e), true);
+        setError(String(e));
+      } finally {
+        copyingRef.current = false;
+      }
+    },
+    [serial],
+  );
+
+  // Ctrl+C copies the open item, else the only selected one; text keeps its own copy.
+  useEffect(() => {
+    const only = selectedIds.size === 1 ? items.find((i) => selectedIds.has(i.id)) : undefined;
+    const target = viewerItem ?? only;
+    if (!target) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== "c" || !(e.ctrlKey || e.metaKey)) return;
+      if (e.shiftKey || e.altKey || e.defaultPrevented) return;
+      const from = e.target as HTMLElement | null;
+      if (from?.closest?.("input, textarea, select, [contenteditable]")) return;
+      if (window.getSelection()?.toString()) return;
+      e.preventDefault();
+      void handleCopy(target);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewerItem, selectedIds, items, handleCopy]);
 
   const selectWithModifiers = useCallback(
     (id: string, modifiers: RangeSelectionModifiers) => {
@@ -1066,6 +1113,14 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleCopy(viewerItem)}
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-text-strong hover:border-text-muted cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy
+                </button>
+                <button
+                  type="button"
                   disabled={downloadStatus.state === "downloading"}
                   onClick={() => void handleDownloadItems([viewerItem])}
                   className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-text-strong hover:border-text-muted disabled:opacity-50 cursor-pointer"
@@ -1073,8 +1128,17 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
                   <Download className="h-3.5 w-3.5" />
                   Download
                 </button>
-                <span className="text-[11px] text-text-muted">
-                  Pulled to a temporary cache, then opened with your default PC app.
+                <span
+                  role="status"
+                  className={`text-[11px] ${
+                    copy?.id === viewerItem.id && copy.failed
+                      ? "text-status-danger"
+                      : "text-text-muted"
+                  }`}
+                >
+                  {copy?.id === viewerItem.id
+                    ? copy.note
+                    : "Pulled to a temporary cache, then opened with your default PC app."}
                 </span>
               </div>
             </div>
