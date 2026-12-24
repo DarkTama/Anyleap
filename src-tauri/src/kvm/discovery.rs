@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -31,6 +32,25 @@ fn broadcast_targets() -> Vec<SocketAddr> {
         }
     }
     targets
+}
+
+const BIND_RETRY: Duration = Duration::from_secs(5);
+
+/// Binds, trying again while the port is taken, until discovery stops.
+async fn bind_retry(addr: SocketAddr, running: &AtomicBool, every: Duration) -> Option<UdpSocket> {
+    let mut told = false;
+    while running.load(Ordering::Relaxed) {
+        match UdpSocket::bind(addr).await {
+            Ok(socket) => return Some(socket),
+            Err(e) if !told => {
+                eprintln!("[KVM-Discovery] Cannot bind {addr} yet: {e}");
+                told = true;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(every).await;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,12 +111,9 @@ impl DiscoveryManager {
         let bcast_name = my_name.clone();
         let bcast_running = Arc::clone(&running);
         tokio::spawn(async move {
-            let socket = match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[KVM-Discovery] Failed to bind tx socket: {e}");
-                    return;
-                }
+            let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+            let Some(socket) = bind_retry(any, &bcast_running, BIND_RETRY).await else {
+                return;
             };
             let _ = socket.set_broadcast(true);
 
@@ -120,12 +137,9 @@ impl DiscoveryManager {
         // Broadcast receiver task
         let rx_my_id = my_id.clone();
         tokio::spawn(async move {
-            let socket = match UdpSocket::bind(format!("0.0.0.0:{DISCOVERY_PORT}")).await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[KVM-Discovery] Failed to bind rx port {DISCOVERY_PORT}: {e}");
-                    return;
-                }
+            let port = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT));
+            let Some(socket) = bind_retry(port, &running, BIND_RETRY).await else {
+                return;
             };
             let mut buf = [0u8; 1024];
 
@@ -174,6 +188,26 @@ impl DiscoveryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_taken_port_is_tried_again_until_it_is_free() {
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let every = Duration::from_millis(20);
+        let task = tokio::spawn({
+            let running = running.clone();
+            async move { bind_retry(addr, &running, every).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "still waiting for the port");
+        drop(taken);
+        let bound = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(bound.unwrap().unwrap().is_some());
+
+        running.store(false, Ordering::Relaxed);
+        assert!(bind_retry(addr, &running, every).await.is_none());
+    }
 
     #[test]
     fn broadcast_addr_computes_directed_broadcast() {

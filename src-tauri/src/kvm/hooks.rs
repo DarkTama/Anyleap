@@ -332,6 +332,21 @@ static LAST_RETURN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_LEAP_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// Counts hook threads: only the newest may keep running.
+static HOOK_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the hook thread of `mine` should keep going. Checked after it publishes its id and
+/// on every message (the watchdog timer brings one regularly), so a stop whose `WM_QUIT` was
+/// lost still ends it.
+fn hook_thread_current(active: &AtomicBool, generation: &AtomicU32, mine: u32) -> bool {
+    active.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == mine
+}
+
+/// Clears the published thread id only if it is still this thread's.
+fn retire_hook_thread(slot: &AtomicU32, tid: u32) -> bool {
+    slot.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
 
 fn pack_pos(x: i32, y: i32) -> u64 {
     ((x as u32 as u64) << 32) | (y as u32 as u64)
@@ -1213,6 +1228,7 @@ impl HookController {
             LAST_KBD_HOOK_US.store(0, Ordering::Relaxed);
         }
 
+        let my_generation = HOOK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(windows)]
         std::thread::spawn(move || unsafe {
             struct ReturnVerifyPending {
@@ -1229,7 +1245,7 @@ impl HookController {
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
 
             let tid = GetCurrentThreadId();
-            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
             let our_pid = GetCurrentProcessId();
 
             let h_mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0);
@@ -1238,7 +1254,7 @@ impl HookController {
             refresh_e2e_accept_injected();
             let mut return_verify: Option<ReturnVerifyPending> = None;
 
-            while HOOK_ACTIVE.load(Ordering::Relaxed) {
+            while hook_thread_current(&HOOK_ACTIVE, &HOOK_GENERATION, my_generation) {
                 let res = GetMessageW(&mut msg, None, 0, 0);
                 if res.0 <= 0 {
                     break;
@@ -1349,8 +1365,10 @@ impl HookController {
             if let Ok(hook) = h_kbd {
                 let _ = UnhookWindowsHookEx(hook);
             }
-            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-            restore_cursor_visibility();
+            // A newer thread owns the id and the cursor by now.
+            if retire_hook_thread(&HOOK_THREAD_ID, tid) {
+                restore_cursor_visibility();
+            }
         });
     }
 
@@ -3394,6 +3412,24 @@ mod tests {
         assert_eq!(load_trap_state().generation, before, "never even requested");
         assert!(!is_remote_active());
         set_peer_silent(false);
+    }
+
+    #[test]
+    fn an_old_hook_thread_neither_keeps_running_nor_takes_the_new_id_with_it() {
+        let active = AtomicBool::new(true);
+        let generation = AtomicU32::new(2);
+        assert!(hook_thread_current(&active, &generation, 2));
+        assert!(
+            !hook_thread_current(&active, &generation, 1),
+            "a lost WM_QUIT must not leave two hook threads"
+        );
+        let slot = AtomicU32::new(200);
+        assert!(!retire_hook_thread(&slot, 100));
+        assert_eq!(slot.load(Ordering::SeqCst), 200);
+        assert!(retire_hook_thread(&slot, 200));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+        active.store(false, Ordering::SeqCst);
+        assert!(!hook_thread_current(&active, &generation, 2));
     }
 
     #[test]
