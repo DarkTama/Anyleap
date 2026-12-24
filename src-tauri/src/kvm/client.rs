@@ -70,7 +70,7 @@ pub async fn handshake(
         .parse()
         .map_err(|e| format!("Invalid peer address: {e}"))?;
     let mut endpoint =
-        quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).map_err(|e| e.to_string())?;
+        quinn::Endpoint::client((super::server::BIND_IP, 0).into()).map_err(|e| e.to_string())?;
     endpoint.set_default_client_config(client_config(identity)?);
 
     let connecting = endpoint

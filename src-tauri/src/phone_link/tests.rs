@@ -376,8 +376,7 @@ fn free_port() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(21_000);
     loop {
         let addr = SocketAddr::from(([127, 0, 0, 1], NEXT.fetch_add(1, Ordering::Relaxed)));
-        // Discovery binds the wildcard address, which another program may hold alone.
-        if UdpSocket::bind(("0.0.0.0", addr.port())).is_ok() && UdpSocket::bind(addr).is_ok() {
+        if UdpSocket::bind(addr).is_ok() {
             return addr;
         }
     }

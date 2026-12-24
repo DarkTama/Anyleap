@@ -12,6 +12,8 @@ crate-type = ["lib", "cdylib"]
 # UniFFI exports for the Android build; the desktop links the crate without them.
 ffi = ["dep:uniffi"]
 cli = ["ffi", "uniffi/cli"]
+# Tests of dependent crates only: sockets stay on 127.0.0.1, so no firewall prompt per test build.
+loopback = []
 
 [[bin]]
 name = "uniffi-bindgen"

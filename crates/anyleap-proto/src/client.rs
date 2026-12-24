@@ -283,6 +283,13 @@ fn unreachable_err(e: impl std::fmt::Display) -> LinkError {
     }
 }
 
+/// All interfaces; loopback in test builds, where each new test binary would raise a firewall prompt.
+const BIND_IP: Ipv4Addr = if cfg!(any(test, feature = "loopback")) {
+    Ipv4Addr::LOCALHOST
+} else {
+    Ipv4Addr::UNSPECIFIED
+};
+
 fn protocol_err(e: impl std::fmt::Display) -> LinkError {
     LinkError::Protocol {
         detail: e.to_string(),
@@ -297,8 +304,8 @@ impl Dialer {
             return Ok(e.clone());
         }
         let identity = Identity::from_der(self.cert.clone(), self.key.clone());
-        let mut endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-            .map_err(unreachable_err)?;
+        let mut endpoint =
+            quinn::Endpoint::client(SocketAddr::from((BIND_IP, 0))).map_err(unreachable_err)?;
         endpoint.set_default_client_config(client_config(&identity).map_err(protocol_err)?);
         *slot = Some(endpoint.clone());
         Ok(endpoint)
@@ -1019,8 +1026,7 @@ impl PhoneLink {
         };
         handle.block_on(async {
             let mut found: HashMap<String, PcBeaconInfo> = HashMap::new();
-            let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await
-            else {
+            let Ok(socket) = tokio::net::UdpSocket::bind((BIND_IP, port)).await else {
                 return Vec::new();
             };
             let deadline = Instant::now() + Duration::from_secs(seconds.into());

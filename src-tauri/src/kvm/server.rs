@@ -99,6 +99,13 @@ impl KvmServerHandle {
     }
 }
 
+/// All interfaces; loopback in test builds, where each new test binary would raise a firewall prompt.
+pub(super) const BIND_IP: [u8; 4] = if cfg!(test) {
+    [127, 0, 0, 1]
+} else {
+    [0, 0, 0, 0]
+};
+
 pub async fn start_kvm_server(
     port: u16,
     identity: &Identity,
@@ -120,7 +127,7 @@ pub async fn start_kvm_server(
     let security_pin = Arc::new(Mutex::new(generate_pin()));
     let is_running = Arc::new(AtomicBool::new(true));
 
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    let addr: SocketAddr = (BIND_IP, port).into();
     let endpoint = quinn::Endpoint::server(server_config(identity)?, addr)
         .map_err(|e| format!("Failed to bind UDP port {port}: {e}"))?;
     let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
@@ -799,7 +806,7 @@ mod tests {
     #[tokio::test]
     async fn oversize_hello_closes_connection() {
         let r = rig("bighello").await;
-        let mut ep = quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).unwrap();
+        let mut ep = quinn::Endpoint::client((BIND_IP, 0).into()).unwrap();
         ep.set_default_client_config(client_config(&r.cli_id).unwrap());
         let conn = ep
             .connect(([127, 0, 0, 1], r.srv.port).into(), "anyleap-kvm")
@@ -821,7 +828,7 @@ mod tests {
     async fn unpaired_key_event_closes_connection() {
         let r = rig("unpaired").await;
         let mut rx = r.srv.incoming_tx.subscribe();
-        let mut ep = quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).unwrap();
+        let mut ep = quinn::Endpoint::client((BIND_IP, 0).into()).unwrap();
         ep.set_default_client_config(client_config(&r.cli_id).unwrap());
         let conn = ep
             .connect(([127, 0, 0, 1], r.srv.port).into(), "anyleap-kvm")

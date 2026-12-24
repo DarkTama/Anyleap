@@ -47,6 +47,9 @@ kamadak-exif = "0.6"
 anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
 anyleap-proto = { path = "../crates/anyleap-proto" }
 
+[dev-dependencies]
+anyleap-proto = { path = "../crates/anyleap-proto", features = ["loopback"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 windows = { version = "0.61", features = [
