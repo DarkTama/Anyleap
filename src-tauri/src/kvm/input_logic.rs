@@ -2978,4 +2978,73 @@ mod tall_neighbour_layout_tests {
             crosses_at_the_same_height(&main, "B", origin, true, height);
         }
     }
+
+    /// The Linked PC above the primary and left of the tall monitor: two seams at once.
+    #[test]
+    fn two_seams_at_once() {
+        let main = [mon("A", 0, 0, 1920, 1080), mon("B", 1920, -500, 1080, 1920)];
+        let linked = [mon("L", 0, 0, 1920, 1200)];
+        let origin = Point { x: 0, y: -1200 };
+        let seams = compute_seams(&main, &linked, origin);
+        let found: Vec<_> = seams
+            .iter()
+            .map(|s| (s.main_monitor_id.as_str(), s.side, s.start, s.end))
+            .collect();
+        assert_eq!(
+            found,
+            [("A", Edge::Top, 0, 1920), ("B", Edge::Left, -500, 0)]
+        );
+
+        for height in [-500, -1] {
+            crosses_at_the_same_height(&main, "B", origin, true, height);
+        }
+
+        // The other seam, along x, up to the corner the two share.
+        for x in [0, 960, 1919] {
+            let hit = detect_controller_edge_seams((x, 0), &main, &linked, origin, &seams, 0)
+                .unwrap_or_else(|| panic!("no seam at x {x}"));
+            let landed = map_cursor_enter_spec24(
+                &linked,
+                Edge::Bottom,
+                hit.relative_y,
+                Some(&hit.target_monitor),
+                Some(hit.along_px),
+            );
+            assert_eq!(landed.0, x);
+
+            let step = receiver_step_with_seams(
+                (x, 1199),
+                (0, 10),
+                &linked,
+                &compute_linked_seams(&main, &linked, origin),
+                0,
+                0,
+                &mut None,
+                &mut None,
+                0,
+            );
+            let ReceiverSeamStep::Return {
+                edge,
+                relative_y,
+                target_monitor,
+                along_px,
+            } = step
+            else {
+                panic!("no return at x {x}: {step:?}");
+            };
+            let back = map_controller_return_pos(
+                &main,
+                target_monitor.as_deref(),
+                edge,
+                along_px,
+                &main[0],
+                &union_rect(&linked),
+                edge.opposite(),
+                0,
+                0,
+                relative_y,
+            );
+            assert_eq!(back, (x, 2));
+        }
+    }
 }

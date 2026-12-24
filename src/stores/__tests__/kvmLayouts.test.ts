@@ -224,4 +224,11 @@ describe("a portrait monitor that starts above the primary", () => {
       { main_monitor_id: "B", linked_monitor_id: "L", side: "right", start: -500, end: 700 },
     ]);
   });
+
+  it("keeps both seams when the other PC touches both monitors", () => {
+    expect(computeSeams(main, linked, { x: 0, y: -1200 })).toEqual([
+      { main_monitor_id: "A", linked_monitor_id: "L", side: "top", start: 0, end: 1920 },
+      { main_monitor_id: "B", linked_monitor_id: "L", side: "left", start: -500, end: 0 },
+    ]);
+  });
 });

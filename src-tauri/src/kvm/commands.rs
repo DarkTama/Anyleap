@@ -5037,3 +5037,35 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod linked_drag_return_tests {
+    use super::super::input_logic::{compute_linked_seams, union_rect};
+    use super::super::protocol::Point;
+    use super::*;
+
+    #[test]
+    fn a_drag_returns_at_the_same_height_on_either_seam() {
+        let mon = |id: &str, x, y, width, height| MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x,
+            y,
+            width,
+            height,
+            is_primary: x == 0 && y == 0,
+        };
+        let main = [mon("A", 0, 0, 1920, 1080), mon("B", 1920, -500, 1080, 1920)];
+        let linked = [mon("L", 0, 0, 1920, 1200)];
+        let seams = compute_linked_seams(&main, &linked, Point { x: 0, y: -1200 });
+        let back = |cur| {
+            let (edge, _, target, along) =
+                compute_linked_drag_return(cur, &linked, &union_rect(&linked), &seams).unwrap();
+            (edge, target.unwrap(), along.unwrap())
+        };
+        // Global y -500 and -2, counted from the top of B (-500).
+        assert_eq!(back((1919, 700)), (Edge::Right, "B".to_string(), 0));
+        assert_eq!(back((1919, 1198)), (Edge::Right, "B".to_string(), 498));
+        assert_eq!(back((960, 1199)), (Edge::Bottom, "A".to_string(), 960));
+    }
+}
