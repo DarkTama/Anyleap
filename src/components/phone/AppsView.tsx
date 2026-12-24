@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   ExternalLink,
@@ -14,20 +14,17 @@ import {
   phoneListApps,
   phoneOpenApp,
   onPhoneLinkMedia,
-  phoneAppIcon,
   phoneSetAppPinned,
 } from "@/services/phoneHubService";
 import {
   COMPANION_NAMES_NOTE,
   NO_ADB_OPEN,
-  createIconLoader,
   isCompanionOnly,
 } from "@/lib/appIcons";
+import { useAppIcon } from "./useAppIcon";
 import { describeOpenApp } from "@/lib/openApp";
 import { logActivity } from "@/stores/activityStore";
 import type { PhoneApp } from "@/types/phone";
-
-const icons = createIconLoader((s, p) => phoneAppIcon(s, p));
 
 /** The icon from the Companion, asked for only once the row is in view; the letter until then. */
 function AppIcon({
@@ -42,31 +39,7 @@ function AppIcon({
   retry: number;
 }) {
   const name = app.label || app.package;
-  const [src, setSrc] = useState<string | null>(icons.cached(serial, app.package) ?? null);
-  const box = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (src) return;
-    let gone = false;
-    const ask = () =>
-      void icons.load(serial, app.package).then((i) => !gone && i && setSrc(i));
-    if (typeof IntersectionObserver === "undefined" || !box.current) {
-      ask();
-      return () => {
-        gone = true;
-      };
-    }
-    const seen = new IntersectionObserver((e) => {
-      if (e.some((x) => x.isIntersecting)) {
-        seen.disconnect();
-        ask();
-      }
-    });
-    seen.observe(box.current);
-    return () => {
-      gone = true;
-      seen.disconnect();
-    };
-  }, [serial, app.package, src, retry]);
+  const { box, src } = useAppIcon(serial, app.package, retry);
   return (
     <span
       ref={box}

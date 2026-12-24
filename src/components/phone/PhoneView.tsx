@@ -41,6 +41,7 @@ import { CompanionTransfers, useCompanionSend } from "./CompanionTransfers";
 import type { PhoneHubNotification } from "@/types/phone";
 import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
+import { IconSerial } from "./useAppIcon";
 import { NotificationsView } from "./NotificationsView";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
@@ -568,71 +569,74 @@ export function PhoneView({
           onDismiss={companionSend.dismiss}
         />
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-          {subTab === "notifications" ? (
-            <NotificationsView
-              serial={activeSerial}
-              hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline}
-              noAdb={noAdb}
-              notifications={notifications}
-              loading={notificationsLoading}
-              error={notificationsError}
-              onRefresh={onRefreshNotifications}
-              onOpenSettings={onOpenSettings}
-            />
-          ) : subTab === "money" ? (
-            <MoneyView
-              hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline || noAdb}
-              onOpenSettings={onOpenSettings}
-            />
-          ) : isOffline ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-              <WifiOff className="mb-3 h-10 w-10 text-ink-700" />
-              <p className="text-sm font-medium text-text-strong">
-                {SECTION_TITLES[subTab]} requires a live phone connection
-              </p>
-              <p className="mt-1 max-w-md text-xs text-text-muted">
-                Connect your phone via USB or wireless ADB, or view your saved notification history.
-              </p>
-              <button
-                type="button"
-                onClick={() => onSubTabChange("notifications")}
-                className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
-              >
-                View saved notifications
-              </button>
-            </div>
-          ) : (
-            <>
-              {subTab === "overview" && (
-                <OverviewView serial={activeSerial} isWireless={isWireless} onOpenPair={onOpenPair} />
-              )}
-              {subTab === "messages" && (
-                <MessagesView
-                  serial={activeSerial}
-                  phoneId={activeDevice?.companion?.deviceId}
-                  companion={Boolean(activeDevice?.companion) || noAdb}
-                />
-              )}
-              {subTab === "gallery" && (
-                <GalleryView
-                  serial={activeSerial}
-                  onAlbumChange={setGalleryAlbumLabel}
-                />
-              )}
-              {subTab === "files" && (
-                <FilesView
-                  serial={activeSerial}
-                  onCurrentPathChange={setFilesCurrentPath}
-                  reloadKey={filesReloadKey}
-                />
-              )}
-              {subTab === "apps" && <AppsView serial={activeSerial} />}
-            </>
-          )}
-        </div>
+        {/* An offline view shows what is saved and asks the phone for nothing. */}
+        <IconSerial.Provider value={isOffline ? undefined : activeSerial}>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            {subTab === "notifications" ? (
+              <NotificationsView
+                serial={activeSerial}
+                hwSerial={activeHwSerial ?? activeSerial}
+                isOffline={isOffline}
+                noAdb={noAdb}
+                notifications={notifications}
+                loading={notificationsLoading}
+                error={notificationsError}
+                onRefresh={onRefreshNotifications}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : subTab === "money" ? (
+              <MoneyView
+                hwSerial={activeHwSerial ?? activeSerial}
+                isOffline={isOffline || noAdb}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : isOffline ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                <WifiOff className="mb-3 h-10 w-10 text-ink-700" />
+                <p className="text-sm font-medium text-text-strong">
+                  {SECTION_TITLES[subTab]} requires a live phone connection
+                </p>
+                <p className="mt-1 max-w-md text-xs text-text-muted">
+                  Connect your phone via USB or wireless ADB, or view your saved notification history.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onSubTabChange("notifications")}
+                  className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
+                >
+                  View saved notifications
+                </button>
+              </div>
+            ) : (
+              <>
+                {subTab === "overview" && (
+                  <OverviewView serial={activeSerial} isWireless={isWireless} onOpenPair={onOpenPair} />
+                )}
+                {subTab === "messages" && (
+                  <MessagesView
+                    serial={activeSerial}
+                    phoneId={activeDevice?.companion?.deviceId}
+                    companion={Boolean(activeDevice?.companion) || noAdb}
+                  />
+                )}
+                {subTab === "gallery" && (
+                  <GalleryView
+                    serial={activeSerial}
+                    onAlbumChange={setGalleryAlbumLabel}
+                  />
+                )}
+                {subTab === "files" && (
+                  <FilesView
+                    serial={activeSerial}
+                    onCurrentPathChange={setFilesCurrentPath}
+                    reloadKey={filesReloadKey}
+                  />
+                )}
+                {subTab === "apps" && <AppsView serial={activeSerial} />}
+              </>
+            )}
+          </div>
+        </IconSerial.Provider>
       </div>
 
       {dragOver && (

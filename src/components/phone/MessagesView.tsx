@@ -5,6 +5,7 @@ import {
   phoneMarkConversationRead,
 } from "@/services/phoneHubService";
 import { phoneLinkReply } from "@/lib/tauri";
+import { AppAvatar } from "./AppAvatar";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import type { ChatMessage, Conversation } from "@/types/phone";
 
@@ -304,6 +305,11 @@ export function MessagesView({
           {appGroups.map((group) => (
             <section key={group.pkg} aria-label={group.label}>
               <div className="flex items-center gap-1.5 px-2 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-text-muted">
+                <AppAvatar
+                  label={group.label}
+                  packageName={group.pkg}
+                  sizeClass="h-4 w-4 text-[9px]"
+                />
                 <span>{group.label}</span>
                 <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 text-[10px] font-normal text-text">
                   {group.items.length}
