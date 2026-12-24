@@ -1886,6 +1886,11 @@ fn chat(key: &str, posted_ms: i64) -> NotifWire {
 
 const SAM: &str = "com.example.chat::Sam";
 
+/// A store that has seen nothing.
+fn unread() -> Mutex<crate::phone_hub::messages::MessageStore> {
+    Default::default()
+}
+
 #[tokio::test]
 async fn a_reply_reaches_the_person_not_the_newest_chat_ending_in_the_users_line() {
     // Both chats were last answered by the user, so both are titled with the user's name.
@@ -1905,10 +1910,98 @@ async fn a_reply_reaches_the_person_not_the_newest_chat_ending_in_the_users_line
     let items = vec![answered("sam", 1, "Sam"), answered("kim", 2, "Kim")];
     let (desk, _phone, heard, serial) = acting(items, Some(ActionResult::Ok)).await;
     assert_eq!(
-        desk.link.reply(&serial, SAM, "hello", WAIT).await,
+        desk.link
+            .reply(&unread(), &serial, SAM, "hello", WAIT)
+            .await,
         Ok("hello".to_string())
     );
     assert_eq!(heard.asked.lock().unwrap()[0].1, "sam");
+}
+
+/// Sam's notification `key` with these `(sender, from_me)` lines, under `title`.
+fn chat_with(key: &str, title: &str, posted_ms: i64, lines: &[(&str, bool)]) -> NotifWire {
+    NotifWire {
+        title: title.into(),
+        messages: lines
+            .iter()
+            .map(|(sender, from_me)| ChatLineWire {
+                sender: (*sender).into(),
+                text: "hi".into(),
+                ts_ms: posted_ms,
+                from_me: *from_me,
+            })
+            .collect(),
+        ..chat(key, posted_ms)
+    }
+}
+
+#[tokio::test]
+async fn a_second_reply_reaches_the_notification_that_holds_only_the_first() {
+    use crate::phone_hub::messages::MessageStore;
+
+    let first = chat_with("k1", "Sam", 1, &[("Sam", false)]);
+    let (desk, phone, heard, serial) = acting(vec![first], Some(ActionResult::Ok)).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    let store = Mutex::new(MessageStore::default());
+    let read = || {
+        let records = to_records(&desk.link.notifications(&id).unwrap());
+        store
+            .lock()
+            .unwrap()
+            .ingest(&serial, &records, &Default::default());
+    };
+    read();
+    desk.link
+        .reply(&store, &serial, SAM, "one", WAIT)
+        .await
+        .unwrap();
+
+    let after = chat_with("k1", "You", 2, &[("You", true)]);
+    phone.set_notifications(vec![after]);
+    until("updated", || {
+        desk.link
+            .notifications(&id)
+            .is_some_and(|n| n[0].posted_ms == 2)
+    })
+    .await;
+    read();
+    assert_eq!(
+        desk.link.replyable(&store, &serial),
+        std::collections::HashSet::from([SAM.to_string()])
+    );
+    assert_eq!(store.lock().unwrap().conversations(&serial).len(), 1);
+    desk.link
+        .reply(&store, &serial, SAM, "two", WAIT)
+        .await
+        .unwrap();
+    let asked = heard.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].1, "k1");
+}
+
+#[tokio::test]
+async fn a_name_two_live_notifications_share_is_not_answered() {
+    let two = vec![
+        chat_with("k1", "Sam", 1, &[("Sam", false)]),
+        chat_with("k2", "Sam", 2, &[("Sam", false)]),
+    ];
+    let (desk, phone, heard, serial) = acting(two, Some(ActionResult::Ok)).await;
+    let id = desk.link.phones()[0].phone.device_id.clone();
+    assert_eq!(
+        desk.link
+            .reply(&unread(), &serial, SAM, "hello", WAIT)
+            .await,
+        Err("Two chats have this name. Answer this one on the phone.".to_string())
+    );
+    assert!(heard.asked.lock().unwrap().is_empty());
+
+    phone.set_notifications(vec![chat_with("k1", "Sam", 3, &[("Sam", false)])]);
+    until("one left", || keys(&desk, &id) == Some(vec!["k1".into()])).await;
+    assert!(desk
+        .link
+        .reply(&unread(), &serial, SAM, "hello", WAIT)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
@@ -1945,7 +2038,9 @@ async fn reply_times_out_as_failed() {
     let (desk, _phone, _heard, serial) = acting(vec![chat("a", 1)], None).await;
     let wait = Duration::from_millis(200);
     assert_eq!(
-        desk.link.reply(&serial, SAM, "hello", wait).await,
+        desk.link
+            .reply(&unread(), &serial, SAM, "hello", wait)
+            .await,
         Err("The phone did not answer".to_string())
     );
 }
@@ -1967,17 +2062,26 @@ async fn pending_fails_at_once_on_link_loss() {
 
 #[tokio::test]
 async fn reply_goes_to_the_newest_replyable_notification() {
+    // One chat by its shortcut: a bare name shared by two notifications is not answered.
+    let in_chat = |key: &str, posted_ms| NotifWire {
+        shortcut: Some("conv_sam".into()),
+        ..chat(key, posted_ms)
+    };
     let newest_cannot = NotifWire {
         can_reply: false,
-        ..chat("c", 3)
+        ..in_chat("c", 3)
     };
-    let items = vec![chat("a", 1), chat("b", 2), newest_cannot];
+    let items = vec![in_chat("a", 1), in_chat("b", 2), newest_cannot];
+    let chat_key = "com.example.chat::conv_sam";
     let (desk, _phone, heard, serial) = acting(items, Some(ActionResult::Ok)).await;
     assert_eq!(
-        desk.link.replyable(&serial),
-        std::collections::HashSet::from([SAM.to_string()])
+        desk.link.replyable(&unread(), &serial),
+        std::collections::HashSet::from([chat_key.to_string()])
     );
-    let sent = desk.link.reply(&serial, SAM, "  hello ", WAIT).await;
+    let sent = desk
+        .link
+        .reply(&unread(), &serial, chat_key, "  hello ", WAIT)
+        .await;
     assert_eq!(sent, Ok("hello".to_string()));
     let asked = heard.asked.lock().unwrap();
     assert_eq!((asked[0].1.as_str(), asked[0].2.as_str()), ("b", "hello"));
@@ -1991,7 +2095,9 @@ async fn reply_without_replyable_notification_errors() {
     };
     let (desk, _phone, heard, serial) = acting(vec![cannot], Some(ActionResult::Ok)).await;
     assert_eq!(
-        desk.link.reply(&serial, SAM, "hello", WAIT).await,
+        desk.link
+            .reply(&unread(), &serial, SAM, "hello", WAIT)
+            .await,
         Err("This conversation cannot be answered from the PC right now".to_string())
     );
     assert!(heard.asked.lock().unwrap().is_empty());
@@ -2000,9 +2106,16 @@ async fn reply_without_replyable_notification_errors() {
 #[tokio::test]
 async fn reply_rejects_empty_and_caps_text() {
     let (desk, _phone, heard, serial) = acting(vec![chat("a", 1)], Some(ActionResult::Ok)).await;
-    assert!(desk.link.reply(&serial, SAM, " \n ", WAIT).await.is_err());
+    assert!(desk
+        .link
+        .reply(&unread(), &serial, SAM, " \n ", WAIT)
+        .await
+        .is_err());
     assert!(heard.asked.lock().unwrap().is_empty());
-    let sent = desk.link.reply(&serial, SAM, &"é".repeat(5000), WAIT).await;
+    let sent = desk
+        .link
+        .reply(&unread(), &serial, SAM, &"é".repeat(5000), WAIT)
+        .await;
     assert_eq!(sent.map(|t| t.chars().count()), Ok(4096));
 }
 
@@ -2243,7 +2356,7 @@ async fn conversations_of_a_blocked_app_stay_but_cannot_be_answered() {
         &to_records(&desk.link.notifications(&id).unwrap()),
         &none,
     );
-    assert_eq!(desk.link.replyable(&serial).len(), 1);
+    assert_eq!(desk.link.replyable(&unread(), &serial).len(), 1);
 
     // The app is turned off: the phone sends the list and then an empty set.
     phone.set_forwarding_apps(apps(&[("com.example.chat", false)]));
@@ -2256,8 +2369,12 @@ async fn conversations_of_a_blocked_app_stay_but_cannot_be_answered() {
     );
 
     assert_eq!(store.conversations(&serial).len(), 1);
-    assert!(desk.link.replyable(&serial).is_empty());
-    assert!(desk.link.reply(&serial, SAM, "hello", WAIT).await.is_err());
+    assert!(desk.link.replyable(&unread(), &serial).is_empty());
+    assert!(desk
+        .link
+        .reply(&unread(), &serial, SAM, "hello", WAIT)
+        .await
+        .is_err());
 }
 
 #[test]

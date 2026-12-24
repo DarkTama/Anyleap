@@ -4,7 +4,7 @@ use super::linking::{companion_serial, SERIAL_PREFIX};
 use super::store::now_ms;
 use crate::phone_files::{ParsedChatEntry, ParsedNotificationRecord, PhoneNotification};
 use crate::phone_hub::apps::resolve_app_label_for_identity;
-use crate::phone_hub::messages::conversation_key;
+use crate::phone_hub::messages::MessageStore;
 use crate::phone_hub::poller::{
     publish_notifications, PhoneMessagesUpdatedEvent, PhoneNotificationsEvent,
 };
@@ -13,6 +13,7 @@ use anyleap_proto::notif::{ActionResult, NotifWire, MAX_REPLY_CHARS};
 use anyleap_proto::phone::PhoneMsg;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
@@ -21,6 +22,7 @@ use tokio::sync::oneshot;
 pub(super) const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const NOT_CONNECTED: &str = "The phone is not connected";
 pub(super) const NO_ANSWER: &str = "The phone did not answer";
+const SAME_NAME: &str = "Two chats have this name. Answer this one on the phone.";
 
 fn outcome(result: ActionResult) -> Result<(), String> {
     Err(match result {
@@ -105,6 +107,7 @@ impl super::PhoneLink {
     /// Answer a chat through its newest notification that allows it. Returns the text sent.
     pub(crate) async fn reply(
         &self,
+        store: &Mutex<MessageStore>,
         serial: &str,
         conversation: &str,
         text: &str,
@@ -116,17 +119,43 @@ impl super::PhoneLink {
         }
         let device_id = self.connected_device_for(serial).ok_or(NOT_CONNECTED)?;
         let items = self.replyable_items(&device_id);
-        let key = to_records(&items)
+        let chats = self.chats(store, serial, &items);
+        let matching: Vec<&NotifWire> = chats
             .iter()
             .zip(&items)
-            .filter(|(rec, _)| conversation_key(rec) == conversation)
-            .max_by_key(|(_, wire)| wire.posted_ms)
-            .map(|(_, wire)| wire.key.clone())
+            .filter(|(chat, _)| *chat == conversation)
+            .map(|(_, wire)| wire)
+            .collect();
+        // A name alone does not tell two people apart: better nothing than the wrong one.
+        let named_only = |n: &&NotifWire| {
+            [&n.shortcut, &n.conversation_title]
+                .iter()
+                .all(|id| id.as_deref().is_none_or(str::is_empty))
+        };
+        if matching.len() > 1 && matching.iter().any(named_only) {
+            return Err(SAME_NAME.to_string());
+        }
+        let key = matching
+            .into_iter()
+            .max_by_key(|wire| wire.posted_ms)
+            .map(|wire| wire.key.clone())
             .ok_or("This conversation cannot be answered from the PC right now")?;
         let sent = text.clone();
         self.ask(&device_id, |id| PhoneMsg::Reply { id, key, text }, wait)
             .await?;
         Ok(sent)
+    }
+
+    /// The conversation of each item, as the store files it. The lock ends here.
+    fn chats(&self, store: &Mutex<MessageStore>, serial: &str, items: &[NotifWire]) -> Vec<String> {
+        let Some(store_key) = self.message_key_for(serial) else {
+            return Vec::new();
+        };
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        to_records(items)
+            .iter()
+            .map(|rec| store.chat_of(&store_key, rec))
+            .collect()
     }
 
     fn replyable_items(&self, device_id: &str) -> Vec<NotifWire> {
@@ -136,20 +165,23 @@ impl super::PhoneLink {
     }
 
     /// The conversations of this phone that can be answered now.
-    pub(crate) fn replyable(&self, serial: &str) -> HashSet<String> {
+    pub(crate) fn replyable(&self, store: &Mutex<MessageStore>, serial: &str) -> HashSet<String> {
         let Some(device_id) = self.connected_device_for(serial) else {
             return HashSet::new();
         };
-        to_records(&self.replyable_items(&device_id))
-            .iter()
-            .map(conversation_key)
+        self.chats(store, serial, &self.replyable_items(&device_id))
+            .into_iter()
             .collect()
     }
 }
 
-pub(crate) fn replyable(app: &AppHandle, serial: &str) -> HashSet<String> {
+pub(crate) fn replyable(
+    app: &AppHandle,
+    store: &Mutex<MessageStore>,
+    serial: &str,
+) -> HashSet<String> {
     super::state(app)
-        .map(|l| l.replyable(serial))
+        .map(|l| l.replyable(store, serial))
         .unwrap_or_default()
 }
 
@@ -179,21 +211,25 @@ pub async fn phone_link_reply(
 ) -> Result<(), String> {
     let link = super::state(&app)?;
     let store_key = link.message_key_for(&serial).ok_or(NOT_CONNECTED)?;
+    let state = app.try_state::<PhoneHubState>().ok_or(NOT_CONNECTED)?;
     // What already says this, so the app's own update is recognised if it beats the answer.
-    let before = app
-        .try_state::<PhoneHubState>()
-        .and_then(|s| {
-            let store = s.messages.lock().ok()?;
-            Some(store.lines_with_text(&store_key, &conversation_key, text.trim()))
-        })
+    let before = state
+        .messages
+        .lock()
+        .ok()
+        .map(|store| store.lines_with_text(&store_key, &conversation_key, text.trim()))
         .unwrap_or_default();
     let sent = link
-        .reply(&serial, &conversation_key, &text, ACTION_TIMEOUT)
+        .reply(
+            &state.messages,
+            &serial,
+            &conversation_key,
+            &text,
+            ACTION_TIMEOUT,
+        )
         .await?;
-    if let Some(state) = app.try_state::<PhoneHubState>() {
-        if let Ok(mut store) = state.messages.lock() {
-            store.echo(&store_key, &conversation_key, &sent, now_ms(), &before);
-        }
+    if let Ok(mut store) = state.messages.lock() {
+        store.echo(&store_key, &conversation_key, &sent, now_ms(), &before);
     }
     messages_updated(&app, &serial, &conversation_key);
     Ok(())

@@ -42,50 +42,88 @@ pub struct Conversation {
 #[derive(Default)]
 pub struct MessageStore {
     by_serial: HashMap<String, HashMap<String, Conversation>>,
+    /// What each notification key of a phone has stood for while it was there.
+    known: HashMap<String, HashMap<String, Known>>,
 }
+
+struct Known {
+    /// `None` once the key has stood for more than one chat: it is never trusted again.
+    chat: Option<String>,
+    /// The titles and people seen under it.
+    names: HashSet<String>,
+}
+
+/// Bounds of that memory; a key or name beyond them is simply not remembered.
+const MAX_KNOWN_KEYS: usize = 512;
+const MAX_KNOWN_NAMES: usize = 32;
 
 const MAX_MESSAGES_PER_CONVERSATION: usize = 200;
 /// How far apart an echo and the app's copy of it may be dated.
 const ECHO_WINDOW_MS: i64 = 120_000;
 const SELF_SENDER: &str = "You";
 
-/// Who or what a chat without a conversation title is with; `None` when the notification
-/// names nobody but the phone user. After a reply many apps title it with the user's own name.
-fn chat_name(rec: &ParsedNotificationRecord) -> Option<&str> {
+/// Whether `name` is the phone user's in this notification.
+fn is_own(rec: &ParsedNotificationRecord, name: &str) -> bool {
+    name == SELF_SENDER || rec.messages.iter().any(|m| m.from_me && m.sender == name)
+}
+
+/// The people in a notification other than the phone user. A line without a name of its own
+/// carries the title, which may be the user's, so those do not count.
+fn others(rec: &ParsedNotificationRecord) -> impl Iterator<Item = &str> {
+    rec.messages
+        .iter()
+        .filter(|m| !m.from_me && !is_own(rec, &m.sender))
+        .map(|m| m.sender.as_str())
+}
+
+/// Who or what a chat without a conversation title is with, and whether the title says so;
+/// `None` when the notification does not tell. After a reply many apps title it with the
+/// user's own name, so only then does the sole other person stand in for the title.
+fn chat_name(rec: &ParsedNotificationRecord) -> Option<(&str, bool)> {
     let title = rec.base.title.as_str();
-    let own = |name: &str| {
-        name == SELF_SENDER || rec.messages.iter().any(|m| m.from_me && m.sender == name)
-    };
+    let by_title = (!is_own(rec, title)).then_some((title, true));
+    let replied = rec.messages.iter().any(|m| m.from_me);
     let name = if rec.messages.is_empty() {
-        Some(title)
-    } else if rec.is_group {
-        (!own(title)).then_some(title)
+        Some((title, true))
+    } else if rec.is_group || (!replied && !title.is_empty() && !is_own(rec, title)) {
+        by_title
     } else {
-        // A line without a name of its own carries the title, which may be the user's.
-        let mut others = rec
-            .messages
-            .iter()
-            .filter(|m| !m.from_me && !own(&m.sender))
-            .map(|m| m.sender.as_str());
-        let first = others.next();
-        if others.all(|s| Some(s) == first) {
-            first
-        } else {
-            // Several people and no group flag: the title is all that names the chat.
-            (!own(title)).then_some(title)
+        let mut people = others(rec);
+        match people.next() {
+            None => None,
+            Some(first) if !people.all(|s| s == first) => by_title,
+            Some(first) if first == title => Some((first, true)),
+            // A title that is neither the person's nor the user's may be a group's.
+            Some(first) => is_own(rec, title).then_some((first, false)),
         }
     };
-    name.filter(|s| !s.is_empty())
+    name.filter(|(name, _)| !name.is_empty())
+}
+
+/// The id the app gave the chat, which outlives any change of names.
+fn chat_id(rec: &ParsedNotificationRecord) -> Option<&str> {
+    rec.shortcut
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| rec.conversation_title.as_deref().filter(|s| !s.is_empty()))
+}
+
+/// Whether the notification says for certain which chat it is.
+fn is_certain(rec: &ParsedNotificationRecord) -> bool {
+    chat_id(rec).is_some() || chat_name(rec).is_some_and(|(_, by_title)| by_title)
+}
+
+/// Whether nothing in an uncertain notification speaks against the remembered chat.
+fn fits(known: &Known, rec: &ParsedNotificationRecord) -> bool {
+    let title = rec.base.title.as_str();
+    (title.is_empty() || is_own(rec, title) || known.names.contains(title))
+        && others(rec).all(|s| known.names.contains(s))
 }
 
 /// Which conversation a notification belongs to.
 pub(crate) fn conversation_key(rec: &ParsedNotificationRecord) -> String {
-    let conv_id = rec
-        .shortcut
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| rec.conversation_title.as_deref().filter(|s| !s.is_empty()))
-        .or_else(|| chat_name(rec))
+    let conv_id = chat_id(rec)
+        .or_else(|| chat_name(rec).map(|(name, _)| name))
         .unwrap_or(rec.base.key.as_str());
     format!("{}::{conv_id}", rec.base.package)
 }
@@ -97,15 +135,21 @@ impl MessageStore {
         records: &[ParsedNotificationRecord],
         labels: &HashMap<String, String>,
     ) -> Vec<String> {
-        let convs = self.by_serial.entry(serial.to_string()).or_default();
         let mut changed = Vec::new();
+        // The list is all the phone shows now: what is gone from it is forgotten.
+        if let Some(keys) = self.known.get_mut(serial) {
+            let live: HashSet<&str> = records.iter().map(|r| r.base.key.as_str()).collect();
+            keys.retain(|key, _| live.contains(key.as_str()));
+        }
 
         for rec in records {
             if !rec.is_messaging {
                 continue;
             }
 
-            let key = conversation_key(rec);
+            let key = self.chat_of(serial, rec);
+            self.remember(serial, rec, &key);
+            let convs = self.by_serial.entry(serial.to_string()).or_default();
 
             let app_label = labels
                 .get(&rec.base.package)
@@ -113,11 +157,13 @@ impl MessageStore {
                 .or_else(|| rec.base.app_label.clone())
                 .unwrap_or_else(|| rec.base.package.clone());
 
+            // A chat known only from memory keeps the title it has.
             let name = rec
                 .conversation_title
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| chat_name(rec));
+                .or_else(|| chat_name(rec).map(|(name, _)| name))
+                .filter(|_| key == conversation_key(rec));
             let title = name.unwrap_or(&app_label).to_string();
 
             let mut incoming: Vec<ChatMessage> = if !rec.messages.is_empty() {
@@ -249,6 +295,51 @@ impl MessageStore {
         changed
     }
 
+    /// The conversation a notification of this phone belongs to. What is shown and where a
+    /// reply goes both ask here.
+    pub(crate) fn chat_of(&self, serial: &str, rec: &ParsedNotificationRecord) -> String {
+        let remembered = (!is_certain(rec))
+            .then(|| self.known.get(serial)?.get(&rec.base.key))
+            .flatten()
+            .filter(|known| fits(known, rec))
+            .and_then(|known| known.chat.clone());
+        remembered.unwrap_or_else(|| conversation_key(rec))
+    }
+
+    /// Note what a notification says about its key; `chat` is what `chat_of` answered.
+    fn remember(&mut self, serial: &str, rec: &ParsedNotificationRecord, chat: &str) {
+        let keys = self.known.entry(serial.to_string()).or_default();
+        let certain = is_certain(rec);
+        if !certain {
+            if let Some(known) = keys.get_mut(&rec.base.key) {
+                if !fits(known, rec) {
+                    known.chat = None;
+                }
+                return;
+            }
+            // Nothing to learn from a notification that names nobody.
+            if chat_name(rec).is_none() {
+                return;
+            }
+        }
+        if keys.len() >= MAX_KNOWN_KEYS && !keys.contains_key(&rec.base.key) {
+            return;
+        }
+        let known = keys.entry(rec.base.key.clone()).or_insert_with(|| Known {
+            chat: Some(chat.to_string()),
+            names: HashSet::new(),
+        });
+        if known.chat.as_deref() != Some(chat) {
+            known.chat = None;
+        }
+        let title = Some(rec.base.title.as_str()).filter(|t| !t.is_empty() && !is_own(rec, t));
+        for name in title.into_iter().chain(others(rec)) {
+            if known.names.len() < MAX_KNOWN_NAMES {
+                known.names.insert(name.to_string());
+            }
+        }
+    }
+
     /// `(sender, time)` of the lines in a conversation that say `text`.
     pub(crate) fn lines_with_text(
         &self,
@@ -334,10 +425,12 @@ impl MessageStore {
 
     pub fn clear(&mut self, serial: &str) {
         self.by_serial.remove(serial);
+        self.known.remove(serial);
     }
 
     pub fn clear_all(&mut self) {
         self.by_serial.clear();
+        self.known.clear();
     }
 
     pub(crate) fn refresh_app_labels(
@@ -377,7 +470,7 @@ pub fn phone_get_conversations(
         let store = state.messages.lock().map_err(crate::state::poison_error)?;
         store.conversations(&key)
     };
-    let replyable = crate::phone_link::notifs::replyable(&app, &serial);
+    let replyable = crate::phone_link::notifs::replyable(&app, &state.messages, &serial);
     for conv in &mut convs {
         conv.can_reply = replyable.contains(&conv.key);
         if conv.app_label.is_empty() || conv.app_label == conv.package {
@@ -784,6 +877,9 @@ mod tests {
     fn a_notification_naming_only_the_user_guesses_nobody() {
         let only_mine = chat_rec("k9", "You", &[("You", "here", true)]);
         assert_eq!(conversation_key(&only_mine), "com.example.chat::k9");
+        // A title known to be the user's leaves the only other person in it.
+        let theirs = chat_rec("k6", "You", &[("Sam", "where", false)]);
+        assert_eq!(conversation_key(&theirs), "com.example.chat::Sam");
         // A name of the user's own is no better.
         let named = chat_rec("k8", "Robin", &[("Robin", "here", true)]);
         assert_eq!(conversation_key(&named), "com.example.chat::k8");
@@ -894,6 +990,91 @@ mod tests {
                 ("Me", "ok")
             ])
         );
+    }
+
+    /// Put each notification snapshot through, as the phone would send them.
+    fn snapshots(store: &mut MessageStore, all: &[&[ParsedNotificationRecord]]) {
+        for records in all {
+            store.ingest("d", records, &HashMap::new());
+        }
+    }
+
+    const SAM_CHAT: &str = "com.example.chat::Sam";
+
+    #[test]
+    fn an_unflagged_group_is_not_the_chat_with_its_only_speaker() {
+        let direct = chat_rec("k1", "Sam", &[("Sam", "hi", false)]);
+        let group = chat_rec("k2", "Team", &[("Sam", "meet", false)]);
+        let replied = chat_rec("k2", "Team", &[("Sam", "meet", false), ("You", "ok", true)]);
+        let mut store = MessageStore::default();
+        snapshots(&mut store, &[&[direct.clone(), group]]);
+        assert_eq!(
+            titles(&store),
+            expect(&[(SAM_CHAT, "Sam"), ("com.example.chat::Team", "Team")])
+        );
+        snapshots(&mut store, &[&[direct, replied.clone()]]);
+        assert_eq!(store.chat_of("d", &replied), "com.example.chat::Team");
+        assert_eq!(store.conversations("d").len(), 2);
+        // Seen first after the reply, nothing says whose it is: it joins nobody.
+        assert_eq!(
+            MessageStore::default().chat_of("d", &replied),
+            "com.example.chat::k2"
+        );
+    }
+
+    #[test]
+    fn a_notification_stays_in_its_chat_when_only_the_users_line_is_left() {
+        let first = chat_rec("k1", "Sam", &[("Sam", "hi", false)]);
+        let mine = chat_rec("k1", "You", &[("You", "here", true)]);
+        let mut store = MessageStore::default();
+        snapshots(&mut store, &[&[first], std::slice::from_ref(&mine)]);
+        assert_eq!(store.chat_of("d", &mine), SAM_CHAT);
+        assert_eq!(titles(&store), expect(&[(SAM_CHAT, "Sam")]));
+    }
+
+    #[test]
+    fn a_notification_key_used_for_two_people_is_not_trusted() {
+        let sam = chat_rec("k1", "Sam", &[("Sam", "hi", false)]);
+        let kim = chat_rec("k1", "Kim", &[("Kim", "yo", false)]);
+        let mine = chat_rec("k1", "You", &[("You", "here", true)]);
+        let mut store = MessageStore::default();
+        snapshots(
+            &mut store,
+            &[
+                std::slice::from_ref(&sam),
+                &[kim],
+                std::slice::from_ref(&mine),
+            ],
+        );
+        assert_eq!(store.chat_of("d", &mine), "com.example.chat::k1");
+        // Nor after it names one of them again.
+        snapshots(&mut store, &[&[sam]]);
+        assert_eq!(store.chat_of("d", &mine), "com.example.chat::k1");
+    }
+
+    #[test]
+    fn a_stranger_in_the_notification_ends_the_trust() {
+        let sam = chat_rec("k1", "Sam", &[("Sam", "hi", false)]);
+        let stranger = chat_rec("k1", "Other", &[("Kim", "yo", false), ("You", "a", true)]);
+        let mine = chat_rec("k1", "You", &[("You", "here", true)]);
+        let mut store = MessageStore::default();
+        snapshots(&mut store, &[&[sam]]);
+        assert_eq!(store.chat_of("d", &stranger), "com.example.chat::k1");
+        snapshots(&mut store, &[&[stranger], std::slice::from_ref(&mine)]);
+        assert_eq!(store.chat_of("d", &mine), "com.example.chat::k1");
+    }
+
+    #[test]
+    fn a_removed_notification_is_forgotten() {
+        let sam = chat_rec("k1", "Sam", &[("Sam", "hi", false)]);
+        let mine = chat_rec("k1", "You", &[("You", "here", true)]);
+        let mut store = MessageStore::default();
+        snapshots(&mut store, &[std::slice::from_ref(&sam), &[]]);
+        assert_eq!(store.chat_of("d", &mine), "com.example.chat::k1");
+        // Another phone's list says nothing about this one.
+        snapshots(&mut store, &[&[sam]]);
+        store.ingest("other", &[], &HashMap::new());
+        assert_eq!(store.chat_of("d", &mine), SAM_CHAT);
     }
 
     #[test]
