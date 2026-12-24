@@ -202,6 +202,8 @@ Tried on emulators with made-up files only. The results of the emulator walk are
 - [x] (2026-12-24) First: create the signing key and the four secrets (`docs/RELEASING.md`). The app now on the phone is signed with the debug key and must be uninstalled once; do this before real Money history is on it
 - [x] (2026-12-24, TECNO CM7, Android 16) The install card shows for the phone; Install shows progress, opens the app, and the phone's own prompts are understandable
 - [x] (2026-12-24) Onboarding through the phone's Settings screens, then pairing
+- [ ] From d347d76 (both sides): with the Companion not opened and the phone's screen off, the phone is connected within about 5 s after AnyLeap starts on the PC: after a normal close, after a quick close and open, after a new build, and after the PC was off for an hour or more. If not, look first whether the Companion's ongoing notification is still there
+- [ ] With wireless debugging off nothing asks to pair again; Connect or Mirror says it is not reachable. After removing the PC under Wireless debugging on the phone, Connect offers "Pair wireless debugging" (which message `adb` prints then is not known)
 - [ ] With a Companion from 9c7f591 or later and wireless debugging off, a PC that brings a newer one says so, without an Update button (the version comes over the phone link)
 - [ ] After a version bump the card offers Update; pairing, settings and Money history are still there
 - [ ] The release workflow run by hand with the secrets: no warning, and the installer brings the Companion
