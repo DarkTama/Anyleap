@@ -52,6 +52,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 
 - ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).
 - **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
+- **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
 - **Phases 2–4:** offline Money sync; Gallery, Files and Share Sheet; camera and view-only mirror.
 
