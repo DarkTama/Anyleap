@@ -6,7 +6,7 @@ import {
   type InstallError,
   type InstallState,
 } from "@/lib/tauri";
-import { isCompanionSerial } from "@/lib/deviceStatus";
+import { isCompanionSerial, isWifiSerial, MSG_UNREACHABLE } from "@/lib/deviceStatus";
 
 /** The phone's connection changed: what it has is read again. Never on a timer. */
 /** `phone-link-install` comes from the backend when an install ends, whichever view started it. */
@@ -212,7 +212,7 @@ export function CompanionInstallCard({
       <>
         {heading(e.title, "text-status-danger")}
         <p role="alert" className="mt-0.5 text-xs text-text-muted">
-          {e.body}
+          {error === "disconnected" && isWifiSerial(serial) ? MSG_UNREACHABLE : e.body}
         </p>
         {e.retry && button("Try again", () => void install(), false)}
       </>

@@ -25,6 +25,8 @@ import {
   parseHostPort,
   resolveDeviceNickname,
   resolveDeviceTarget,
+  adbActionMessage,
+  isReconnected,
 } from "@/lib/deviceStatus";
 import { adbErrorDeduper, surfaceAdbError } from "@/lib/adbError";
 import {
@@ -223,7 +225,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       let targetSerial = activeSerial;
       if (!isLive && resolved.saved) {
         const res = await reconnectSavedDevice(resolved.saved, { silent: false });
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           return;
         }
         if (res.serial) {
@@ -242,21 +244,18 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       } catch (launchErr) {
         if (resolved.saved && isWifiSerial(targetSerial)) {
           const res = await reconnectSavedDevice(resolved.saved, { silent: false });
-          if (
-            (res.status === "reconnected" || res.status === "already_connected") &&
-            res.serial
-          ) {
+          if (isReconnected(res) && res.serial) {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
           }
-          if (res.status === "needs_repair") {
+          if (!isReconnected(res)) {
             return;
           }
         }
         throw launchErr;
       }
     } catch (e) {
-      const msg = String(e);
+      const msg = adbActionMessage(e, activeSerial);
       setError(msg);
       logActivity({
         kind: "mirror",
@@ -299,7 +298,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       if (!savedTarget) return;
 
       const res = await reconnectSavedDevice(savedTarget, { silent: false });
-      if (res.status !== "needs_repair") {
+      if (isReconnected(res)) {
         const nextSerial = res.serial ?? activeSerial;
         if (nextSerial) setSelectedSerial(nextSerial);
         logActivity({

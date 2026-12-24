@@ -22,6 +22,9 @@ import {
   MSG_NEEDS_REPAIR,
   resolveDeviceNickname,
   resolveDeviceTarget,
+  adbActionMessage,
+  isReconnected,
+  refusedWireless,
 } from "@/lib/deviceStatus";
 import {
   reconnectSavedDevice,
@@ -167,7 +170,7 @@ export function DeviceRack({
     setFailedSerial(null);
     try {
       const res = await reconnectSavedDevice(saved, { silent: false });
-      if (res.status === "needs_repair") {
+      if (!isReconnected(res)) {
         setFailedSerial(saved.id);
         return;
       }
@@ -231,10 +234,7 @@ export function DeviceRack({
     } catch (e) {
       if (saved && isWifiSerial(serial)) {
         const res = await reconnectSavedDevice(saved, { silent: false });
-        if (
-          (res.status === "reconnected" || res.status === "already_connected") &&
-          res.serial
-        ) {
+        if (isReconnected(res) && res.serial) {
           try {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
@@ -245,12 +245,12 @@ export function DeviceRack({
             return;
           }
         }
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           setFailedSerial(saved.id);
           return;
         }
       }
-      const msg = String(e);
+      const msg = adbActionMessage(e, serial);
       setFailedSerial(serial);
       setError(msg);
       logActivity({
@@ -373,7 +373,7 @@ export function DeviceRack({
             status === "offline" || (device && device.state !== "device")
               ? repairNeeded[rKey] ??
                 repairNeeded[saved.id] ??
-                (device?.state === "unauthorized" ? MSG_NEEDS_REPAIR : null)
+                (refusedWireless(device) ? MSG_NEEDS_REPAIR : null)
               : null;
           const dualTransport = Boolean(device?.transports?.usb && device?.transports?.wifi);
           const usbOnly = Boolean(

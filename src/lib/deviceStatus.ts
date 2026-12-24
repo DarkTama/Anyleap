@@ -2,7 +2,57 @@ import type { DeviceInfo, MdnsService, SavedDevice, SessionInfo } from "./types"
 
 export type DeviceStatus = "offline" | "connected" | "mirroring";
 
-export const MSG_NEEDS_REPAIR = "This phone needs to be paired again";
+export const MSG_NEEDS_REPAIR = "Wireless debugging needs to be paired again";
+export const MSG_UNREACHABLE = "Wireless debugging is not reachable. Turn it on on the phone.";
+export const PAIR_WIRELESS_LABEL = "Pair wireless debugging";
+
+/** A reconnect that left adb connected; every other status stops the action that asked. */
+export function isReconnected(res: { status: string }): boolean {
+  return res.status === "reconnected" || res.status === "already_connected";
+}
+
+/** Every `repairNeeded` key a listed device can be stored under. */
+export function repairKeysOf(d: DeviceInfo, savedDevices: SavedDevice[]): string[] {
+  const saved = savedDevices.find((s) => matchConnected(s, [d]));
+  return [
+    deviceHardwareKey(d),
+    d.serial,
+    d.hw_serial,
+    d.transports?.usb,
+    d.transports?.wifi,
+    ...(saved ? [savedHardwareKey(saved), saved.id, saved.host, saved.lastSerial] : []),
+  ].filter((k): k is string => Boolean(k));
+}
+
+/** `repairNeeded` without the flags of phones whose Companion has just connected. */
+export function repairAfterCompanionConnect(
+  previous: DeviceInfo[],
+  next: DeviceInfo[],
+  savedDevices: SavedDevice[],
+  repairNeeded: Record<string, string>,
+): Record<string, string> {
+  const before = new Set(previous.filter((d) => d.companion?.connected).map((d) => d.companion!.deviceId));
+  const stale = new Set(
+    next
+      .filter((d) => d.companion?.connected && !before.has(d.companion.deviceId))
+      .flatMap((d) => repairKeysOf(d, savedDevices)),
+  );
+  if (!Object.keys(repairNeeded).some((k) => stale.has(k))) return repairNeeded;
+  return Object.fromEntries(Object.entries(repairNeeded).filter(([k]) => !stale.has(k)));
+}
+
+/** adb refused this phone over Wi-Fi. A USB refusal is answered on the phone, not by pairing. */
+export function refusedWireless(device: DeviceInfo | null | undefined): boolean {
+  return device?.state === "unauthorized" && !device.transports?.usb;
+}
+
+/** The text for a failed adb action: a wireless transport that is gone is unreachable. */
+export function adbActionMessage(err: unknown, serial: string): string {
+  const msg = String(err);
+  return isWifiSerial(serial) && /device '[^']+' not found|device offline/i.test(msg)
+    ? MSG_UNREACHABLE
+    : msg;
+}
 export const MSG_DEBUGGING_OFF = "Wireless debugging is off, turn it on on the phone.";
 
 /** The Companion says wireless debugging is off: adb not connecting is then no pairing problem. */
@@ -698,7 +748,8 @@ export type FrontendReconnectDecision =
   | { kind: "already_connected"; serial: string; host?: string; port?: number }
   | { kind: "reconnect_mdns"; host: string; port: number; hwSerial?: string | null }
   | { kind: "try_stored"; host: string; port: number }
-  | { kind: "needs_repair"; message: string };
+  | { kind: "needs_repair"; message: string }
+  | { kind: "unreachable" };
 
 /** Pure reconnect decision helper for frontend tests and fallback logic. */
 export function decideWirelessReconnect(
@@ -747,5 +798,5 @@ export function decideWirelessReconnect(
   if (saved.host && saved.port > 0) {
     return { kind: "try_stored", host: saved.host, port: saved.port };
   }
-  return { kind: "needs_repair", message: MSG_NEEDS_REPAIR };
+  return { kind: "unreachable" };
 }

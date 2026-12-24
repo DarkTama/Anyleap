@@ -7,7 +7,8 @@ pub const SVC_CONNECT: &str = "_adb-tls-connect._tcp";
 pub const SVC_LEGACY: &str = "_adb._tcp";
 
 pub const HW_SERIAL_PROP_SEP: &str = "__ANYLEAP_SEP__";
-pub const MSG_NEEDS_REPAIR: &str = "This phone needs to be paired again";
+pub const MSG_NEEDS_REPAIR: &str = "Wireless debugging needs to be paired again";
+pub const MSG_UNREACHABLE: &str = "Wireless debugging is not reachable. Turn it on on the phone.";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceTransports {
@@ -51,7 +52,7 @@ pub struct ReconnectTarget {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconnectResult {
-    /// "already_connected" | "reconnected" | "needs_repair"
+    /// "already_connected" | "reconnected" | "needs_repair" | "unreachable"
     pub status: String,
     pub serial: Option<String>,
     pub hw_serial: Option<String>,
@@ -78,6 +79,8 @@ pub enum ReconnectDecision {
         host: String,
         port: u16,
     },
+    /// Nothing to try: no live transport, no advertised service, no stored endpoint.
+    Unreachable,
     NeedsRepair {
         message: String,
     },
@@ -604,9 +607,7 @@ pub fn decide_reconnect(
         };
     }
 
-    ReconnectDecision::NeedsRepair {
-        message: MSG_NEEDS_REPAIR.to_string(),
-    }
+    ReconnectDecision::Unreachable
 }
 
 /// Convert a connect attempt outcome into the IPC `ReconnectResult`.
@@ -626,14 +627,20 @@ pub fn finalize_reconnect_result(
             message: None,
         },
         Err(err) => {
-            let _ = is_auth_connect_error(&err);
+            // Only a refused authentication is a pairing problem; a phone with wireless
+            // debugging off fails to connect too.
+            let (status, message) = if is_auth_connect_error(&err) {
+                ("needs_repair", MSG_NEEDS_REPAIR)
+            } else {
+                ("unreachable", MSG_UNREACHABLE)
+            };
             ReconnectResult {
-                status: "needs_repair".to_string(),
+                status: status.to_string(),
                 serial: None,
                 hw_serial,
                 host: Some(host),
                 port: Some(port),
-                message: Some(MSG_NEEDS_REPAIR.to_string()),
+                message: Some(message.to_string()),
             }
         }
     }
@@ -905,7 +912,7 @@ USBONLY999             unauthorized transport_id:4
     }
 
     #[test]
-    fn reconnect_decision_no_mdns_match_and_connect_failure_requests_repair() {
+    fn reconnect_decision_no_mdns_match_and_connect_failure_is_unreachable() {
         let target = ReconnectTarget {
             hw_serial: Some("140892554J008528".into()),
             host: "192.168.0.175".into(),
@@ -926,8 +933,8 @@ USBONLY999             unauthorized transport_id:4
             40921,
             Some("140892554J008528".into()),
         );
-        assert_eq!(res.status, "needs_repair");
-        assert_eq!(res.message.as_deref(), Some(MSG_NEEDS_REPAIR));
+        assert_eq!(res.status, "unreachable");
+        assert_eq!(res.message.as_deref(), Some(MSG_UNREACHABLE));
     }
 
     #[test]
@@ -940,5 +947,29 @@ USBONLY999             unauthorized transport_id:4
         );
         assert_eq!(res.status, "needs_repair");
         assert_eq!(res.message.as_deref(), Some(MSG_NEEDS_REPAIR));
+    }
+
+    #[test]
+    fn reconnect_with_nothing_to_try_is_unreachable() {
+        let target = ReconnectTarget {
+            hw_serial: Some("HW1".into()),
+            host: String::new(),
+            port: 0,
+        };
+        assert_eq!(
+            decide_reconnect(&target, &[], &[]),
+            ReconnectDecision::Unreachable
+        );
+    }
+
+    #[test]
+    fn a_connect_timeout_or_unknown_failure_is_unreachable() {
+        for err in [
+            "adb connect 10.0.0.2:5555 timed out",
+            "adb connect failed (no output)",
+        ] {
+            let res = finalize_reconnect_result(Err(err.into()), "10.0.0.2".into(), 5555, None);
+            assert_eq!(res.status, "unreachable", "{err}");
+        }
     }
 }

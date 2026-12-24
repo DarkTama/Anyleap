@@ -246,6 +246,14 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     expect(text().toLowerCase()).not.toContain("uninstall");
   });
 
+  it("says wireless debugging is unreachable when a wireless install loses the phone", async () => {
+    await render("10.0.0.2:5555");
+    await click("Install on phone");
+    await act(async () => fail("disconnected"));
+    await tick();
+    expect(text()).toContain("Wireless debugging is not reachable. Turn it on on the phone.");
+  });
+
   it("Try again starts the install again", async () => {
     await render();
     await click("Install on phone");

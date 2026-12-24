@@ -35,7 +35,7 @@ import {
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
-import { MSG_NEEDS_REPAIR, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
@@ -1184,7 +1184,7 @@ function App() {
                     setPairOpen(true);
                   }}
                 >
-                  Pair again
+                  {PAIR_WIRELESS_LABEL}
                 </button>
               )}
               <button

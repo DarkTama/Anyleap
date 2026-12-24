@@ -27,6 +27,9 @@ import {
   isWifiSerial,
   disconnectArgs,
   MSG_NEEDS_REPAIR,
+  adbActionMessage,
+  isReconnected,
+  refusedWireless,
   resolveDeviceNickname,
 } from "@/lib/deviceStatus";
 import {
@@ -325,7 +328,7 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
     status === "offline" || (device && device.state !== "device")
       ? repairNeeded[rKey] ??
         repairNeeded[saved.id] ??
-        (device?.state === "unauthorized" ? MSG_NEEDS_REPAIR : null)
+        (refusedWireless(device) ? MSG_NEEDS_REPAIR : null)
       : null;
 
   async function reconnect() {
@@ -349,10 +352,7 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
     } catch (e) {
       if (isWifiSerial(serial)) {
         const res = await reconnectSavedDevice(saved, { silent: false });
-        if (
-          (res.status === "reconnected" || res.status === "already_connected") &&
-          res.serial
-        ) {
+        if (isReconnected(res) && res.serial) {
           try {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
@@ -361,11 +361,11 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
             return;
           }
         }
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           return;
         }
       }
-      setError(String(e));
+      setError(adbActionMessage(e, serial));
     } finally {
       setBusy(false);
     }

@@ -179,7 +179,7 @@ export interface ReconnectTarget {
 }
 
 export interface ReconnectResult {
-  status: "already_connected" | "reconnected" | "needs_repair";
+  status: "already_connected" | "reconnected" | "needs_repair" | "unreachable";
   serial?: string | null;
   hwSerial?: string | null;
   host?: string | null;

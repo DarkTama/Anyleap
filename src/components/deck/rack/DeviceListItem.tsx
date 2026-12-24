@@ -1,5 +1,5 @@
 import { Check, Pencil, X } from "lucide-react";
-import { isCompanionSerial, type DeviceStatus } from "@/lib/deviceStatus";
+import { isCompanionSerial, PAIR_WIRELESS_LABEL, type DeviceStatus } from "@/lib/deviceStatus";
 import {
   DeviceConnectionControls,
   type QuickActionState,
@@ -220,7 +220,7 @@ export function DeviceListItem({
               onClick={onOpenPair}
               className="btn-tactile shrink-0 rounded bg-gold-400 px-1.5 py-0.5 text-[10px] font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer"
             >
-              Pair again
+              {PAIR_WIRELESS_LABEL}
             </button>
           )}
         </div>

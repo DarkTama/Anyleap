@@ -14,7 +14,7 @@ pub use crate::device_identity::{
     is_wifi_serial, mdns_connect_instance, merge_devices, parse_adb_devices,
     parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, wireless_endpoint,
     DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
-    HW_SERIAL_PROP_SEP,
+    HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::state::{poison_error, AppState, Session};
@@ -2817,8 +2817,8 @@ pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<S
 
 /// Smart wireless reconnect: checks live devices and `_adb-tls-connect` mDNS
 /// entries matching `hw_serial` before falling back to stored `host:port`.
-/// Returns `"needs_repair"` with `"This phone needs to be paired again"` when
-/// no mDNS match exists and stored endpoint is unreachable or fails auth.
+/// Returns `"needs_repair"` only when adb refuses the authentication, and `"unreachable"`
+/// when nothing answers.
 #[tauri::command]
 pub async fn reconnect_wireless(
     app: AppHandle,
@@ -2940,22 +2940,28 @@ pub async fn reconnect_wireless(
                 }
             }
         }
-        ReconnectDecision::NeedsRepair { message } => Ok(ReconnectResult {
-            status: "needs_repair".to_string(),
-            serial: None,
-            hw_serial: target.hw_serial,
-            host: if target.host.is_empty() {
-                None
-            } else {
-                Some(target.host)
-            },
-            port: if target.port > 0 {
-                Some(target.port)
-            } else {
-                None
-            },
-            message: Some(message),
-        }),
+        decision @ (ReconnectDecision::NeedsRepair { .. } | ReconnectDecision::Unreachable) => {
+            let (status, message) = match decision {
+                ReconnectDecision::NeedsRepair { message } => ("needs_repair", message),
+                _ => ("unreachable", MSG_UNREACHABLE.to_string()),
+            };
+            Ok(ReconnectResult {
+                status: status.to_string(),
+                serial: None,
+                hw_serial: target.hw_serial,
+                host: if target.host.is_empty() {
+                    None
+                } else {
+                    Some(target.host)
+                },
+                port: if target.port > 0 {
+                    Some(target.port)
+                } else {
+                    None
+                },
+                message: Some(message),
+            })
+        }
     }
 }
 

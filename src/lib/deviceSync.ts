@@ -5,10 +5,13 @@ import {
   deviceHardwareKey,
   isAuthConnectError,
   isGenericDeviceLabel,
+  isReconnected,
   matchConnected,
   migrateSavedDevices,
   MSG_DEBUGGING_OFF,
   MSG_NEEDS_REPAIR,
+  MSG_UNREACHABLE,
+  repairKeysOf,
   debuggingOff,
   resolveDeviceTarget,
   savedHardwareKey,
@@ -86,23 +89,8 @@ function clearLiveRepairFlags(
   if (Object.keys(repairNeeded).length === 0) return;
   for (const d of devices) {
     if (d.state !== "device" && !debuggingOff(d)) continue;
-    const keys = new Set<string>();
-    keys.add(deviceHardwareKey(d));
-    keys.add(d.serial);
-    if (d.hw_serial) keys.add(d.hw_serial);
-    if (d.transports?.usb) keys.add(d.transports.usb);
-    if (d.transports?.wifi) keys.add(d.transports.wifi);
-
-    const matchedSaved = savedDevices.find((s) => matchConnected(s, [d]));
-    if (matchedSaved) {
-      keys.add(savedHardwareKey(matchedSaved));
-      keys.add(matchedSaved.id);
-      if (matchedSaved.host) keys.add(matchedSaved.host);
-      if (matchedSaved.lastSerial) keys.add(matchedSaved.lastSerial);
-    }
-
-    for (const k of keys) {
-      if (k && repairNeeded[k]) {
+    for (const k of repairKeysOf(d, savedDevices)) {
+      if (repairNeeded[k]) {
         setRepairNeeded(k, null);
       }
     }
@@ -236,8 +224,8 @@ function applyReconnectedTransport(
 
 /**
  * Reconnect a saved wireless device: tries its stored IP:port and falls back to
- * `_adb-tls-connect` mDNS matching `hw_serial`. Surfaces `"This phone needs to be paired again"`
- * only when no mDNS match exists or adb rejects authentication.
+ * `_adb-tls-connect` mDNS matching `hw_serial`. Only a refused authentication is a pairing
+ * problem (`needs_repair`); anything else is `unreachable` and is never stored.
  */
 export async function reconnectSavedDevice(
   saved: SavedDevice,
@@ -267,7 +255,7 @@ async function reconnectSavedDeviceInner(
 
     const store = useAppStore.getState();
 
-    if (res.status === "already_connected" || res.status === "reconnected") {
+    if (isReconnected(res)) {
       store.setRepairNeeded(key, null);
       if (saved.id && saved.id !== key) store.setRepairNeeded(saved.id, null);
       if (res.hwSerial) store.setRepairNeeded(res.hwSerial, null);
@@ -287,8 +275,10 @@ async function reconnectSavedDeviceInner(
     const off = store.devices.some(
       (d) => debuggingOff(d) && Boolean(saved.hw_serial) && d.hw_serial === saved.hw_serial,
     );
-    const msg = off ? MSG_DEBUGGING_OFF : res.message || MSG_NEEDS_REPAIR;
-    store.setRepairNeeded(key, off ? null : msg);
+    const refused = res.status === "needs_repair";
+    const msg = off ? MSG_DEBUGGING_OFF : refused ? MSG_NEEDS_REPAIR : MSG_UNREACHABLE;
+    // An unreachable phone says nothing about its pairing: an earlier refusal stands.
+    if (off || refused) store.setRepairNeeded(key, off ? null : msg);
     if (!silent) {
       store.setError(msg);
     }
@@ -312,7 +302,7 @@ async function reconnectSavedDeviceInner(
       surfaceAdbError(rawMsg, store.setError);
     }
     return {
-      status: "needs_repair",
+      status: "unreachable",
       serial: null,
       host: null,
       port: null,
