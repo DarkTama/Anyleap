@@ -1078,7 +1078,7 @@ pub async fn companion_thumbnail(
 }
 
 /// Saves into the folder `dest` names, or the receive folder; the result has the shape of
-/// `pull_device_file`.
+/// `PullResult`.
 pub async fn companion_save(
     hub: &Arc<MediaHub>,
     server: &Arc<LinkServer>,
@@ -1262,7 +1262,7 @@ mod glue_tests {
         let item = to_media_item(&w);
         assert_eq!(item.path, "");
         assert_eq!(item.kind, "video");
-        // No taken time: the modified time stands in, as on the adb road.
+        // No taken time: the modified time stands in.
         assert_eq!(item.date_taken_ms, 5_000);
     }
 }

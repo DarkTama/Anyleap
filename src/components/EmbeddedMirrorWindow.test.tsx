@@ -74,7 +74,6 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     ),
     getScrollMultiplier: vi.fn(() => Promise.resolve(2.75)),
     setScrollFeel: vi.fn(() => Promise.resolve(null)),
-    getPhoneToggles: vi.fn(() => Promise.resolve({ wifi: false, bluetooth: false, dnd: false })),
     getCallActive: vi.fn(() => Promise.resolve(false)),
   };
 });

@@ -1,5 +1,5 @@
 //! Notifications the Companion pushes (SPEC-35 Phase 2a), fed into the same pipeline as
-//! the adb poller's. Titles and texts are never logged.
+//! the saved history and Money. Titles and texts are never logged.
 use super::linking::companion_serial;
 use super::store::now_ms;
 use crate::phone_files::{ParsedChatEntry, ParsedNotificationRecord, PhoneNotification};

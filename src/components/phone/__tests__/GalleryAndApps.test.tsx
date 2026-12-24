@@ -37,9 +37,6 @@ const mockPhoneSetAppPinned = vi.fn(
   },
 );
 const mockPhoneOpenApp = vi.fn((..._args: unknown[]) => Promise.resolve({}));
-const mockPullDeviceFile = vi.fn((..._args: unknown[]) =>
-  Promise.resolve({ savedPath: "C:\\Downloads\\AnyLeap\\IMG_1.jpg", fallbackFrom: null }),
-);
 const mockOpenDialog = vi.fn((..._args: unknown[]) => Promise.resolve("C:\\Downloads"));
 const mockRevealItemInDir = vi.fn((..._args: unknown[]) => Promise.resolve());
 
@@ -73,10 +70,6 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneSetAppPinned: (...args: unknown[]) =>
     mockPhoneSetAppPinned(...(args as [unknown, unknown, unknown])),
   phoneOpenApp: (...args: unknown[]) => mockPhoneOpenApp(...args),
-}));
-
-vi.mock("@/lib/tauri", () => ({
-  pullDeviceFile: (...args: unknown[]) => mockPullDeviceFile(...args),
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -133,7 +126,6 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
     mockPhoneCopyMedia.mockClear();
     mockPhoneListApps.mockClear();
     mockPhoneOpenApp.mockClear();
-    mockPullDeviceFile.mockClear();
     mockPhoneSaveMedia.mockClear();
     mockPhoneAppIcon.mockClear();
     mockPhoneAppIcon.mockResolvedValue(null);
