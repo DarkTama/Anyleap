@@ -171,6 +171,7 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     companion = true,
     serial = "companion-abc",
     phoneId = "abc",
+    lines: Conversation["messages"] = [{ sender: "Alex", text: "Sample line", timestampMs: 1000 }],
   ) {
     const conversation: Conversation = {
       package: "app.example.chat",
@@ -178,7 +179,7 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
       key: "app.example.chat::Alex",
       title: "Alex",
       isGroup: false,
-      messages: [{ sender: "Alex", text: "Sample line", timestampMs: 1000 }],
+      messages: lines,
       unread: 0,
       canReply,
     };
@@ -218,6 +219,20 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.textContent).toContain(
       "Kept in memory until AnyLeap closes or the phone is unpaired.",
     );
+  });
+
+  it("says a reply was passed to the app until the app shows it", async () => {
+    const mine = { sender: "You", fromMe: true };
+    await openChat(true, true, "companion-abc", "abc", [
+      { ...mine, text: "Seen by the app", timestampMs: 1000 },
+      { ...mine, text: "On its way", timestampMs: 2000, localEcho: true },
+    ]);
+    const thread = container.querySelector('[role="log"]')!;
+    expect(thread.textContent!.match(/Passed to Chat/g)).toHaveLength(1);
+    expect(thread.textContent).toContain("On its way");
+    // The next reply is not held back.
+    await typeAndEnter("And another");
+    expect(mockPhoneLinkReply).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the draft and shows the error when a reply is rejected", async () => {

@@ -473,6 +473,8 @@ export function MessagesView({
                       </div>
                       <div className="mt-0.5 font-mono text-[10px] text-text-muted">
                         {formatMessageTime(m.timestampMs)}
+                        {m.localEcho &&
+                          ` · Passed to ${selectedConversation.appLabel || selectedConversation.package}`}
                       </div>
                     </div>
                   </div>

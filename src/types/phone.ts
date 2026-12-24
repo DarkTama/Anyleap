@@ -72,6 +72,8 @@ export interface ChatMessage {
   text: string;
   timestampMs: number;
   fromMe?: boolean;
+  /** Sent from this PC; the app has not shown its own copy yet. */
+  localEcho?: boolean;
 }
 
 export interface Conversation {

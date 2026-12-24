@@ -17,7 +17,7 @@ pub struct ChatMessage {
     #[serde(default)]
     pub from_me: bool,
     /// Sent from this PC and not yet seen in the app's own notification.
-    #[serde(skip)]
+    #[serde(default)]
     pub local_echo: bool,
     /// The app's `(sender, time)` for a line sent from this PC, so it is not added again.
     #[serde(skip)]
@@ -178,6 +178,7 @@ impl MessageStore {
             conv.is_group |= rec.is_group;
 
             let mut added = 0u32;
+            let mut adopted = false;
             let oldest_retained = if conv.messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
                 conv.messages.first().map(|m| m.timestamp_ms)
             } else {
@@ -207,15 +208,25 @@ impl MessageStore {
                     continue;
                 }
                 // Only the user's own line can be the app's copy of a reply sent from here.
-                let echoed = conv.messages.iter_mut().find(|e| {
+                // The app may send it long after, but not once someone else has spoken.
+                let echoed = conv.messages.iter().position(|e| {
+                    let gap = msg.timestamp_ms - e.timestamp_ms;
                     msg.from_me
                         && e.local_echo
                         && e.text == msg.text
-                        && (e.timestamp_ms - msg.timestamp_ms).abs() <= ECHO_WINDOW_MS
+                        && gap >= -ECHO_WINDOW_MS
+                        && (gap <= ECHO_WINDOW_MS
+                            || !conv.messages.iter().any(|o| {
+                                !o.from_me
+                                    && o.timestamp_ms > e.timestamp_ms
+                                    && o.timestamp_ms < msg.timestamp_ms
+                            }))
                 });
-                if let Some(echo) = echoed {
+                if let Some(index) = echoed {
+                    let echo = &mut conv.messages[index];
                     echo.local_echo = false;
                     echo.adopted = Some((msg.sender, msg.timestamp_ms));
+                    adopted = true;
                 } else {
                     conv.messages.push(msg);
                     added = added.saturating_add(1);
@@ -230,7 +241,7 @@ impl MessageStore {
                 }
                 conv.unread = conv.unread.saturating_add(added);
             }
-            if (added > 0 || label_changed) && !changed.contains(&key) {
+            if (added > 0 || adopted || label_changed) && !changed.contains(&key) {
                 changed.push(key);
             }
         }
@@ -568,10 +579,11 @@ mod tests {
 
         // The app's own update repeats the reply, under a name of its choosing.
         let update = sam(&[("Sam", "where", T), ("Me", "here", T + 6_000)]);
-        for _ in 0..2 {
-            assert!(store
-                .ingest("d", std::slice::from_ref(&update), &none)
-                .is_empty());
+        for changed in [vec![ECHO_KEY.to_string()], Vec::new()] {
+            assert_eq!(
+                store.ingest("d", std::slice::from_ref(&update), &none),
+                changed
+            );
             assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "here")]));
         }
     }
@@ -811,6 +823,77 @@ mod tests {
         let mut group = chat_rec("k5", "You", &[("Sam", "who", false), ("You", "me", true)]);
         group.is_group = true;
         assert_eq!(conversation_key(&group), "com.example.chat::k5");
+    }
+
+    /// Sam's chat after "ok" was sent from here at `T + 5_000`.
+    fn after_reply(store: &mut MessageStore) {
+        store.ingest("d", &[sam(&[("Sam", "where", T)])], &HashMap::new());
+        let before = store.lines_with_text("d", ECHO_KEY, "ok");
+        store.echo("d", ECHO_KEY, "ok", T + 5_000, &before);
+    }
+
+    fn waiting(store: &MessageStore) -> Vec<bool> {
+        let json = serde_json::to_value(&store.conversations("d")[0]).unwrap();
+        json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["localEcho"].as_bool().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_says_it_is_waiting_until_the_app_shows_it() {
+        let mut store = MessageStore::default();
+        after_reply(&mut store);
+        assert_eq!(waiting(&store), [false, true]);
+        let copy = sam(&[("Sam", "where", T), ("Me", "ok", T + 6_000)]);
+        // The thread on screen has to hear that the wait is over.
+        assert_eq!(store.ingest("d", &[copy], &HashMap::new()), [ECHO_KEY]);
+        assert_eq!(waiting(&store), [false, false]);
+    }
+
+    #[test]
+    fn a_copy_sent_much_later_is_not_a_second_line() {
+        let mut store = MessageStore::default();
+        after_reply(&mut store);
+        let late = sam(&[("Sam", "where", T), ("Me", "ok", T + 3_600_000)]);
+        store.ingest("d", std::slice::from_ref(&late), &HashMap::new());
+        store.ingest("d", &[late], &HashMap::new());
+        assert_eq!(lines(&store), expect(&[("Sam", "where"), ("You", "ok")]));
+        assert_eq!(waiting(&store), [false, false]);
+    }
+
+    #[test]
+    fn the_same_words_really_written_twice_are_two_lines() {
+        let mut store = MessageStore::default();
+        after_reply(&mut store);
+        // The app's copy, then the same words typed on the phone.
+        let typed = sam(&[
+            ("Sam", "where", T),
+            ("Me", "ok", T + 6_000),
+            ("Me", "ok", T + 900_000),
+        ]);
+        store.ingest("d", &[typed], &HashMap::new());
+        assert_eq!(
+            lines(&store),
+            expect(&[("Sam", "where"), ("You", "ok"), ("Me", "ok")])
+        );
+
+        // No copy ever came and the chat went on: a later "ok" is its own line.
+        let mut store = MessageStore::default();
+        after_reply(&mut store);
+        let later = sam(&[("Sam", "good", T + 60_000), ("Me", "ok", T + 900_000)]);
+        store.ingest("d", &[later], &HashMap::new());
+        assert_eq!(
+            lines(&store),
+            expect(&[
+                ("Sam", "where"),
+                ("You", "ok"),
+                ("Sam", "good"),
+                ("Me", "ok")
+            ])
+        );
     }
 
     #[test]
