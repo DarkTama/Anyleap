@@ -246,13 +246,15 @@ impl Fake {
             ["get-state"] => out(false, &format!("error: device {}\n", s.link)),
             ["shell", "getprop", "ro.product.cpu.abilist"] => out(true, &format!("{}\r\n", s.abis)),
             ["shell", "getprop", "ro.build.version.sdk"] => out(true, &format!("{}\r\n", s.sdk)),
-            ["shell", "pm", "list", "packages", "--show-versioncode", _] => match &s.installed {
-                Some((code, _)) => out(
-                    true,
-                    &format!("package:dev.anyleap.companion versionCode:{code}\r\n"),
-                ),
-                None => out(!s.pm_exit_fails_when_empty, ""),
-            },
+            ["shell", "pm", "list", "packages", "--user", "current", "--show-versioncode", _] => {
+                match &s.installed {
+                    Some((code, _)) => out(
+                        true,
+                        &format!("package:dev.anyleap.companion versionCode:{code}\r\n"),
+                    ),
+                    None => out(!s.pm_exit_fails_when_empty, ""),
+                }
+            }
             ["shell", "dumpsys", "package", _] => match &s.installed {
                 Some((_, name)) => out(true, &format!("  versionName={name}\n  other=1\n")),
                 None => out(true, ""),
@@ -402,6 +404,11 @@ async fn nothing_that_removes_or_forces_is_ever_sent() {
                 "rm",
                 "pm-uninstall",
             ] {
+                // Only the question what is installed names a user.
+                let reads = cmd[2..].starts_with(&["shell", "pm", "list"].map(String::from));
+                if bad == "--user" && reads {
+                    continue;
+                }
                 assert!(!cmd.iter().any(|a| a == bad), "{bad} in {cmd:?}");
             }
             let joined = cmd.join(" ");

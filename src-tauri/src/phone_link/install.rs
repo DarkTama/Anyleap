@@ -333,7 +333,16 @@ where
     let pm = ask_raw(
         run,
         ASK_LIMIT,
-        shell(&["pm", "list", "packages", "--show-versioncode", PACKAGE]),
+        // Without `--user` it asks every user, and a phone with cloned apps refuses that.
+        shell(&[
+            "pm",
+            "list",
+            "packages",
+            "--user",
+            "current",
+            "--show-versioncode",
+            PACKAGE,
+        ]),
     )
     .await?;
     if !pm.ok && !pm.text.trim().is_empty() {

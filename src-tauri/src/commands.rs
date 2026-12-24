@@ -3476,7 +3476,10 @@ fn parse_installed_packages(text: &str) -> Vec<String> {
 pub async fn list_installed_apps(app: AppHandle, serial: String) -> Result<Vec<String>, String> {
     let output = adb_cmd(&app)
         .await?
-        .args(["-s", &serial, "shell", "pm", "list", "packages", "-3"])
+        // Without `--user` it asks every user, and a phone with cloned apps refuses that.
+        .args([
+            "-s", &serial, "shell", "pm", "list", "packages", "--user", "current", "-3",
+        ])
         .output()
         .await
         .map_err(|e| e.to_string())?;
