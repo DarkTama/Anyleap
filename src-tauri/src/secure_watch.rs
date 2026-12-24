@@ -712,6 +712,361 @@ impl Drop for WatchHandle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// scrcpy screen-power injection (Windows)
+// ---------------------------------------------------------------------------
+
+/// Drive scrcpy's screen-power shortcut for the session window: power off
+/// (`off == true`) or power on. Returns false when no scrcpy window was found.
+/// This reverses exactly what `--turn-screen-off` did, so scrcpy's own state
+/// stays consistent (spec §6.1). Not available off Windows (returns false).
+pub fn inject_screen_power(serial: &str, pid: u32, off: bool) -> bool {
+    #[cfg(windows)]
+    {
+        inject_screen_power_win(serial, pid, off)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (serial, pid, off);
+        false
+    }
+}
+
+#[cfg(windows)]
+fn inject_screen_power_win(serial: &str, pid: u32, off: bool) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
+        WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+    extern "system" {
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+        fn GetCurrentThreadId() -> u32;
+        fn SetFocus(hWnd: HWND) -> HWND;
+    }
+    struct EnumData {
+        target_pid: u32,
+        hwnd: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let data = &mut *(lparam.0 as *mut EnumData);
+            if pid == data.target_pid {
+                data.hwnd = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut data = EnumData {
+        target_pid: pid,
+        hwnd: None,
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumData as isize)) };
+    let hwnd = crate::embed::get_embedded_scrcpy_hwnd(serial)
+        .map(|h| HWND(h as *mut _))
+        .or(data.hwnd);
+    let Some(hwnd) = hwnd else { return false };
+    unsafe {
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let current_thread = GetCurrentThreadId();
+        let attached = AttachThreadInput(current_thread, target_thread, 1);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        std::thread::sleep(Duration::from_millis(50));
+
+        const VK_MENU: u8 = 0x12;
+        const VK_SHIFT: u8 = 0x10;
+        const VK_O: u8 = 0x4F;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+        keybd_event(VK_MENU, 0, 0, 0);
+        if !off {
+            keybd_event(VK_SHIFT, 0, 0, 0);
+        }
+        keybd_event(VK_O, 0, 0, 0);
+        keybd_event(VK_O, 0, KEYEVENTF_KEYUP, 0);
+        if !off {
+            keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
+        }
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+        if attached != 0 {
+            let _ = AttachThreadInput(current_thread, target_thread, 0);
+        }
+        // Also post the key message directly as a fallback for the SDL window.
+        // Only for "off": the plain Alt+O message would undo a power-on.
+        if off {
+            let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x4F), LPARAM(1 << 29));
+            let _ = PostMessageW(Some(hwnd), WM_SYSKEYUP, WPARAM(0x4F), LPARAM(1 << 29));
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// App wiring (Tauri state)
+// ---------------------------------------------------------------------------
+
+/// Per-launch options the frontend passes with `start_mirror` (serde default on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeOpts {
+    pub wake_on_secure: bool,
+    pub secure_detection: bool,
+}
+
+impl Default for WakeOpts {
+    fn default() -> Self {
+        Self {
+            wake_on_secure: true,
+            secure_detection: true,
+        }
+    }
+}
+
+/// Payload of the `screen-power` event: the frontend follows the backend.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPowerPayload {
+    pub serial: String,
+    pub off: bool,
+}
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::state::AppState;
+
+/// True when scrcpy was launched on a virtual display (Flex).
+pub fn args_are_flex(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--flex-display" || a == "--new-display" || a.starts_with("--new-display="))
+}
+
+pub fn args_screen_off(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--turn-screen-off")
+}
+
+/// Poll environment over a registered session.
+pub struct AppEnv {
+    pub app: AppHandle,
+    pub session_id: String,
+    pub serial: String,
+}
+
+impl AppEnv {
+    fn with_session<R>(&self, f: impl FnOnce(&mut crate::state::Session) -> R) -> Option<R> {
+        let st = self.app.try_state::<AppState>()?;
+        let mut map = st.sessions.lock().ok()?;
+        map.get_mut(&self.session_id).map(f)
+    }
+}
+
+impl PollEnv for AppEnv {
+    fn view(&self) -> Option<SessionView> {
+        let (wake, pid, vd) = self.with_session(|s| (s.wake.clone(), s.pid, s.display_id))?;
+        let keep_alive_active = self.app.try_state::<AppState>().is_some_and(|st| {
+            st.woke_by_us(&self.serial) == Some(crate::state::ScreenWakeSource::MirrorKeepAlive)
+        });
+        Some(SessionView {
+            wake,
+            hidden: keep_alive_active || window_hidden(&self.serial, pid),
+            virtual_display: vd,
+        })
+    }
+
+    fn mutate(&self, f: &mut dyn FnMut(&mut SessionWake)) {
+        let next_wake = self.with_session(|s| {
+            f(&mut s.wake);
+            s.wake.woke_by_us
+        });
+        if let Some(wake) = next_wake {
+            if let Some(st) = self.app.try_state::<AppState>() {
+                st.sync_session_wake(&self.serial, wake);
+            }
+        }
+    }
+
+    async fn adb_shell(&self, script: &str) -> Result<String, String> {
+        let out = crate::commands::adb_cmd(&self.app)
+            .await?
+            .args(["-s", &self.serial, "shell", script])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    async fn screen_power(&self, off: bool, awake: Option<bool>) -> Result<(), String> {
+        let pid = self
+            .with_session(|s| s.pid)
+            .ok_or_else(|| "session ended".to_string())?;
+        // Power on while the phone is truly asleep needs a wake key: scrcpy's
+        // toggle only reverses its own display-off.
+        let asleep = awake == Some(false);
+        if off || !asleep {
+            if inject_screen_power(&self.serial, pid, off) {
+                return Ok(());
+            }
+            if off {
+                return Err("scrcpy window not found".into());
+            }
+        }
+        // Never KEYCODE_POWER: it toggles and could put the phone to sleep.
+        let out = crate::commands::adb_cmd(&self.app)
+            .await?
+            .args([
+                "-s",
+                &self.serial,
+                "shell",
+                "input",
+                "keyevent",
+                "KEYCODE_WAKEUP",
+            ])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    fn emit_state(&self, s: &SecureState) {
+        let _ = self
+            .app
+            .emit("secure-state", SecureStatePayload::new(&self.serial, s));
+    }
+
+    fn emit_notice(&self, text: &str) {
+        crate::kvm::commands::emit_continuity_notice(&self.app, text);
+    }
+
+    fn emit_action_notice(&self, action: &Action) {
+        let Some(text) = notice_text(action) else {
+            return;
+        };
+        let condition = notice_condition_kind(action).map(|kind| NoticeCondition {
+            serial: self.serial.clone(),
+            kind,
+        });
+        let _ = self.app.emit(
+            "kvm-continuity-notice",
+            serde_json::json!({
+                "text": text,
+                "minDurationMs": SECURE_NOTICE_MIN_DURATION_MS,
+                "condition": condition,
+            }),
+        );
+    }
+
+    fn emit_screen_power(&self, off: bool) {
+        let _ = self.app.emit(
+            "screen-power",
+            ScreenPowerPayload {
+                serial: self.serial.clone(),
+                off,
+            },
+        );
+    }
+
+    fn log(&self, msg: &str) {
+        crate::kvm::debug_log::note(|| msg.to_string());
+    }
+}
+
+/// Start the detector for a freshly registered session. Camera sessions and
+/// sessions with detection off get no task.
+pub fn start_watch(
+    app: &AppHandle,
+    session_id: &str,
+    serial: &str,
+    args: &[String],
+    mode: &str,
+    opts: WakeOpts,
+) -> Option<WatchHandle> {
+    if mode == "camera" || !opts.secure_detection {
+        return None;
+    }
+    let kind = if args_are_flex(args) {
+        PollKind::Flex
+    } else {
+        PollKind::Screen
+    };
+    let env = AppEnv {
+        app: app.clone(),
+        session_id: session_id.to_string(),
+        serial: serial.to_string(),
+    };
+    Some(WatchHandle(tauri::async_runtime::spawn(async move {
+        run_poll(&env, kind, Tuning::default()).await;
+    })))
+}
+
+/// Minimized or hidden session window: the detector pauses (spec §5.3).
+/// Unknown window (not found) counts as visible.
+pub fn window_hidden(serial: &str, pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        window_hidden_win(serial, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (serial, pid);
+        false
+    }
+}
+
+#[cfg(windows)]
+fn window_hidden_win(serial: &str, pid: u32) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetAncestor, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOT,
+    };
+    struct EnumData {
+        target_pid: u32,
+        hwnd: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let data = &mut *(lparam.0 as *mut EnumData);
+        if pid == data.target_pid && IsWindowVisible(hwnd).as_bool() {
+            data.hwnd = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    if let Some(h) = crate::embed::get_embedded_scrcpy_hwnd(serial) {
+        let hwnd = HWND(h as *mut _);
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let top = if root.0.is_null() { hwnd } else { root };
+        return unsafe { IsIconic(top) }.as_bool() || !unsafe { IsWindowVisible(top) }.as_bool();
+    }
+    let mut data = EnumData {
+        target_pid: pid,
+        hwnd: None,
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumData as isize)) };
+    match data.hwnd {
+        // A window exists and is visible: minimized windows stay "visible" to
+        // IsWindowVisible, so check the iconic state too.
+        Some(h) => unsafe { IsIconic(h) }.as_bool(),
+        // Either hidden or not created yet: the second case is startup, the
+        // first is a hidden window. Treat as hidden only when scrcpy has any
+        // window (none found at all means still starting: poll).
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1363,360 +1718,5 @@ mod tests {
                 "jargon found in notice: {msg}"
             );
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// scrcpy screen-power injection (Windows)
-// ---------------------------------------------------------------------------
-
-/// Drive scrcpy's screen-power shortcut for the session window: power off
-/// (`off == true`) or power on. Returns false when no scrcpy window was found.
-/// This reverses exactly what `--turn-screen-off` did, so scrcpy's own state
-/// stays consistent (spec §6.1). Not available off Windows (returns false).
-pub fn inject_screen_power(serial: &str, pid: u32, off: bool) -> bool {
-    #[cfg(windows)]
-    {
-        inject_screen_power_win(serial, pid, off)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (serial, pid, off);
-        false
-    }
-}
-
-#[cfg(windows)]
-fn inject_screen_power_win(serial: &str, pid: u32, off: bool) -> bool {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
-    };
-    extern "system" {
-        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
-        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-        fn GetCurrentThreadId() -> u32;
-        fn SetFocus(hWnd: HWND) -> HWND;
-    }
-    struct EnumData {
-        target_pid: u32,
-        hwnd: Option<HWND>,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let data = &mut *(lparam.0 as *mut EnumData);
-            if pid == data.target_pid {
-                data.hwnd = Some(hwnd);
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-
-    let mut data = EnumData {
-        target_pid: pid,
-        hwnd: None,
-    };
-    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumData as isize)) };
-    let hwnd = crate::embed::get_embedded_scrcpy_hwnd(serial)
-        .map(|h| HWND(h as *mut _))
-        .or(data.hwnd);
-    let Some(hwnd) = hwnd else { return false };
-    unsafe {
-        let target_thread = GetWindowThreadProcessId(hwnd, None);
-        let current_thread = GetCurrentThreadId();
-        let attached = AttachThreadInput(current_thread, target_thread, 1);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(hwnd);
-        std::thread::sleep(Duration::from_millis(50));
-
-        const VK_MENU: u8 = 0x12;
-        const VK_SHIFT: u8 = 0x10;
-        const VK_O: u8 = 0x4F;
-        const KEYEVENTF_KEYUP: u32 = 0x0002;
-
-        keybd_event(VK_MENU, 0, 0, 0);
-        if !off {
-            keybd_event(VK_SHIFT, 0, 0, 0);
-        }
-        keybd_event(VK_O, 0, 0, 0);
-        keybd_event(VK_O, 0, KEYEVENTF_KEYUP, 0);
-        if !off {
-            keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
-        }
-        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-        if attached != 0 {
-            let _ = AttachThreadInput(current_thread, target_thread, 0);
-        }
-        // Also post the key message directly as a fallback for the SDL window.
-        // Only for "off": the plain Alt+O message would undo a power-on.
-        if off {
-            let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x4F), LPARAM(1 << 29));
-            let _ = PostMessageW(Some(hwnd), WM_SYSKEYUP, WPARAM(0x4F), LPARAM(1 << 29));
-        }
-    }
-    true
-}
-
-// ---------------------------------------------------------------------------
-// App wiring (Tauri state)
-// ---------------------------------------------------------------------------
-
-/// Per-launch options the frontend passes with `start_mirror` (serde default on).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WakeOpts {
-    pub wake_on_secure: bool,
-    pub secure_detection: bool,
-}
-
-impl Default for WakeOpts {
-    fn default() -> Self {
-        Self {
-            wake_on_secure: true,
-            secure_detection: true,
-        }
-    }
-}
-
-/// Payload of the `screen-power` event: the frontend follows the backend.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScreenPowerPayload {
-    pub serial: String,
-    pub off: bool,
-}
-
-use tauri::{AppHandle, Emitter, Manager};
-
-use crate::state::AppState;
-
-/// True when scrcpy was launched on a virtual display (Flex).
-pub fn args_are_flex(args: &[String]) -> bool {
-    args.iter()
-        .any(|a| a == "--flex-display" || a == "--new-display" || a.starts_with("--new-display="))
-}
-
-pub fn args_screen_off(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--turn-screen-off")
-}
-
-/// Poll environment over a registered session.
-pub struct AppEnv {
-    pub app: AppHandle,
-    pub session_id: String,
-    pub serial: String,
-}
-
-impl AppEnv {
-    fn with_session<R>(&self, f: impl FnOnce(&mut crate::state::Session) -> R) -> Option<R> {
-        let st = self.app.try_state::<AppState>()?;
-        let mut map = st.sessions.lock().ok()?;
-        map.get_mut(&self.session_id).map(f)
-    }
-}
-
-impl PollEnv for AppEnv {
-    fn view(&self) -> Option<SessionView> {
-        let (wake, pid, vd) = self.with_session(|s| (s.wake.clone(), s.pid, s.display_id))?;
-        let keep_alive_active = self.app.try_state::<AppState>().is_some_and(|st| {
-            st.woke_by_us(&self.serial) == Some(crate::state::ScreenWakeSource::MirrorKeepAlive)
-        });
-        Some(SessionView {
-            wake,
-            hidden: keep_alive_active || window_hidden(&self.serial, pid),
-            virtual_display: vd,
-        })
-    }
-
-    fn mutate(&self, f: &mut dyn FnMut(&mut SessionWake)) {
-        let next_wake = self.with_session(|s| {
-            f(&mut s.wake);
-            s.wake.woke_by_us
-        });
-        if let Some(wake) = next_wake {
-            if let Some(st) = self.app.try_state::<AppState>() {
-                st.sync_session_wake(&self.serial, wake);
-            }
-        }
-    }
-
-    async fn adb_shell(&self, script: &str) -> Result<String, String> {
-        let out = crate::commands::adb_cmd(&self.app)
-            .await?
-            .args(["-s", &self.serial, "shell", script])
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    }
-
-    async fn screen_power(&self, off: bool, awake: Option<bool>) -> Result<(), String> {
-        let pid = self
-            .with_session(|s| s.pid)
-            .ok_or_else(|| "session ended".to_string())?;
-        // Power on while the phone is truly asleep needs a wake key: scrcpy's
-        // toggle only reverses its own display-off.
-        let asleep = awake == Some(false);
-        if off || !asleep {
-            if inject_screen_power(&self.serial, pid, off) {
-                return Ok(());
-            }
-            if off {
-                return Err("scrcpy window not found".into());
-            }
-        }
-        // Never KEYCODE_POWER: it toggles and could put the phone to sleep.
-        let out = crate::commands::adb_cmd(&self.app)
-            .await?
-            .args([
-                "-s",
-                &self.serial,
-                "shell",
-                "input",
-                "keyevent",
-                "KEYCODE_WAKEUP",
-            ])
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    }
-
-    fn emit_state(&self, s: &SecureState) {
-        let _ = self
-            .app
-            .emit("secure-state", SecureStatePayload::new(&self.serial, s));
-    }
-
-    fn emit_notice(&self, text: &str) {
-        crate::kvm::commands::emit_continuity_notice(&self.app, text);
-    }
-
-    fn emit_action_notice(&self, action: &Action) {
-        let Some(text) = notice_text(action) else {
-            return;
-        };
-        let condition = notice_condition_kind(action).map(|kind| NoticeCondition {
-            serial: self.serial.clone(),
-            kind,
-        });
-        let _ = self.app.emit(
-            "kvm-continuity-notice",
-            serde_json::json!({
-                "text": text,
-                "minDurationMs": SECURE_NOTICE_MIN_DURATION_MS,
-                "condition": condition,
-            }),
-        );
-    }
-
-    fn emit_screen_power(&self, off: bool) {
-        let _ = self.app.emit(
-            "screen-power",
-            ScreenPowerPayload {
-                serial: self.serial.clone(),
-                off,
-            },
-        );
-    }
-
-    fn log(&self, msg: &str) {
-        crate::kvm::debug_log::note(|| msg.to_string());
-    }
-}
-
-/// Start the detector for a freshly registered session. Camera sessions and
-/// sessions with detection off get no task.
-pub fn start_watch(
-    app: &AppHandle,
-    session_id: &str,
-    serial: &str,
-    args: &[String],
-    mode: &str,
-    opts: WakeOpts,
-) -> Option<WatchHandle> {
-    if mode == "camera" || !opts.secure_detection {
-        return None;
-    }
-    let kind = if args_are_flex(args) {
-        PollKind::Flex
-    } else {
-        PollKind::Screen
-    };
-    let env = AppEnv {
-        app: app.clone(),
-        session_id: session_id.to_string(),
-        serial: serial.to_string(),
-    };
-    Some(WatchHandle(tauri::async_runtime::spawn(async move {
-        run_poll(&env, kind, Tuning::default()).await;
-    })))
-}
-
-/// Minimized or hidden session window: the detector pauses (spec §5.3).
-/// Unknown window (not found) counts as visible.
-pub fn window_hidden(serial: &str, pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        window_hidden_win(serial, pid)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (serial, pid);
-        false
-    }
-}
-
-#[cfg(windows)]
-fn window_hidden_win(serial: &str, pid: u32) -> bool {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOT,
-    };
-    struct EnumData {
-        target_pid: u32,
-        hwnd: Option<HWND>,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let data = &mut *(lparam.0 as *mut EnumData);
-        if pid == data.target_pid && IsWindowVisible(hwnd).as_bool() {
-            data.hwnd = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    if let Some(h) = crate::embed::get_embedded_scrcpy_hwnd(serial) {
-        let hwnd = HWND(h as *mut _);
-        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-        let top = if root.0.is_null() { hwnd } else { root };
-        return unsafe { IsIconic(top) }.as_bool() || !unsafe { IsWindowVisible(top) }.as_bool();
-    }
-    let mut data = EnumData {
-        target_pid: pid,
-        hwnd: None,
-    };
-    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut data as *mut EnumData as isize)) };
-    match data.hwnd {
-        // A window exists and is visible: minimized windows stay "visible" to
-        // IsWindowVisible, so check the iconic state too.
-        Some(h) => unsafe { IsIconic(h) }.as_bool(),
-        // Either hidden or not created yet: the second case is startup, the
-        // first is a hidden window. Treat as hidden only when scrcpy has any
-        // window (none found at all means still starting: poll).
-        None => false,
     }
 }
