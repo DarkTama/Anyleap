@@ -271,7 +271,7 @@ fn a_new_address_is_tried_and_stored_only_after_it_connected() {
         "{all:?}"
     );
     let _server = Server::start(&pc, port);
-    let all = until(&seen, 8, online);
+    let all = until(&seen, 14, online);
     drop(beacons);
     let moved = Seen::Address(stale.pc_id.clone(), "127.0.0.1".into(), port);
     let rest = during(&seen, Duration::from_millis(300));
@@ -301,17 +301,52 @@ fn a_beacon_with_another_fingerprint_starts_nothing() {
 }
 
 #[test]
-fn repeated_beacons_start_one_try_per_five_seconds() {
+fn beacon_tries_that_fail_get_further_apart_until_a_nudge_or_a_new_address() {
     let (ear, port) = (free_port(), free_port());
     let pc = Identity::generate().unwrap();
     // Something else answers there, so every try fails at once.
     let _other = Server::start(&Identity::generate().unwrap(), port);
     let (link, seen) = phone(ear);
-    link.set_pcs(vec![target(&pc, "127.0.0.1", port)]);
+    let t = target(&pc, "127.0.0.1", port);
+    link.set_pcs(vec![t.clone()]);
     until(&seen, 10, offline);
-    let _beacons = Beacons::of(ear, &pc, port);
-    assert_eq!(tries(&during(&seen, Duration::from_secs(4))), 1);
-    assert_eq!(tries(&during(&seen, Duration::from_secs(3))), 1);
+    let beacons = Beacons::of(ear, &pc, port);
+    // One try, and the next only 10 s after it.
+    assert_eq!(tries(&during(&seen, Duration::from_secs(8))), 1);
+    assert_eq!(link.beacon_wait(&t.pc_id), Duration::from_secs(10));
+    link.nudge();
+    let all = during(&seen, Duration::from_secs(1));
+    assert_eq!(tries(&all), 1, "{all:?}");
+    // Announced from another port: back to 5 s, though not sooner than that.
+    drop(beacons);
+    let _moved = Beacons::of(ear, &pc, free_port());
+    let all = during(&seen, Duration::from_secs(6));
+    assert_eq!(tries(&all), 1, "{all:?}");
+}
+
+#[test]
+fn a_session_puts_the_beacon_interval_back() {
+    let (ear, port) = (free_port(), free_port());
+    let pc = Identity::generate().unwrap();
+    let other = Server::start(&Identity::generate().unwrap(), port);
+    let (link, seen) = phone(ear);
+    let t = target(&pc, "127.0.0.1", port);
+    link.set_pcs(vec![t.clone()]);
+    until(&seen, 10, offline);
+    let beacons = Beacons::of(ear, &pc, port);
+    until(
+        &seen,
+        3,
+        |s| matches!(s, Seen::Note(n) if n.contains("try started")),
+    );
+    until(&seen, 3, offline);
+    drop(beacons);
+    assert_eq!(link.beacon_wait(&t.pc_id), Duration::from_secs(10));
+    other.kill();
+    let _server = Server::start(&pc, port);
+    // By the clock, no beacon and no nudge.
+    until(&seen, 15, online);
+    assert_eq!(link.beacon_wait(&t.pc_id), Duration::from_secs(5));
 }
 
 #[test]

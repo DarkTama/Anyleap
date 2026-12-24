@@ -47,7 +47,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{now_ms, ForwardingStore, LinkIdentity, PairedPhone, PhoneTrustStore};
@@ -72,6 +72,10 @@ const COMPANION_SERVICE: &str = "dev.anyleap.companion/.platform.LinkService";
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest an exit waits for the close frames.
 const EXIT_CLOSE: Duration = Duration::from_millis(300);
+/// While the port is busy: the pause between tries, and the longer one after `RETRY_SOON`.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+const RETRY_LATER: Duration = Duration::from_secs(10);
+const RETRY_SOON: Duration = Duration::from_secs(30);
 
 /// Adapter names that never carry the phone's LAN (VPN and virtual switches).
 const VIRTUAL_ADAPTERS: [&str; 13] = [
@@ -227,6 +231,11 @@ pub struct PhoneLink {
     dnd: tokio::sync::watch::Sender<HashMap<String, DndWire>>,
     window: Arc<PairingWindow>,
     server: Mutex<Option<Arc<LinkServer>>>,
+    /// The one task that keeps trying to start a server that did not. Set and cleared under
+    /// `lifecycle`.
+    retry: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The app is exiting: no server is started any more.
+    exiting: AtomicBool,
     /// Serialises start/stop decisions.
     lifecycle: tokio::sync::Mutex<()>,
     notify: Notify,
@@ -258,6 +267,8 @@ impl PhoneLink {
             dnd: tokio::sync::watch::channel(HashMap::new()).0,
             window: Arc::default(),
             server: Mutex::default(),
+            retry: Mutex::default(),
+            exiting: AtomicBool::new(false),
             lifecycle: Default::default(),
             notify: Arc::new(notify),
             live: Mutex::default(),
@@ -331,14 +342,60 @@ impl PhoneLink {
         let wanted = self.wants_server();
         match self.server() {
             None if wanted => {
-                let server = self.start_server().await?;
-                *self.server.lock().unwrap() = Some(server.clone());
-                self.spawn_beacon(&server);
+                if let Err(e) = self.open_server().await {
+                    self.retry_later();
+                    return Err(e);
+                }
             }
             Some(server) if !wanted => self.stop_server(server),
             _ => {}
         }
         Ok(())
+    }
+
+    /// Start the server. The caller holds `lifecycle` and has seen that there is none.
+    async fn open_server(self: &Arc<Self>) -> Result<(), String> {
+        if self.exiting.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let server = self.start_server().await?;
+        {
+            let mut slot = self.server.lock().unwrap();
+            // Checked under the lock `close` reads through: it may have started meanwhile.
+            if self.exiting.load(Ordering::SeqCst) {
+                server.stop();
+                return Ok(());
+            }
+            *slot = Some(server.clone());
+        }
+        self.spawn_beacon(&server);
+        Ok(())
+    }
+
+    /// The port is busy, perhaps a previous run that has not ended yet: keep trying while
+    /// the server is wanted. The caller holds `lifecycle`.
+    fn retry_later(self: &Arc<Self>) {
+        let mut retry = self.retry.lock().unwrap();
+        if retry.is_some() {
+            return;
+        }
+        let link = Arc::downgrade(self);
+        *retry = Some(tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                let soon = started.elapsed() < RETRY_SOON;
+                tokio::time::sleep(if soon { RETRY_EVERY } else { RETRY_LATER }).await;
+                let Some(link) = link.upgrade() else { return };
+                let _guard = link.lifecycle.lock().await;
+                let over = link.server().is_some()
+                    || !link.wants_server()
+                    || link.open_server().await.is_ok();
+                if over {
+                    link.retry.lock().unwrap().take();
+                    return;
+                }
+            }
+        }));
     }
 
     /// Where the phones' transfer streams go. Until set, they are refused.
@@ -354,6 +411,11 @@ impl PhoneLink {
     /// The app is exiting: say goodbye so the phones reconnect to the next run at once,
     /// waiting at most `EXIT_CLOSE` for the frames to leave.
     pub(crate) async fn close(&self) {
+        // Before anything else: an exiting process must never take the port again.
+        self.exiting.store(true, Ordering::SeqCst);
+        if let Some(retry) = self.retry.lock().unwrap().take() {
+            retry.abort();
+        }
         if let Some(server) = self.server() {
             self.stop_server(server.clone());
             let _ = tokio::time::timeout(EXIT_CLOSE, server.closed()).await;

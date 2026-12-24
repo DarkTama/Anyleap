@@ -40,8 +40,9 @@ const RTT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_EPOCH_CHARS: usize = 64;
 const SERVER_NAME: &str = "anyleap-phone";
 /// A PC's beacons start at most one try in this time: foreign or repeated datagrams must
-/// not drain the battery.
+/// not drain the battery. It doubles while those tries fail, up to the maximum.
 const BEACON_TRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_BEACON_TRY_INTERVAL: Duration = Duration::from_secs(60);
 /// How soon the beacon port is tried again when it could not be bound.
 const REBIND_AFTER: Duration = Duration::from_secs(5);
 
@@ -237,11 +238,53 @@ struct Waiting {
     /// The announced address, for the next try only. Never stored from here.
     hint: Mutex<Option<(String, u16)>>,
     wake: Notify,
-    /// When a beacon last started a try.
-    tried: Mutex<Option<Instant>>,
+    throttle: Mutex<Throttle>,
 }
 
 type Pcs = Arc<Mutex<HashMap<String, PcLoop>>>;
+
+/// How often one PC's beacons may start a try. A PC that beacons but cannot be reached (an
+/// inbound firewall) is dialled less and less.
+#[derive(Default)]
+struct Throttle {
+    /// When a beacon last started a try.
+    tried: Option<Instant>,
+    /// Times the interval has doubled.
+    doubled: u32,
+    /// Where the last failed one went.
+    failed: Option<(String, u16)>,
+}
+
+impl Throttle {
+    /// Whether a beacon from `from` may start a try now.
+    fn start(&mut self, now: Instant, from: &(String, u16)) -> bool {
+        if self.failed.as_ref().is_some_and(|f| f != from) {
+            self.reset();
+        }
+        let start = self.tried.is_none_or(|t| now >= t + self.wait());
+        if start {
+            self.tried = Some(now);
+        }
+        start
+    }
+
+    fn failed(&mut self, at: (String, u16)) {
+        if self.wait() < MAX_BEACON_TRY_INTERVAL {
+            self.doubled += 1;
+        }
+        self.failed = Some(at);
+    }
+
+    /// A session came up, a nudge, or another address: the shortest interval again.
+    fn reset(&mut self) {
+        self.doubled = 0;
+        self.failed = None;
+    }
+
+    fn wait(&self) -> Duration {
+        (BEACON_TRY_INTERVAL * (1 << self.doubled)).min(MAX_BEACON_TRY_INTERVAL)
+    }
+}
 
 /// The one socket on the beacon port: open while a PC is offline or `discover` runs.
 struct Lan {
@@ -650,6 +693,7 @@ impl Dialer {
                     *slot.lock().unwrap() = Some(session.clone());
                     backoff = FIRST_BACKOFF;
                     waiting.hint.lock().unwrap().take();
+                    waiting.throttle.lock().unwrap().reset();
                     set_offline(false);
                     // Only now, behind the pinned certificate, is the announced address kept.
                     if let Some((host, port)) = hint.clone() {
@@ -759,6 +803,10 @@ impl Dialer {
                 }
                 Err(e) => e.to_string(),
             };
+            // Before the report, so whoever hears it sees the new interval.
+            if let Some(at) = hint.clone().filter(|_| !lost) {
+                waiting.throttle.lock().unwrap().failed(at);
+            }
             report(LinkState::Offline { reason });
             // A link that was up is tried again at once. Not twice within the first backoff,
             // so a PC that welcomes and drops at once cannot spin the phone.
@@ -779,6 +827,7 @@ impl Dialer {
                     }
                     backoff = FIRST_BACKOFF;
                     due = Instant::now();
+                    waiting.throttle.lock().unwrap().reset();
                 }
                 _ = waiting.wake.notified() => woken = true,
             }
@@ -802,13 +851,12 @@ impl Dialer {
         let _ = self.lan.heard.send(info.clone());
         let start = pcs.lock().unwrap().get(&info.pc_id).is_some_and(|l| {
             let w = &l.waiting;
-            let mut tried = w.tried.lock().unwrap();
+            let from = (info.host.clone(), info.port);
             let start = w.offline.load(Ordering::SeqCst)
                 && l.target.lock().unwrap().fingerprint == info.fingerprint
-                && tried.is_none_or(|t| t.elapsed() >= BEACON_TRY_INTERVAL);
+                && w.throttle.lock().unwrap().start(Instant::now(), &from);
             if start {
-                *tried = Some(Instant::now());
-                *w.hint.lock().unwrap() = Some((info.host.clone(), info.port));
+                *w.hint.lock().unwrap() = Some(from);
                 w.wake.notify_one();
             }
             start
@@ -1226,6 +1274,13 @@ impl PhoneLink {
             task,
             session,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn beacon_wait(&self, pc_id: &str) -> Duration {
+        let pcs = self.pcs.lock().unwrap();
+        let wait = pcs[pc_id].waiting.throttle.lock().unwrap().wait();
+        wait
     }
 
     /// Where the PCs' beacons arrive (tests).
@@ -1647,6 +1702,42 @@ impl PhoneLink {
 impl Drop for PhoneLink {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    fn at(port: u16) -> (String, u16) {
+        ("10.0.0.2".into(), port)
+    }
+
+    #[test]
+    fn the_interval_doubles_to_a_minute_and_comes_back() {
+        let start = Instant::now();
+        let mut t = Throttle::default();
+        assert!(t.start(start, &at(1)));
+        let mut waits = vec![t.wait().as_secs()];
+        for _ in 0..5 {
+            t.failed(at(1));
+            waits.push(t.wait().as_secs());
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+        assert!(!t.start(start + Duration::from_secs(59), &at(1)));
+        assert!(t.start(start + Duration::from_secs(60), &at(1)));
+
+        // A nudge or a session.
+        t.reset();
+        assert_eq!(t.wait(), Duration::from_secs(5));
+
+        // Another address or port than the last failed one, still not within 5 s.
+        t.failed(at(1));
+        t.failed(at(1));
+        let later = start + Duration::from_secs(61);
+        assert!(!t.start(later, &at(2)));
+        assert_eq!(t.wait(), Duration::from_secs(5));
+        assert!(t.start(start + Duration::from_secs(65), &at(2)));
     }
 }
 

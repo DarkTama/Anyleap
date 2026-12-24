@@ -3750,3 +3750,72 @@ async fn closing_the_app_tells_the_phone_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1));
     wait_state(&states, &paired.pc_id, offline, 1).await;
 }
+
+/// Takes the port of a PC that has stopped, as a previous run that has not ended yet would.
+async fn occupy(addr: SocketAddr) -> UdpSocket {
+    let taken = async {
+        loop {
+            if let Ok(s) = UdpSocket::bind(addr) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, taken).await.expect("port never freed")
+}
+
+/// The next run of the same PC app: same data, same port.
+fn restarted(desk: &Desk) -> Arc<PhoneLink> {
+    PhoneLink::new(&desk.dir, desk.addr, |_| {}).unwrap()
+}
+
+#[tokio::test]
+async fn a_busy_port_at_start_is_taken_when_it_frees_up() {
+    let (desk, _phone, states, paired) = paired_desk().await;
+    desk.link.close().await;
+    let other = occupy(desk.addr).await;
+    wait_state(&states, &paired.pc_id, offline, 5).await;
+    let next = restarted(&desk);
+    assert!(next.sync().await.is_err());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(next.server().is_none());
+    states.lock().unwrap().clear();
+    drop(other);
+    wait_state(&states, &paired.pc_id, online, 15).await;
+    assert!(next.server().is_some());
+    next.close().await;
+}
+
+#[tokio::test]
+async fn exit_ends_the_retry_and_the_port_stays_free() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    desk.link.close().await;
+    let other = occupy(desk.addr).await;
+    let next = restarted(&desk);
+    assert!(next.sync().await.is_err());
+    next.close().await;
+    drop(other);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(next.server().is_none());
+    assert!(next.sync().await.is_ok());
+    assert!(
+        next.server().is_none(),
+        "an exiting app took the port again"
+    );
+}
+
+#[tokio::test]
+async fn a_second_sync_starts_no_second_retry() {
+    let (desk, _phone, _states, _paired) = paired_desk().await;
+    desk.link.close().await;
+    let _other = occupy(desk.addr).await;
+    let next = restarted(&desk);
+    let retry = || next.retry.lock().unwrap().as_ref().map(|t| t.id());
+    assert!(next.sync().await.is_err());
+    let first = retry();
+    assert!(first.is_some());
+    assert!(next.sync().await.is_err());
+    assert_eq!(retry(), first);
+    next.close().await;
+    assert_eq!(retry(), None);
+}
