@@ -1,5 +1,7 @@
 //! Self-signed identity, certificate-fingerprint trust store and the
 //! permissive TLS verifiers (authorisation happens on the fingerprint).
+use ::ring::hmac;
+use quinn_proto::HashedConnectionIdGenerator;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -278,6 +280,32 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig, String> {
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(q));
     cfg.transport_config(transport_config());
     Ok(cfg)
+}
+
+/// The KVM listening endpoint. Its reset key and connection ids come from the identity, so
+/// a PC that was killed and started again answers a packet of an old connection with a
+/// stateless reset and the other PC need not wait for the idle timeout.
+pub fn server_endpoint(
+    id: &Identity,
+    bind: std::net::SocketAddr,
+) -> Result<quinn::Endpoint, String> {
+    let server = server_config(id)?;
+    // One key per purpose, each a MAC of its own label: the private key is used nowhere else.
+    let key = id.key_der();
+    let master = hmac::Key::new(hmac::HMAC_SHA256, key.secret_pkcs8_der());
+    let derive = |label: &[u8]| hmac::sign(&master, label);
+    let reset = hmac::Key::new(
+        hmac::HMAC_SHA256,
+        derive(b"anyleap-kvm stateless reset v1").as_ref(),
+    );
+    let mut ids = [0u8; 8];
+    ids.copy_from_slice(&derive(b"anyleap-kvm connection id v1").as_ref()[..8]);
+    let ids = u64::from_le_bytes(ids);
+    let mut config = quinn::EndpointConfig::new(Arc::new(reset));
+    config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(ids)));
+    let socket = std::net::UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+    quinn::Endpoint::new(config, Some(server), socket, Arc::new(quinn::TokioRuntime))
+        .map_err(|e| e.to_string())
 }
 
 pub fn client_config(id: &Identity) -> Result<quinn::ClientConfig, String> {

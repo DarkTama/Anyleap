@@ -35,6 +35,10 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["time", "net", "sync", "rt", "macros", "io-util", "fs", "process"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Already in the tree through quinn and rustls: the reset key and connection ids of the KVM
+# server endpoint.
+quinn-proto = { version = "0.11", default-features = false }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = "0.13"
 bytes = "1"

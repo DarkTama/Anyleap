@@ -1,5 +1,7 @@
 use super::files::send_image;
-use super::identity::{ct_eq, peer_fingerprint, server_config, Identity, TrustStore, TrustedPeer};
+use super::identity::{
+    ct_eq, peer_fingerprint, server_endpoint, Identity, TrustStore, TrustedPeer,
+};
 use super::monitors::MonitorDisplay;
 use super::protocol::{
     decode_delta, read_frame_capped, read_frame_skip_unknown, write_frame, KvmPacket, Outbound,
@@ -181,7 +183,7 @@ pub async fn start_kvm_server(
     let is_running = Arc::new(AtomicBool::new(true));
 
     let addr: SocketAddr = (BIND_IP, port).into();
-    let endpoint = quinn::Endpoint::server(server_config(identity)?, addr)
+    let endpoint = server_endpoint(identity, addr)
         .map_err(|e| format!("Failed to bind UDP port {port}: {e}"))?;
     let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
 

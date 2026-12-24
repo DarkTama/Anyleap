@@ -148,7 +148,7 @@ mod tests {
     }
 
     use crate::kvm::client::KvmClientHandle;
-    use crate::kvm::identity::{Identity, TrustStore};
+    use crate::kvm::identity::{server_endpoint, Identity, TrustStore};
     use crate::kvm::monitors::MonitorDisplay;
     use crate::kvm::protocol::KvmPacket;
     use crate::kvm::server::{start_kvm_server, KvmServerHandle};
@@ -280,6 +280,47 @@ mod tests {
         let link = watched_link("idle").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(link.silent.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_server_ends_the_old_link_at_once() {
+        let dir = TempDir::new("anyleap-watch-reset");
+        let srv_id = Identity::load_or_create(&dir.path().join("srv")).unwrap();
+        let cli_id = Identity::load_or_create(&dir.path().join("cli")).unwrap();
+        // A raw endpoint on its own runtime, so that it can be killed without a goodbye.
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let id = Identity::load_or_create(&dir.path().join("srv")).unwrap();
+        let killed = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let ep = server_endpoint(&id, "127.0.0.1:0".parse().unwrap()).unwrap();
+                port_tx.send(ep.local_addr().unwrap().port()).unwrap();
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let _ = kill_rx.await;
+                drop(conn);
+            });
+        });
+        let port = port_rx.recv().unwrap();
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(crate::kvm::identity::client_config(&cli_id).unwrap());
+        let conn = ep
+            .connect(([127, 0, 0, 1], port).into(), "anyleap-kvm")
+            .unwrap()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Dropping the runtime takes the socket with it: nothing is said to the client.
+        kill_tx.send(()).unwrap();
+        killed.join().unwrap();
+        let _again = server_endpoint(&srv_id, ([127, 0, 0, 1], port).into()).unwrap();
+        conn.send_datagram(bytes::Bytes::from_static(PROBE))
+            .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+        assert!(matches!(end, Ok(quinn::ConnectionError::Reset)), "{end:?}");
     }
 
     async fn released(
