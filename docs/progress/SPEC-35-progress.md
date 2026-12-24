@@ -151,7 +151,7 @@ The checks below were not run. Code and unit tests only.
 Tried on an Android 16 emulator with made-up rows only. Nothing below was checked on a real phone.
 
 **Before a Phase 3 desktop build is installed** (the first connection changes the real Money vault):
-- [ ] One real notification read over `adb` and through the Companion gives the same identity (compare ids only)
+- [x] One real notification read over `adb` and through the Companion gives the same identity (2026-12-24, salted fingerprints on the test phone: 45 of 45 present on both roads, 3 of them from 2 of the 5 configured Money apps, those 3 also with the same title and text)
 - [x] The merge is run on a copy of the vault in a temporary folder; only counts are compared (2026-12-24: load and save, an empty phone, one new row, a twin of every row, the same twins again; nothing lost or doubled. The copy had no bills, nicknames or hand edits, and the twins were built from the rows, so the identity check above is still needed)
 - [x] A copy of the vault is kept (2026-12-24)
 
