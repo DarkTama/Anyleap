@@ -1338,10 +1338,6 @@ fn cleanup_spec25a_on_disconnect_with_app(app: Option<&AppHandle>) {
     super::cursor_scheme::clear_remote_cursors(&staging_root);
 }
 
-fn cleanup_spec25a_on_disconnect() {
-    cleanup_spec25a_on_disconnect_with_app(None);
-}
-
 fn spawn_client_bulk_transfer(
     conn: &quinn::Connection,
     app: &AppHandle,
@@ -1799,7 +1795,7 @@ pub fn on_app_exit(app: &AppHandle) {
 }
 
 /// Stops the receiver server without touching any active controller client or hooks.
-fn stop_server_in_state(kvm: &mut KvmState) {
+fn stop_server_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
     if let Some(srv) = kvm.server.take() {
         srv.disconnect_sessions(None);
         srv.is_running
@@ -1823,12 +1819,12 @@ fn stop_server_in_state(kvm: &mut KvmState) {
     // --- SPEC-25a ---
     super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
     if kvm.client.is_none() {
-        cleanup_spec25a_on_disconnect();
+        cleanup_spec25a_on_disconnect_with_app(app);
     }
     // --- end SPEC-25a ---
 }
 
-fn disconnect_client_in_state(kvm: &mut KvmState) {
+fn disconnect_client_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
     let mut removed_id = None;
     if let Some(client) = kvm.client.take() {
         removed_id = Some(client.peer_id.clone());
@@ -1850,15 +1846,15 @@ fn disconnect_client_in_state(kvm: &mut KvmState) {
     }
     super::hooks::restore_cursor_visibility();
     // --- SPEC-25a ---
-    cleanup_spec25a_on_disconnect();
+    cleanup_spec25a_on_disconnect_with_app(app);
     // --- end SPEC-25a ---
 }
 
 /// Role-aware unlink: if this PC has an outgoing client link, close it and stop
 /// hooks; otherwise close every incoming controller session on the server.
-fn disconnect_peer_in_state(kvm: &mut KvmState) {
+fn disconnect_peer_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
     if kvm.client.is_some() {
-        disconnect_client_in_state(kvm);
+        disconnect_client_in_state(kvm, app);
     } else if let Some(ref srv) = kvm.server {
         srv.disconnect_sessions(None);
         // --- SPEC-25b ---
@@ -1870,20 +1866,25 @@ fn disconnect_peer_in_state(kvm: &mut KvmState) {
         RECEIVER_ENTERED.store(false, std::sync::atomic::Ordering::Relaxed);
         // --- SPEC-25a ---
         super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
-        cleanup_spec25a_on_disconnect();
+        cleanup_spec25a_on_disconnect_with_app(app);
         // --- end SPEC-25a ---
     }
 }
 
 /// Remove trust entry and close any active session (either role) with `computer_id`.
-fn forget_peer_in_state(kvm: &mut KvmState, trust: &TrustStore, computer_id: &str) {
+fn forget_peer_in_state(
+    kvm: &mut KvmState,
+    trust: &TrustStore,
+    computer_id: &str,
+    app: Option<&AppHandle>,
+) {
     trust.remove(computer_id);
     if kvm
         .client
         .as_ref()
         .is_some_and(|c| c.peer_id == computer_id)
     {
-        disconnect_client_in_state(kvm);
+        disconnect_client_in_state(kvm, app);
     }
     if let Some(ref srv) = kvm.server {
         srv.disconnect_sessions(Some(computer_id));
@@ -2963,15 +2964,18 @@ pub async fn kvm_set_allow_control(
     } else {
         let (id, name, sw, sh, monitors) = get_local_machine_info(&app_handle, &state)?;
         let mut kvm = state.kvm.lock().unwrap();
-        stop_server_in_state(&mut kvm);
+        stop_server_in_state(&mut kvm, Some(&app_handle));
         Ok(build_status(id, name, sw, sh, monitors, &kvm))
     }
 }
 
 #[tauri::command]
-pub async fn kvm_stop_server(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn kvm_stop_server(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
     let mut kvm = state.kvm.lock().unwrap();
-    stop_server_in_state(&mut kvm);
+    stop_server_in_state(&mut kvm, Some(&app_handle));
     if kvm.client.is_none() {
         kvm.hooks.stop_hooks();
     }
@@ -3036,7 +3040,7 @@ pub async fn kvm_forget_peer(
 ) -> Result<(), String> {
     let (_, trust) = get_security(&app_handle, &state)?;
     let mut kvm = state.kvm.lock().unwrap();
-    forget_peer_in_state(&mut kvm, &trust, &computer_id);
+    forget_peer_in_state(&mut kvm, &trust, &computer_id, Some(&app_handle));
     Ok(())
 }
 
@@ -3475,7 +3479,7 @@ pub async fn kvm_connect_peer(
 
     let mut kvm = state.kvm.lock().unwrap();
     if kvm.client.is_some() {
-        disconnect_client_in_state(&mut kvm);
+        disconnect_client_in_state(&mut kvm, Some(&app_handle));
     }
 
     let local_monitors = get_local_monitors();
@@ -3546,7 +3550,7 @@ pub async fn kvm_connect_peer(
 pub async fn kvm_disconnect_peer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
         let mut kvm = state.kvm.lock().unwrap();
-        disconnect_peer_in_state(&mut kvm);
+        disconnect_peer_in_state(&mut kvm, Some(&app));
     }
     cancel_outbound_clip_transfers(&app, "peer_disconnected");
     Ok(())
@@ -4414,7 +4418,7 @@ mod tests {
         kvm.hooks.set_active_for_test(true, Edge::Right);
 
         // Turning allow-control OFF stops receiver server, but MUST keep client link & controller hooks.
-        stop_server_in_state(&mut kvm);
+        stop_server_in_state(&mut kvm, None);
         assert!(kvm.server.is_none());
         assert!(kvm.client.is_some());
         assert!(kvm.hooks.is_active());
@@ -4441,7 +4445,7 @@ mod tests {
         );
 
         // Role-aware unlink on Main PC closes client link and stops hooks.
-        disconnect_peer_in_state(&mut kvm);
+        disconnect_peer_in_state(&mut kvm, None);
         assert!(kvm.client.is_none());
         assert!(!kvm.hooks.is_active());
         let st_after = build_status(
@@ -4517,7 +4521,7 @@ mod tests {
             })
         );
 
-        forget_peer_in_state(&mut kvm, &srv_trust, "cli");
+        forget_peer_in_state(&mut kvm, &srv_trust, "cli", None);
         assert!(srv_trust.list().is_empty());
         assert!(kvm.connected_peers.is_empty());
         assert!(kvm.topology.computers.iter().all(|c| c.is_local));
@@ -4554,7 +4558,7 @@ mod tests {
             monitors: test_mons(),
         });
 
-        disconnect_peer_in_state(&mut kvm);
+        disconnect_peer_in_state(&mut kvm, None);
         assert!(kvm.server.is_some());
         assert!(
             tokio::time::timeout(Duration::from_secs(3), c2.conn.closed())
@@ -4594,7 +4598,7 @@ mod tests {
         });
         main_kvm.client = Some(c3);
 
-        forget_peer_in_state(&mut main_kvm, &cli_trust, "srv");
+        forget_peer_in_state(&mut main_kvm, &cli_trust, "srv", None);
         assert!(cli_trust.list().is_empty());
         assert!(main_kvm.client.is_none());
         let saw_disc = loop {

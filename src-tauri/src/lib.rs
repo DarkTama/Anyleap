@@ -244,6 +244,12 @@ pub fn run() {
             // --- SPEC-35 ---
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
+            // Staged files live 24 h at most, also when no link is made this run.
+            kvm::staging::cleanup_expired_staging(
+                &kvm::staging::default_staging_root(),
+                kvm::staging::STAGING_MAX_AGE,
+                std::time::SystemTime::now(),
+            );
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---
