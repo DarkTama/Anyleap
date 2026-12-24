@@ -3526,7 +3526,13 @@ pub(crate) fn prepare_topology_update(
     let changed = (!prev_main.is_empty() && monitors_changed(&prev_main, &next_main))
         || (!prev_linked.is_empty() && monitors_changed(&prev_linked, &next_linked));
 
-    if changed {
+    // An origin that fits the live monitors is the caller's choice for them (a saved
+    // layout, or a preset): the fallback below only repairs one that does not fit.
+    let caller_fits = next_topology.remote_origin.is_some_and(|origin| {
+        !has_any_overlap(&next_main, &next_linked, origin)
+            && !compute_linked_seams(&next_main, &next_linked, origin).is_empty()
+    });
+    if changed && !caller_fits {
         if let Some(prev_origin) = prev_topology.remote_origin.or(next_topology.remote_origin) {
             if let Some((fallback_origin, side)) = handle_monitor_change_fallback(
                 &prev_main,
@@ -3544,7 +3550,7 @@ pub(crate) fn prepare_topology_update(
                 }));
             }
         }
-    } else if let Some(origin) = next_topology.remote_origin {
+    } else if let Some(origin) = next_topology.remote_origin.filter(|_| !changed) {
         if !next_main.is_empty()
             && !next_linked.is_empty()
             && has_any_overlap(&next_main, &next_linked, origin)
@@ -4515,6 +4521,42 @@ mod tests {
         let notice = notice.expect("should emit layout notice on monitor change");
         assert_eq!(notice["reason"], "monitors_changed");
         assert_eq!(notice["side"], "right");
+    }
+
+    #[test]
+    fn prepare_topology_update_keeps_a_valid_origin_when_monitors_changed() {
+        let linked = test_mons();
+        let node = |id: &str, is_local: bool, mons: &[MonitorDisplay]| ComputerNode {
+            id: id.into(),
+            name: id.into(),
+            is_local,
+            address: None,
+            bounds: union_rect(mons),
+            monitors: mons.to_vec(),
+        };
+        let stale = test_mons();
+        let mut live = test_mons();
+        live[0].width = 2560;
+        // Monitors changed while unlinked: the stored topology has no origin and old monitors.
+        let prev = TopologyConfig {
+            computers: vec![node("main", true, &stale)],
+            links: vec![],
+            remote_origin: None,
+        };
+        let chosen = super::super::protocol::Point {
+            x: 300,
+            y: live[0].height,
+        };
+        let next = TopologyConfig {
+            computers: vec![node("main", true, &live), node("linked", false, &linked)],
+            links: vec![],
+            remote_origin: Some(chosen),
+        };
+
+        let (prepared, notice) =
+            prepare_topology_update(&prev, next, &live, Some(("linked", &linked))).unwrap();
+        assert_eq!(prepared.remote_origin, Some(chosen));
+        assert!(notice.is_none());
     }
 
     #[test]

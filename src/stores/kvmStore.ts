@@ -55,6 +55,7 @@ import {
   primarySeamSide,
   unionRect as layoutUnionRect,
 } from "@/components/computers/topologyLayout";
+import { applySavedLayout, forgetLayouts, saveLayout } from "./kvmLayouts";
 
 export function unionRect(monitors: MonitorDisplay[]): ScreenRect {
   return layoutUnionRect(monitors);
@@ -92,7 +93,8 @@ export interface KvmState {
   connectPeer: (peer: DiscoveredPeer) => Promise<void>;
   disconnectPeer: () => Promise<void>;
   forgetPeer: (computerId: string) => Promise<void>;
-  setTopology: (topology: TopologyConfig) => Promise<void>;
+  /** `userChoice`: the user placed the screens (drag or preset), so remember it. */
+  setTopology: (topology: TopologyConfig, opts?: { userChoice?: boolean }) => Promise<void>;
   emergencyRelease: () => Promise<void>;
   sendFile: (filePath: string) => Promise<void>;
   openPairingModal: (peer?: DiscoveredPeer) => void;
@@ -410,13 +412,18 @@ function reconcileTopologyOnStatus(params: {
     const mainMons = normalizeMonitors(updatedPrimary.monitors, updatedPrimary.bounds, "local");
     const peerMons = normalizeMonitors(nextPeer.monitors, nextPeer.bounds, "peer");
     const peerUnion = unionRect(peerMons);
-    const presetOrigin = computePresetOrigin(mainMons, peerMons, prevSide);
+    const saved =
+      status.linked_peer?.role === "main"
+        ? applySavedLayout(nextPeer.id, status.monitors ?? [], nextPeer.monitors ?? [])
+        : null;
+    const side = saved?.side ?? prevSide;
+    const origin = saved?.origin ?? computePresetOrigin(mainMons, peerMons, prevSide);
 
     const updatedPeerNode: ComputerNode = {
       ...nextPeer,
       bounds: {
-        x: presetOrigin.x + peerUnion.x,
-        y: presetOrigin.y + peerUnion.y,
+        x: origin.x + peerUnion.x,
+        y: origin.y + peerUnion.y,
         width: peerUnion.width,
         height: peerUnion.height,
       },
@@ -426,9 +433,9 @@ function reconcileTopologyOnStatus(params: {
     const nextLinks: TopologyLink[] = [
       {
         from_id: updatedPrimary.id,
-        from_edge: prevSide,
+        from_edge: side,
         to_id: updatedPeerNode.id,
-        to_edge: oppositeEdge(prevSide),
+        to_edge: oppositeEdge(side),
         offset_x: 0,
         offset_y: 0,
         deadzone_px: existingLink?.deadzone_px ?? settings.cornerDeadzonePx,
@@ -447,9 +454,11 @@ function reconcileTopologyOnStatus(params: {
       topology: {
         computers: nextComputers,
         links: nextLinks,
-        remote_origin: presetOrigin,
+        remote_origin: origin,
       },
-      monitorChangeNotice: `Display layout changed on ${whoChanged} — reset to ${prevSide.toUpperCase()} preset.`,
+      monitorChangeNotice: saved
+        ? null
+        : `Display layout changed on ${whoChanged} — reset to ${side.toUpperCase()} preset.`,
       didMonitorFallback: true,
     };
   }
@@ -888,10 +897,11 @@ export const useKvmStore = create<KvmState>((set, get) => ({
       const savedPlacement = loadSavedPlacement();
       const peerId = matchedRemote?.id || peer.id;
       const peerName = matchedRemote?.name || peer.name;
+      // The status is newer than the stored node: monitors may have changed while unlinked.
       const localMonitors =
-        primary.monitors && primary.monitors.length > 0
-          ? primary.monitors
-          : status.monitors ?? [];
+        status.monitors && status.monitors.length > 0
+          ? status.monitors
+          : primary.monitors ?? [];
       const localUnion =
         localMonitors.length > 0 ? unionRect(localMonitors) : primary.bounds;
       const updatedPrimary: ComputerNode = {
@@ -900,11 +910,17 @@ export const useKvmStore = create<KvmState>((set, get) => ({
         bounds: localUnion,
         monitors: localMonitors,
       };
-      const remoteOrigin = computePresetOrigin(
-        normalizeMonitors(localMonitors, localUnion, "local"),
-        normalizeMonitors(peerMonitors, peerUnion, "peer"),
-        savedPlacement
-      );
+      const saved = latestStatus
+        ? applySavedLayout(peerId, latestStatus.monitors ?? [], peerMonitors)
+        : null;
+      const side = saved?.side ?? savedPlacement;
+      const remoteOrigin =
+        saved?.origin ??
+        computePresetOrigin(
+          normalizeMonitors(localMonitors, localUnion, "local"),
+          normalizeMonitors(peerMonitors, peerUnion, "peer"),
+          savedPlacement
+        );
 
       const peerNode: ComputerNode = {
         id: peerId,
@@ -928,9 +944,9 @@ export const useKvmStore = create<KvmState>((set, get) => ({
         links: [
           {
             from_id: primaryId,
-            from_edge: savedPlacement,
+            from_edge: side,
             to_id: peerId,
-            to_edge: oppositeEdge(savedPlacement),
+            to_edge: oppositeEdge(side),
             offset_x: 0,
             offset_y: 0,
             deadzone_px: settings.cornerDeadzonePx,
@@ -1016,6 +1032,7 @@ export const useKvmStore = create<KvmState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       await kvmForgetPeer(computerId);
+      forgetLayouts(computerId);
       const [freshStatus, trustedPeers] = await Promise.all([
         kvmGetStatus().catch(() => null),
         kvmListTrusted().catch(() => get().trustedPeers),
@@ -1032,7 +1049,7 @@ export const useKvmStore = create<KvmState>((set, get) => ({
     }
   },
 
-  setTopology: async (topology: TopologyConfig) => {
+  setTopology: async (topology: TopologyConfig, opts) => {
     set({ topology });
     const localNode = topology.computers.find((c) => c.is_local);
     const peerNode = topology.computers.find((c) => !c.is_local);
@@ -1044,6 +1061,17 @@ export const useKvmStore = create<KvmState>((set, get) => ({
       );
       const side = primarySeamSide(seams, topology.links[0]?.from_edge ?? loadSavedPlacement());
       savePlacement(side);
+      const { status } = get();
+      const peerId = status.linked_peer?.role === "main" ? status.linked_peer.computer_id : null;
+      if (opts?.userChoice && peerId === peerNode.id) {
+        saveLayout(
+          peerId,
+          status.monitors ?? [],
+          status.peers?.find((p) => p.id === peerId)?.monitors ?? [],
+          topology.remote_origin,
+          side
+        );
+      }
     } else if (topology.links[0]?.from_edge) {
       savePlacement(topology.links[0].from_edge);
     }
