@@ -88,10 +88,46 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     }
   });
 
-  it("shows nothing for a Companion-only phone and does not ask the PC about it", async () => {
+  it("tells a phone without adb that it is outdated, with no button", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
     await render("companion-abc");
+    expect(text()).toContain("Update AnyLeap Companion");
+    expect(text()).toContain(
+      "The phone has 1.3.0, this PC brings 1.4.0. Turn on Wireless debugging on the phone to update from here.",
+    );
+    expect(container.querySelector("button")).toBeNull();
+    // adb appears for the phone: its entry changes to the adb serial.
+    await render("R58M");
+    expect(button("Update")).toBeDefined();
+    expect(text()).not.toContain("Turn on Wireless debugging");
+  });
+
+  it("shows nothing for a phone without adb in any other state, or with no version", async () => {
+    for (const s of [
+      { state: "noPackage" },
+      { state: "missing", bundled: "1.3.0" },
+      { state: "current", installed: "1.3.0" },
+      { state: "newer", installed: "1.4.0", bundled: "1.3.0" },
+      { state: "unsupported", why: "abi" },
+      { state: "installing" },
+    ] as InstallState[]) {
+      state = s;
+      await render("companion-abc");
+      expect(container.innerHTML, s.state).toBe("");
+    }
+    read.mockRejectedValue("failed");
+    await render("companion-other");
     expect(container.innerHTML).toBe("");
-    expect(read).not.toHaveBeenCalled();
+    read.mockImplementation(async () => state);
+  });
+
+  it("reads again when a phone without adb reconnects with a newer version", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    await render("companion-abc");
+    state = { state: "current", installed: "1.4.0" };
+    await act(async () => handlers["phone-link-status"]());
+    await tick();
+    expect(container.innerHTML).toBe("");
   });
 
   it("offers Install when the app is missing, naming the phone", async () => {

@@ -69,7 +69,8 @@ class Link(
     private val phone by lazy {
         val identity = vault.loadOrCreate()
         fingerprint = identity.fingerprint
-        PhoneLink(identity.cert, identity.key, deviceName(), this).also {
+        val app = context.packageManager.getPackageInfo(context.packageName, 0)
+        PhoneLink(identity.cert, identity.key, deviceName(), app.longVersionCode.toUInt(), app.versionName.orEmpty(), this).also {
             // Before any PC is set: a PC never sees a mode older than the user's choice.
             it.setMediaAccess(mediaAccess.value.mode())
         }

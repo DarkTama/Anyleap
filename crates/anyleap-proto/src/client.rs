@@ -9,7 +9,7 @@ use crate::money::wire::{
 };
 use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
-    AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
+    AdbTransport, AppVersion, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
     RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
 use crate::settings::{cap_apps, ForwardingAppWire, MAX_PACKAGE_BYTES};
@@ -240,6 +240,7 @@ struct Dialer {
     cert: Vec<u8>,
     key: Vec<u8>,
     device_name: String,
+    app: AppVersion,
     listener: Box<dyn LinkListener>,
     outbox: Outbox,
     endpoint: Mutex<Option<quinn::Endpoint>>,
@@ -368,6 +369,7 @@ impl Dialer {
             device_id: fingerprint(&self.cert).chars().take(16).collect(),
             name: self.device_name.clone(),
             proof,
+            app: Some(self.app.clone()),
         };
         write_frame(&mut send, &hello)
             .await
@@ -1059,6 +1061,8 @@ impl PhoneLink {
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
         device_name: String,
+        app_version_code: u32,
+        app_version_name: String,
         listener: Box<dyn LinkListener>,
     ) -> Arc<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1072,6 +1076,10 @@ impl PhoneLink {
                 cert: cert_der,
                 key: key_der,
                 device_name,
+                app: AppVersion {
+                    code: app_version_code,
+                    name: app_version_name,
+                },
                 listener,
                 outbox: Outbox::default(),
                 endpoint: Mutex::new(None),
@@ -1526,6 +1534,8 @@ mod tests {
             phone.cert.to_vec(),
             phone.key,
             "Phone".into(),
+            10302,
+            "1.3.2".into(),
             Box::new(Actions(tx)),
         );
         (link, rx)
@@ -1566,6 +1576,30 @@ mod tests {
         assert_eq!(
             rt.block_on(next(&mut rb)),
             PhoneMsg::Access { can_manage: false }
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn hello_carries_the_app_version() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let hello = rt.block_on(async {
+            let conn = ea.accept().await.unwrap().await.unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            next(&mut recv).await
+        });
+        let PhoneMsg::Hello { app, .. } = hello else {
+            panic!("{hello:?}");
+        };
+        assert_eq!(
+            app,
+            Some(AppVersion {
+                code: 10302,
+                name: "1.3.2".into()
+            })
         );
         link.shutdown();
     }
@@ -1923,6 +1957,8 @@ mod tests {
             phone.cert.to_vec(),
             phone.key,
             "Phone".into(),
+            10302,
+            "1.3.2".into(),
             Box::new(Actions(asked_tx)),
         );
         let item = NotifWire {
@@ -2437,6 +2473,8 @@ mod tests {
             phone.cert.to_vec(),
             phone.key,
             "Phone".into(),
+            10302,
+            "1.3.2".into(),
             Box::new(Probe(tx)),
         );
         assert!(!link.can_transfer("a".into()));

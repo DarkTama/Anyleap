@@ -14,8 +14,8 @@ use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame, write_frame};
 use anyleap_proto::notif::{ActionResult, ChatLineWire, NotifWire};
 use anyleap_proto::phone::{
-    AdbTransport, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, RefuseReason,
-    PHONE_PROTO_VERSION,
+    AdbTransport, AppVersion, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire,
+    RefuseReason, PHONE_PROTO_VERSION,
 };
 use anyleap_proto::settings::ForwardingAppWire;
 use anyleap_proto::tls::{client_config, fingerprint, Identity};
@@ -74,7 +74,19 @@ fn hello(id: &Identity, proof: Option<PairingProof>) -> PhoneMsg {
         device_id: phone_id(id),
         name: "Stand-in".into(),
         proof,
+        app: None,
     }
+}
+
+fn hello_from(id: &Identity, proof: Option<PairingProof>, code: u32, name: &str) -> PhoneMsg {
+    let mut msg = hello(id, proof);
+    if let PhoneMsg::Hello { app, .. } = &mut msg {
+        *app = Some(AppVersion {
+            code,
+            name: name.into(),
+        });
+    }
+    msg
 }
 
 fn token(t: &str) -> Option<PairingProof> {
@@ -293,6 +305,7 @@ async fn old_protocol_is_refused() {
         device_id: phone_id(&id),
         name: "Old".into(),
         proof: None,
+        app: None,
     };
     let (r, _phone) = dial(pc.server.local_port(), &id, first).await;
     assert_eq!(r, refused(RefuseReason::ProtocolTooOld));
@@ -478,6 +491,42 @@ async fn paired_phone_keeps_server_until_unpaired() {
         *desk.events.lock().unwrap(),
         vec![(id.clone(), true), (id, false)]
     );
+}
+
+#[tokio::test]
+async fn the_companion_version_is_kept_per_connection() {
+    let desk = desk();
+    let (_, t, _) = desk.link.start_pairing().await.unwrap();
+    let (id, port) = (new_phone(), desk.addr.port());
+    let serial = super::linking::companion_serial(&phone_id(&id));
+    let first = hello_from(&id, token(&t), 10301, "1.3.1");
+    let (r, _a) = dial(port, &id, first).await;
+    assert!(welcomed(r));
+    assert_eq!(
+        desk.link.companion_version(&serial),
+        Some((10301, "1.3.1".into()))
+    );
+    // A reconnect after an update replaces it.
+    let (r, _b) = dial(port, &id, hello_from(&id, None, 10302, "1.3.2")).await;
+    assert!(welcomed(r));
+    assert_eq!(
+        desk.link.companion_version(&serial),
+        Some((10302, "1.3.2".into()))
+    );
+    // A name that is no version, or too long, is replaced by the one of the code.
+    for name in ["<b>new</b>".to_string(), "1".repeat(4000)] {
+        let (r, _c) = dial(port, &id, hello_from(&id, None, 10405, &name)).await;
+        assert!(welcomed(r));
+        assert_eq!(
+            desk.link.companion_version(&serial),
+            Some((10405, "1.4.5".into()))
+        );
+    }
+    // A phone that says nothing is unknown.
+    let (r, d) = dial(port, &id, hello(&id, None)).await;
+    assert!(welcomed(r));
+    assert_eq!(desk.link.companion_version(&serial), None);
+    d.conn.close(0u32.into(), b"gone");
 }
 
 #[tokio::test]
@@ -756,6 +805,8 @@ fn companion_hearing(heard: Arc<Heard>) -> (Arc<Companion>, States) {
         id.cert.to_vec(),
         id.key,
         "Stand-in".into(),
+        10300,
+        "1.3.0".into(),
         Box::new(Recorder(states.clone(), heard)),
     );
     (link, states)
@@ -2939,6 +2990,8 @@ mod money_link {
             id.cert.to_vec(),
             id.key,
             "Stand-in".into(),
+            10300,
+            "1.3.0".into(),
             Box::new(Recorder(states.clone(), heard.clone())),
         );
         *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
@@ -3094,6 +3147,8 @@ mod money_link {
             id.cert.to_vec(),
             id.key,
             "Stand-in".into(),
+            10300,
+            "1.3.0".into(),
             Box::new(Recorder(States::default(), heard.clone())),
         );
         *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
@@ -3585,6 +3640,7 @@ mod money_link {
             device_id: phone_id(id),
             name: "Stand-in".into(),
             proof,
+            app: None,
         };
         // Paired and connected as a version 5 phone.
         let (r, mut five) = dial(desk.addr.port(), &id, old(&id, token(&t), 5)).await;

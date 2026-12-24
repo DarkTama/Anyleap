@@ -1,5 +1,6 @@
 //! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
+use super::install;
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use super::streams::{accept_streams, StreamHook};
@@ -117,11 +118,16 @@ const SLOT_WAIT: Duration = Duration::from_secs(30);
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
+/// Device id, name, protocol and Companion version of an admitted phone.
+type Admitted = (String, String, u32, Option<(u32, String)>);
+
 struct Peer {
     conn: quinn::Connection,
     name: String,
     /// The protocol version the phone said it speaks.
     proto: u32,
+    /// The Companion's version as this connection told it, already cleaned.
+    app: Option<(u32, String)>,
     /// The control stream; held while `Welcome` is written so nothing overtakes it.
     send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
     /// The transfer streams open on this connection, both directions together.
@@ -271,6 +277,11 @@ impl LinkServer {
             .map(|p| p.proto)
     }
 
+    /// What a connected phone said its Companion is, `None` if it said nothing.
+    pub fn app_version(&self, device_id: &str) -> Option<(u32, String)> {
+        self.connected.lock().unwrap().get(device_id)?.app.clone()
+    }
+
     pub fn remote_ip(&self, device_id: &str) -> Option<String> {
         let connected = self.connected.lock().unwrap();
         Some(
@@ -370,12 +381,13 @@ impl LinkServer {
         first: Option<PhoneMsg>,
         fp: &str,
         remote_ip: String,
-    ) -> Result<(String, String, u32), RefuseReason> {
+    ) -> Result<Admitted, RefuseReason> {
         let Some(PhoneMsg::Hello {
             proto,
             device_id,
             name,
             proof,
+            app,
         }) = first
         else {
             return Err(RefuseReason::NotPaired);
@@ -403,7 +415,8 @@ impl LinkServer {
             });
             eprintln!("[phone-link] paired {device_id}");
         }
-        Ok((device_id, name, proto))
+        let app = app.map(|a| install::told_version(a.code, &a.name));
+        Ok((device_id, name, proto, app))
     }
 
     async fn handle(self: Arc<Self>, incoming: quinn::Incoming) {
@@ -452,7 +465,7 @@ impl LinkServer {
             conn.close(1u32.into(), b"admission failed");
             return;
         };
-        let (device_id, name, proto) = match admitted {
+        let (device_id, name, proto, app) = match admitted {
             Ok(admitted) => admitted,
             Err(reason) => {
                 let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
@@ -483,6 +496,7 @@ impl LinkServer {
                 conn: conn.clone(),
                 name: name.clone(),
                 proto,
+                app,
                 send: send.clone(),
                 slots: slots.clone(),
             };

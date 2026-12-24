@@ -79,6 +79,7 @@ pub(super) async fn phone(rig: &Rig, proto: u32) -> Phone {
         device_id: device_id.clone(),
         name: "Stand-in".into(),
         proof: Some(PairingProof::QrToken { token }),
+        app: None,
     };
     write_frame(&mut send, &hello).await.unwrap();
     let reply = timeout(WAIT, read_frame::<_, PhoneMsg>(&mut recv))

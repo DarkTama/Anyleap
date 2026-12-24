@@ -505,7 +505,7 @@ export const phoneLinkDnd = (serial: string) =>
 export const phoneLinkSetDnd = (serial: string, on: boolean) =>
   invoke<"done" | "asked_on_phone">("phone_link_set_dnd", { serial, on });
 
-/** What a phone connected over adb has of the Companion, next to what this build brings. */
+/** What a phone has of the Companion (over adb, else as it told), next to what this build brings. */
 export type InstallState =
   | { state: "noPackage" }
   | { state: "missing"; bundled: string }

@@ -882,3 +882,31 @@ async fn on_an_emulator_missing_to_current_then_a_signature_clash_leaves_the_app
     // Open the app the way the PC does.
     open(&run, &serial).await.unwrap();
 }
+
+#[test]
+fn over_the_link_the_state_needs_a_told_version() {
+    let b = Bundled {
+        apk: PathBuf::from("a.apk"),
+        code: 10300,
+        name: "1.3.0".into(),
+    };
+    let at = |code, name: &str| linked_state(Some(&b), Some((code, name.to_string())));
+    assert_eq!(
+        at(10200, "1.2.0"),
+        Some(InstallState::Outdated {
+            installed: "1.2.0".into(),
+            bundled: "1.3.0".into()
+        })
+    );
+    assert!(matches!(
+        at(10300, "1.3.0"),
+        Some(InstallState::Current { .. })
+    ));
+    assert!(matches!(
+        at(10301, "1.3.1"),
+        Some(InstallState::Newer { .. })
+    ));
+    // Unknown is not missing and not outdated.
+    assert_eq!(linked_state(Some(&b), None), None);
+    assert_eq!(linked_state(None, Some((1, "0.0.1".into()))), None);
+}

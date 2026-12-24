@@ -126,6 +126,12 @@ fn name_of_code(code: u32) -> String {
     format!("{}.{}.{}", code / 10000, code / 100 % 100, code % 100)
 }
 
+/// What a phone told over the link, made safe: a name that is not a version is replaced by
+/// the one of its code.
+pub(super) fn told_version(code: u32, name: &str) -> (u32, String) {
+    (code, clean_name(name).unwrap_or_else(|| name_of_code(code)))
+}
+
 /// `<dir>/companion.apk` with `<dir>/output-metadata.json`; either missing or unreadable is
 /// `None`, which is "this build has no APK".
 pub fn read_bundled(dir: &Path) -> Option<Bundled> {
@@ -212,6 +218,15 @@ pub fn state_for(bundled: &Bundled, installed: Option<(u32, String)>) -> Install
             bundled: bundled.name.clone(),
         },
     }
+}
+
+/// The state for a phone reached only over the link. `None` without a bundled APK or a told
+/// version: unknown is neither missing nor outdated.
+pub(super) fn linked_state(
+    bundled: Option<&Bundled>,
+    told: Option<(u32, String)>,
+) -> Option<InstallState> {
+    Some(state_for(bundled?, Some(told?)))
 }
 
 /// The class of what adb or the phone said. An exit code 0 with `Failure` is a failure too
@@ -498,6 +513,12 @@ pub async fn phone_link_install_state(
     app: AppHandle,
     serial: String,
 ) -> Result<InstallState, String> {
+    // A phone without adb: what it said over the link. No answer is no card, not a failure.
+    if serial.starts_with(super::linking::SERIAL_PREFIX) {
+        let told = super::state(&app)?.companion_version(&serial);
+        return linked_state(bundled_of(&app).as_ref(), told)
+            .ok_or_else(|| InstallError::Failed.class().into());
+    }
     check_serial(&serial)?;
     let bundled = bundled_of(&app);
     let run = |a| adb_run(app.clone(), a);

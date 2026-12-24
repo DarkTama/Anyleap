@@ -769,6 +769,12 @@ impl PhoneLink {
             .map(|c| c.device_id)
     }
 
+    /// The version the connected Companion behind such a serial said it is.
+    pub(crate) fn companion_version(&self, serial: &str) -> Option<(u32, String)> {
+        let device_id = self.connected_device_for(serial)?;
+        self.server()?.app_version(&device_id)
+    }
+
     /// The paired Companion behind such a serial, connected or not.
     fn companion_for(&self, serial: &str) -> Option<CompanionInfo> {
         let phones = self.companion_phones();

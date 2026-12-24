@@ -67,7 +67,10 @@ interface CompanionInstallCardProps {
   inPairing?: boolean;
 }
 
-/** Install or update AnyLeap Companion on a phone connected over adb (SPEC-35 Phase 5a). */
+/**
+ * Install or update AnyLeap Companion on a phone connected over adb (SPEC-35 Phase 5a). A phone
+ * without adb only learns here that its Companion is outdated.
+ */
 export function CompanionInstallCard({
   serial,
   deviceName,
@@ -114,7 +117,6 @@ export function CompanionInstallCard({
     setInstalled(false);
     setError(null);
     ownError.current = false;
-    if (isCompanionSerial(serial)) return;
     void reload();
     let gone = false;
     const unlisten: Array<() => void> = [];
@@ -159,7 +161,9 @@ export function CompanionInstallCard({
     }
   }, [serial, state]);
 
-  if (isCompanionSerial(serial)) return null;
+  // Without adb there is nothing to press: only an outdated app is worth saying.
+  const noAdb = isCompanionSerial(serial);
+  if (noAdb && state?.state !== "outdated") return null;
 
   const name = deviceName || "this phone";
   const heading = (text: string, tone = "text-text-strong") => (
@@ -227,10 +231,12 @@ export function CompanionInstallCard({
       <>
         {heading("Update AnyLeap Companion")}
         <p className="mt-0.5 text-xs text-text-muted">
-          The phone has {state.installed}, this PC brings {state.bundled}. Your data on the phone
-          stays.
+          The phone has {state.installed}, this PC brings {state.bundled}.{" "}
+          {noAdb
+            ? "Turn on Wireless debugging on the phone to update from here."
+            : "Your data on the phone stays."}
         </p>
-        {button("Update", () => void install())}
+        {!noAdb && button("Update", () => void install())}
       </>
     );
   } else if (state?.state === "unsupported" && !inPairing) {

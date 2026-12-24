@@ -29,6 +29,13 @@ pub enum RefuseReason {
     ProtocolTooOld,
 }
 
+/// The Companion's own version, as the phone says it: untrusted, for showing only.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppVersion {
+    pub code: u32,
+    pub name: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhoneMsg {
@@ -37,6 +44,9 @@ pub enum PhoneMsg {
         device_id: String,
         name: String,
         proof: Option<PairingProof>,
+        /// Optional within v7: older phones send none, older PCs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<AppVersion>,
     },
     Welcome {
         proto: u32,
@@ -328,10 +338,35 @@ mod tests {
             proof: Some(PairingProof::Pin {
                 pin: "123456".into(),
             }),
+            app: Some(AppVersion {
+                code: 10302,
+                name: "1.3.2".into(),
+            }),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""kind":"hello""#));
         assert_eq!(serde_json::from_str::<PhoneMsg>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn hello_without_an_app_version_still_parses() {
+        let json = r#"{"kind":"hello","proto":7,"device_id":"d","name":"P","proof":null}"#;
+        let msg: PhoneMsg = serde_json::from_str(json).unwrap();
+        assert!(matches!(msg, PhoneMsg::Hello { app: None, .. }));
+        // And none is written when there is none.
+        assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+    }
+
+    #[test]
+    fn a_pc_without_the_field_reads_a_hello_that_has_it() {
+        #[derive(Deserialize, Debug)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldMsg {
+            Hello { proto: u32, device_id: String },
+        }
+        let json = r#"{"kind":"hello","proto":7,"device_id":"d","name":"P","proof":null,"app":{"code":10302,"name":"1.3.2"}}"#;
+        let OldMsg::Hello { proto, device_id } = serde_json::from_str(json).unwrap();
+        assert_eq!((proto, device_id.as_str()), (7, "d"));
     }
 
     fn new_kinds() -> Vec<(&'static str, PhoneMsg)> {

@@ -53,6 +53,7 @@ const SERVES_COMPANION: &[&str] = &[
     "phone_cancel_media",
     "phone_list_apps",
     "phone_app_icon",
+    "phone_link_install_state",
 ];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.
@@ -476,6 +477,17 @@ mod tests {
         for command in ["phone_link_send_files", "phone_link_can_send_files"] {
             let args = json!({"serial": "companion-a"});
             assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
+    }
+
+    /// The card's state comes from the link for a phone without adb; installing needs adb.
+    #[test]
+    fn companion_serial_guard_lets_only_the_install_state_through() {
+        use serde_json::json;
+        let args = json!({"serial": "companion-a"});
+        assert_eq!(companion_guard("phone_link_install_state", &args), Ok(()));
+        for command in ["phone_link_install_companion", "phone_link_open_companion"] {
+            assert!(companion_guard(command, &args).is_err(), "{command}");
         }
     }
 
