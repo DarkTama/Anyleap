@@ -1887,6 +1887,31 @@ fn chat(key: &str, posted_ms: i64) -> NotifWire {
 const SAM: &str = "com.example.chat::Sam";
 
 #[tokio::test]
+async fn a_reply_reaches_the_person_not_the_newest_chat_ending_in_the_users_line() {
+    // Both chats were last answered by the user, so both are titled with the user's name.
+    let answered = |key: &str, posted_ms, peer: &str| NotifWire {
+        title: "You".into(),
+        messages: [(peer, false), ("You", true)]
+            .into_iter()
+            .map(|(sender, from_me)| ChatLineWire {
+                sender: sender.into(),
+                text: "hi".into(),
+                ts_ms: posted_ms,
+                from_me,
+            })
+            .collect(),
+        ..chat(key, posted_ms)
+    };
+    let items = vec![answered("sam", 1, "Sam"), answered("kim", 2, "Kim")];
+    let (desk, _phone, heard, serial) = acting(items, Some(ActionResult::Ok)).await;
+    assert_eq!(
+        desk.link.reply(&serial, SAM, "hello", WAIT).await,
+        Ok("hello".to_string())
+    );
+    assert_eq!(heard.asked.lock().unwrap()[0].1, "sam");
+}
+
+#[tokio::test]
 async fn dismiss_round_trip_ok() {
     let (desk, _phone, heard, serial) = acting(vec![note("a", 1)], Some(ActionResult::Ok)).await;
     assert_eq!(desk.link.dismiss(&serial, "a", WAIT).await, Ok(()));

@@ -49,6 +49,35 @@ const MAX_MESSAGES_PER_CONVERSATION: usize = 200;
 const ECHO_WINDOW_MS: i64 = 120_000;
 const SELF_SENDER: &str = "You";
 
+/// Who or what a chat without a conversation title is with; `None` when the notification
+/// names nobody but the phone user. After a reply many apps title it with the user's own name.
+fn chat_name(rec: &ParsedNotificationRecord) -> Option<&str> {
+    let title = rec.base.title.as_str();
+    let own = |name: &str| {
+        name == SELF_SENDER || rec.messages.iter().any(|m| m.from_me && m.sender == name)
+    };
+    let name = if rec.messages.is_empty() {
+        Some(title)
+    } else if rec.is_group {
+        (!own(title)).then_some(title)
+    } else {
+        // A line without a name of its own carries the title, which may be the user's.
+        let mut others = rec
+            .messages
+            .iter()
+            .filter(|m| !m.from_me && !own(&m.sender))
+            .map(|m| m.sender.as_str());
+        let first = others.next();
+        if others.all(|s| Some(s) == first) {
+            first
+        } else {
+            // Several people and no group flag: the title is all that names the chat.
+            (!own(title)).then_some(title)
+        }
+    };
+    name.filter(|s| !s.is_empty())
+}
+
 /// Which conversation a notification belongs to.
 pub(crate) fn conversation_key(rec: &ParsedNotificationRecord) -> String {
     let conv_id = rec
@@ -56,7 +85,7 @@ pub(crate) fn conversation_key(rec: &ParsedNotificationRecord) -> String {
         .as_deref()
         .filter(|s| !s.is_empty())
         .or_else(|| rec.conversation_title.as_deref().filter(|s| !s.is_empty()))
-        .or_else(|| (!rec.base.title.is_empty()).then_some(rec.base.title.as_str()))
+        .or_else(|| chat_name(rec))
         .unwrap_or(rec.base.key.as_str());
     format!("{}::{conv_id}", rec.base.package)
 }
@@ -84,13 +113,12 @@ impl MessageStore {
                 .or_else(|| rec.base.app_label.clone())
                 .unwrap_or_else(|| rec.base.package.clone());
 
-            let title = rec
+            let name = rec
                 .conversation_title
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| (!rec.base.title.is_empty()).then_some(rec.base.title.as_str()))
-                .unwrap_or(&app_label)
-                .to_string();
+                .or_else(|| chat_name(rec));
+            let title = name.unwrap_or(&app_label).to_string();
 
             let mut incoming: Vec<ChatMessage> = if !rec.messages.is_empty() {
                 rec.messages
@@ -130,6 +158,8 @@ impl MessageStore {
                 continue;
             }
 
+            // A notification that names only the user leaves a known title alone.
+            let named = name.is_some();
             let conv = convs.entry(key.clone()).or_insert_with(|| Conversation {
                 package: rec.base.package.clone(),
                 app_label: app_label.clone(),
@@ -142,7 +172,7 @@ impl MessageStore {
             });
             let label_changed = conv.app_label != app_label;
             conv.app_label = app_label;
-            if !title.is_empty() {
+            if named {
                 conv.title = title;
             }
             conv.is_group |= rec.is_group;
@@ -624,7 +654,11 @@ mod tests {
         );
         let before = store.lines_with_text("d", ECHO_KEY, "here");
         store.echo("d", ECHO_KEY, "here", T + 5_000, &before);
-        store.ingest("d", &[sam(&[("Me", "here", T + 6_000)])], &none);
+        store.ingest(
+            "d",
+            &[sam(&[("Sam", "where", T), ("Me", "here", T + 6_000)])],
+            &none,
+        );
         assert_eq!(
             lines(&store),
             expect(&[("Sam", "where"), ("Me", "wait"), ("You", "here")])
@@ -635,11 +669,15 @@ mod tests {
     fn a_group_member_repeating_the_words_is_not_merged() {
         let mut store = MessageStore::default();
         let none = HashMap::new();
-        store.ingest("d", &[sam(&[("Sam", "who is in", T)])], &none);
+        let group = |lines: &[(&str, &str, i64)]| ParsedNotificationRecord {
+            is_group: true,
+            ..sam(lines)
+        };
+        store.ingest("d", &[group(&[("Sam", "who is in", T)])], &none);
         let before = store.lines_with_text("d", ECHO_KEY, "me");
         store.echo("d", ECHO_KEY, "me", T + 5_000, &before);
         // Someone who has not written here before.
-        store.ingest("d", &[sam(&[("Kim", "me", T + 9_000)])], &none);
+        store.ingest("d", &[group(&[("Kim", "me", T + 9_000)])], &none);
         assert_eq!(
             lines(&store),
             expect(&[("Sam", "who is in"), ("You", "me"), ("Kim", "me")])
@@ -665,6 +703,114 @@ mod tests {
                 ("Sam", "here")
             ])
         );
+    }
+
+    /// A 1:1 chat without shortcut: `(sender, text, from_me)` under an app-given title.
+    fn chat_rec(key: &str, title: &str, lines: &[(&str, &str, bool)]) -> ParsedNotificationRecord {
+        let mut rec = sam(&[]);
+        rec.base.key = key.into();
+        rec.base.title = title.into();
+        rec.messages = lines
+            .iter()
+            .enumerate()
+            .map(
+                |(i, (sender, text, from_me))| crate::phone_files::ParsedChatEntry {
+                    sender: sender.to_string(),
+                    text: text.to_string(),
+                    timestamp_ms: T + i as i64,
+                    from_me: *from_me,
+                },
+            )
+            .collect();
+        rec
+    }
+
+    fn titles(store: &MessageStore) -> Vec<(String, String)> {
+        let mut out: Vec<_> = store
+            .conversations("d")
+            .into_iter()
+            .map(|c| (c.key, c.title))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_chat_keeps_its_name_and_key_after_a_reply() {
+        let before = chat_rec("k1", "Sam", &[("Sam", "where", false)]);
+        let after = chat_rec(
+            "k1",
+            "Robin",
+            &[("Sam", "where", false), ("Robin", "here", true)],
+        );
+        assert_eq!(conversation_key(&before), conversation_key(&after));
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        store.ingest("d", &[before], &none);
+        store.ingest("d", &[after], &none);
+        assert_eq!(titles(&store), expect(&[(ECHO_KEY, "Sam")]));
+    }
+
+    #[test]
+    fn chats_that_end_in_the_users_line_keep_apart() {
+        let mut store = MessageStore::default();
+        store.ingest(
+            "d",
+            &[
+                chat_rec("k1", "You", &[("Sam", "where", false), ("You", "a", true)]),
+                chat_rec("k2", "You", &[("Kim", "when", false), ("You", "b", true)]),
+            ],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            titles(&store),
+            expect(&[("com.example.chat::Kim", "Kim"), (ECHO_KEY, "Sam")])
+        );
+    }
+
+    #[test]
+    fn a_notification_naming_only_the_user_guesses_nobody() {
+        let only_mine = chat_rec("k9", "You", &[("You", "here", true)]);
+        assert_eq!(conversation_key(&only_mine), "com.example.chat::k9");
+        // A name of the user's own is no better.
+        let named = chat_rec("k8", "Robin", &[("Robin", "here", true)]);
+        assert_eq!(conversation_key(&named), "com.example.chat::k8");
+        // A line with no name of its own carries the title, which here is the user's.
+        let nameless = chat_rec(
+            "k7",
+            "Robin",
+            &[("Robin", "where", false), ("Robin", "here", true)],
+        );
+        assert_eq!(conversation_key(&nameless), "com.example.chat::k7");
+    }
+
+    #[test]
+    fn a_known_title_is_kept_when_a_notification_names_only_the_user() {
+        let mut store = MessageStore::default();
+        let none = HashMap::new();
+        let mut first = chat_rec("k1", "Sam", &[("Sam", "where", false)]);
+        first.shortcut = Some("conv_sam".into());
+        let mut mine = chat_rec("k1", "You", &[("You", "here", true)]);
+        mine.shortcut = first.shortcut.clone();
+        store.ingest("d", &[first], &none);
+        store.ingest("d", &[mine], &none);
+        assert_eq!(
+            titles(&store),
+            expect(&[("com.example.chat::conv_sam", "Sam")])
+        );
+    }
+
+    #[test]
+    fn several_names_without_a_group_flag_keep_the_title() {
+        let rec = chat_rec("k4", "Team", &[("Sam", "a", false), ("Kim", "b", false)]);
+        assert_eq!(conversation_key(&rec), "com.example.chat::Team");
+    }
+
+    #[test]
+    fn a_group_without_a_title_is_not_keyed_by_the_user() {
+        let mut group = chat_rec("k5", "You", &[("Sam", "who", false), ("You", "me", true)]);
+        group.is_group = true;
+        assert_eq!(conversation_key(&group), "com.example.chat::k5");
     }
 
     #[test]

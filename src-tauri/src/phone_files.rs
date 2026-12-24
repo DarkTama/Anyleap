@@ -481,7 +481,9 @@ fn parse_message_bundle(
         .or_else(|| before_time.strip_prefix("sender=").map(|_| 7));
     // Android writes no sender at all for the phone user's own line.
     let from_me = sender_at.is_none() && !before_time.contains("sender_person=");
-    let sender = if let Some(s_idx) = sender_at {
+    let sender = if from_me {
+        "You".to_string()
+    } else if let Some(s_idx) = sender_at {
         let rest = &before_time[s_idx..];
         let end = rest.find(", text=").unwrap_or(rest.len());
         let s = rest[..end].trim();
