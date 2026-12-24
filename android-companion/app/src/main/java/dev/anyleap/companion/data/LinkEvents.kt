@@ -1,7 +1,6 @@
 package dev.anyleap.companion.data
 
 import uniffi.anyleap_proto.LinkState
-import uniffi.anyleap_proto.PcBeaconInfo
 
 /**
  * Writes what a link state means for the stored PCs. Returns the name of a PC that has removed
@@ -28,13 +27,10 @@ fun PairedPcStore.record(
     return null
 }
 
-/** Moves each paired PC to the address of a beacon with its id and certificate fingerprint. */
-fun PairedPcStore.rediscovered(beacons: List<PcBeaconInfo>) {
-    for (pc in list()) {
-        val beacon = beacons.find { it.pcId == pc.pcId && it.fingerprint == pc.fingerprint } ?: continue
-        val moved = pc.copy(hosts = listOf(beacon.host), port = beacon.port.toInt(), lastAddress = beacon.host)
-        if (moved != pc) upsert(moved)
-    }
+/** The PC answered at another address, with its pinned certificate: keep that one. */
+fun PairedPcStore.moved(pcId: String, host: String, port: Int) {
+    val pc = list().find { it.pcId == pcId } ?: return
+    upsert(pc.copy(hosts = listOf(host), port = port, lastAddress = host))
 }
 
 /** The text of the ongoing notification. */

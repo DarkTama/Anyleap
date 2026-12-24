@@ -14,9 +14,9 @@ import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.TransferPort
 import dev.anyleap.companion.data.expireUnpairs
 import dev.anyleap.companion.data.forget
+import dev.anyleap.companion.data.moved
 import dev.anyleap.companion.data.orderedHosts
 import dev.anyleap.companion.data.record
-import dev.anyleap.companion.data.rediscovered
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -116,8 +116,17 @@ class Link(
             // The session is stored before `Online` is reported, so asking now is right.
             val canTransfer = state is LinkState.Online && runCatching { phone.canTransfer(pcId) }.getOrDefault(false)
             mutableTransferable.update { if (canTransfer) it + pcId else it - pcId }
-            if (state is LinkState.Offline) rediscover()
+            if (state is LinkState.Offline) hearAnnouncements()
         }
+    }
+
+    /** Called on a link thread: only hand over. */
+    override fun onAddress(pcId: String, host: String, port: UShort) {
+        scope.launch { pcSet.withLock { store.moved(pcId, host, port.toInt()) } }
+    }
+
+    override fun onNote(note: String) {
+        Log.i("AnyLeapLink", note)
     }
 
     private val mutableSignals = MutableStateFlow(LinkSignals())
@@ -395,20 +404,16 @@ class Link(
     suspend fun discover(seconds: Int): List<PcBeaconInfo> = discovering.withLock { listen(seconds) }
 
     /**
-     * A PC whose address changed is found again by its announcement. Only with the screen on:
-     * with it off, announcements mostly do not arrive.
+     * With the screen on, lets the PCs' broadcasts in for a moment: the link's own socket hears
+     * them and acts on them. With it off, only what a PC sends to this phone directly arrives.
      */
-    private fun rediscover() {
+    private fun hearAnnouncements() {
         if (!context.getSystemService(PowerManager::class.java).isInteractive) return
         // Already listening: that round serves every offline PC.
         if (!discovering.tryLock()) return
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val beacons = listen(3)
-                pcSet.withLock {
-                    store.rediscovered(beacons)
-                    setPcs()
-                }
+                listen(3)
             } finally {
                 discovering.unlock()
             }

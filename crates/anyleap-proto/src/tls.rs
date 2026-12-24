@@ -2,6 +2,8 @@
 //! (authorisation happens on the fingerprint). The phone link has its own ALPN so a
 //! paired phone can never reach the PC-to-PC input handlers (ADR-0008).
 // ponytail: duplicated from src-tauri/src/kvm/identity.rs; dedup when src-tauri adopts anyleap-proto (SPEC-35 Phase 1)
+use ::ring::hmac;
+use quinn_proto::HashedConnectionIdGenerator;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -173,6 +175,30 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig, String> {
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(q));
     cfg.transport_config(transport_config());
     Ok(cfg)
+}
+
+/// The listening endpoint of a PC. Its reset key and connection ids come from the identity,
+/// so after a restart or a crash it answers a packet of an old connection with a stateless
+/// reset and the phone need not wait for the idle timeout.
+pub fn server_endpoint(
+    id: &Identity,
+    bind: std::net::SocketAddr,
+) -> std::io::Result<quinn::Endpoint> {
+    let server = server_config(id).map_err(std::io::Error::other)?;
+    // One key per purpose, each a MAC of its own label: the private key is used nowhere else.
+    let master = hmac::Key::new(hmac::HMAC_SHA256, &id.key);
+    let derive = |label: &[u8]| hmac::sign(&master, label);
+    let reset = hmac::Key::new(
+        hmac::HMAC_SHA256,
+        derive(b"anyleap-phone stateless reset v1").as_ref(),
+    );
+    let mut ids = [0u8; 8];
+    ids.copy_from_slice(&derive(b"anyleap-phone connection id v1").as_ref()[..8]);
+    let ids = u64::from_le_bytes(ids);
+    let mut config = quinn::EndpointConfig::new(Arc::new(reset));
+    config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(ids)));
+    let socket = std::net::UdpSocket::bind(bind)?;
+    quinn::Endpoint::new(config, Some(server), socket, Arc::new(quinn::TokioRuntime))
 }
 
 pub fn client_config(id: &Identity) -> Result<quinn::ClientConfig, String> {

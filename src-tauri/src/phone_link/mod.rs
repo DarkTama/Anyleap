@@ -70,6 +70,8 @@ const PRESENCE_INTERVAL: Duration = Duration::from_secs(10);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPANION_SERVICE: &str = "dev.anyleap.companion/.platform.LinkService";
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+/// The longest an exit waits for the close frames.
+const EXIT_CLOSE: Duration = Duration::from_millis(300);
 
 /// Adapter names that never carry the phone's LAN (VPN and virtual switches).
 const VIRTUAL_ADAPTERS: [&str; 13] = [
@@ -123,6 +125,18 @@ fn ipv4_interfaces() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
             if_addrs::IfAddr::V4(v4) => Some((i.name, v4.ip, v4.netmask)),
             _ => None,
         })
+        .collect()
+}
+
+/// `(local address, destination)` for every paired phone that is away: its last address,
+/// private LAN only. Unicast reaches a phone whose screen is off, where broadcast does not.
+pub(crate) fn unicast_routes(phones: &[PhoneStatus]) -> Vec<(Ipv4Addr, SocketAddr)> {
+    phones
+        .iter()
+        .filter(|p| !p.connected)
+        .filter_map(|p| p.phone.last_address.as_deref()?.parse::<Ipv4Addr>().ok())
+        .filter(Ipv4Addr::is_private)
+        .map(|ip| (Ipv4Addr::UNSPECIFIED, (ip, BEACON_PORT).into()))
         .collect()
 }
 
@@ -284,8 +298,10 @@ impl PhoneLink {
                 std::ptr::eq(Arc::as_ptr(&running), server.as_ptr()).then_some(())
             };
             while current().is_some() {
-                if link.upgrade().is_some_and(|l| l.announces()) {
-                    send_beacon(&routes(), &datagram).await;
+                if let Some(l) = link.upgrade().filter(|l| l.announces()) {
+                    let mut to = routes();
+                    to.extend(unicast_routes(&l.phones()));
+                    send_beacon(&to, &datagram).await;
                 }
                 tokio::time::sleep(BEACON_INTERVAL).await;
             }
@@ -333,6 +349,15 @@ impl PhoneLink {
     fn stop_server(&self, server: Arc<LinkServer>) {
         server.stop();
         *self.server.lock().unwrap() = None;
+    }
+
+    /// The app is exiting: say goodbye so the phones reconnect to the next run at once,
+    /// waiting at most `EXIT_CLOSE` for the frames to leave.
+    pub(crate) async fn close(&self) {
+        if let Some(server) = self.server() {
+            self.stop_server(server.clone());
+            let _ = tokio::time::timeout(EXIT_CLOSE, server.closed()).await;
+        }
     }
 
     /// `sync` that never starts: a phone that unpaired itself may leave nothing to serve.
@@ -1043,6 +1068,13 @@ pub(crate) fn with_companions(
         }
     });
     merged
+}
+
+/// Called once when the app exits.
+pub fn on_app_exit(app: &AppHandle) {
+    if let Ok(link) = state(app) {
+        tauri::async_runtime::block_on(link.close());
+    }
 }
 
 /// Called from app setup. A failure only disables the phone link.

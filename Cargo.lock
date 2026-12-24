@@ -94,9 +94,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "quinn",
+ "quinn-proto",
  "rand 0.8.8",
  "rcgen",
  "regex",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

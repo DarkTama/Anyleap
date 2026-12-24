@@ -20,11 +20,11 @@ use crate::transfer::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
+use tokio::sync::{broadcast, mpsc, watch, Notify, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
@@ -39,6 +39,11 @@ const RTT_INTERVAL: Duration = Duration::from_secs(5);
 /// A PC's book id is a short random string; anything longer is not one.
 const MAX_EPOCH_CHARS: usize = 64;
 const SERVER_NAME: &str = "anyleap-phone";
+/// A PC's beacons start at most one try in this time: foreign or repeated datagrams must
+/// not drain the battery.
+const BEACON_TRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How soon the beacon port is tried again when it could not be bound.
+const REBIND_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -109,6 +114,10 @@ pub struct QrPairing {
 pub trait LinkListener: Send + Sync {
     /// Anything but `Online` voids what `on_adb_presence` and `on_watch` said about this PC.
     fn on_state(&self, pc_id: String, state: LinkState);
+    /// A beacon's address led to the pinned certificate: store it for this PC.
+    fn on_address(&self, pc_id: String, host: String, port: u16);
+    /// A line for the app's log. It holds no name and no address.
+    fn on_note(&self, note: String);
     /// Only while `set_rtt_reporting(true)`: at once, then every 5 s.
     fn on_rtt(&self, pc_id: String, rtt_ms: u32);
     /// How this PC currently reaches the phone over adb.
@@ -220,7 +229,71 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// What the beacon listener and one PC's loop share.
+#[derive(Default)]
+struct Waiting {
+    /// No live session: a beacon may start a try.
+    offline: AtomicBool,
+    /// The announced address, for the next try only. Never stored from here.
+    hint: Mutex<Option<(String, u16)>>,
+    wake: Notify,
+    /// When a beacon last started a try.
+    tried: Mutex<Option<Instant>>,
+}
+
+type Pcs = Arc<Mutex<HashMap<String, PcLoop>>>;
+
+/// The one socket on the beacon port: open while a PC is offline or `discover` runs.
+struct Lan {
+    port: AtomicU16,
+    /// Poked whenever the answer to "is the socket wanted" may have changed.
+    changed: watch::Sender<u64>,
+    heard: broadcast::Sender<PcBeaconInfo>,
+    discovering: AtomicUsize,
+}
+
+impl Default for Lan {
+    fn default() -> Self {
+        Self {
+            // Any free port in test builds, so parallel tests do not hear each other.
+            port: AtomicU16::new(if BIND_IP.is_loopback() {
+                0
+            } else {
+                BEACON_PORT
+            }),
+            changed: watch::channel(0).0,
+            heard: broadcast::channel(16).0,
+            discovering: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Lan {
+    fn poke(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+}
+
+/// Keeps the socket wanted while a `discover` runs.
+struct Discovering<'a>(&'a Lan);
+
+impl<'a> Discovering<'a> {
+    fn new(lan: &'a Lan) -> Self {
+        lan.discovering.fetch_add(1, Ordering::SeqCst);
+        lan.poke();
+        Self(lan)
+    }
+}
+
+impl Drop for Discovering<'_> {
+    fn drop(&mut self) {
+        self.0.discovering.fetch_sub(1, Ordering::SeqCst);
+        self.0.poke();
+    }
+}
+
 struct PcLoop {
+    waiting: Arc<Waiting>,
     /// Read by the loop before every attempt, so new hosts apply to the next one.
     target: Arc<Mutex<PcTarget>>,
     task: JoinHandle<()>,
@@ -245,6 +318,7 @@ struct Dialer {
     outbox: Outbox,
     endpoint: Mutex<Option<quinn::Endpoint>>,
     transfers: Transfers,
+    lan: Lan,
 }
 
 /// `true` once the PC has read the `Unpair`: it closes then, and closing first would
@@ -537,22 +611,61 @@ impl Dialer {
         self: Arc<Self>,
         shared: Arc<Mutex<PcTarget>>,
         slot: Arc<Mutex<Option<Session>>>,
+        waiting: Arc<Waiting>,
         mut nudge: watch::Receiver<u64>,
     ) {
         let pc_id = shared.lock().unwrap().pc_id.clone();
         let report = |state| self.listener.on_state(pc_id.clone(), state);
+        let set_offline = |offline: bool| {
+            waiting.offline.store(offline, Ordering::SeqCst);
+            self.lan.poke();
+        };
         let mut backoff = FIRST_BACKOFF;
+        // When the next try by the clock is due; a beacon's try does not move it.
+        let mut due = Instant::now();
+        let mut woken = false;
+        let mut retried_at_once: Option<Instant> = None;
         loop {
             // A nudge from here on cuts the next wait short.
             nudge.borrow_and_update();
             let target = shared.lock().unwrap().clone();
+            let hint = woken.then(|| waiting.hint.lock().unwrap().take()).flatten();
+            let dialled = match &hint {
+                Some((host, port)) => PcTarget {
+                    hosts: vec![host.clone()],
+                    port: *port,
+                    ..target.clone()
+                },
+                None => target.clone(),
+            };
             report(LinkState::Connecting);
-            let reason = match self.hello(&target, None).await {
+            if hint.is_some() {
+                self.listener.on_note("beacon: try started".into());
+            }
+            let mut lost = false;
+            let reason = match self.hello(&dialled, None).await {
                 Ok(Welcomed {
                     session, mut recv, ..
                 }) => {
                     *slot.lock().unwrap() = Some(session.clone());
                     backoff = FIRST_BACKOFF;
+                    waiting.hint.lock().unwrap().take();
+                    set_offline(false);
+                    // Only now, behind the pinned certificate, is the announced address kept.
+                    if let Some((host, port)) = hint.clone() {
+                        let moved = {
+                            let mut kept = shared.lock().unwrap();
+                            let moved = kept.hosts != [host.clone()] || kept.port != port;
+                            if moved {
+                                kept.hosts = vec![host.clone()];
+                                kept.port = port;
+                            }
+                            moved
+                        };
+                        if moved {
+                            self.listener.on_address(pc_id.clone(), host, port);
+                        }
+                    }
                     report(LinkState::Online);
                     let feeder = AbortOnDrop(tokio::spawn(
                         Arc::clone(&self).feed(pc_id.clone(), session.clone()),
@@ -567,6 +680,7 @@ impl Dialer {
                         match read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
                             Ok(Some(PhoneMsg::Unpair {})) => {
                                 slot.lock().unwrap().take();
+                                set_offline(false);
                                 session.conn.close(0u32.into(), b"unpaired");
                                 return report(LinkState::Removed);
                             }
@@ -635,23 +749,110 @@ impl Dialer {
                     drop(feeder);
                     drop(acceptor);
                     slot.lock().unwrap().take();
+                    set_offline(true);
+                    lost = true;
                     "connection lost".to_string()
                 }
                 Err(LinkError::Refused { reason }) if reason == "not_paired" => {
-                    return report(LinkState::Removed)
+                    set_offline(false);
+                    return report(LinkState::Removed);
                 }
                 Err(e) => e.to_string(),
             };
             report(LinkState::Offline { reason });
-            let until = Instant::now() + backoff;
+            // A link that was up is tried again at once. Not twice within the first backoff,
+            // so a PC that welcomes and drops at once cannot spin the phone.
+            if lost && retried_at_once.is_none_or(|t| t.elapsed() >= FIRST_BACKOFF) {
+                retried_at_once = Some(Instant::now());
+                woken = false;
+                continue;
+            }
+            if hint.is_none() || due <= Instant::now() {
+                due = Instant::now() + backoff;
+            }
+            woken = false;
             tokio::select! {
-                _ = tokio::time::sleep_until(until) => backoff = (backoff * 2).min(MAX_BACKOFF),
+                _ = tokio::time::sleep_until(due) => backoff = (backoff * 2).min(MAX_BACKOFF),
                 changed = nudge.changed() => {
                     if changed.is_err() {
                         return;
                     }
                     backoff = FIRST_BACKOFF;
+                    due = Instant::now();
                 }
+                _ = waiting.wake.notified() => woken = true,
+            }
+        }
+    }
+
+    /// One datagram on the beacon port. It is a hint: it can only start a try at the address
+    /// it came from, for a paired PC that has no session.
+    fn hear(&self, pcs: &Pcs, datagram: &[u8], from: SocketAddr) {
+        let Some(b) = PcBeacon::decode(datagram) else {
+            return;
+        };
+        let info = PcBeaconInfo {
+            pc_id: b.pc_id,
+            name: b.name,
+            host: from.ip().to_string(),
+            port: b.port,
+            fingerprint: b.fingerprint,
+        };
+        // No `discover` waiting is fine.
+        let _ = self.lan.heard.send(info.clone());
+        let start = pcs.lock().unwrap().get(&info.pc_id).is_some_and(|l| {
+            let w = &l.waiting;
+            let mut tried = w.tried.lock().unwrap();
+            let start = w.offline.load(Ordering::SeqCst)
+                && l.target.lock().unwrap().fingerprint == info.fingerprint
+                && tried.is_none_or(|t| t.elapsed() >= BEACON_TRY_INTERVAL);
+            if start {
+                *tried = Some(Instant::now());
+                *w.hint.lock().unwrap() = Some((info.host.clone(), info.port));
+                w.wake.notify_one();
+            }
+            start
+        });
+        if start {
+            self.listener
+                .on_note("beacon heard for an offline PC".into());
+        }
+    }
+
+    /// Owns the beacon socket: bound only while somebody wants to hear.
+    async fn listen_for_pcs(self: Arc<Self>, pcs: Pcs) {
+        let mut changed = self.lan.changed.subscribe();
+        let mut socket: Option<(u16, tokio::net::UdpSocket)> = None;
+        let mut buf = [0u8; 1024];
+        loop {
+            changed.borrow_and_update();
+            let port = self.lan.port.load(Ordering::SeqCst);
+            let wanted = self.lan.discovering.load(Ordering::SeqCst) > 0
+                || pcs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|l| l.waiting.offline.load(Ordering::SeqCst));
+            if !wanted || socket.as_ref().is_some_and(|s| s.0 != port) {
+                socket = None;
+            }
+            if wanted && socket.is_none() {
+                socket = tokio::net::UdpSocket::bind((BIND_IP, port))
+                    .await
+                    .ok()
+                    .map(|s| (port, s));
+            }
+            let open = socket.as_ref();
+            tokio::select! {
+                c = changed.changed() => if c.is_err() {
+                    return;
+                },
+                r = async { open.unwrap().1.recv_from(&mut buf).await }, if open.is_some() => {
+                    if let Ok((n, from)) = r {
+                        self.hear(&pcs, &buf[..n], from);
+                    }
+                }
+                _ = tokio::time::sleep(REBIND_AFTER), if wanted && open.is_none() => {}
             }
         }
     }
@@ -938,7 +1139,7 @@ pub struct PhoneLink {
     /// `None` after `shutdown`.
     runtime: Mutex<Option<Runtime>>,
     dialer: Arc<Dialer>,
-    pcs: Mutex<HashMap<String, PcLoop>>,
+    pcs: Pcs,
     /// PCs removed while unreachable; each is dialled only to be told.
     pending: Mutex<HashMap<String, AbortOnDrop>>,
     nudge: watch::Sender<u64>,
@@ -1009,48 +1210,28 @@ impl PhoneLink {
     fn spawn_loop(&self, handle: &tokio::runtime::Handle, target: PcTarget) -> PcLoop {
         let session = Arc::new(Mutex::new(None));
         let target = Arc::new(Mutex::new(target));
+        let waiting = Arc::new(Waiting {
+            offline: AtomicBool::new(true),
+            ..Waiting::default()
+        });
         let task = handle.spawn(Arc::clone(&self.dialer).keep_linked(
             target.clone(),
             session.clone(),
+            waiting.clone(),
             self.nudge.subscribe(),
         ));
         PcLoop {
+            waiting,
             target,
             task,
             session,
         }
     }
 
-    /// `discover` on another port (tests).
-    pub fn discover_on(&self, port: u16, seconds: u32) -> Vec<PcBeaconInfo> {
-        let Some(handle) = self.handle() else {
-            return Vec::new();
-        };
-        handle.block_on(async {
-            let mut found: HashMap<String, PcBeaconInfo> = HashMap::new();
-            let Ok(socket) = tokio::net::UdpSocket::bind((BIND_IP, port)).await else {
-                return Vec::new();
-            };
-            let deadline = Instant::now() + Duration::from_secs(seconds.into());
-            let mut buf = [0u8; 1024];
-            while let Ok(Ok((n, from))) =
-                tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
-            {
-                if let Some(b) = PcBeacon::decode(&buf[..n]) {
-                    found.insert(
-                        b.pc_id.clone(),
-                        PcBeaconInfo {
-                            pc_id: b.pc_id,
-                            name: b.name,
-                            host: from.ip().to_string(),
-                            port: b.port,
-                            fingerprint: b.fingerprint,
-                        },
-                    );
-                }
-            }
-            found.into_values().collect()
-        })
+    /// Where the PCs' beacons arrive (tests).
+    pub fn set_beacon_port(&self, port: u16) {
+        self.dialer.lan.port.store(port, Ordering::SeqCst);
+        self.dialer.lan.poke();
     }
 }
 
@@ -1070,22 +1251,26 @@ impl PhoneLink {
             .enable_all()
             .build()
             .expect("link runtime");
+        let pcs = Pcs::default();
+        let dialer = Arc::new(Dialer {
+            cert: cert_der,
+            key: key_der,
+            device_name,
+            app: AppVersion {
+                code: app_version_code,
+                name: app_version_name,
+            },
+            listener,
+            outbox: Outbox::default(),
+            endpoint: Mutex::new(None),
+            transfers: Transfers::default(),
+            lan: Lan::default(),
+        });
+        runtime.spawn(Arc::clone(&dialer).listen_for_pcs(pcs.clone()));
         Arc::new(Self {
             runtime: Mutex::new(Some(runtime)),
-            dialer: Arc::new(Dialer {
-                cert: cert_der,
-                key: key_der,
-                device_name,
-                app: AppVersion {
-                    code: app_version_code,
-                    name: app_version_name,
-                },
-                listener,
-                outbox: Outbox::default(),
-                endpoint: Mutex::new(None),
-                transfers: Transfers::default(),
-            }),
-            pcs: Mutex::default(),
+            dialer,
+            pcs,
             pending: Mutex::default(),
             nudge: watch::channel(0).0,
         })
@@ -1107,7 +1292,8 @@ impl PhoneLink {
         })
     }
 
-    /// Replace the set of PCs; each gets its own reconnect loop.
+    /// Replace the set of PCs; each gets its own reconnect loop. A live link to the same
+    /// certificate is kept when only its address or name changed.
     pub fn set_pcs(&self, pcs: Vec<PcTarget>) {
         let Some(handle) = self.handle() else { return };
         let mut pending = self.pending.lock().unwrap();
@@ -1118,14 +1304,25 @@ impl PhoneLink {
         let mut current = self.pcs.lock().unwrap();
         let mut next = HashMap::new();
         for target in pcs {
-            let kept = current
-                .remove(&target.pc_id)
-                .filter(|l| *l.target.lock().unwrap() == target && !l.task.is_finished());
+            let kept = current.remove(&target.pc_id).filter(|l| {
+                let mut old = l.target.lock().unwrap();
+                if l.task.is_finished() {
+                    return false;
+                }
+                let live =
+                    old.fingerprint == target.fingerprint && l.session.lock().unwrap().is_some();
+                if live {
+                    *old = target.clone();
+                }
+                live || *old == target
+            });
             let pc_loop = kept.unwrap_or_else(|| self.spawn_loop(&handle, target.clone()));
             next.insert(target.pc_id, pc_loop);
         }
         // Whatever was left over is dropped, which stops it.
         *current = next;
+        drop(current);
+        self.dialer.lan.poke();
     }
 
     /// Retry every offline PC now (network change, screen on).
@@ -1139,6 +1336,7 @@ impl PhoneLink {
         let Some(pc_loop) = self.pcs.lock().unwrap().remove(&pc_id) else {
             return false;
         };
+        self.dialer.lan.poke();
         let session = pc_loop.session.lock().unwrap().clone();
         let (Some(handle), Some(session)) = (self.handle(), session) else {
             return false;
@@ -1383,9 +1581,29 @@ impl PhoneLink {
         self.dialer.outbox.rtt_reporting.send_replace(on);
     }
 
-    /// Blocking. Listens for PC beacons, one entry per PC.
+    /// Blocking. Listens for PC beacons, one entry per PC. Fed by the standing socket, so
+    /// it works while that one is open.
     pub fn discover(&self, seconds: u32) -> Vec<PcBeaconInfo> {
-        self.discover_on(BEACON_PORT, seconds)
+        let Some(handle) = self.handle() else {
+            return Vec::new();
+        };
+        handle.block_on(async {
+            let lan = &self.dialer.lan;
+            let mut heard = lan.heard.subscribe();
+            let _listening = Discovering::new(lan);
+            let deadline = Instant::now() + Duration::from_secs(seconds.into());
+            let mut found: HashMap<String, PcBeaconInfo> = HashMap::new();
+            loop {
+                match tokio::time::timeout_at(deadline, heard.recv()).await {
+                    Ok(Ok(b)) => {
+                        found.insert(b.pc_id.clone(), b);
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                    _ => break,
+                }
+            }
+            found.into_values().collect()
+        })
     }
 
     /// Blocking. The certificate fingerprint at an address; no frame is sent.
@@ -1458,6 +1676,8 @@ mod tests {
 
     impl LinkListener for Actions {
         fn on_state(&self, _: String, _: LinkState) {}
+        fn on_address(&self, _: String, _: String, _: u16) {}
+        fn on_note(&self, _: String) {}
         fn on_rtt(&self, _: String, _: u32) {}
         fn on_adb_presence(&self, _: String, _: Option<AdbTransport>) {}
         fn on_watch(&self, _: String, _: bool) {}
@@ -2444,6 +2664,8 @@ mod tests {
     struct Probe(std::sync::mpsc::Sender<(String, LinkState)>);
 
     impl LinkListener for Probe {
+        fn on_address(&self, _: String, _: String, _: u16) {}
+        fn on_note(&self, _: String) {}
         fn on_state(&self, pc_id: String, state: LinkState) {
             let _ = self.0.send((pc_id, state));
         }

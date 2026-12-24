@@ -2,8 +2,8 @@
 use super::notifs::to_records;
 use super::pairing::PairingWindow;
 use super::server::{LinkServer, ServerEvent};
-use super::store::{LinkIdentity, PhoneTrustStore};
-use super::{beacon_routes, qr_hosts, should_listen, PhoneLink};
+use super::store::{LinkIdentity, PairedPhone, PhoneTrustStore};
+use super::{beacon_routes, qr_hosts, should_listen, unicast_routes, PhoneLink, PhoneStatus};
 use crate::device_identity::{DeviceInfo, DeviceTransports};
 use crate::phone_files::parse_dumpsys_notifications_rich;
 use anyleap_proto::beacon::PcBeacon;
@@ -668,6 +668,8 @@ impl Heard {
 struct Recorder(States, Arc<Heard>);
 
 impl LinkListener for Recorder {
+    fn on_address(&self, _pc_id: String, _host: String, _port: u16) {}
+    fn on_note(&self, _note: String) {}
     fn on_state(&self, pc_id: String, state: LinkState) {
         self.0.lock().unwrap().push((pc_id, state));
     }
@@ -917,8 +919,9 @@ fn beacon_for(fp: &str, port: u16) -> PcBeacon {
 async fn discover_one(phone: &Arc<Companion>, fp: &str, link_port: u16) -> PcTarget {
     let listen = free_port().port();
     beacon_to(listen, beacon_for(fp, link_port));
+    phone.set_beacon_port(listen);
     let p = phone.clone();
-    let mut found = blocking(move || p.discover_on(listen, 1)).await;
+    let mut found = blocking(move || p.discover(1)).await;
     assert_eq!(found.len(), 1, "deduplicated by pc id: {found:?}");
     let b = found.remove(0);
     PcTarget {
@@ -1009,6 +1012,8 @@ async fn stale_address_recovers_via_beacon() {
     let (desk, phone, states, paired) = paired_desk().await;
     let mut stale = paired.clone();
     stale.hosts = vec!["127.0.0.2".into()];
+    // Not while linked: a live link is kept whatever the stored address says.
+    phone.set_pcs(vec![]);
     phone.set_pcs(vec![stale]);
     wait_state(&states, &paired.pc_id, offline, 10).await;
     let found = discover_one(&phone, &paired.fingerprint, desk.addr.port()).await;
@@ -1710,13 +1715,17 @@ async fn snapshot_is_stored_and_replaced() {
 
 #[tokio::test]
 async fn same_snapshot_on_reconnect_keeps_keys() {
-    let (desk, phone, states, paired) = paired_desk().await;
+    let (desk, phone, states, _paired) = paired_desk().await;
     let id = desk.link.phones()[0].phone.device_id.clone();
     let key = "0|com.example.chat|7|null|10100";
     phone.set_notifications(vec![note(key, 1)]);
     until("snapshot", || keys(&desk, &id) == Some(vec![key.into()])).await;
     desk.link.server().unwrap().disconnect(&id);
-    wait_state(&states, &paired.pc_id, offline, 5).await;
+    // The phone retries at once, so it may be online again already.
+    until("link lost", || {
+        states.lock().unwrap().iter().any(|(_, s)| offline(s))
+    })
+    .await;
     phone.nudge();
     until("snapshot again", || {
         keys(&desk, &id) == Some(vec![key.into()])
@@ -1792,7 +1801,7 @@ async fn a_linked_phone_keeps_one_message_store_across_link_loss() {
         ..note("0|com.example.chat|8|null|10100", 1_700_000_050_000)
     };
 
-    let (desk, phone, states, paired) = paired_desk().await;
+    let (desk, phone, _states, paired) = paired_desk().await;
     let id = desk.link.phones()[0].phone.device_id.clone();
     desk.link
         .store
@@ -1813,12 +1822,12 @@ async fn a_linked_phone_keeps_one_message_store_across_link_loss() {
     let from_phone = |desk: &Desk| to_records(&desk.link.notifications(&id).unwrap());
     store.ingest(&key(), &from_phone(&desk), &none);
 
-    desk.link.server().unwrap().disconnect(&id);
-    wait_state(&states, &paired.pc_id, offline, 5).await;
+    // Dropped by the phone, which would retry a PC's disconnect at once.
+    phone.set_pcs(vec![]);
     until("lost", || !desk.link.provides_notifications("USB1")).await;
     store.ingest(&key(), &parse_dumpsys_notifications_rich(DUMP), &none);
 
-    phone.nudge();
+    phone.set_pcs(vec![paired.clone()]);
     until("back", || desk.link.provides_notifications("USB1")).await;
     store.ingest(&key(), &from_phone(&desk), &none);
 
@@ -3683,4 +3692,61 @@ mod money_link {
         }
         assert!(asked);
     }
+}
+
+#[test]
+fn beacons_go_directly_to_phones_that_are_not_connected() {
+    let phone = |id: &str, address: Option<&str>, connected| PhoneStatus {
+        phone: PairedPhone {
+            device_id: id.into(),
+            name: id.into(),
+            fingerprint: id.into(),
+            last_address: address.map(Into::into),
+            paired_at_ms: 0,
+            hw_serial: None,
+            not_same: Vec::new(),
+        },
+        connected,
+    };
+    let routes = unicast_routes(&[
+        phone("away", Some("192.168.1.30"), false),
+        phone("here", Some("192.168.1.31"), true),
+        phone("public", Some("203.0.113.9"), false),
+        phone("never", None, false),
+        phone("junk", Some("phone.local"), false),
+    ]);
+    let got: Vec<String> = routes
+        .iter()
+        .map(|(local, dest)| format!("{local} {dest}"))
+        .collect();
+    assert_eq!(got, ["0.0.0.0 192.168.1.30:4182"]);
+}
+
+#[tokio::test]
+async fn every_admitted_connection_refreshes_the_last_address() {
+    let pc = pc().await;
+    let (_, t, _) = pc.window.open();
+    let id = new_phone();
+    assert!(welcomed(reply(&pc, &id, token(&t)).await));
+    let device_id = phone_id(&id);
+    let stored = || pc.store.by_fingerprint(&fingerprint(&id.cert)).unwrap();
+    assert!(pc
+        .store
+        .update(&device_id, |p| p.last_address = Some("10.9.9.9".into())));
+    assert!(welcomed(reply(&pc, &id, None).await));
+    assert_eq!(stored().last_address.as_deref(), Some("127.0.0.1"));
+    // Unchanged: no write.
+    std::fs::remove_file(pc.dir.join("phones.json")).unwrap();
+    assert!(welcomed(reply(&pc, &id, None).await));
+    assert!(!pc.dir.join("phones.json").exists());
+}
+
+#[tokio::test]
+async fn closing_the_app_tells_the_phone_at_once() {
+    let (desk, _phone, states, paired) = paired_desk().await;
+    let link = desk.link.clone();
+    let started = Instant::now();
+    link.close().await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    wait_state(&states, &paired.pc_id, offline, 1).await;
 }

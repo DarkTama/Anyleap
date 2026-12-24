@@ -12,7 +12,7 @@ use anyleap_proto::phone::{
     DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
-use anyleap_proto::tls::{peer_fingerprint, server_config};
+use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -155,14 +155,13 @@ impl LinkServer {
         store: Arc<PhoneTrustStore>,
         window: Arc<PairingWindow>,
     ) -> Result<Arc<Self>, String> {
-        let endpoint =
-            quinn::Endpoint::server(server_config(&identity.id)?, bind).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AddrInUse {
-                    format!("Port {} is in use", bind.port())
-                } else {
-                    format!("Could not listen on UDP port {}: {e}", bind.port())
-                }
-            })?;
+        let endpoint = server_endpoint(&identity.id, bind).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!("Port {} is in use", bind.port())
+            } else {
+                format!("Could not listen on UDP port {}: {e}", bind.port())
+            }
+        })?;
         let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
         let server = Arc::new(Self {
             endpoint: endpoint.clone(),
@@ -365,6 +364,11 @@ impl LinkServer {
         self.endpoint.close(0u32.into(), b"shutdown");
     }
 
+    /// Resolves once every connection has drained after `stop`.
+    pub async fn closed(&self) {
+        self.endpoint.wait_idle().await;
+    }
+
     fn emit(&self, device_id: &str, name: String, connected: bool) {
         // No subscriber is fine.
         let _ = self.events.send(ServerEvent::Status(LinkStatus {
@@ -400,7 +404,17 @@ impl LinkServer {
             return Err(RefuseReason::NotPaired);
         }
         let name: String = name.chars().take(MAX_NAME_CHARS).collect();
-        if self.store.by_fingerprint(fp).is_none() {
+        let known = self.store.by_fingerprint(fp);
+        // Where the next beacons for this phone go. Written only when it changed.
+        if let Some(phone) = known
+            .as_ref()
+            .filter(|p| p.last_address.as_ref() != Some(&remote_ip))
+        {
+            self.store.update(&phone.device_id, |p| {
+                p.last_address = Some(remote_ip.clone())
+            });
+        }
+        if known.is_none() {
             let proof = proof.ok_or(RefuseReason::NotPaired)?;
             self.window.check(&proof)?;
             let paired_at_ms = now_ms();

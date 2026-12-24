@@ -372,6 +372,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                // Before the rest of the cleanup, so the phones hear it first.
+                phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---
                 phone_hub::on_app_exit(app_handle);
                 // --- end SPEC-27a ---

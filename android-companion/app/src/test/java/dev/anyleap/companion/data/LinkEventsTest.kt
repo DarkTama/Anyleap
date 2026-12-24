@@ -7,7 +7,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import uniffi.anyleap_proto.LinkState
-import uniffi.anyleap_proto.PcBeaconInfo
 
 class LinkEventsTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -40,15 +39,13 @@ class LinkEventsTest {
     }
 
     @Test
-    fun a_matching_beacon_replaces_the_stored_address() {
+    fun an_address_that_connected_replaces_the_stored_one() {
         val store = store()
-        store.rediscovered(
-            listOf(
-                PcBeaconInfo("aaaa", "Desk-Tama", "10.0.0.9", 5000u, "fp-a"),
-                // Same id, other certificate: an impostor must not move a paired PC.
-                PcBeaconInfo("bbbb", "Laptop-Tama", "10.0.0.66", 4181u, "other"),
-            ),
-        )
-        assertEquals(listOf(desk.copy(hosts = listOf("10.0.0.9"), port = 5000, lastAddress = "10.0.0.9"), laptop), store.list())
+        store.moved("aaaa", "10.0.0.9", 5000)
+        store.moved("gone", "10.0.0.66", 4181)
+        val moved = desk.copy(hosts = listOf("10.0.0.9"), port = 5000, lastAddress = "10.0.0.9")
+        assertEquals(listOf(moved, laptop), store.list())
+        // What the link already dials, so handing it back restarts nothing.
+        assertEquals(listOf("10.0.0.9"), moved.orderedHosts())
     }
 }

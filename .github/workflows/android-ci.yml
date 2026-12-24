@@ -76,7 +76,7 @@ jobs:
               MoneySourceConfig TransactionRetention TxClassification \
               onMoneySince onSetMoneySources onCorrectMoney sendMoneyBatch setMoneyConfig \
               sendFile sendText cancelTransfer answerFile answerBytes answerList answerNot acceptFile confirmFile \
-              setMediaAccess canTransfer onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
+              setMediaAccess canTransfer onAddress onNote onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
               TransferState MediaItemWire MediaMode \
               ingest toBytes since summary rows correct config setConfig setSources LEFT_OUT; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
