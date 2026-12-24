@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -92,6 +93,7 @@ pub(crate) fn evict_dir_to_cap(cache_root: &Path, cap_bytes: u64) {
 
 // --- end SPEC-27a ---
 
+#[cfg(test)]
 fn parse_flags_value(s: &str) -> Option<u32> {
     const FLAG_ONGOING_EVENT: u32 = 0x2;
     const FLAG_AUTO_CANCEL: u32 = 0x10;
@@ -148,6 +150,7 @@ fn parse_flags_value(s: &str) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
 const ANDROID_WRAPPER_PREFIXES: &[&str] = &[
     "String (",
     "SpannableString (",
@@ -161,6 +164,7 @@ const ANDROID_WRAPPER_PREFIXES: &[&str] = &[
     "java.lang.CharSequence (",
 ];
 
+#[cfg(test)]
 fn starts_with_android_wrapper(s: &str) -> bool {
     let trimmed = s.trim_start();
     ANDROID_WRAPPER_PREFIXES
@@ -168,6 +172,7 @@ fn starts_with_android_wrapper(s: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+#[cfg(test)]
 fn unwrap_android_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "null" {
@@ -182,6 +187,7 @@ fn unwrap_android_value(raw: &str) -> String {
     trimmed.to_string()
 }
 
+#[cfg(test)]
 fn extract_token_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let idx = line.find(key)?;
     let rest = &line[idx + key.len()..];
@@ -192,6 +198,7 @@ fn extract_token_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     )
 }
 
+#[cfg(test)]
 fn parse_timestamp_secs(raw: &str) -> Option<i64> {
     // Android 16 prints `when=1794670451000/1794670451000`
     let first = raw.trim().split('/').next()?.trim();
@@ -205,8 +212,10 @@ fn parse_timestamp_secs(raw: &str) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 const MAX_MULTILINE_BYTES: usize = 8 * 1024;
 
+#[cfg(test)]
 fn is_message_item_line(trimmed: &str) -> bool {
     trimmed.strip_prefix('[').is_some_and(|r| {
         r.split_once("] Bundle[")
@@ -214,6 +223,7 @@ fn is_message_item_line(trimmed: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn is_extras_key_line(trimmed: &str) -> Option<(&str, &str)> {
     let eq = trimmed.find('=')?;
     let key = &trimmed[..eq];
@@ -242,6 +252,7 @@ pub(crate) struct ParsedNotificationRecord {
     pub messages: Vec<ParsedChatEntry>,
 }
 
+#[cfg(test)]
 fn parse_message_bundle(
     bundle: &str,
     fallback_sender: &str,
@@ -317,6 +328,7 @@ fn parse_message_bundle(
     })
 }
 
+#[cfg(test)]
 fn parse_messages_bundle_array(
     raw: &str,
     fallback_sender: &str,
@@ -354,6 +366,7 @@ fn parse_messages_bundle_array(
     entries
 }
 
+#[cfg(test)]
 pub(crate) fn parse_dumpsys_notifications_rich(output: &str) -> Vec<ParsedNotificationRecord> {
     const FLAG_ONGOING_EVENT: u32 = 0x2;
     const FLAG_GROUP_SUMMARY: u32 = 0x200;

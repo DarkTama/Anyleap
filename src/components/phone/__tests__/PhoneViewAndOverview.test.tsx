@@ -560,12 +560,33 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
         },
       });
       mockPhoneGetSavedNotificationDevices.mockResolvedValue(["HW1"]);
+      const nowSec = Math.floor(Date.now() / 1000);
+      mockPhoneGetNotificationHistory.mockResolvedValue([
+        {
+          dedupeId: `HW1::k1::${nowSec - 30}`,
+          hwSerial: "HW1",
+          key: "k1",
+          package: "com.example.chat",
+          appLabel: "Example Chat",
+          title: "Saved earlier",
+          text: "Kept on this PC",
+          postedUnix: nowSec - 30,
+          capturedUnix: nowSec - 25,
+          hiddenLocal: false,
+        },
+      ]);
       await renderPhone("notifications");
       await act(async () => void (await Promise.resolve()));
       expect(container.textContent).toContain("Showing saved history");
       expect(container.textContent).toContain(line);
       expect(container.textContent).not.toContain("Offline — showing saved history");
-      expect(mockPhoneGetNotificationHistory).toHaveBeenCalled();
+      expect(container.textContent).toContain("Kept on this PC");
+    });
+
+    it("still shows Money", async () => {
+      await renderPhone("money");
+      expect(container.textContent).toContain("Set up Money tracking");
+      expect(container.textContent).not.toContain("Companion not connected");
     });
 
     it("keeps the Apps view when the link drops while it is open", async () => {

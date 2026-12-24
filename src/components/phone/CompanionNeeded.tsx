@@ -4,7 +4,7 @@ import { Smartphone } from "lucide-react";
 export function companionNeededLine(paired: boolean): string {
   return paired
     ? "This phone's data comes through the Companion. Open AnyLeap on the phone."
-    : "This phone's data comes through the Companion. Open AnyLeap on the phone and pair it with this PC.";
+    : "This phone's data comes through the Companion. Install AnyLeap on the phone if needed, open it and pair it with this PC.";
 }
 
 /** The empty state of Messages, Notifications, Gallery and Apps for such a phone. */

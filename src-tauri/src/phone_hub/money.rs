@@ -1,18 +1,26 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use anyleap_proto::money::wire::MoneyOp;
+#[cfg(test)]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+#[cfg(test)]
 use crate::phone_files::parse_dumpsys_notifications_rich;
 use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::vault::{
-    ensure_vault_dir, AppNotificationPolicy, LiabilityEvent, LiabilityEventStatus, MoneySourceType,
-    NotificationStorageConfig, RetentionPolicy, StoredTransaction, TransactionsVault,
-    TxClassification, TxDirection, VaultStore,
+    ensure_vault_dir, AppNotificationPolicy, LiabilityEvent, RetentionPolicy, StoredTransaction,
+    TxClassification, VaultStore,
+};
+#[cfg(test)]
+use crate::phone_hub::vault::{
+    LiabilityEventStatus, MoneySourceType, NotificationStorageConfig, TransactionsVault,
+    TxDirection,
 };
 use crate::phone_hub::PhoneHubState;
 
@@ -371,6 +379,7 @@ fn send_to_phones(app: &AppHandle, store: &mut VaultStore) {
 // Local Real-Data Validation Harness (Aggregate Counts Only, Zero Leaks)
 // ============================================================================
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceTypeHarnessCounts {
     pub parsed_in: usize,
@@ -384,6 +393,7 @@ pub struct SourceTypeHarnessCounts {
     pub amount_lines_unmatched: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct HarnessReport {
     pub total_records_deduped: usize,
@@ -391,6 +401,7 @@ pub struct HarnessReport {
     pub by_rule_id: BTreeMap<String, usize>,
 }
 
+#[cfg(test)]
 fn source_type_key(st: MoneySourceType) -> &'static str {
     match st {
         MoneySourceType::Bank => "bank",
@@ -400,6 +411,7 @@ fn source_type_key(st: MoneySourceType) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn parse_harness_sources_json(raw: &str) -> Result<NotificationStorageConfig, String> {
     let mut cfg: NotificationStorageConfig =
         serde_json::from_str(raw).map_err(|_| "Invalid sources JSON".to_string())?;
@@ -423,6 +435,7 @@ pub fn parse_harness_sources_json(raw: &str) -> Result<NotificationStorageConfig
     Ok(cfg)
 }
 
+#[cfg(test)]
 pub fn run_capture_harness_from_dumpsys(
     captures: &[&str],
     sources_cfg: &NotificationStorageConfig,
@@ -558,6 +571,7 @@ pub fn run_capture_harness_from_dumpsys(
     report
 }
 
+#[cfg(test)]
 pub fn print_harness_report(report: &HarnessReport) {
     println!("total_records_deduped={}", report.total_records_deduped);
     for (st, c) in &report.by_source_type {
