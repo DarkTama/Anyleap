@@ -226,14 +226,18 @@ def open_photos():
 
 
 def open_pc_page():
-    """The PCs tab, then the only PC's card (it says that a choice is missing)."""
+    """The PCs tab, then the only PC's card. Unanswered, it opens the question: saved as pre-set (Photos off)."""
     start_app()
     time.sleep(2)
     for _ in range(6):
         if visible("Sent to this PC"):
             return True
-        if visible("Choose what this PC receives"):
+        if visible("What may"):
+            tap_save()
+        elif visible("Choose what this PC receives"):
             tap_label("Choose what this PC receives")
+        elif visible("Your PCs") and visible("Online"):
+            tap_label("Online")
         elif not tap_label("PCs", timeout=3, exact=True):
             shell("input keyevent 4")
         time.sleep(1)

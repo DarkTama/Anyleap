@@ -16,8 +16,10 @@ fun freshPairing(paired: PairedPc, known: PairedPc?): PairedPc = paired.copy(
     sendMoney = false,
     sendPhotos = false,
     chosen = false,
-    earlier = known?.let { if (it.chosen) Choices(it.sendNotifications, it.sendMoney, it.sendPhotos) else it.earlier },
+    earlier = known?.let { if (it.chosen) it.choices() else it.earlier },
 )
+
+fun PairedPc.choices() = Choices(sendNotifications, sendMoney, sendPhotos)
 
 /** What the question is pre-set to. May manage settings is always pre-set off, so it is not here. */
 fun PairedPc.form(): Choices = earlier ?: NEW_PC_FORM

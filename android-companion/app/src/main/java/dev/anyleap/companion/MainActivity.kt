@@ -222,7 +222,8 @@ class MainActivity : ComponentActivity() {
                     Screen.Home -> tabs.SaveableStateProvider(Screen.Home.name) {
                         HomeScreen(
                             app.pcStore, app.unpairStore, app.link, app.debug,
-                            onOpenPc = { pcId = it; screen = Screen.Pc },
+                            // A PC that was never answered for gets the question, not a page of switches.
+                            onOpenPc = { pc -> pcId = pc.pcId; screen = if (pc.chosen) Screen.Pc else Screen.Paired },
                             onPairAnother = { screen = Screen.Pair },
                         )
                     }
@@ -275,7 +276,7 @@ class MainActivity : ComponentActivity() {
                     Screen.Paired -> app.pcStore.list().find { it.pcId == pcId }?.let { pc ->
                         BackHandler { screen = Screen.Home }
                         PairedScreen(pc.pcId, pc.name, pc.form()) { choices, mayManage ->
-                            scope.launch { app.link.setSharing(pc.pcId, choices, mayManage) }
+                            scope.launch { app.link.setSharing(pc.pcId, mayManage) { choices } }
                             screen = Screen.Home
                         }
                     }

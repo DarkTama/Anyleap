@@ -37,8 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.Choice
-import dev.anyleap.companion.data.Choices
 import dev.anyleap.companion.data.PairedPc
+import dev.anyleap.companion.data.choices
 import dev.anyleap.companion.data.debuggingOffHint
 import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.DebugView
@@ -113,8 +113,8 @@ fun PcScreen(
             InkCard {
                 SharingSwitches(
                     pc.name,
-                    Choices(pc.sendNotifications, pc.sendMoney, pc.sendPhotos),
-                    onChange = { scope.launch { link.setSharing(pc.pcId, it) } },
+                    pc.choices(),
+                    onChange = { scope.launch { link.setSharing(pc.pcId, change = it) } },
                     belowMoney = {
                         if (noSources) Missing("No Money sources yet.", "Add a Money source", onOpenSources)
                     },

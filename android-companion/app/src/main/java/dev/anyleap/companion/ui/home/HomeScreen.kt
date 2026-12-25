@@ -68,7 +68,7 @@ fun HomeScreen(
     removals: PairedPcStore,
     link: Link,
     debugState: StateFlow<DebugView>,
-    onOpenPc: (String) -> Unit,
+    onOpenPc: (PairedPc) -> Unit,
     onPairAnother: () -> Unit,
 ) {
     val pcs by store.changes.collectAsStateWithLifecycle()
@@ -106,7 +106,7 @@ fun HomeScreen(
             }
             items(pcs, key = { it.pcId }) { pc ->
                 val presence = signals.presence[pc.pcId]
-                InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button) { onOpenPc(pc.pcId) }) {
+                InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button) { onOpenPc(pc) }) {
                     PcStatus(
                         pc,
                         online = states[pc.pcId] is LinkState.Online,

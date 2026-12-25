@@ -93,19 +93,20 @@ fun SwitchRow(title: String, note: String, checked: Boolean, description: String
 fun SharingSwitches(
     pcName: String,
     choices: Choices,
-    onChange: (Choices) -> Unit,
+    /** One switch's change, applied to what is stored then: two quick taps must not undo each other. */
+    onChange: ((Choices) -> Choices) -> Unit,
     belowMoney: @Composable () -> Unit = {},
     belowPhotos: @Composable () -> Unit = {},
 ) {
     SwitchRow("Notifications", "Also what Messages come from.", choices.notifications, "Send notifications to $pcName") {
-        onChange(choices.copy(notifications = it))
+        on -> onChange { it.copy(notifications = on) }
     }
     SwitchRow("Money", "Transactions from your Money apps.", choices.money, "Send Money to $pcName") {
-        onChange(choices.copy(money = it))
+        on -> onChange { it.copy(money = on) }
     }
     belowMoney()
     SwitchRow("Photos", "What you allow under Photos PCs may see.", choices.photos, "Send photos to $pcName") {
-        onChange(choices.copy(photos = it))
+        on -> onChange { it.copy(photos = on) }
     }
     belowPhotos()
 }

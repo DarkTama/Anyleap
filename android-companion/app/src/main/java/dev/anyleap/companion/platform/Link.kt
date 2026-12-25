@@ -14,6 +14,7 @@ import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.TransferPort
+import dev.anyleap.companion.data.choices
 import dev.anyleap.companion.data.choosing
 import dev.anyleap.companion.data.expireUnpairs
 import dev.anyleap.companion.data.forget
@@ -400,11 +401,11 @@ class Link(
 
     /**
      * The user's answer for one PC: stored, then handed to the core, which stops sending what is
-     * off at once. [mayManage] is left as it is unless given.
+     * off at once. [change] gets what is stored at that moment. [mayManage] is left as it is unless given.
      */
-    suspend fun setSharing(pcId: String, choices: Choices, mayManage: Boolean? = null) = withContext(NonCancellable + Dispatchers.IO) {
+    suspend fun setSharing(pcId: String, mayManage: Boolean? = null, change: (Choices) -> Choices) = withContext(NonCancellable + Dispatchers.IO) {
         pcSet.withLock {
-            store.list().find { it.pcId == pcId }?.let { store.upsert(it.choosing(choices, mayManage ?: it.mayManage)) }
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.choosing(change(it.choices()), mayManage ?: it.mayManage)) }
             setPcs()
         }
     }

@@ -47,7 +47,12 @@ fun PairedScreen(pcId: String, name: String, preset: Choices, onSave: (Choices, 
                 SharingSwitches(
                     name,
                     Choices(notifications, money, photos),
-                    onChange = { notifications = it.notifications; money = it.money; photos = it.photos },
+                    onChange = { change ->
+                        val next = change(Choices(notifications, money, photos))
+                        notifications = next.notifications
+                        money = next.money
+                        photos = next.photos
+                    },
                 )
             }
             InkCard { ManageSwitch(name, mayManage) { mayManage = it } }
