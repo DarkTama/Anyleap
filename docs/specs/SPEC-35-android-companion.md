@@ -73,8 +73,10 @@ Anyleap/
 - The phone's Money dashboard has the same content as the PC's, with an optional biometric lock (off by default).
 
 ### 4.2 Settings ownership & access
-- **What leaves the phone** (Money sources, forwarded apps, per-PC access) is set on the Companion. **How a PC stores or shows data** (vault/history, toasts, receive folder) stays on that PC.
-- Every paired PC may view and act. One per-PC switch, **"may manage settings"** (off by default, turned on only from the phone), lets it change Companion settings; otherwise it shows them read-only as "Managed on the phone".
+- **What leaves the phone, and to which PC,** is set on the Companion ([ADR-0012](../adr/0012-sharing-per-pc-set-on-the-phone.md)): Money sources and rules, forwarded apps, visible photos, and per PC the switches Notifications, Money and Photos. Notification history on PCs is set there too; until the user does, each PC decides. Toasts and the receive folder stay on the PC.
+- **A new pairing asks** what that PC may receive. None of the three is sent before the answer.
+- **Companion layout:** three tabs, PCs, Money and Settings, and one page per PC.
+- Every paired PC may view and act on what it receives. One per-PC switch, **"may manage settings"** (off by default, turned on only from the phone), lets it change Companion settings; otherwise it shows them read-only as "Managed on the phone".
 - The phone can turn the switch off or unpair at any time, effective immediately.
 - **Revoke is honest:** unpairing stops new data at once; synced data cannot be pulled back. The Companion asks the PC to delete its copy (AnyLeap Desktop complies) and the UI calls it a request.
 

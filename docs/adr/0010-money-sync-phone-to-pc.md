@@ -16,11 +16,13 @@ The phone is the source of truth for Money (ADR-0009). Several PCs keep an encry
 4. **A PC row and a phone row of the same notification become one.** The phone's row stays. Links are rewritten and a manual correction on the PC's row is sent to the phone.
 5. **Corrections made on a PC apply there at once** and are kept until the phone answers that it took them or does not have the record.
 6. **Old PC history stays on that PC.** It is not uploaded to the phone.
+7. **The phone is the gate for its Money (2026-12-25).** The user chooses the sources on the phone, pairs the PC and leaves its Money switch on ([ADR-0012](0012-sharing-per-pc-set-on-the-phone.md)); that is enough. The phone's retention and large-income limits apply to its rows. The PC keeps the phone's Money, encrypted, whatever its own `historyEnabled` switch says. That switch covers only notification history and the Money this PC reads from notifications itself; rows of that kind stay hidden while it is off. This replaces the rule in SPEC-33 that nothing at all is stored while the switch is off.
 
-Rejected: a separate acknowledgement (two states that can disagree), and matching again on each PC (the dashboards would differ).
+Rejected: a separate acknowledgement (two states that can disagree), matching again on each PC (the dashboards would differ), asking for the same setup again on every PC, and keeping the phone's Money in memory only while the switch is off (nothing to see offline, and a full transfer on every connection).
 
 ## Consequences
 
 - **Positive:** A lost, doubled or late batch does no harm. All PCs show what the phone shows for its rows.
 - **Negative:** The whole book is rewritten on each change, on both sides. Rows from apps read by the phone and rows from apps read by a PC cannot be matched with each other. Rows the phone removes by retention stay on a PC until its own retention removes them.
+- **Negative:** A paired PC keeps the phone's Money even where the user had switched saving off. To stop it, turn off Money for that PC on the phone, remove the sources, or unpair it; **Delete all** removes what is stored.
 - **Reversibility:** The first connection changes the PC's vault: matching `adb` rows are replaced by the phone's. Going back needs a copy of the vault made before that.
