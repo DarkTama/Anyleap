@@ -96,6 +96,8 @@ vi.mock("@/services/phoneHubService", () => ({
       ruleWarnings: [],
     }),
   ),
+  onPhoneLinkMoney: vi.fn(() => Promise.resolve(() => {})),
+  phoneLinkMoneyStatus: vi.fn(() => Promise.reject(new Error("not asked here"))),
   phoneResolveLiabilityEvent: vi.fn(() => Promise.resolve({})),
   phoneApplyTransactionCorrection: vi.fn(() => Promise.resolve({})),
 }));
@@ -110,6 +112,7 @@ vi.mock("@/lib/tauri", () => ({
   onPhoneLinkTransfer: vi.fn(() => Promise.resolve(() => {})),
 }));
 
+import { phoneGetTransactions } from "@/services/phoneHubService";
 import { PhoneView, type PhoneSubTab } from "../PhoneView";
 import { OverviewView } from "../OverviewView";
 
@@ -256,12 +259,83 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       );
     });
     const nav = container.querySelector('nav[aria-label="Phone sections"]')!;
-    expect(nav.textContent).toBe("PhoneOverviewMessagesNotificationsGalleryApps");
+    expect(nav.textContent).toBe("PhoneOverviewMessagesNotificationsMoneyGalleryApps");
     expect(container.textContent).toContain("Battery");
     for (const adbOnly of ["Quick actions", "Mirror", "Audio only"]) {
       expect(container.textContent).not.toContain(adbOnly);
     }
     expect(mockPhoneGetConversations).toHaveBeenCalledWith("companion-abc");
+  });
+
+  it("opens Money for a phone never seen over adb, and does not call it offline", async () => {
+    useAppStore.getState().setNotificationStorage({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: true,
+      perApp: {},
+    });
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "companion-abc",
+          hw_serial: null,
+          state: "companion",
+          model: "Model",
+          product: null,
+        },
+      ],
+    });
+    vi.mocked(phoneGetTransactions).mockResolvedValueOnce({
+      currencies: ["USD"],
+      transactions: [
+        {
+          id: "t1",
+          dedupeId: "t1",
+          hwSerial: "companion-abc",
+          package: "com.example.bank",
+          sourceId: "s1",
+          appLabel: "Bank",
+          sourceType: "bank",
+          subAccount: null,
+          direction: "out",
+          amountMinor: 1000,
+          scale: 2,
+          currency: "USD",
+          category: "other",
+          classification: "normal",
+          manualClassification: null,
+          manualCategory: null,
+          transferPairId: null,
+          linkedLiabilityEventId: null,
+          linkedLiabilitySourceId: null,
+          linkedSubAccount: null,
+          transferHint: null,
+          similarityHash: null,
+          statementDueMinor: null,
+          statementDueUnix: null,
+          timestampMs: Date.now(),
+          ruleId: "r1",
+        },
+      ],
+      liabilityEvents: [],
+      subAccountNicknames: {},
+      ruleWarnings: [],
+    });
+    await act(async () => {
+      root.render(
+        <PhoneView
+          subTab="money"
+          onSubTabChange={() => {}}
+          selectedSerial="companion-abc"
+          onSelectSerial={() => {}}
+          notifications={[]}
+          onRefreshNotifications={() => {}}
+        />,
+      );
+    });
+    await act(async () => void (await Promise.resolve()));
+    expect(phoneGetTransactions).toHaveBeenCalledWith({ hwSerial: "companion-abc" });
+    expect(container.textContent).not.toContain("Set up Money tracking");
+    expect(container.textContent).not.toContain("Offline");
   });
 
   it("shows a Companion-only phone's notifications as live", async () => {

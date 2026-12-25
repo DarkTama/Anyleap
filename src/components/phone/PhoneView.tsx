@@ -181,20 +181,8 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  // Without adb a phone keeps its money history only once it was seen over adb.
   const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
-  const navItems = noAdb
-    ? NAV_ITEMS.filter(
-        ({ id }) =>
-          id === "overview" ||
-          id === "messages" ||
-          id === "notifications" ||
-          id === "gallery" ||
-          id === "apps" ||
-          (Boolean(activeDevice?.hw_serial) && id === "money"),
-      )
-    : NAV_ITEMS;
-  const subTab = navItems.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
+  const subTab = NAV_ITEMS.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
 
   const overview = usePhoneHubStore((s) =>
     activeSerial ? s.overviewsBySerial[activeSerial] : undefined,
@@ -395,7 +383,7 @@ export function PhoneView({
         <div className="px-2.5 pt-1 pb-2 font-mono text-[10px] font-bold uppercase tracking-wider text-text-muted">
           Phone
         </div>
-        {navItems.map(({ id, label, Icon }) => {
+        {NAV_ITEMS.map(({ id, label, Icon }) => {
           const isCurrent = subTab === id;
           return (
             <button
@@ -530,7 +518,7 @@ export function PhoneView({
             ) : subTab === "money" ? (
               <MoneyView
                 hwSerial={activeHwSerial ?? activeSerial}
-                isOffline={isOffline || noAdb || unlinked}
+                isOffline={isOffline || unlinked}
                 onOpenSettings={onOpenSettings}
               />
             ) : isOffline ? (

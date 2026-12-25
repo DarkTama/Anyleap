@@ -280,6 +280,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] (2026-12-25) Two-PC check by the maintainer on build `6c7be38`: automatic link, kept layout, return height after a Main PC restart, cursor back when AnyLeap on the Linked PC is closed or ended, a copied file pastes after Unlink, Start with Windows
 - [x] (2026-12-24) Docs sync (README, CONTEXT, PLAN/BACKLOG, privacy audit, manual checklist)
 - [x] (2026-12-25) Security review of the whole branch, desktop and Android: nothing high. Two medium (a QR code paired without asking, a 48-bit code) and three low findings (declared ids on the phone link and between PCs, any file type through Gallery Save) are fixed in `2531f4d`, `4cdefb8`, `ac2e9ee`. Not reviewed: the Money modules, `phone_hub/messages.rs`, most of `vault.rs`, `secure_watch.rs`, KVM hooks, input, monitors and clipboard, parts of the link client and file transfer, several Android platform files, third-party dependencies
+- [x] (2026-12-25) Money was missing on a PC that had never seen the phone over `adb` (found by the maintainer on the second PC): the Phone tab still hid it there, although the phone's Money is stored under the Companion's own id. The view no longer calls such a connected phone "Offline" either. On that PC saving notification data must be on (off by default). Unit tests only so far
 - [ ] Final PR to `main`
 
 ### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)
