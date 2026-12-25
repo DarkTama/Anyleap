@@ -8,7 +8,7 @@ use crate::device_identity::{DeviceInfo, DeviceTransports};
 use crate::phone_files::parse_dumpsys_notifications_rich;
 use anyleap_proto::beacon::PcBeacon;
 use anyleap_proto::client::{
-    LinkError, LinkListener, LinkState, PairProof, PcTarget, PhoneLink as Companion,
+    LinkError, LinkListener, LinkState, PairProof, PcSharing, PcTarget, PhoneLink as Companion,
 };
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame, write_frame};
@@ -796,6 +796,22 @@ impl LinkListener for Recorder {
     }
 }
 
+/// The app's part when it connects: share everything with those PCs. The core sends a PC
+/// nothing until the app says.
+fn set_pcs(phone: &Companion, pcs: Vec<PcTarget>) {
+    phone.set_sharing(
+        pcs.iter()
+            .map(|pc| PcSharing {
+                pc_id: pc.pc_id.clone(),
+                notifications: true,
+                money: true,
+                photos: true,
+            })
+            .collect(),
+    );
+    phone.set_pcs(pcs);
+}
+
 fn companion() -> (Arc<Companion>, States) {
     companion_hearing(Arc::default())
 }
@@ -880,7 +896,7 @@ async fn paired_desk_hearing(heard: Arc<Heard>) -> (Desk, Arc<Companion>, States
     let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
         .await
         .unwrap();
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     wait_state(&states, &paired.pc_id, online, 5).await;
     (desk, phone, states, paired)
 }
@@ -1013,8 +1029,8 @@ async fn stale_address_recovers_via_beacon() {
     let mut stale = paired.clone();
     stale.hosts = vec!["127.0.0.2".into()];
     // Not while linked: a live link is kept whatever the stored address says.
-    phone.set_pcs(vec![]);
-    phone.set_pcs(vec![stale]);
+    set_pcs(&phone, vec![]);
+    set_pcs(&phone, vec![stale]);
     wait_state(&states, &paired.pc_id, offline, 10).await;
     let found = discover_one(&phone, &paired.fingerprint, desk.addr.port()).await;
     assert_eq!(found.pc_id, paired.pc_id);
@@ -1063,7 +1079,7 @@ async fn reconnect_refused_as_not_paired_is_removed() {
         "127.0.0.1",
     );
     let pc_id = t.pc_id.clone();
-    phone.set_pcs(vec![t]);
+    set_pcs(&phone, vec![t]);
     wait_state(&states, &pc_id, removed, 5).await;
 }
 
@@ -1071,9 +1087,9 @@ async fn reconnect_refused_as_not_paired_is_removed() {
 async fn one_offline_pc_does_not_block_another() {
     let (_desk, phone, states, paired) = paired_desk().await;
     let offline_pc = target(&"cd".repeat(32), free_port().port(), "127.0.0.1");
-    phone.set_pcs(vec![]);
+    set_pcs(&phone, vec![]);
     states.lock().unwrap().clear();
-    phone.set_pcs(vec![offline_pc.clone(), paired.clone()]);
+    set_pcs(&phone, vec![offline_pc.clone(), paired.clone()]);
     // Well inside the unreachable PC's connect timeout.
     wait_state(&states, &paired.pc_id, online, 3).await;
     wait_state(&states, &offline_pc.pc_id, offline, 10).await;
@@ -1184,7 +1200,7 @@ async fn empty_fingerprint_is_rejected_before_dialing() {
     let mut unpinned = target(&"ab".repeat(32), port, "127.0.0.1");
     unpinned.fingerprint = String::new();
     let pc_id = unpinned.pc_id.clone();
-    phone.set_pcs(vec![unpinned]);
+    set_pcs(&phone, vec![unpinned]);
     wait_state(&states, &pc_id, offline, 5).await;
     let connected = timeout(Duration::from_secs(1), endpoint.accept()).await;
     assert!(connected.is_err(), "the phone dialed an unpinned target");
@@ -1242,7 +1258,7 @@ async fn overview_debug_state_and_rtt_cross_the_link() {
     let paired = blocking(move || p.pair(first, PairProof::QrToken { token: t }))
         .await
         .unwrap();
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     wait_state(&states, &paired.pc_id, online, 5).await;
     let ServerEvent::Overview { ov: got, .. } = next_event(&mut events).await else {
         panic!("expected the overview");
@@ -1445,7 +1461,7 @@ async fn offline_desktop_unpair_reaches_phone_later() {
     let (desk, phone, states, paired) = paired_desk().await;
     let id = desk.link.phones()[0].phone.device_id.clone();
     // The phone goes away, then the desktop removes it.
-    phone.set_pcs(Vec::new());
+    set_pcs(&phone, Vec::new());
     eventually("offline", || !desk.link.phones()[0].connected).await;
     desk.link.unpair(&id).await.unwrap();
     assert!(desk.link.phones().is_empty());
@@ -1454,7 +1470,7 @@ async fn offline_desktop_unpair_reaches_phone_later() {
     assert!(!desk.link.announces());
 
     states.lock().unwrap().clear();
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     wait_state(&states, &paired.pc_id, removed, 5).await;
     // Delivered: nothing is left to serve.
     assert_not_listening(desk.addr).await;
@@ -1464,7 +1480,7 @@ async fn offline_desktop_unpair_reaches_phone_later() {
 #[tokio::test]
 async fn pending_phone_unpair_delivered_on_reconnect() {
     let (desk, phone, states, paired) = paired_desk().await;
-    phone.set_pcs(Vec::new());
+    set_pcs(&phone, Vec::new());
     eventually("offline", || !desk.link.phones()[0].connected).await;
     // Not connected: nothing could be told, so the caller must keep it pending.
     let p = phone.clone();
@@ -1493,7 +1509,7 @@ async fn online_unpair_leaves_nothing_pending() {
 #[tokio::test]
 async fn pairing_again_cancels_the_pending_unpair() {
     let (desk, phone, states, paired) = paired_desk().await;
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     phone.set_pending_unpairs(vec![paired.clone()]);
     // A PC that is paired is never unpaired by a leftover entry.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1519,10 +1535,10 @@ async fn linking_is_retried_after_a_reconnect_and_claims_adb_at_once() {
     assert!(desk.link.run_linking(&adb, |_| async { None }).await);
 
     // The link drops before the user answers, which closes the question.
-    phone.set_pcs(Vec::new());
+    set_pcs(&phone, Vec::new());
     eventually("offline", || !desk.link.phones()[0].connected).await;
     states.lock().unwrap().clear();
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     wait_state(&states, &paired.pc_id, online, 5).await;
     eventually("online", || desk.link.phones()[0].connected).await;
 
@@ -1823,11 +1839,11 @@ async fn a_linked_phone_keeps_one_message_store_across_link_loss() {
     store.ingest(&key(), &from_phone(&desk), &none);
 
     // Dropped by the phone, which would retry a PC's disconnect at once.
-    phone.set_pcs(vec![]);
+    set_pcs(&phone, vec![]);
     until("lost", || !desk.link.provides_notifications("USB1")).await;
     store.ingest(&key(), &parse_dumpsys_notifications_rich(DUMP), &none);
 
-    phone.set_pcs(vec![paired.clone()]);
+    set_pcs(&phone, vec![paired.clone()]);
     until("back", || desk.link.provides_notifications("USB1")).await;
     store.ingest(&key(), &from_phone(&desk), &none);
 
@@ -3003,7 +3019,7 @@ mod money_link {
         let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
             .await
             .unwrap();
-        phone.set_pcs(vec![paired]);
+        set_pcs(&phone, vec![paired]);
         phone.set_money_config(config());
         until("the phone's settings", || {
             vault.lock().unwrap().money_config_of(&device).is_some()
@@ -3083,7 +3099,7 @@ mod money_link {
         let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
             .await
             .unwrap();
-        phone.set_pcs(vec![paired.clone()]);
+        set_pcs(&phone, vec![paired.clone()]);
         let pc_id = paired.pc_id.clone();
         phone.set_money_config(config());
 
@@ -3240,7 +3256,7 @@ mod money_link {
         let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
             .await
             .unwrap();
-        phone.set_pcs(vec![paired.clone()]);
+        set_pcs(&phone, vec![paired.clone()]);
         phone.set_money_config(cfg);
         (phone, paired.pc_id, device, book)
     }
