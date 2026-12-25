@@ -324,6 +324,14 @@ fn encrypt_and_write<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     atomic_write_bytes(path, &encrypted)
 }
 
+/// A transactions file as it is: read and decrypted, never written.
+#[cfg(test)]
+pub(crate) fn read_transactions_file(
+    path: &Path,
+) -> Result<(TransactionsVault, PhoneSyncs), String> {
+    read_and_decrypt::<TxFile>(path).map(|f| (f.vault, f.phone_sync))
+}
+
 fn read_and_decrypt<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = fs::read(path).map_err(|e| format!("Failed to read vault file: {e}"))?;
     let plaintext = dpapi_unprotect(&bytes)?;
@@ -599,6 +607,43 @@ impl VaultStore {
             .get(device_id)
             .map(phone_money::sendable)
             .unwrap_or_default()
+    }
+
+    /// What only this PC has of a phone's Money. `None`: nothing is to be offered (this PC's
+    /// own rows are hidden, or the phone's book has not arrived yet).
+    pub fn money_older(
+        &mut self,
+        device_id: &str,
+        serial: &str,
+        phone: &str,
+        now_unix: i64,
+    ) -> Option<phone_money::Older> {
+        if !self.config.history_enabled {
+            return None;
+        }
+        self.ensure_loaded().ok()?;
+        let sync = self.phone_sync.get(device_id).filter(|s| s.complete)?;
+        Some(phone_money::older_rows(
+            &self.transactions,
+            sync,
+            serial,
+            phone,
+            now_unix,
+        ))
+    }
+
+    /// The phone took these rows.
+    pub fn money_older_sent(
+        &mut self,
+        device_id: &str,
+        rows: &[phone_money::OlderRow],
+    ) -> Result<(), String> {
+        self.ensure_loaded()?;
+        let Some(sync) = self.phone_sync.get_mut(device_id) else {
+            return Ok(());
+        };
+        phone_money::sent_rows(&self.transactions, sync, rows);
+        self.save_or_reload()
     }
 
     /// The phone answered a correction.

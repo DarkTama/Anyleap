@@ -22,6 +22,7 @@ const mockPhoneResolveLiabilityEvent = vi.fn<
   (...args: unknown[]) => Promise<unknown>
 >();
 const mockPhoneLinkMoneyStatus = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockPhoneLinkMoneyAdd = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockOnPhoneNotifications = vi.fn<
   (...args: unknown[]) => Promise<() => void>
 >(() => Promise.resolve(() => {}));
@@ -35,6 +36,7 @@ vi.mock("@/services/phoneHubService", () => ({
   onPhoneNotifications: (...args: unknown[]) => mockOnPhoneNotifications(...args),
   phoneLinkMoneyStatus: (...args: unknown[]) => mockPhoneLinkMoneyStatus(...args),
   onPhoneLinkMoney: () => Promise.resolve(() => {}),
+  phoneLinkMoneyAdd: (...args: unknown[]) => mockPhoneLinkMoneyAdd(...args),
 }));
 
 import { MoneyView } from "../MoneyView";
@@ -580,6 +582,95 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       });
       await flush();
     }
+
+    describe("rows only this PC has", () => {
+      const status = (more: object) => ({
+        state: "synced",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now(),
+        phoneHasSources: true,
+        pending: 0,
+        older: 0,
+        olderRefused: 0,
+        adding: false,
+        ...more,
+      });
+      const card = () => container.querySelector('[data-testid="money-older"]');
+      const button = () => card()?.querySelector("button") ?? null;
+      async function open(more: object) {
+        useAppStore.getState().setNotificationStorage(syncedStorage());
+        mockPhoneGetTransactions.mockResolvedValue({
+          ...EMPTY,
+          transactions: [makeTx()],
+          currencies: ["IDR"],
+        });
+        mockPhoneLinkMoneyStatus.mockResolvedValue(status(more));
+        await show();
+      }
+      // Braces: a returned function would be run as the test's cleanup.
+      beforeEach(() => {
+        mockPhoneLinkMoneyAdd.mockReset();
+      });
+
+      it("shows no card when the phone has everything", async () => {
+        await open({});
+        expect(card()).toBeNull();
+      });
+
+      it("offers to add them, in plural", async () => {
+        await open({ older: 21 });
+        expect(card()?.textContent).toContain("21 transactions are only on this PC");
+        expect(card()?.textContent).toContain(
+          "Add them to the phone and every PC paired with it shows the same Money. Nothing is removed here.",
+        );
+        expect(button()?.textContent).toBe("Add to the phone");
+        expect(card()?.textContent).not.toContain("can't be added");
+        expect(mockPhoneLinkMoneyAdd).not.toHaveBeenCalled();
+      });
+
+      it("uses the singular for one, and says how many cannot go", async () => {
+        await open({ older: 1, olderRefused: 2 });
+        expect(card()?.textContent).toContain("1 transaction is only on this PC");
+        expect(card()?.textContent).toContain("Add it to the phone");
+        expect(card()?.textContent).toContain("2 can't be added");
+      });
+
+      it("has no button when none can go", async () => {
+        await open({ olderRefused: 1 });
+        expect(card()?.textContent).toContain("1 can't be added");
+        expect(button()).toBeNull();
+      });
+
+      it("is disabled while running and goes away when done", async () => {
+        let done: (v?: unknown) => void = () => {};
+        mockPhoneLinkMoneyAdd.mockReturnValue(new Promise((r) => (done = r)));
+        await open({ older: 3 });
+        await act(async () => button()?.click());
+        expect(mockPhoneLinkMoneyAdd).toHaveBeenCalledWith("HW1");
+        expect(button()?.textContent).toBe("Adding…");
+        expect(button()?.disabled).toBe(true);
+        mockPhoneLinkMoneyStatus.mockResolvedValue(status({}));
+        await act(async () => done());
+        await flush();
+        expect(card()).toBeNull();
+      });
+
+      it("stays disabled for a send that was already running", async () => {
+        await open({ older: 3, adding: true });
+        expect(button()?.textContent).toBe("Adding…");
+        expect(button()?.disabled).toBe(true);
+      });
+
+      it("keeps the card with the reason after a failure", async () => {
+        mockPhoneLinkMoneyAdd.mockRejectedValue("The phone did not take them. Try again.");
+        await open({ older: 3 });
+        await act(async () => button()?.click());
+        await flush();
+        expect(card()?.textContent).toContain("The phone did not take them. Try again.");
+        expect(button()?.textContent).toBe("Add to the phone");
+        expect(button()?.disabled).toBe(false);
+      });
+    });
 
     it("says it is synced from the phone, with the time of the last batch", async () => {
       useAppStore.getState().setNotificationStorage(syncedStorage());

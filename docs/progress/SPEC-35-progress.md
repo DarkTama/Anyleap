@@ -289,6 +289,9 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
   - [x] Companion: tabs, a page per PC, the question, notification history on PCs
   - [x] Desktop: `DataRules`, history rule, texts
   - [ ] (unverified) On the real phone: each switch on and off, a new pairing, history
+- [ ] Older Money of a PC goes to the phone on a click (protocol 9, ADR-0010 item 6)
+  - [x] (2026-12-25) Import in `anyleap-proto`, the message, the PC's card and send, the Companion's answer; automated tests only
+  - [ ] (unverified) On the real phone and PC: the card's count, the click, the same totals on a second PC
 - [ ] Final PR to `main`
 
 ### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)

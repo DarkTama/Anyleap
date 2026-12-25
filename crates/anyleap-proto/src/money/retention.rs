@@ -6,17 +6,24 @@ use super::types::{TransactionRetention, TransactionsVault};
 pub const TRANSACTIONS_CAPACITY: usize = 50_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
+/// The oldest time `retention` keeps; `None` keeps everything.
+pub fn retention_cutoff_ms(retention: TransactionRetention, now_ms: i64) -> Option<i64> {
+    let days = match retention {
+        TransactionRetention::OneYear => 365_i64,
+        TransactionRetention::TwoYears => 730_i64,
+        TransactionRetention::Forever => return None,
+    };
+    Some(now_ms.saturating_sub(days.saturating_mul(MS_PER_DAY)))
+}
+
 pub fn prune_expired_transactions(
     vault: &mut TransactionsVault,
     retention: TransactionRetention,
     now_ms: i64,
 ) -> bool {
-    let days = match retention {
-        TransactionRetention::OneYear => 365_i64,
-        TransactionRetention::TwoYears => 730_i64,
-        TransactionRetention::Forever => return false,
+    let Some(cutoff_ms) = retention_cutoff_ms(retention, now_ms) else {
+        return false;
     };
-    let cutoff_ms = now_ms.saturating_sub(days.saturating_mul(MS_PER_DAY));
     let tx_before = vault.transactions.len();
     let ev_before = vault.liability_events.len();
 

@@ -42,6 +42,7 @@ impl LinkListener for Watch {
     fn on_money_since(&self, _: String, _: Option<String>, _: u64) {}
     fn on_set_money_sources(&self, _: String, _: u32, _: String, _: Vec<MoneySourceConfig>) {}
     fn on_correct_money(&self, _: String, _: u32, _: MoneyOp) {}
+    fn on_add_money(&self, _: String, _: u32, _: Vec<crate::money::wire::MoneyRecord>) {}
     fn on_transfer(&self, _: u64, _: TransferState) {}
     fn on_pc_request(&self, _: String, _: u64, _: FromPc) {}
     fn on_file_copied(&self, _: u64, _: bool) {}

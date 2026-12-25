@@ -30,6 +30,7 @@ import uniffi.anyleap_proto.MoneySummary
 import uniffi.anyleap_proto.MoneyException
 import uniffi.anyleap_proto.MoneyNoticeWire
 import uniffi.anyleap_proto.MoneyOp
+import uniffi.anyleap_proto.MoneyRecord
 import uniffi.anyleap_proto.MoneySourceConfig
 import uniffi.anyleap_proto.MoneySourceType
 import uniffi.anyleap_proto.NotifInput
@@ -83,6 +84,12 @@ class MoneyCaptureTest {
             return MoneyBatch("e1", 0uL, emptyList(), top, false)
         }
         override fun correct(op: MoneyOp): Boolean = correct.invoke().also { if (it) top++ }
+        var addOlder: () -> Boolean = { true }
+        val olderAt = mutableListOf<Long>()
+        override fun addOlder(records: List<MoneyRecord>, nowUnix: Long): Boolean {
+            olderAt += nowUnix
+            return addOlder.invoke().also { if (it) top++ }
+        }
         override fun config() = cfg
         var readThread: String? = null
         var readFails: Exception? = null
@@ -436,6 +443,42 @@ class MoneyCaptureTest {
     }
 
     // ---- requests from a PC ----
+
+    @Test
+    fun older_rows_are_ok_only_once_they_are_saved_and_the_pcs_are_told() {
+        val rig = Rig()
+        rig.settle()
+        rig.hub.since("pc1", null, 0uL)
+        runBlocking { rig.hub.idle() }
+        val told = rig.sender.batches.size
+        assertEquals(ActionResult.OK, runBlocking { rig.hub.addOlder(emptyList()) })
+        assertEquals("book-1", String(rig.store.load { it!! }!!))
+        assertEquals(told + 1, rig.sender.batches.size)
+        // Already there: nothing new, still OK.
+        rig.ledger.addOlder = { false }
+        assertEquals(ActionResult.OK, runBlocking { rig.hub.addOlder(emptyList()) })
+        assertEquals(told + 1, rig.sender.batches.size)
+    }
+
+    @Test
+    fun older_rows_whose_save_fails_are_failed_until_a_later_save_works() {
+        val rig = Rig()
+        rig.settle()
+        rig.wrapper.failWrap = IllegalStateException("disk full")
+        assertEquals(ActionResult.FAILED, runBlocking { rig.hub.addOlder(emptyList()) })
+        // The repeat adds nothing, and may not say OK while the first is unsaved.
+        rig.ledger.addOlder = { false }
+        assertEquals(ActionResult.FAILED, runBlocking { rig.hub.addOlder(emptyList()) })
+        rig.wrapper.failWrap = null
+        assertEquals(ActionResult.OK, runBlocking { rig.hub.addOlder(emptyList()) })
+    }
+
+    @Test
+    fun older_rows_a_full_book_refuses_are_failed_never_gone() {
+        val rig = Rig()
+        rig.ledger.addOlder = { throw MoneyException.Rejected("the book is full") }
+        assertEquals(ActionResult.FAILED, runBlocking { rig.hub.addOlder(emptyList()) })
+    }
 
     @Test
     fun correcting_an_unknown_record_is_gone() {

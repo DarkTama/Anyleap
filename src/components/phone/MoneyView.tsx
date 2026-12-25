@@ -31,6 +31,7 @@ import {
   onPhoneNotifications,
   phoneApplyTransactionCorrection,
   phoneGetTransactions,
+  phoneLinkMoneyAdd,
   phoneLinkMoneyStatus,
   phoneResolveLiabilityEvent,
   type PhoneMoneyStatus,
@@ -38,6 +39,7 @@ import {
 import { useAppStore } from "@/store/useAppStore";
 import type { MoneyVaultSnapshot, TxClassification } from "@/types/phone";
 import { AppAvatar } from "./AppAvatar";
+import { OlderMoneyCard } from "./OlderMoneyCard";
 
 const INITIAL_VISIBLE_ROWS = 50;
 const REFRESH_INTERVAL_MS = 15_000;
@@ -312,6 +314,15 @@ export function MoneyView({
     }
   };
 
+  const addOlder = async () => {
+    if (!hwSerial) return;
+    try {
+      await phoneLinkMoneyAdd(hwSerial);
+    } finally {
+      await Promise.all([loadLink(), loadSnapshot()]);
+    }
+  };
+
   const handleDismissBillPaid = async (eventId: string) => {
     setBusyRowId(eventId);
     setError(null);
@@ -455,6 +466,15 @@ export function MoneyView({
           )}
         </div>
       )}
+
+      {/* Keyed by phone, so one phone's error is never shown under another. */}
+      <OlderMoneyCard
+        key={hwSerial}
+        count={link?.older ?? 0}
+        refused={link?.olderRefused ?? 0}
+        adding={link?.adding ?? false}
+        onAdd={addOlder}
+      />
 
       {/* Three summary cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

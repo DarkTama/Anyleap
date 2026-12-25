@@ -189,10 +189,20 @@ export interface PhoneMoneyStatus {
   sourceApps?: number | null;
   /** Corrections made on this PC that the phone has not taken yet. */
   pending: number;
+  /** Rows only this PC has that can be added to the phone now. */
+  older?: number;
+  /** Rows only this PC has that the phone cannot take. */
+  olderRefused?: number;
+  /** They are being sent. */
+  adding?: boolean;
 }
 
 export const phoneLinkMoneyStatus = (serial: string) =>
   invoke<PhoneMoneyStatus>("phone_link_money_status", { serial });
+
+/** Adds the rows only this PC has to the phone; rejects with what to tell the user. */
+export const phoneLinkMoneyAdd = (serial: string) =>
+  invoke<void>("phone_link_money_add", { serial });
 
 /**
  * Something about the phone's Money changed: `"data"` when its rows in this PC's vault did,

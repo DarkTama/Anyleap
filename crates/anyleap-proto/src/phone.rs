@@ -2,15 +2,17 @@
 
 use crate::dnd::DndWire;
 use crate::money::types::MoneySourceConfig;
-use crate::money::wire::{MoneyConfigWire, MoneyItem, MoneyOp};
+use crate::money::wire::{MoneyConfigWire, MoneyItem, MoneyOp, MoneyRecord};
 use crate::notif::{ActionResult, NotifWire};
 use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 8;
+pub const PHONE_PROTO_VERSION: u32 = 9;
 /// The first version that is told what the phone sends (`DataRules`).
 pub const DATA_RULES_PROTO: u32 = 8;
+/// The first version that takes a PC's older Money rows (`AddMoney`).
+pub const ADD_MONEY_PROTO: u32 = 9;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -148,6 +150,13 @@ pub enum PhoneMsg {
     CorrectMoney {
         id: u32,
         op: MoneyOp,
+    },
+    /// PC -> phone (v9): rows this PC read before the phone's book did, at most
+    /// `MAX_BATCH_ITEMS` and `MAX_BATCH_BYTES`. Answered by `ActionResult`; `Ok` means every
+    /// acceptable record of the message is in the book.
+    AddMoney {
+        id: u32,
+        records: Vec<MoneyRecord>,
     },
     /// Phone -> PC (v7): what the PC may browse of the phone's photos and videos. Sent after
     /// `Welcome` and after each change; `Off` until the user chooses.
@@ -644,6 +653,13 @@ mod tests {
                         tx: "tx_1".into(),
                         class: Some(TxClassification::Transfer),
                     },
+                },
+            ),
+            (
+                "add_money",
+                PhoneMsg::AddMoney {
+                    id: 10,
+                    records: vec![],
                 },
             ),
         ]

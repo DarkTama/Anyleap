@@ -70,6 +70,7 @@ Anyleap/
 - The notification→transaction parser moves into `anyleap-proto`, so phone and PC parse identically.
 - Only configured financial apps are captured. **The phone holds the full history and is the source of truth.**
 - Each PC syncs with its own `since_seq`/`ack_seq` cursor (monotonic `seq`), deduplicated into its DPAPI store (SPEC-33).
+- Rows a PC read before the phone's book began are added to the phone by a click on that PC (protocol 9), and reach every PC from there (ADR-0010 item 6).
 - The phone's Money dashboard has the same content as the PC's, with an optional biometric lock (off by default).
 
 ### 4.2 Settings ownership & access

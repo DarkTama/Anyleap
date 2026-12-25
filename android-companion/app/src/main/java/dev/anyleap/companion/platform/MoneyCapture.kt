@@ -16,6 +16,7 @@ import uniffi.anyleap_proto.MoneyBook
 import uniffi.anyleap_proto.MoneyConfigWire
 import uniffi.anyleap_proto.MoneyFilter
 import uniffi.anyleap_proto.MoneyPeriod
+import uniffi.anyleap_proto.MoneyRecord
 import uniffi.anyleap_proto.MoneyRow
 import uniffi.anyleap_proto.MoneySummary
 import uniffi.anyleap_proto.MoneyException
@@ -32,6 +33,7 @@ interface MoneyLedger {
     fun toBytes(): ByteArray
     fun since(epoch: String?, seq: ULong): MoneyBatch
     fun correct(op: MoneyOp): Boolean
+    fun addOlder(records: List<MoneyRecord>, nowUnix: Long): Boolean
     fun config(): MoneyConfigWire
     fun setSources(pkg: String, sources: List<MoneySourceConfig>): Boolean
     fun setConfig(cfg: MoneyConfigWire): Boolean
@@ -44,6 +46,7 @@ class BookLedger(val book: MoneyBook) : MoneyLedger {
     override fun toBytes() = book.toBytes()
     override fun since(epoch: String?, seq: ULong) = book.since(epoch, seq)
     override fun correct(op: MoneyOp) = book.correct(op)
+    override fun addOlder(records: List<MoneyRecord>, nowUnix: Long) = book.addOlder(records, nowUnix)
     override fun config() = book.config()
     override fun setSources(pkg: String, sources: List<MoneySourceConfig>) = book.setSources(pkg, sources)
     override fun setConfig(cfg: MoneyConfigWire) = book.setConfig(cfg)
@@ -269,6 +272,21 @@ class MoneyHub(
             b.correct(op)
         } catch (e: MoneyException.Rejected) {
             return@run ActionResult.GONE
+        } catch (e: Exception) {
+            return@run ActionResult.FAILED
+        }
+        if (changed) {
+            dirty = true
+            touched(b)
+        }
+        if (settle()) ActionResult.OK else ActionResult.FAILED
+    }
+
+    /** Rows a PC read before this book did. `OK`: they are all in and saved. `FAILED`: no book, no room, or the save failed. */
+    suspend fun addOlder(records: List<MoneyRecord>): ActionResult = run {
+        val b = ledger(force = true) ?: return@run ActionResult.FAILED
+        val changed = try {
+            b.addOlder(records, now() / 1000)
         } catch (e: Exception) {
             return@run ActionResult.FAILED
         }

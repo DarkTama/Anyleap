@@ -7,18 +7,21 @@
 //! * `epoch` is random per book: a PC that knows another one starts again from 0.
 //! * Rows removed by retention are simply gone; they are not sent as deletions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use super::hex_encode;
+use super::import::importable;
 use super::matching::{
     apply_matching_correction_rule, correct_transaction, recompute_matches, resolve_liability,
 };
 use super::parse::{make_stable_record_id, parse_notice, MoneyNotice, ParsedMoneyOutcome};
-use super::retention::{enforce_transactions_capacity, prune_expired_transactions};
+use super::retention::{
+    enforce_transactions_capacity, prune_expired_transactions, TRANSACTIONS_CAPACITY,
+};
 use super::rules::{load_rules_from_strings, LoadedRules, DEFAULT_RULES_JSON};
 use super::summary::{list_rows, summarize};
 use super::types::{LiabilityEvent, MoneySourceConfig, StoredTransaction, TransactionsVault};
@@ -42,6 +45,9 @@ struct BookFile {
     seqs: HashMap<String, u64>,
     /// Records that reused another's identity: their id, and the identity they share.
     dup_base: HashMap<String, String>,
+    /// Rows a PC sent (`add_older`), so they can be told apart later.
+    #[serde(default)]
+    imported: BTreeSet<String>,
     config: MoneyConfigWire,
     vault: TransactionsVault,
 }
@@ -154,6 +160,7 @@ impl State {
         let held = f.seqs.len();
         f.seqs.retain(|id, _| alive.contains(id.as_str()));
         f.dup_base.retain(|id, _| alive.contains(id.as_str()));
+        f.imported.retain(|id| alive.contains(id.as_str()));
         dirty |= f.seqs.len() != held;
         self.reindex();
         dirty
@@ -388,6 +395,58 @@ impl MoneyBook {
         }
     }
 
+    /// `add_older` with the capacity as a parameter, so the limit can be tested.
+    pub(crate) fn add_older_limited(
+        &self,
+        records: Vec<MoneyRecord>,
+        now_unix: i64,
+        capacity: usize,
+    ) -> Result<bool, MoneyError> {
+        let mut st = self.lock();
+        let retention = st.file.config.retention;
+        let outcomes: Vec<ParsedMoneyOutcome> = records
+            .iter()
+            .filter_map(|r| importable(r, &st.device, retention, now_unix))
+            .map(|r| match r {
+                MoneyRecord::Tx(t) => ParsedMoneyOutcome::Transaction(t),
+                MoneyRecord::Event(e) => ParsedMoneyOutcome::LiabilityEvent(e),
+            })
+            .filter(|o| !st.known(o).2)
+            .collect();
+        if outcomes.is_empty() {
+            return Ok(false);
+        }
+        let before = st.before();
+        let dup_base = st.file.dup_base.clone();
+        for outcome in outcomes {
+            st.add(outcome);
+        }
+        // An import never pushes out a row the phone has: all of the message, or none of it.
+        let over = |now: usize, had: usize| now > capacity && now > had;
+        if over(st.file.vault.transactions.len(), before.txs.len())
+            || over(st.file.vault.liability_events.len(), before.evs.len())
+        {
+            st.file.vault.transactions = before.txs;
+            st.file.vault.liability_events = before.evs;
+            st.file.dup_base = dup_base;
+            st.reindex();
+            return Err(MoneyError::Rejected {
+                detail: "the book is full".into(),
+            });
+        }
+        let added: Vec<String> = st.file.vault.transactions[before.txs.len()..]
+            .iter()
+            .map(|t| t.id.clone())
+            .chain(
+                st.file.vault.liability_events[before.evs.len()..]
+                    .iter()
+                    .map(|e| e.id.clone()),
+            )
+            .collect();
+        st.file.imported.extend(added);
+        Ok(st.settle(before))
+    }
+
     #[cfg(test)]
     pub(crate) fn holds_similarity_hash(&self) -> bool {
         self.lock()
@@ -413,6 +472,7 @@ impl MoneyBook {
                 last_seq: 0,
                 seqs: HashMap::new(),
                 dup_base: HashMap::new(),
+                imported: BTreeSet::new(),
                 config: MoneyConfigWire::default(),
                 vault: TransactionsVault::default(),
             },
@@ -606,6 +666,11 @@ impl MoneyBook {
                 Ok(changed)
             }
         }
+    }
+
+    /// Rows a PC read before this book did. `true`: save now.
+    pub fn add_older(&self, records: Vec<MoneyRecord>, now_unix: i64) -> Result<bool, MoneyError> {
+        self.add_older_limited(records, now_unix, TRANSACTIONS_CAPACITY)
     }
 
     /// The settings as a PC sees them, nicknames included.

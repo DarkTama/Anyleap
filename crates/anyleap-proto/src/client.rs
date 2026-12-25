@@ -5,7 +5,8 @@ use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use crate::money::types::MoneySourceConfig;
 use crate::money::wire::{
-    cap_money_config, cap_op, cap_sources, MoneyBatch, MoneyConfigWire, MoneyOp,
+    cap_money_config, cap_op, cap_sources, within_batch_limits, MoneyBatch, MoneyConfigWire,
+    MoneyOp, MoneyRecord,
 };
 use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
@@ -159,6 +160,9 @@ pub trait LinkListener: Send + Sync {
     );
     /// This PC asks for a correction in the Money book: answer with `send_action_result`.
     fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp);
+    /// This PC sends older rows of this phone for the Money book (protocol 9), checked for
+    /// size only: answer with `send_action_result`.
+    fn on_add_money(&self, pc_id: String, id: u32, records: Vec<MoneyRecord>);
     /// Progress and the end of a transfer started with `send_file` or `send_text`; at most
     /// four reports a second, then exactly one of `Saved`, `Failed` or `Cancelled`.
     fn on_transfer(&self, transfer: u64, state: TransferState);
@@ -846,7 +850,8 @@ impl Dialer {
                             }
                             Ok(Some(
                                 PhoneMsg::SetMoneySources { id, .. }
-                                | PhoneMsg::CorrectMoney { id, .. },
+                                | PhoneMsg::CorrectMoney { id, .. }
+                                | PhoneMsg::AddMoney { id, .. },
                             )) if !allows(money) => {
                                 send_result(&session, id, ActionResult::NotAllowed).await
                             }
@@ -902,6 +907,13 @@ impl Dialer {
                                 Some(op) => self.listener.on_correct_money(pc_id.clone(), id, op),
                                 None => send_result(&session, id, ActionResult::NotAllowed).await,
                             },
+                            Ok(Some(PhoneMsg::AddMoney { id, records })) => {
+                                if within_batch_limits(&records) {
+                                    self.listener.on_add_money(pc_id.clone(), id, records)
+                                } else {
+                                    send_result(&session, id, ActionResult::NotAllowed).await
+                                }
+                            }
                             Ok(Some(_)) => {}
                             _ => break,
                         }
@@ -1938,6 +1950,7 @@ mod throttle_tests {
 mod tests {
     use super::*;
     use crate::dnd::DndWire;
+    use crate::money::wire::{MoneyRecord, MAX_BATCH_ITEMS};
     use crate::phone::{DataRulesWire, QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
 
@@ -1950,6 +1963,7 @@ mod tests {
         MoneySince(String, Option<String>, u64),
         SetMoneySources(String, u32, String, usize),
         CorrectMoney(String, u32, MoneyOp),
+        AddMoney(String, u32, usize),
         Transfer(u64, TransferState),
         PcRequest(String, u64, FromPc),
         Copied(u64, bool),
@@ -2009,6 +2023,9 @@ mod tests {
         }
         fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp) {
             let _ = self.0.send(Asked::CorrectMoney(pc_id, id, op));
+        }
+        fn on_add_money(&self, pc_id: String, id: u32, records: Vec<MoneyRecord>) {
+            let _ = self.0.send(Asked::AddMoney(pc_id, id, records.len()));
         }
     }
 
@@ -2362,8 +2379,53 @@ mod tests {
                 }
             )
         );
+        // Rows to add arrive whole or not at all.
+        let big = |records| PhoneMsg::AddMoney { id: 6, records };
+        rt.block_on(async {
+            let two = vec![money_row("a"), money_row("b")];
+            for msg in [
+                PhoneMsg::AddMoney {
+                    id: 5,
+                    records: two,
+                },
+                big((0..=MAX_BATCH_ITEMS).map(|_| money_row("c")).collect()),
+            ] {
+                write_frame(&mut send, &msg).await.unwrap();
+            }
+        });
+        assert_eq!(get(), Asked::AddMoney("a".into(), 5, 2));
+        assert_eq!(
+            rt.block_on(next(&mut recv)),
+            PhoneMsg::ActionResult {
+                id: 6,
+                result: ActionResult::NotAllowed
+            }
+        );
         assert!(asked.try_recv().is_err());
         link.shutdown();
+    }
+
+    fn money_row(key: &str) -> MoneyRecord {
+        MoneyRecord::Event(crate::money::types::LiabilityEvent {
+            id: key.into(),
+            dedupe_id: key.into(),
+            hw_serial: String::new(),
+            package: "p".into(),
+            source_id: "s".into(),
+            app_label: "A".into(),
+            source_type: crate::money::types::MoneySourceType::Paylater,
+            event_type: crate::money::types::LiabilityEventType::BillPaid,
+            sub_account: None,
+            status: crate::money::types::LiabilityEventStatus::UnmatchedNeedsReview,
+            linked_tx_id: None,
+            resolved_amount_minor: None,
+            resolved_currency: None,
+            scale: None,
+            manual_locked: false,
+            duplicate_of: None,
+            timestamp_ms: 1,
+            rule_id: "r".into(),
+        })
     }
 
     #[test]
@@ -2680,7 +2742,13 @@ mod tests {
         rt.block_on(say(&mut send, set_sources(3)));
         assert_eq!(rt.block_on(next(&mut recv)), not_allowed(3));
         rt.block_on(say(&mut send, correct(4)));
+        let add = PhoneMsg::AddMoney {
+            id: 9,
+            records: vec![money_row("a")],
+        };
+        rt.block_on(say(&mut send, add));
         assert_eq!(rt.block_on(next(&mut recv)), not_allowed(4));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(9));
         assert!(asked.try_recv().is_err());
         allow(&link, &["a"]);
         assert_eq!(
@@ -3414,6 +3482,7 @@ mod tests {
         fn on_money_since(&self, _: String, _: Option<String>, _: u64) {}
         fn on_set_money_sources(&self, _: String, _: u32, _: String, _: Vec<MoneySourceConfig>) {}
         fn on_correct_money(&self, _: String, _: u32, _: MoneyOp) {}
+        fn on_add_money(&self, _: String, _: u32, _: Vec<MoneyRecord>) {}
         fn on_transfer(&self, _: u64, _: TransferState) {}
         fn on_pc_request(&self, _: String, _: u64, _: FromPc) {}
         fn on_file_copied(&self, _: u64, _: bool) {}

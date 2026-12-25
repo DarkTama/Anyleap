@@ -606,6 +606,10 @@ async fn unauthenticated_handshakes_are_capped() {
 
 // --- The real phone-side client against the real server ---
 
+fn anyleap_now() -> i64 {
+    super::store::now_ms() / 1000
+}
+
 type States = Arc<Mutex<Vec<(String, LinkState)>>>;
 
 /// What the companion was told besides its link states.
@@ -644,6 +648,10 @@ struct Heard {
     money_source_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
     /// What the next corrections are answered with, in order; `None` is no answer at all.
     money_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
+    /// The size of every `AddMoney` asked for.
+    money_added: Mutex<Vec<usize>>,
+    /// What the next `AddMoney` are answered with, in order; `None`: the book decides.
+    money_add_answers: Mutex<std::collections::VecDeque<Option<ActionResult>>>,
 }
 
 /// The stand-in phone's reaction to one `SetDnd`.
@@ -756,6 +764,38 @@ impl LinkListener for Recorder {
     fn on_pc_request(&self, _: String, _: u64, _: anyleap_proto::transfer::FromPc) {}
     fn on_file_copied(&self, _: u64, _: bool) {}
     fn on_request_gone(&self, _: u64) {}
+    fn on_add_money(
+        &self,
+        pc_id: String,
+        id: u32,
+        records: Vec<anyleap_proto::money::wire::MoneyRecord>,
+    ) {
+        let h = &self.1;
+        h.money_added.lock().unwrap().push(records.len());
+        let (book, phone) = (
+            h.book.lock().unwrap().clone(),
+            h.phone.lock().unwrap().upgrade(),
+        );
+        let (Some(book), Some(phone)) = (book, phone) else {
+            return;
+        };
+        let scripted = h.money_add_answers.lock().unwrap().pop_front();
+        if let Some(Some(result)) = scripted {
+            phone.send_action_result(pc_id, id, result);
+            return;
+        }
+        // As the app does: add, answer once saved, and tell the PC at the cursor it holds.
+        let changed = book.add_older(records, anyleap_now());
+        let result = match changed {
+            Ok(_) => ActionResult::Ok,
+            Err(_) => ActionResult::Failed,
+        };
+        phone.send_action_result(pc_id.clone(), id, result);
+        let last = h.money_asks.lock().unwrap().last().cloned();
+        if let (Ok(true), Some((epoch, seq))) = (changed, last) {
+            phone.send_money_batch(pc_id, book.since(epoch, seq));
+        }
+    }
     fn on_correct_money(&self, pc_id: String, id: u32, op: anyleap_proto::money::wire::MoneyOp) {
         let h = &self.1;
         let (book, phone) = (
@@ -2897,10 +2937,14 @@ mod money_link {
     use super::*;
     use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
     use crate::phone_link::linking::companion_serial;
+    use crate::phone_link::money::{store_batch, Names, PhoneMoneySync};
     use crate::phone_link::money_sources::CopyReport;
+    use anyleap_proto::client::PcSharing;
     use anyleap_proto::money::book::MoneyBook;
+    use anyleap_proto::money::types::{
+        LiabilityEvent, LiabilityEventStatus, StoredTransaction, TransactionsVault, TxDirection,
+    };
     use anyleap_proto::money::types::{MoneySourceConfig, MoneySourceType, TxClassification};
-    use anyleap_proto::money::types::{StoredTransaction, TxDirection};
     use anyleap_proto::money::wire::{
         MoneyAppSources, MoneyConfigWire, MoneyNoticeWire, MoneyOp, MoneyRecord,
     };
@@ -3057,10 +3101,14 @@ mod money_link {
 
     /// A version 8 phone made by hand, so the frames this PC sends can be counted.
     async fn raw_v8(desk: &Desk) -> (Phone, String) {
+        raw_phone(desk, 8).await
+    }
+
+    async fn raw_phone(desk: &Desk, proto: u32) -> (Phone, String) {
         let (_, t, _) = desk.link.start_pairing().await.unwrap();
         let id = new_phone();
         let first = PhoneMsg::Hello {
-            proto: 8,
+            proto,
             device_id: phone_id(&id),
             name: "Stand-in".into(),
             proof: token(&t),
@@ -3082,7 +3130,9 @@ mod money_link {
         {
             if matches!(
                 msg,
-                PhoneMsg::MoneySince { .. } | PhoneMsg::CorrectMoney { .. }
+                PhoneMsg::MoneySince { .. }
+                    | PhoneMsg::CorrectMoney { .. }
+                    | PhoneMsg::AddMoney { .. }
             ) {
                 heard.push(msg);
             }
@@ -3470,6 +3520,343 @@ mod money_link {
         set_pcs(&phone, vec![paired.clone()]);
         phone.set_money_config(cfg);
         (phone, paired.pc_id, device, book)
+    }
+
+    /// A row this PC read over adb before the phone's book had begun.
+    fn own_row(key: &str, amount_minor: i64, at_s: i64) -> StoredTransaction {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("tx_pc_{key}"), "dedupeId": format!("HW1::{key}::{at_s}"),
+            "hwSerial": "HW1", "package": BANK, "sourceId": "bank_1",
+            "appLabel": "Example Bank", "sourceType": "bank", "direction": "out",
+            "amountMinor": amount_minor, "scale": 2, "currency": "IDR", "category": "",
+            "classification": "normal", "timestampMs": at_s * 1000, "ruleId": "r1",
+        }))
+        .unwrap()
+    }
+
+    fn own_bill(key: &str, at_s: i64) -> LiabilityEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("le_pc_{key}"), "dedupeId": format!("HW1::{key}::{at_s}"),
+            "hwSerial": "HW1", "package": "com.example.later", "sourceId": "later_1",
+            "appLabel": "Example Later", "sourceType": "paylater", "eventType": "bill_paid",
+            "status": "unmatched_needs_review", "timestampMs": at_s * 1000, "ruleId": "r2",
+        }))
+        .unwrap()
+    }
+
+    /// A phone with two rows of its own, linked to the adb phone `HW1`.
+    async fn linked(
+        desk: &Desk,
+        heard: &Arc<Heard>,
+        vault: &Vault,
+    ) -> (Arc<Companion>, String, String, Arc<MoneyBook>) {
+        let (phone, pc_id, device, book) = connected(desk, heard, 2, |_| {}).await;
+        until("the phone's rows", || rows(vault) == 2).await;
+        assert!(desk.link.link_to(&device, "HW1"));
+        vault
+            .lock()
+            .unwrap()
+            .rekey_device(&companion_serial(&device), "HW1")
+            .unwrap();
+        (phone, pc_id, device, book)
+    }
+
+    fn keep_own(vault: &Vault, rows: Vec<StoredTransaction>, events: Vec<LiabilityEvent>) {
+        let mut vault = vault.lock().unwrap();
+        let tx = vault.transactions_vault_mut();
+        tx.transactions.extend(rows);
+        tx.liability_events.extend(events);
+        vault.save_transactions_vault().unwrap();
+    }
+
+    fn only_from_phone(vault: &Vault, device: &str) -> bool {
+        let mut vault = vault.lock().unwrap();
+        let sent = vault.money_sync_of(device).unwrap().from_phone;
+        let v = vault.transactions_vault();
+        v.transactions.iter().all(|t| sent.contains(&t.id))
+            && v.liability_events.iter().all(|e| sent.contains(&e.id))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn older_rows_go_to_the_phone_and_come_back_as_its_own() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, book) = linked(&desk, &heard, &vault).await;
+
+        // A hand-made bill link, another payment within the matching window of the bill, a
+        // hand-made class and a card with a name.
+        let mut paid = own_row("pay", 900, T0 - 9000);
+        paid.manual_classification = Some(TxClassification::DebtPayment);
+        paid.classification = TxClassification::DebtPayment;
+        paid.linked_liability_event_id = Some("le_pc_bill".into());
+        let near = own_row("near", 700, T0 - 5010);
+        let mut left_out = own_row("left", 800, T0 - 8000);
+        left_out.manual_classification = Some(TxClassification::Ignored);
+        left_out.classification = TxClassification::Ignored;
+        left_out.sub_account = Some("sa_pc".into());
+        let mut bill = own_bill("bill", T0 - 5000);
+        bill.manual_locked = true;
+        bill.status = LiabilityEventStatus::Linked;
+        bill.linked_tx_id = Some(paid.id.clone());
+        bill.resolved_amount_minor = Some(900);
+        bill.resolved_currency = Some("IDR".into());
+        bill.scale = Some(2);
+        keep_own(&vault, vec![paid, near, left_out], vec![bill]);
+        vault
+            .lock()
+            .unwrap()
+            .transactions_vault_mut()
+            .sub_account_nicknames
+            .insert("sa_pc".into(), "My card".into());
+        let status = desk.link.money_status("HW1");
+        assert_eq!((status.older, status.older_refused), (4, 0));
+
+        // Two clicks at once run it once.
+        let (a, b) = tokio::join!(
+            desk.link.add_older_money("HW1"),
+            desk.link.add_older_money("HW1")
+        );
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert_eq!(*heard.money_added.lock().unwrap(), [4]);
+        let linked_bill = |events: &[LiabilityEvent]| {
+            events.len() == 1
+                && events[0].status == LiabilityEventStatus::Linked
+                && events[0].resolved_amount_minor == Some(900)
+        };
+        until("the phone has the hand link and the name", || {
+            book.config().nicknames.len() == 1
+                && book.since(None, 0).items.iter().any(|i| {
+                    matches!(&i.record, MoneyRecord::Event(e)
+                        if linked_bill(std::slice::from_ref(e)))
+                })
+        })
+        .await;
+        live_update(&heard, &phone, &book, &_pc_id);
+        until("the rows come back", || only_from_phone(&vault, &device)).await;
+        {
+            let mut vault = vault.lock().unwrap();
+            assert!(vault.money_pending(&device).is_empty());
+            let v = vault.transactions_vault();
+            assert_eq!((v.transactions.len(), v.liability_events.len()), (5, 1));
+            assert!(linked_bill(&v.liability_events));
+            let by_amount = |a| v.transactions.iter().find(|t| t.amount_minor == a).unwrap();
+            assert_eq!(
+                v.liability_events[0].linked_tx_id,
+                Some(by_amount(900).id.clone())
+            );
+            assert_eq!(
+                by_amount(800).manual_classification,
+                Some(TxClassification::Ignored)
+            );
+            assert_eq!(by_amount(700).linked_liability_event_id, None);
+        }
+        let status = desk.link.money_status("HW1");
+        assert_eq!((status.older, status.older_refused), (0, 0));
+
+        // A second PC with an empty vault shows the same rows and sums.
+        let mut second = TransactionsVault::default();
+        let mut sync = PhoneMoneySync::default();
+        let from = companion_serial(&device);
+        let names = Names {
+            from: &from,
+            to: "HW1",
+        };
+        store_batch(&mut second, &mut sync, book.since(None, 0), &names, 0);
+        let shown = |v: &TransactionsVault| {
+            let mut rows: Vec<_> = v
+                .transactions
+                .iter()
+                .map(|t| (t.id.clone(), t.amount_minor, t.classification))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        assert_eq!(
+            shown(&second),
+            shown(vault.lock().unwrap().transactions_vault())
+        );
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_interrupted_add_is_finished_by_the_next_click() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, book) = linked(&desk, &heard, &vault).await;
+        // One row more than a message holds.
+        let old = (0..501).map(|i| own_row(&format!("old{i}"), 10 + i, T0 - 10_000 + i));
+        keep_own(&vault, old.collect(), Vec::new());
+        heard
+            .money_add_answers
+            .lock()
+            .unwrap()
+            .extend([None, Some(ActionResult::Failed)]);
+
+        assert!(desk.link.add_older_money("HW1").await.is_err());
+        assert_eq!(*heard.money_added.lock().unwrap(), [500, 1]);
+        until("the first message's rows", || {
+            desk.link.money_status("HW1").older == 1
+        })
+        .await;
+        desk.link.add_older_money("HW1").await.unwrap();
+        until("all rows", || {
+            rows(&vault) == 503 && only_from_phone(&vault, &device)
+        })
+        .await;
+        let mut seqs = 0;
+        let mut after = (None, 0);
+        loop {
+            let batch = book.since(after.0.clone(), after.1);
+            seqs += batch.items.len();
+            after = (Some(batch.epoch), batch.up_to);
+            if !batch.more {
+                break;
+            }
+        }
+        assert_eq!(seqs, 503);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn money_turned_off_offers_nothing_and_a_refusal_keeps_the_rows() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, pc_id, device, _book) = linked(&desk, &heard, &vault).await;
+        keep_own(&vault, vec![own_row("old", 900, T0 - 100)], Vec::new());
+
+        // The switch went off as the message was on its way.
+        heard
+            .money_add_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(ActionResult::NotAllowed));
+        let said = desk.link.add_older_money("HW1").await.unwrap_err();
+        assert!(said.contains("turned off"), "{said}");
+        let sync = vault.lock().unwrap().money_sync_of(&device).unwrap();
+        assert!(sync.sent.is_empty());
+        assert_eq!(rows(&vault), 3);
+        assert_eq!(desk.link.money_status("HW1").older, 1);
+
+        let heard_pc = pc_id.clone();
+        phone.set_sharing(vec![PcSharing {
+            pc_id,
+            notifications: true,
+            money: false,
+            photos: true,
+        }]);
+        until("the rule", || {
+            desk.link.data_rules(&device).is_some_and(|r| !r.money)
+        })
+        .await;
+        assert_eq!(desk.link.money_status("HW1").older, 0);
+        assert!(desk.link.add_older_money("HW1").await.is_err());
+        assert_eq!(heard.money_added.lock().unwrap().len(), 1);
+
+        // Nor while this PC's own rows are hidden.
+        phone.set_sharing(vec![PcSharing {
+            pc_id: heard_pc,
+            notifications: true,
+            money: true,
+            photos: true,
+        }]);
+        until("the offer", || desk.link.money_status("HW1").older == 1).await;
+        let hidden = NotificationStorageConfig {
+            history_enabled: false,
+            transaction_retention: anyleap_proto::money::types::TransactionRetention::Forever,
+            ..Default::default()
+        };
+        vault.lock().unwrap().apply_config(hidden, T0).unwrap();
+        assert_eq!(desk.link.money_status("HW1").older, 0);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_version_9_phone_with_a_full_book_is_offered_rows() {
+        for proto in [8, 9] {
+            let desk = desk();
+            let vault = vault_for(&desk);
+            let (mut phone, device) = raw_phone(&desk, proto).await;
+            say(&mut phone, rules(true, None)).await;
+            say(&mut phone, PhoneMsg::MoneyConfig(config())).await;
+            let batch = |more| PhoneMsg::MoneyBatch {
+                epoch: "e1".into(),
+                from: 0,
+                items: Vec::new(),
+                up_to: 0,
+                more,
+            };
+            say(&mut phone, batch(true)).await;
+            until("the first part", || {
+                vault
+                    .lock()
+                    .unwrap()
+                    .money_sync_of(&device)
+                    .is_some_and(|s| s.epoch.is_some() && s.config.is_some())
+            })
+            .await;
+            assert!(desk.link.link_to(&device, "HW1"));
+            keep_own(&vault, vec![own_row("old", 900, T0)], Vec::new());
+            // The first sync is not over yet.
+            assert_eq!(desk.link.money_status("HW1").older, 0, "proto {proto}");
+            say(&mut phone, batch(false)).await;
+            until("the rest", || {
+                vault
+                    .lock()
+                    .unwrap()
+                    .money_sync_of(&device)
+                    .is_some_and(|s| s.complete)
+            })
+            .await;
+            let offered = usize::from(proto == 9);
+            assert_eq!(
+                desk.link.money_status("HW1").older,
+                offered,
+                "proto {proto}"
+            );
+            if proto == 8 {
+                assert!(desk.link.add_older_money("HW1").await.is_err());
+                let frames = money_frames(&mut phone).await;
+                assert!(
+                    !frames
+                        .iter()
+                        .any(|m| matches!(m, PhoneMsg::AddMoney { .. })),
+                    "{frames:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_status_is_of_the_newest_pairing_of_a_phone_paired_twice() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let (old, old_device) = raw_v8(&desk).await;
+        assert!(desk.link.link_to(&old_device, "HW1"));
+        drop(old);
+        desk.link.server().unwrap().disconnect(&old_device);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (mut new, device) = raw_v8(&desk).await;
+        say(&mut new, rules(true, None)).await;
+        say(
+            &mut new,
+            PhoneMsg::MoneyBatch {
+                epoch: "e1".into(),
+                from: 0,
+                items: Vec::new(),
+                up_to: 0,
+                more: false,
+            },
+        )
+        .await;
+        until("the new pairing's batch", || {
+            vault.lock().unwrap().money_sync_of(&device).is_some()
+        })
+        .await;
+        assert!(desk.link.link_to(&device, "HW1"));
+        assert_eq!(desk.link.money_status("HW1").state, "synced");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

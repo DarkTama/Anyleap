@@ -344,6 +344,12 @@ pub fn cap_money_config(mut cfg: MoneyConfigWire) -> MoneyConfigWire {
     cfg
 }
 
+/// Whether rows a PC sends fit one message. They are taken whole or not at all: the PC splits.
+pub fn within_batch_limits(records: &[MoneyRecord]) -> bool {
+    records.len() <= MAX_BATCH_ITEMS
+        && serde_json::to_vec(records).is_ok_and(|v| v.len() <= MAX_BATCH_BYTES)
+}
+
 /// Applies the limits to a batch from the other side (a PC never sends one, but a receiver
 /// does not trust the sender): too many items, or text over the usual limits, are cut.
 pub fn cap_batch(mut batch: MoneyBatch) -> MoneyBatch {

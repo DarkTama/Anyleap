@@ -1579,3 +1579,189 @@ fn linked_pair() -> (TransactionsVault, PhoneMoneySync) {
     vault.liability_events.push(old_ev);
     (vault, PhoneMoneySync::default())
 }
+
+/// What this PC knows of the phone once its first sync is over.
+fn synced(retention: TransactionRetention) -> PhoneMoneySync {
+    PhoneMoneySync {
+        epoch: Some("e1".into()),
+        complete: true,
+        config: Some(MoneyConfigWire {
+            retention,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn older(vault: &TransactionsVault, sync: &PhoneMoneySync) -> Older {
+    older_rows(vault, sync, TO, FROM, T0 + 600)
+}
+
+fn ids(o: &Older) -> Vec<&str> {
+    o.rows.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn only_rows_of_this_phone_it_does_not_have_are_offered_oldest_first() {
+    let mut vault = TransactionsVault::default();
+    let at = |mut t: StoredTransaction, s: i64| {
+        t.timestamp_ms = s * 1000;
+        t
+    };
+    let mut other = tx("other", "HW2::k::1700000000", 1);
+    other.hw_serial = "HW2".into();
+    vault.transactions.extend(vec![
+        at(tx("late", "HW1::a::1700000009", 1), T0 + 9),
+        at(tx("early", "HW1::b::1700000001::2", 2), T0 + 1),
+        // Sent by an older pairing of this phone: the current one does not have it.
+        at(tx("old_pairing", "HW1::c::1700000002", 3), T0 + 2),
+        tx("phones", "HW1::d::1700000003", 4),
+        tx("sent", "HW1::e::1700000004", 5),
+        other,
+    ]);
+    vault.liability_events = vec![event("bill", "HW1::f::1700000005")];
+    let mut sync = synced(TransactionRetention::Forever);
+    sync.from_phone.insert("phones".into());
+    sync.sent.insert("sent".into());
+    let o = older(&vault, &sync);
+    assert_eq!(ids(&o), ["early", "old_pairing", "bill", "late"]);
+    assert_eq!(o.refused, 0);
+    // The phone's name, no reuse number, and no id of this PC.
+    let MoneyRecord::Tx(first) = &o.rows[0].record else {
+        panic!("a transaction");
+    };
+    assert_eq!(first.dedupe_id, "companion-dev1::b::1700000001");
+    assert_eq!(first.hw_serial, FROM);
+    assert_ne!(first.id, "early");
+}
+
+#[test]
+fn rows_the_phone_cannot_take_are_counted_and_not_sent() {
+    let mut vault = TransactionsVault::default();
+    let mut ancient = tx("ancient", "HW1::a::1600000000", 1);
+    ancient.timestamp_ms = (T0 - 400 * 86_400) * 1000;
+    vault.transactions.extend(vec![
+        ancient,
+        tx("odd", "no identity", 2),
+        tx("ok", "HW1::b::1700000001", 3),
+    ]);
+    let o = older(&vault, &synced(TransactionRetention::OneYear));
+    assert_eq!((ids(&o), o.refused), (vec!["ok"], 2));
+    // Without the phone's settings nothing is judged.
+    let mut unknown = synced(TransactionRetention::OneYear);
+    unknown.config = None;
+    assert_eq!(older(&vault, &unknown).rows.len(), 0);
+}
+
+#[test]
+fn a_phone_row_takes_the_place_of_a_twin_with_a_reuse_number() {
+    let mut vault = TransactionsVault::default();
+    vault
+        .transactions
+        .extend(vec![tx("pc", "HW1::a::1700000001::2", 7)]);
+    let mut sync = PhoneMoneySync::default();
+    let phone = tx("tx_phone", "companion-dev1::a::1700000001", 7);
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e1", 1, false, vec![MoneyRecord::Tx(phone)]),
+    );
+    assert_eq!(vault.transactions.len(), 1);
+    assert_eq!(vault.transactions[0].id, "tx_phone");
+}
+
+#[test]
+fn what_was_sent_is_forgotten_with_its_row_and_with_the_phones_book() {
+    let mut vault = TransactionsVault::default();
+    vault
+        .transactions
+        .extend(vec![tx("pc", "HW1::a::1700000001", 7)]);
+    let mut sync = PhoneMoneySync::default();
+    store(&mut vault, &mut sync, batch("e1", 0, true, Vec::new()));
+    assert!(!sync.complete);
+    store(&mut vault, &mut sync, batch("e1", 0, false, Vec::new()));
+    assert!(sync.complete);
+    sync.sent = ["pc".to_string(), "gone".to_string()].into();
+    assert!(trim(&mut vault, &mut sync));
+    assert_eq!(sync.sent.len(), 1);
+    store(&mut vault, &mut sync, batch("e2", 0, true, Vec::new()));
+    assert!(sync.sent.is_empty() && !sync.complete);
+}
+
+#[test]
+fn a_sync_state_saved_before_these_fields_loads() {
+    let old = r#"{"epoch":"e1","seq":3,"fromPhone":["a"]}"#;
+    let sync: PhoneMoneySync = serde_json::from_str(old).unwrap();
+    assert!(sync.sent.is_empty() && !sync.complete);
+    assert_eq!(sync.from_phone.len(), 1);
+}
+
+/// What a click would do with a copy of a real transactions file: counts only, never a write.
+/// `ANYLEAP_MONEY_DRYRUN=<copy> cargo test -p anyleap --lib --locked dry_run -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn dry_run_of_a_transactions_file_copy() {
+    let Some(path) = std::env::var_os("ANYLEAP_MONEY_DRYRUN") else {
+        return;
+    };
+    let read = crate::phone_hub::vault::read_transactions_file(path.as_ref());
+    // No error text: it could quote the file.
+    let Ok((vault, syncs)) = read else {
+        panic!("the file cannot be read");
+    };
+    // The current pairing is the one heard from last.
+    let (device, sync) = syncs
+        .iter()
+        .max_by_key(|(_, s)| s.last_batch_ms)
+        .expect("no phone has sent Money to this file");
+    let all: Vec<(&String, &String)> = vault
+        .transactions
+        .iter()
+        .map(|t| (&t.id, &t.hw_serial))
+        .chain(vault.liability_events.iter().map(|e| (&e.id, &e.hw_serial)))
+        .collect();
+    let serial = all
+        .iter()
+        .find(|(id, _)| sync.from_phone.contains(*id))
+        .map(|(_, hw)| hw.as_str())
+        .expect("no row came from the phone");
+    let phone = crate::phone_link::linking::companion_serial(device);
+    let now = now_ms() / 1000;
+    let older = older_rows(&vault, sync, serial, &phone, now);
+    let book = MoneyBook::open(None, phone.clone()).unwrap();
+    let retention = sync.config.as_ref().map(|c| c.retention);
+    book.set_config(MoneyConfigWire {
+        retention: retention.unwrap_or_default(),
+        ..Default::default()
+    });
+    let held = || {
+        let (mut rows, mut epoch, mut seq) = (0, None, 0);
+        loop {
+            let b = book.since(epoch, seq);
+            rows += b.items.len();
+            (epoch, seq) = (Some(b.epoch), b.up_to);
+            if !b.more {
+                break rows;
+            }
+        }
+    };
+    println!("rows: {}", all.len());
+    let from_phone = all.iter().filter(|(id, _)| sync.from_phone.contains(*id));
+    println!("from the phone: {}", from_phone.count());
+    println!("candidates: {}", older.rows.len() + older.refused);
+    println!("accepted: {}", older.rows.len());
+    println!("refused: {}", older.refused);
+    for run in ["one run", "a second run"] {
+        let mut at = 0;
+        while at < older.rows.len() {
+            let n = next_message(&older.rows[at..]).max(1);
+            let message = older.rows[at..at + n].iter().map(|r| r.record.clone());
+            assert!(
+                book.add_older(message.collect(), now).is_ok(),
+                "the book refused"
+            );
+            at += n;
+        }
+        println!("in the book after {run}: {}", held());
+    }
+}

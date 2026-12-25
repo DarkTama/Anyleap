@@ -11,6 +11,7 @@ use super::server::ServerEvent;
 use super::store::now_ms;
 use super::{PhoneLink, PhoneStatus};
 use crate::phone_hub::vault::VaultStore;
+use anyleap_proto::money::import::{identity_of, importable};
 use anyleap_proto::money::matching::recompute_matches;
 use anyleap_proto::money::retention::{enforce_transactions_capacity, prune_expired_transactions};
 use anyleap_proto::money::types::{
@@ -18,10 +19,11 @@ use anyleap_proto::money::types::{
     TransactionsVault, TxClassification,
 };
 use anyleap_proto::money::wire::{
-    cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire, MoneyOp, MoneyRecord,
+    cap_batch, cap_money_config, within_batch_limits, MoneyBatch, MoneyConfigWire, MoneyOp,
+    MoneyRecord, MAX_BATCH_BYTES, MAX_BATCH_ITEMS,
 };
 use anyleap_proto::notif::ActionResult;
-use anyleap_proto::phone::{DataRulesWire, PhoneMsg, DATA_RULES_PROTO};
+use anyleap_proto::phone::{DataRulesWire, PhoneMsg, ADD_MONEY_PROTO, DATA_RULES_PROTO};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -49,6 +51,12 @@ pub struct PhoneMoneySync {
     /// Ids of the rows that came from the phone (transactions and events).
     #[serde(default)]
     pub from_phone: BTreeSet<String>,
+    /// Rows of this PC the phone has taken (`AddMoney`): not offered again.
+    #[serde(default)]
+    pub sent: BTreeSet<String>,
+    /// This book's changes have all arrived once: what is not from the phone by now is only here.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// Per phone (by device id), as saved next to the rows.
@@ -72,21 +80,6 @@ impl Names<'_> {
 
 /// The question to ask the phone next: its epoch and the last change stored.
 pub type Ask = (Option<String>, u64);
-
-/// The identity a dedupe id stands for: `serial::key::unix`, without a reuse number.
-fn identity_of(dedupe: &str) -> &str {
-    let mut parts = dedupe.rsplitn(2, "::");
-    match (parts.next(), parts.next()) {
-        (Some(last), Some(rest))
-            if rest.matches("::").count() >= 2
-                && last.len() <= 4
-                && last.parse::<u32>().is_ok() =>
-        {
-            rest
-        }
-        _ => dedupe,
-    }
-}
 
 /// The PC row a phone row replaces: one of its identity with the same figures, else one nobody
 /// corrected by hand. A corrected row with other figures stays as it is.
@@ -295,13 +288,15 @@ pub fn merge_records(
     let mut tx_twins: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, t) in vault.transactions.iter().enumerate() {
         if !sync.from_phone.contains(&t.id) {
-            tx_twins.entry(t.dedupe_id.clone()).or_default().push(i);
+            let identity = identity_of(&t.dedupe_id).to_string();
+            tx_twins.entry(identity).or_default().push(i);
         }
     }
     let mut ev_twins: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, e) in vault.liability_events.iter().enumerate() {
         if !sync.from_phone.contains(&e.id) {
-            ev_twins.entry(e.dedupe_id.clone()).or_default().push(i);
+            let identity = identity_of(&e.dedupe_id).to_string();
+            ev_twins.entry(identity).or_default().push(i);
         }
     }
     let mut tx_renamed: HashMap<String, String> = HashMap::new();
@@ -477,9 +472,10 @@ fn forget_dead_ids(vault: &TransactionsVault, sync: &mut PhoneMoneySync) -> bool
         .map(|t| t.id.as_str())
         .chain(vault.liability_events.iter().map(|e| e.id.as_str()))
         .collect();
-    let known = sync.from_phone.len();
+    let known = (sync.from_phone.len(), sync.sent.len());
     sync.from_phone.retain(|id| alive.contains(id.as_str()));
-    sync.from_phone.len() != known
+    sync.sent.retain(|id| alive.contains(id.as_str()));
+    (sync.from_phone.len(), sync.sent.len()) != known
 }
 
 /// Age the rows out, each by the retention of whoever owns it: a phone's rows by what that
@@ -549,7 +545,14 @@ pub fn store_batch(
     }
     let went_down = sync.epoch.as_deref() == Some(batch.epoch.as_str()) && batch.up_to < sync.seq;
     let had_rows = !batch.items.is_empty();
-    let moved = sync.epoch.as_deref() != Some(batch.epoch.as_str()) || sync.seq != batch.up_to;
+    let new_book = sync.epoch.as_deref() != Some(batch.epoch.as_str());
+    if new_book {
+        sync.sent.clear();
+        sync.complete = false;
+    }
+    let completed = !batch.more && !sync.complete;
+    sync.complete |= !batch.more;
+    let moved = new_book || sync.seq != batch.up_to || completed;
     let records = batch.items.into_iter().map(|i| i.record).collect();
     merge_records(vault, sync, records, names);
     sync.epoch = Some(batch.epoch);
@@ -664,6 +667,7 @@ pub fn owner_of<'a>(syncs: &'a PhoneSyncs, id: &str) -> Option<&'a str> {
 pub fn forget_rows(syncs: &mut PhoneSyncs, gone: impl Fn(&str) -> bool) {
     for sync in syncs.values_mut() {
         sync.from_phone.retain(|id| !gone(id));
+        sync.sent.retain(|id| !gone(id));
         sync.pending.retain(|op| match op {
             MoneyOp::Classify { tx, .. } => !gone(tx),
             MoneyOp::Resolve { event, .. } => !gone(event),
@@ -672,12 +676,139 @@ pub fn forget_rows(syncs: &mut PhoneSyncs, gone: impl Fn(&str) -> bool) {
     }
 }
 
+/// A row of this PC the phone's book does not have, as it is sent.
+pub struct OlderRow {
+    /// This PC's id for it.
+    pub id: String,
+    sub_account: Option<String>,
+    timestamp_ms: i64,
+    pub record: MoneyRecord,
+}
+
+/// What a click would send (oldest first), and how many rows the phone cannot take.
+#[derive(Default)]
+pub struct Older {
+    pub rows: Vec<OlderRow>,
+    pub refused: usize,
+}
+
+/// The rows kept under `serial` that did not come from this pairing of the phone and have not
+/// been sent to it. `phone` is the phone's own name for itself (`companion-<device id>`).
+pub fn older_rows(
+    vault: &TransactionsVault,
+    sync: &PhoneMoneySync,
+    serial: &str,
+    phone: &str,
+    now_unix: i64,
+) -> Older {
+    let Some(retention) = sync.config.as_ref().map(|c| c.retention) else {
+        return Older::default();
+    };
+    let back = Names {
+        from: serial,
+        to: phone,
+    };
+    let mine = |hw: &str, id: &String| {
+        hw == serial && !sync.from_phone.contains(id) && !sync.sent.contains(id)
+    };
+    let txs = vault
+        .transactions
+        .iter()
+        .filter(|t| mine(&t.hw_serial, &t.id))
+        .map(|t| {
+            let record = MoneyRecord::Tx(StoredTransaction {
+                dedupe_id: back.dedupe(identity_of(&t.dedupe_id)),
+                hw_serial: phone.to_string(),
+                similarity_hash: None,
+                ..t.clone()
+            });
+            (&t.id, &t.sub_account, t.timestamp_ms, record)
+        });
+    let events = vault
+        .liability_events
+        .iter()
+        .filter(|e| mine(&e.hw_serial, &e.id))
+        .map(|e| {
+            let record = MoneyRecord::Event(LiabilityEvent {
+                dedupe_id: back.dedupe(identity_of(&e.dedupe_id)),
+                hw_serial: phone.to_string(),
+                ..e.clone()
+            });
+            (&e.id, &e.sub_account, e.timestamp_ms, record)
+        });
+    let mut older = Older::default();
+    for (id, sub_account, timestamp_ms, record) in txs.chain(events) {
+        // What goes out is the cleaned record: no id of this PC crosses the link.
+        match importable(&record, phone, retention, now_unix) {
+            Some(record) => older.rows.push(OlderRow {
+                id: id.clone(),
+                sub_account: sub_account.clone(),
+                timestamp_ms,
+                record,
+            }),
+            None => older.refused += 1,
+        }
+    }
+    older
+        .rows
+        .sort_by(|a, b| (a.timestamp_ms, &a.id).cmp(&(b.timestamp_ms, &b.id)));
+    older
+}
+
+/// The rows of one `AddMoney`, as many as fit, from the front of `rows`.
+fn next_message(rows: &[OlderRow]) -> usize {
+    let mut bytes = 2;
+    rows.iter()
+        .take(MAX_BATCH_ITEMS)
+        .take_while(|r| {
+            bytes += serde_json::to_vec(&r.record).map_or(0, |v| v.len() + 1);
+            bytes <= MAX_BATCH_BYTES
+        })
+        .count()
+}
+
+/// The phone took `rows`: they are not offered again, and the names this PC gave their cards
+/// follow them as corrections.
+pub fn sent_rows(vault: &TransactionsVault, sync: &mut PhoneMoneySync, rows: &[OlderRow]) {
+    let alive: HashSet<&str> = vault
+        .transactions
+        .iter()
+        .map(|t| t.id.as_str())
+        .chain(vault.liability_events.iter().map(|e| e.id.as_str()))
+        .collect();
+    let phone_names: HashSet<String> = sync
+        .config
+        .iter()
+        .flat_map(|c| c.nicknames.iter().map(|n| n.sub_account.clone()))
+        .collect();
+    let keys: BTreeSet<&String> = rows.iter().filter_map(|r| r.sub_account.as_ref()).collect();
+    for key in keys {
+        if let Some(name) = vault.sub_account_nicknames.get(key) {
+            if !phone_names.contains(key) {
+                let op = MoneyOp::Nickname {
+                    sub_account: key.clone(),
+                    name: Some(name.clone()),
+                };
+                queue(sync, op);
+            }
+        }
+    }
+    sync.sent.extend(
+        rows.iter()
+            .filter(|r| alive.contains(r.id.as_str()))
+            .map(|r| r.id.clone()),
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // The link side: asking the phone, storing what it answers, and sending corrections.
 // ---------------------------------------------------------------------------------------
 
 /// The first protocol version that has Money.
 const MONEY_PROTO: u32 = 6;
+
+/// How long the phone has to take one message of older rows and save its book.
+const ADD_MONEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a correction the phone did not take waits before the next try.
 const MONEY_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -711,6 +842,8 @@ pub(super) struct MoneyLink {
     retrying: Mutex<HashSet<String>>,
     /// What went out on each phone's current connection: it is not sent again on it.
     sent: Mutex<HashMap<String, Vec<MoneyOp>>>,
+    /// The phones older rows are being sent to: a second click does not run it again.
+    adding: Mutex<HashSet<String>>,
 }
 
 /// What `MoneyView` says about the phone behind a serial.
@@ -728,6 +861,12 @@ pub struct PhoneMoneyStatus {
     pub source_apps: Option<usize>,
     /// Corrections made here that the phone has not taken yet.
     pub pending: usize,
+    /// Rows of the phone only this PC has that can be added to it, when it can be done now.
+    pub older: usize,
+    /// Rows only this PC has that the phone cannot take.
+    pub older_refused: usize,
+    /// They are being sent.
+    pub adding: bool,
 }
 
 impl PhoneMoneyStatus {
@@ -739,6 +878,9 @@ impl PhoneMoneyStatus {
             phone_has_sources: false,
             source_apps: None,
             pending: 0,
+            older: 0,
+            older_refused: 0,
+            adding: false,
         }
     }
 }
@@ -1139,17 +1281,97 @@ impl PhoneLink {
         }
     }
 
+    /// The phone can be sent this PC's older rows now.
+    fn takes_older(&self, device_id: &str) -> bool {
+        self.server()
+            .and_then(|s| s.peer_proto(device_id))
+            .is_some_and(|v| v >= ADD_MONEY_PROTO)
+            && self.data_rules(device_id).is_some_and(|r| r.money)
+    }
+
+    fn older_of(&self, device_id: &str) -> Option<Older> {
+        let (serial, phone) = (self.identity_for(device_id), companion_serial(device_id));
+        self.with_vault(|v| v.money_older(device_id, &serial, &phone, now_ms() / 1000))
+            .flatten()
+    }
+
+    /// Send the rows only this PC has to the phone behind `serial`, one message at a time.
+    pub(crate) async fn add_older_money(self: &Arc<Self>, serial: &str) -> Result<(), String> {
+        let device_id = self
+            .phone_for(serial)
+            .ok_or("The phone is not connected.")?
+            .device_id;
+        if !self.money.adding.lock().unwrap().insert(device_id.clone()) {
+            return Ok(());
+        }
+        let sent = self.send_older(&device_id).await;
+        self.money.adding.lock().unwrap().remove(&device_id);
+        (self.notify)(ServerEvent::MoneyStored {
+            device_id: device_id.clone(),
+        });
+        // The names of the added cards wait as corrections.
+        self.send_later(&device_id);
+        sent
+    }
+
+    async fn send_older(self: &Arc<Self>, device_id: &str) -> Result<(), String> {
+        const NOT_TAKEN: &str = "The phone did not take them. Try again.";
+        const OFF: &str = "Money is turned off for this PC on the phone.";
+        let (link, d) = (Arc::clone(self), device_id.to_string());
+        let older = tokio::task::spawn_blocking(move || link.older_of(&d))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(NOT_TAKEN)?;
+        let mut rows = older.rows;
+        while !rows.is_empty() {
+            if !self.takes_older(device_id) {
+                return Err(NOT_TAKEN.into());
+            }
+            let rest = rows.split_off(next_message(&rows).max(1));
+            let records: Vec<MoneyRecord> = rows.iter().map(|r| r.record.clone()).collect();
+            debug_assert!(within_batch_limits(&records));
+            let answer = self
+                .ask_answered(
+                    device_id,
+                    |id| PhoneMsg::AddMoney { id, records },
+                    ADD_MONEY_TIMEOUT,
+                )
+                .await;
+            match answer {
+                Ok(Some(ActionResult::Ok)) => {}
+                Ok(Some(ActionResult::NotAllowed)) => return Err(OFF.into()),
+                _ => return Err(NOT_TAKEN.into()),
+            }
+            let d = device_id.to_string();
+            self.vault_blocking(move |v| v.money_older_sent(&d, &rows))
+                .await
+                .and_then(Result::ok)
+                .ok_or("This PC could not save its Money. Try again.")?;
+            rows = rest;
+        }
+        Ok(())
+    }
+
     /// What `MoneyView` says about the phone whose rows carry `serial`.
     pub(crate) fn money_status(&self, serial: &str) -> PhoneMoneyStatus {
         let none = PhoneMoneyStatus::none();
-        let connected = self.phones();
-        let Some(PhoneStatus { phone, connected }) = connected.into_iter().find(|p| {
-            self.identity_for(&p.phone.device_id) == serial
-                || companion_serial(&p.phone.device_id) == serial
-                || p.phone.hw_serial.as_deref() == Some(serial)
-        }) else {
+        // Resolved as the other commands do: of two pairings of one phone, the newest.
+        let Some(device_id) = self.phone_for(serial).map(|p| p.device_id) else {
             return none;
         };
+        let Some(PhoneStatus { phone, connected }) = self
+            .phones()
+            .into_iter()
+            .find(|p| p.phone.device_id == device_id)
+        else {
+            return none;
+        };
+        let older = connected
+            .then(|| self.takes_older(&device_id))
+            .filter(|&takes| takes)
+            .and_then(|_| self.older_of(&device_id))
+            .unwrap_or_default();
         let (last_batch, source_apps, pending) = self
             .with_vault(|v| v.money_overview_of(&phone.device_id))
             .flatten()
@@ -1180,6 +1402,9 @@ impl PhoneLink {
             phone_has_sources: has_sources,
             source_apps,
             pending,
+            older: older.rows.len(),
+            older_refused: older.refused,
+            adding: self.money.adding.lock().unwrap().contains(&device_id),
         }
     }
 
@@ -1197,6 +1422,12 @@ pub async fn phone_link_money_status(app: tauri::AppHandle, serial: String) -> P
     })
     .await
     .unwrap_or_else(|_| PhoneMoneyStatus::none())
+}
+
+/// The card's button: add this PC's older rows to the phone.
+#[tauri::command]
+pub async fn phone_link_money_add(app: tauri::AppHandle, serial: String) -> Result<(), String> {
+    super::state(&app)?.add_older_money(&serial).await
 }
 
 #[cfg(test)]

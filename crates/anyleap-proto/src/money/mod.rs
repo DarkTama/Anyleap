@@ -2,6 +2,7 @@
 //! parsing, transfer matching and the stored data types. No I/O, no clock, no platform code.
 
 pub mod book;
+pub mod import;
 pub mod matching;
 pub mod parse;
 pub mod retention;
@@ -31,5 +32,7 @@ pub(crate) fn sha256_hex_parts(parts: &[&[u8]]) -> String {
 }
 #[cfg(test)]
 mod book_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod tests;

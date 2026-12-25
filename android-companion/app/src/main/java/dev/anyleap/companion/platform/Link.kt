@@ -46,6 +46,7 @@ import uniffi.anyleap_proto.LinkState
 import uniffi.anyleap_proto.MoneyBatch
 import uniffi.anyleap_proto.MoneyConfigWire
 import uniffi.anyleap_proto.MoneyOp
+import uniffi.anyleap_proto.MoneyRecord
 import uniffi.anyleap_proto.MoneySourceConfig
 import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
@@ -214,6 +215,9 @@ class Link(
 
     override fun onCorrectMoney(pcId: String, id: UInt, op: MoneyOp) =
         answerMoney("correct_money", pcId, id) { money.value.correct(op) }
+
+    override fun onAddMoney(pcId: String, id: UInt, records: List<MoneyRecord>) =
+        answerMoney("add_money", pcId, id) { money.value.addOlder(records) }
 
     /** Called on a link thread: handed over, never answered from here. */
     override fun onTransfer(transfer: ULong, state: TransferState) = transfers.value.onTransfer(transfer, state)

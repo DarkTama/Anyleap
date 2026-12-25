@@ -73,7 +73,7 @@ jobs:
               MoneyAppSources LargeIncomeLimit SubAccountNickname MoneyPeriod MoneyFilter MoneyDirectionFilter \
               MoneyRow MoneyRowKind MoneySummary DayTotals CategoryShare StoredTransaction LiabilityEvent \
               MoneySourceConfig TransactionRetention TxClassification \
-              onMoneySince onSetMoneySources onCorrectMoney sendMoneyBatch setMoneyConfig \
+              onMoneySince onSetMoneySources onCorrectMoney onAddMoney addOlder sendMoneyBatch setMoneyConfig \
               sendFile sendText cancelTransfer answerFile answerBytes answerList answerNot acceptFile confirmFile \
               setMediaAccess canTransfer onAddress onNote onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
               TransferState MediaItemWire MediaMode \
