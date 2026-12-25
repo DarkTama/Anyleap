@@ -1230,7 +1230,11 @@ fn qr_hosts_skip_non_private_interfaces() {
 async fn next_event(events: &mut broadcast::Receiver<ServerEvent>) -> ServerEvent {
     loop {
         let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
-        if !matches!(event, ServerEvent::Status(_) | ServerEvent::Rtt(_)) {
+        // The rules lead every version 8 connection.
+        if !matches!(
+            event,
+            ServerEvent::Status(_) | ServerEvent::Rtt(_) | ServerEvent::DataRules { .. }
+        ) {
             return event;
         }
     }
@@ -2896,9 +2900,12 @@ mod money_link {
     use crate::phone_link::money_sources::CopyReport;
     use anyleap_proto::money::book::MoneyBook;
     use anyleap_proto::money::types::{MoneySourceConfig, MoneySourceType, TxClassification};
+    use anyleap_proto::money::types::{StoredTransaction, TxDirection};
     use anyleap_proto::money::wire::{
         MoneyAppSources, MoneyConfigWire, MoneyNoticeWire, MoneyOp, MoneyRecord,
     };
+    use anyleap_proto::money::wire::{MoneyBatch, MoneyItem};
+    use anyleap_proto::phone::DataRulesWire;
 
     const BANK: &str = "com.example.bank";
     const T0: i64 = 1_700_000_000;
@@ -3046,6 +3053,210 @@ mod money_link {
         let status = desk.link.money_status(&companion_serial(&device));
         assert!(status.phone_has_sources);
         assert_eq!(serde_json::to_value(&status).unwrap()["sourceApps"], 1);
+    }
+
+    /// A version 8 phone made by hand, so the frames this PC sends can be counted.
+    async fn raw_v8(desk: &Desk) -> (Phone, String) {
+        let (_, t, _) = desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let first = PhoneMsg::Hello {
+            proto: 8,
+            device_id: phone_id(&id),
+            name: "Stand-in".into(),
+            proof: token(&t),
+            app: None,
+        };
+        let (r, phone) = dial(desk.addr.port(), &id, first).await;
+        assert!(welcomed(r));
+        (phone, phone_id(&id))
+    }
+
+    /// The Money frames this PC sends before it goes quiet.
+    async fn money_frames(phone: &mut Phone) -> Vec<PhoneMsg> {
+        let mut heard = Vec::new();
+        while let Ok(Ok(Some(msg))) = timeout(
+            Duration::from_millis(600),
+            read_frame::<_, PhoneMsg>(&mut phone.recv),
+        )
+        .await
+        {
+            if matches!(
+                msg,
+                PhoneMsg::MoneySince { .. } | PhoneMsg::CorrectMoney { .. }
+            ) {
+                heard.push(msg);
+            }
+        }
+        heard
+    }
+
+    async fn say(phone: &mut Phone, msg: PhoneMsg) {
+        write_frame(&mut phone.send, &msg).await.unwrap();
+    }
+
+    fn rules(money: bool, history_days: Option<u16>) -> PhoneMsg {
+        PhoneMsg::DataRules(DataRulesWire {
+            notifications: true,
+            money,
+            photos: false,
+            history_days,
+        })
+    }
+
+    fn shown_rules(desk: &Desk) -> serde_json::Value {
+        serde_json::to_value(&desk.link.companion_phones()[0].info).unwrap()["rules"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_phone_that_holds_money_back_is_not_asked_until_it_sends_it_again() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let (mut phone, device) = raw_v8(&desk).await;
+        let serial = companion_serial(&device);
+        // A version 8 phone is asked only once it says it sends Money.
+        assert_eq!(money_frames(&mut phone).await, []);
+        assert!(shown_rules(&desk).is_null(), "unknown until the phone says");
+        say(&mut phone, rules(false, None)).await;
+        desk.link.money_resync();
+        assert_eq!(money_frames(&mut phone).await, []);
+        assert_eq!(desk.link.money_status(&serial).state, "notSent");
+        assert_eq!(
+            shown_rules(&desk),
+            serde_json::json!({
+                "notifications": true, "money": false, "photos": false, "history_days": null,
+            })
+        );
+        // A correction waits without being sent.
+        {
+            let mut vault = vault.lock().unwrap();
+            let batch = MoneyBatch {
+                epoch: "e".into(),
+                from: 0,
+                items: vec![MoneyItem {
+                    seq: 1,
+                    record: MoneyRecord::Tx(made_up_row(&serial)),
+                }],
+                up_to: 1,
+                more: false,
+            };
+            let names = crate::phone_link::money::Names {
+                from: &serial,
+                to: &serial,
+            };
+            vault
+                .store_money_batch(&device, &names, batch, T0 * 1000)
+                .unwrap();
+            vault
+                .correct_phone_row("row1", |tx| MoneyOp::Classify {
+                    tx: tx.into(),
+                    class: Some(TxClassification::Ignored),
+                })
+                .unwrap();
+        }
+        desk.link.set_money_retry(Duration::from_millis(50));
+        desk.link.send_corrections(&device).await;
+        // Nothing keeps trying while the phone holds Money back.
+        until("no retry timer", || !desk.link.money_retrying(&device)).await;
+        assert_eq!(money_frames(&mut phone).await, []);
+        assert_eq!(vault.lock().unwrap().money_pending(&device).len(), 1);
+
+        // On: one question, from the cursor, and the correction.
+        say(&mut phone, rules(true, None)).await;
+        let heard = money_frames(&mut phone).await;
+        let asks = heard
+            .iter()
+            .filter(|m| matches!(m, PhoneMsg::MoneySince { seq: 1, .. }))
+            .count();
+        assert_eq!((asks, heard.len()), (1, 2), "{heard:?}");
+        assert_ne!(desk.link.money_status(&serial).state, "notSent");
+        // Said again, as after a change of another rule: nothing more is asked.
+        say(&mut phone, rules(true, Some(7))).await;
+        assert_eq!(money_frames(&mut phone).await, []);
+    }
+
+    /// The phone's notifications follow its rules on the same link, so what they decide must
+    /// be in the vault by the time the rules are known.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_block_is_in_place_as_soon_as_the_rules_are() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let (mut phone, device) = raw_v8(&desk).await;
+        let serial = companion_serial(&device);
+        // The vault is busy for a while: the rules may not show before it has taken them.
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let busy = vault.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = busy.lock().unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        is_locked.recv().unwrap();
+        say(&mut phone, rules(false, None)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            shown_rules(&desk).is_null(),
+            "rules shown while the vault has not taken them"
+        );
+        holder.join().unwrap();
+        until("the rules", || !shown_rules(&desk).is_null()).await;
+        assert!(vault.lock().unwrap().money_blocked(&serial));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_phone_without_rules_is_asked_on_connect_as_before() {
+        let desk = desk();
+        let _vault = vault_for(&desk);
+        let (_, t, _) = desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let first = PhoneMsg::Hello {
+            proto: 7,
+            device_id: phone_id(&id),
+            name: "Stand-in".into(),
+            proof: token(&t),
+            app: None,
+        };
+        let (r, mut phone) = dial(desk.addr.port(), &id, first).await;
+        assert!(welcomed(r));
+        let heard = money_frames(&mut phone).await;
+        assert!(
+            matches!(heard[..], [PhoneMsg::MoneySince { .. }]),
+            "{heard:?}"
+        );
+        assert!(shown_rules(&desk).is_null());
+        let serial = companion_serial(&phone_id(&id));
+        assert_eq!(desk.link.money_status(&serial).state, "waiting");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_phones_history_days_are_kept_under_its_serial() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let (mut phone, device) = raw_v8(&desk).await;
+        let kept = || {
+            let vault = vault.lock().unwrap();
+            let phones = &vault.history_vault().phones;
+            phones
+                .get(&companion_serial(&device))
+                .map(|p| (p.rule, p.keep_days))
+        };
+        say(&mut phone, rules(true, Some(30))).await;
+        until("thirty days", || kept() == Some((Some(30), 30))).await;
+        assert_eq!(shown_rules(&desk)["history_days"], 30);
+        // Not one of the choices the phone offers: this PC decides.
+        say(&mut phone, rules(true, Some(45))).await;
+        until("unknown days", || kept() == Some((None, 30))).await;
+        assert!(shown_rules(&desk)["history_days"].is_null());
+    }
+
+    fn made_up_row(serial: &str) -> StoredTransaction {
+        serde_json::from_value(serde_json::json!({
+            "id": "row1", "dedupeId": format!("{serial}::k::1"), "hwSerial": serial,
+            "package": BANK, "sourceId": "bank_1", "appLabel": "Example Bank",
+            "sourceType": "bank", "direction": TxDirection::Out, "amountMinor": 500,
+            "scale": 2, "currency": "IDR", "category": "", "classification": "normal",
+            "timestampMs": T0 * 1000, "ruleId": "r1",
+        }))
+        .unwrap()
     }
 
     /// What the phone does after each saved change: tell every PC, at the cursor it asked with.

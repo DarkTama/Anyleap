@@ -292,9 +292,10 @@ export function NotificationsView({
 
   const effectiveHwSerial = hwSerial || serial;
 
-  // Hydrate DPAPI-encrypted saved history when master opt-in is enabled.
+  // Hydrate DPAPI-encrypted saved history. With saving off here the backend returns only
+  // what the phone's own rule saved.
   useEffect(() => {
-    if (!notificationStorage.historyEnabled || !effectiveHwSerial) {
+    if (!effectiveHwSerial) {
       setSavedHistory([]);
       return;
     }
@@ -610,7 +611,7 @@ export function NotificationsView({
   function handleHideItem(hideId: string) {
     hideNotificationLocal(hideId);
     const dedupeId = dedupeIdByHideId.get(hideId);
-    if (notificationStorage.historyEnabled && dedupeId) {
+    if (dedupeId) {
       setSavedHistory((prev) =>
         prev.map((s) => (s.dedupeId === dedupeId ? { ...s, hiddenLocal: true } : s)),
       );
@@ -637,13 +638,11 @@ export function NotificationsView({
 
   function handleUnhideAll() {
     unhideAllLocal();
-    if (notificationStorage.historyEnabled) {
-      const hiddenSaved = savedHistory.filter((s) => s.hiddenLocal);
-      if (hiddenSaved.length > 0) {
-        setSavedHistory((prev) => prev.map((s) => ({ ...s, hiddenLocal: false })));
-        for (const s of hiddenSaved) {
-          void phoneSetNotificationHidden(s.dedupeId, false).catch(() => {});
-        }
+    const hiddenSaved = savedHistory.filter((s) => s.hiddenLocal);
+    if (hiddenSaved.length > 0) {
+      setSavedHistory((prev) => prev.map((s) => ({ ...s, hiddenLocal: false })));
+      for (const s of hiddenSaved) {
+        void phoneSetNotificationHidden(s.dedupeId, false).catch(() => {});
       }
     }
   }

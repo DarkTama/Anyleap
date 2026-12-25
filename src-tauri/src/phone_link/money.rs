@@ -21,7 +21,7 @@ use anyleap_proto::money::wire::{
     cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire, MoneyOp, MoneyRecord,
 };
 use anyleap_proto::notif::ActionResult;
-use anyleap_proto::phone::PhoneMsg;
+use anyleap_proto::phone::{DataRulesWire, PhoneMsg, DATA_RULES_PROTO};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -693,6 +693,8 @@ enum Job {
     Connected(String),
     AskAll,
     Relink(String),
+    /// The phone lets this PC have its Money now, and did not before on this link.
+    Opened(String),
 }
 
 #[derive(Default)]
@@ -715,8 +717,8 @@ pub(super) struct MoneyLink {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PhoneMoneyStatus {
-    /// `none` (no phone sends Money here), `tooOld`, `waiting`, `synced`, `offline` or
-    /// `noSources`.
+    /// `none` (no phone sends Money here), `tooOld`, `notSent` (turned off on the phone),
+    /// `waiting`, `synced`, `offline` or `noSources`.
     pub state: &'static str,
     pub phone_name: Option<String>,
     pub last_batch_ms: Option<i64>,
@@ -821,6 +823,10 @@ impl PhoneLink {
         self.push_job(Job::Connected(device_id.to_string()));
     }
 
+    pub(super) fn forward_money_opened(&self, device_id: &str) {
+        self.push_job(Job::Opened(device_id.to_string()));
+    }
+
     pub(super) fn forward_money_lagged(&self) {
         self.push_job(Job::AskAll);
     }
@@ -834,11 +840,12 @@ impl PhoneLink {
                 self.money_config(&device_id, *cfg).await
             }
             Job::Event(_) => {}
-            Job::Connected(device_id) => {
+            // A phone with rules is asked once it says this PC may have its Money.
+            Job::Connected(device_id) if self.has_rules(&device_id) => {}
+            Job::Connected(device_id) | Job::Opened(device_id) => {
                 self.money.sent.lock().unwrap().remove(&device_id);
                 self.ask_money(&device_id).await;
-                let link = Arc::clone(self);
-                tokio::spawn(async move { link.send_corrections(&device_id).await });
+                self.send_later(&device_id);
             }
             Job::AskAll => {
                 for device_id in self
@@ -867,6 +874,37 @@ impl PhoneLink {
             .is_some_and(|v| v >= MONEY_PROTO)
     }
 
+    /// The phone speaks a version that says what this PC may have.
+    fn has_rules(&self, device_id: &str) -> bool {
+        self.server()
+            .and_then(|s| s.peer_proto(device_id))
+            .is_some_and(|v| v >= DATA_RULES_PROTO)
+    }
+
+    /// A version 8 phone is left alone until it says this PC may have its Money; what was
+    /// to be asked or sent waits.
+    fn money_held(&self, device_id: &str) -> bool {
+        self.has_rules(device_id) && !self.data_rules(device_id).is_some_and(|r| r.money)
+    }
+
+    /// Keep what the phone said where this PC reads it: its history days, and whether its
+    /// notifications may still be read for Money here.
+    pub(super) fn apply_rules(&self, device_id: &str, rules: DataRulesWire) {
+        let key = self.identity_for(device_id);
+        self.money
+            .keys
+            .lock()
+            .unwrap()
+            .insert(device_id.to_string(), key.clone());
+        let saved = self.with_vault(|v| {
+            v.set_money_blocked(&key, !rules.money);
+            v.set_phone_history(&key, rules.history_days, now_ms() / 1000)
+        });
+        if matches!(saved, Some(Err(_))) {
+            eprintln!("[phone-link] history rule of {device_id} was not stored");
+        }
+    }
+
     async fn send_since(&self, device_id: &str, (epoch, seq): Ask) {
         if let Some(server) = self.server() {
             server
@@ -877,7 +915,7 @@ impl PhoneLink {
 
     /// Ask a connected phone for what changed since the last batch stored here.
     pub(super) async fn ask_money(self: &Arc<Self>, device_id: &str) {
-        if !self.has_money(device_id) {
+        if !self.has_money(device_id) || self.money_held(device_id) {
             return;
         }
         let d = device_id.to_string();
@@ -961,6 +999,16 @@ impl PhoneLink {
             .lock()
             .unwrap()
             .insert(device_id.to_string(), key.clone());
+        // The phone's block moves with the name, Money synced or not.
+        let blocked = self.data_rules(device_id).is_some_and(|r| !r.money);
+        let (from, to) = (old.clone(), key.clone());
+        self.vault_blocking(move |v| {
+            if let Some(from) = from {
+                v.set_money_blocked(&from, false);
+            }
+            v.set_money_blocked(&to, blocked);
+        })
+        .await;
         let Some(Some(sync)) = self.vault_blocking(move |v| v.money_sync_of(&d)).await else {
             return;
         };
@@ -982,7 +1030,10 @@ impl PhoneLink {
     pub(super) fn money_lost(&self, device_id: &str) {
         let key = self.money.keys.lock().unwrap().remove(device_id);
         if let Some(key) = key {
-            self.with_vault(|v| v.set_money_covered(&key, None));
+            self.with_vault(|v| {
+                v.set_money_covered(&key, None);
+                v.set_money_blocked(&key, false);
+            });
         }
     }
 
@@ -1022,7 +1073,7 @@ impl PhoneLink {
                     .await
                     .is_some_and(|p| !p.is_empty());
                 let wait = me.money.retry_after.lock().unwrap().unwrap_or(MONEY_RETRY);
-                if !waiting || !me.has_money(&device_id) {
+                if !waiting || !me.has_money(&device_id) || me.money_held(&device_id) {
                     me.money.retrying.lock().unwrap().remove(&device_id);
                     return;
                 }
@@ -1038,7 +1089,7 @@ impl PhoneLink {
 
     async fn send_round(self: &Arc<Self>, device_id: &str) {
         let _one_at_a_time = self.money.corrections.lock().await;
-        if !self.has_money(device_id) {
+        if !self.has_money(device_id) || self.money_held(device_id) {
             return;
         }
         let d = device_id.to_string();
@@ -1107,6 +1158,8 @@ impl PhoneLink {
         let synced_at = Some(last_batch).filter(|&t| t > 0);
         let state = if connected && !self.has_money(&phone.device_id) {
             "tooOld"
+        } else if self.data_rules(&phone.device_id).is_some_and(|r| !r.money) {
+            "notSent"
         } else if synced_at.is_some() {
             if connected {
                 "synced"

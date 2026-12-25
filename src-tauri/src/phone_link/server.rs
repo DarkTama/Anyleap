@@ -9,7 +9,8 @@ use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_f
 use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
 use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
 use anyleap_proto::phone::{
-    DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
+    DataRulesWire, DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN,
+    PHONE_PROTO_VERSION,
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
@@ -110,6 +111,11 @@ pub enum ServerEvent {
     MediaAccess {
         device_id: String,
         mode: MediaMode,
+    },
+    /// What the phone lets this PC have, the whole set each time.
+    DataRules {
+        device_id: String,
+        rules: DataRulesWire,
     },
 }
 
@@ -590,6 +596,15 @@ impl LinkServer {
                             more,
                         })),
                     },
+                    PhoneMsg::DataRules(mut rules) => {
+                        // Only the choices the phone offers; anything else: this PC decides.
+                        rules.history_days =
+                            rules.history_days.filter(|d| matches!(d, 0 | 7 | 30 | 90));
+                        ServerEvent::DataRules {
+                            device_id: device_id.clone(),
+                            rules,
+                        }
+                    }
                     PhoneMsg::MediaAccess { mode } => ServerEvent::MediaAccess {
                         device_id: device_id.clone(),
                         mode,

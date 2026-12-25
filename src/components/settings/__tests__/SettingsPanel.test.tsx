@@ -351,6 +351,36 @@ describe("relabelled controls keep writing the same stored key", () => {
     expect(JSON.stringify(useKvmStore.getState().settings)).toBe(before);
   });
 
+  it("says where the phone decides how long history is kept (SPEC-35)", async () => {
+    const phone = (name: string, history_days: number | null) => ({
+      serial: `companion-${name}`,
+      state: "companion",
+      model: name,
+      product: "",
+      companion: {
+        deviceId: name,
+        name,
+        connected: true,
+        rttMs: null,
+        debug: null,
+        foreignAdb: false,
+        linkQuestion: null,
+        rules: { notifications: true, money: true, photos: true, history_days },
+      },
+    });
+    useAppStore.getState().setDevices([phone("Month", 30), phone("Never", 0), phone("Mine", null)]);
+    await mount();
+    await openSection("General");
+    const text = el.textContent!;
+    // Once under N-01 and once under N-04.
+    expect(text.split("Month: Set on the phone: 30 days")).toHaveLength(3);
+    expect(text.split("Never: Set on the phone: off")).toHaveLength(3);
+    expect(text).not.toContain("Mine: Set on the phone");
+    expect(text).toContain(
+      "Money from a phone's Companion is kept, encrypted, on a paired PC while the phone's Money switch for that PC is on.",
+    );
+  });
+
   it("renders F-01..F-03 transfer folder controls, validates phone path, and persists changes", async () => {
     await mount();
     await openSection("Clipboard");

@@ -47,6 +47,13 @@ export interface CompanionInfo {
   foreignAdb: boolean;
   /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
+  /** What the phone lets this PC have; absent while offline or not yet said. */
+  rules?: {
+    notifications: boolean;
+    money: boolean;
+    photos: boolean;
+    history_days: number | null;
+  } | null;
 }
 
 export interface SessionInfo {

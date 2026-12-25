@@ -484,6 +484,19 @@ export function GeneralSection({ show }: { show: ShowFn }) {
     show("N-07") ||
     show("N-08");
 
+  // Phones whose owner chose how long history is kept: that overrules the switch here.
+  const phoneHistory = devices.flatMap(({ companion }) => {
+    const days = companion?.connected ? companion.rules?.history_days : null;
+    return days == null
+      ? []
+      : [`${companion!.name}: Set on the phone: ${days ? `${days} days` : "off"}`];
+  });
+  const phoneHistoryLines = phoneHistory.map((line) => (
+    <p key={line} className="text-[11px] leading-snug text-text">
+      {line}
+    </p>
+  ));
+
   const currentThreshold =
     notificationStorage.largeIncomeThresholdByCurrency[selectedCurrency] ?? 0;
 
@@ -917,6 +930,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
               onChange={(v) => commitStorage({ ...notificationStorage, historyEnabled: v })}
             />
           )}
+          {show("N-01") && phoneHistoryLines}
 
           {(show("N-04") || show("N-05") || show("N-06") || show("N-07")) && (
             <p className="border-t border-ink-700 pt-3 text-[11px] leading-snug text-text-muted">
@@ -930,6 +944,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
               <div>
                 <div className="text-sm text-text-strong">{entry("N-04").label}</div>
                 <p className="text-[11px] leading-snug text-text-muted">{entry("N-04").helper}</p>
+                {phoneHistoryLines}
               </div>
 
               <div className="relative">

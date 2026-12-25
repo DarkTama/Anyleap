@@ -143,6 +143,10 @@ export const phoneGetVaultStatus = () =>
 export const phoneGetSavedNotificationDevices = () =>
   invoke<string[]>("phone_get_saved_notification_devices");
 
+/** The phones with saved notifications on this PC, whatever its own switch says. */
+export const phoneGetSavedHistoryDevices = () =>
+  invoke<string[]>("phone_get_saved_history_devices");
+
 export const phoneGetSavedNotificationPackages = () =>
   invoke<string[]>("phone_get_saved_notification_packages");
 
@@ -176,7 +180,7 @@ export const phoneDeleteAllNotificationData = () =>
 
 /** What the Companion's Money sync looks like for the phone behind a serial. */
 export interface PhoneMoneyStatus {
-  state: "none" | "tooOld" | "waiting" | "synced" | "offline" | "noSources";
+  state: "none" | "tooOld" | "notSent" | "waiting" | "synced" | "offline" | "noSources";
   phoneName: string | null;
   lastBatchMs: number | null;
   /** The phone has Money sources set up. */

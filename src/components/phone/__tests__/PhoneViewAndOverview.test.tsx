@@ -28,6 +28,7 @@ const mockPhoneGetConversations = vi.fn((..._args: unknown[]) => Promise.resolve
 const mockPhoneGetSavedNotificationDevices = vi.fn<() => Promise<string[]>>(() =>
   Promise.resolve([]),
 );
+const mockPhoneGetSavedHistoryDevices = vi.fn<() => Promise<string[]>>(() => Promise.resolve([]));
 const mockPhoneGetNotificationHistory = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(() =>
   Promise.resolve([]),
 );
@@ -86,12 +87,22 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneGetOverview: (...args: unknown[]) => mockPhoneGetOverview(...args),
   phoneGetConversations: (...args: unknown[]) => mockPhoneGetConversations(...args),
   phoneGetSavedNotificationDevices: () => mockPhoneGetSavedNotificationDevices(),
+  phoneGetSavedHistoryDevices: () => mockPhoneGetSavedHistoryDevices(),
   phoneGetNotificationHistory: (...args: unknown[]) =>
     mockPhoneGetNotificationHistory(...args),
   phoneSetNotificationHidden: vi.fn(() => Promise.resolve()),
   phoneDeleteAllNotificationData: vi.fn(() => Promise.resolve({})),
   phoneOpenApp: vi.fn(() => Promise.resolve({})),
   onPhoneLinkMedia: vi.fn(() => Promise.resolve(() => {})),
+  phoneGalleryState: vi.fn(() => Promise.resolve({ road: "off", mode: null })),
+  onPhoneLinkMediaProgress: vi.fn(() => Promise.resolve(() => {})),
+  phoneListAlbums: vi.fn(() => Promise.resolve([])),
+  phoneListMedia: vi.fn(() => Promise.resolve({ items: [], total: 0 })),
+  phoneMediaThumbnail: vi.fn(() => Promise.resolve(null)),
+  phoneCancelMedia: vi.fn(() => Promise.resolve()),
+  phoneCopyMedia: vi.fn(() => Promise.resolve()),
+  phoneOpenMedia: vi.fn(() => Promise.resolve()),
+  phoneSaveMedia: vi.fn(() => Promise.resolve([])),
   phoneListApps: vi.fn(() => Promise.reject(new Error("Waiting for the phone"))),
   phoneAudioStart: vi.fn(() => Promise.resolve()),
   phoneAudioStop: vi.fn(() => Promise.resolve()),
@@ -131,6 +142,8 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     mockPhoneGetConversations.mockClear();
     mockPhoneGetSavedNotificationDevices.mockReset();
     mockPhoneGetSavedNotificationDevices.mockResolvedValue([]);
+    mockPhoneGetSavedHistoryDevices.mockReset();
+    mockPhoneGetSavedHistoryDevices.mockResolvedValue([]);
     mockPhoneGetNotificationHistory.mockReset();
     mockPhoneGetNotificationHistory.mockResolvedValue([]);
     mockPhoneLinkDnd.mockReset();
@@ -808,6 +821,92 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
       );
       await act(async () => go!.click());
       expect(change).toHaveBeenCalledWith("money");
+    });
+  });
+
+  describe("what the phone does not send (SPEC-35)", () => {
+    const withRules = (rules: object | null, connected = true) =>
+      useAppStore.setState({
+        devices: [
+          {
+            serial: "companion-abc",
+            state: "companion",
+            model: "Stand-in",
+            product: "",
+            hw_serial: null,
+            companion: {
+              deviceId: "abc",
+              name: "Stand-in",
+              connected,
+              rttMs: null,
+              debug: null,
+              foreignAdb: false,
+              linkQuestion: null,
+              rules: rules as never,
+            },
+          },
+        ],
+      });
+    const OFF = { notifications: false, money: false, photos: false, history_days: null };
+    const ON = { notifications: true, money: true, photos: true, history_days: null };
+    const note = (what: string) =>
+      `Stand-in does not send ${what} to this PC. Turn it on in the Companion: PCs, then this PC.`;
+
+    it.each([
+      ["money", "Money"],
+      ["notifications", "notifications"],
+      ["messages", "messages"],
+      ["gallery", "photos"],
+    ] as const)("says so on %s", async (tab, what) => {
+      withRules(OFF);
+      await renderPhone(tab);
+      expect(container.textContent).toContain(note(what));
+      // Not beside a second, different instruction.
+      expect(container.textContent).not.toContain("Photos are off on this phone");
+    });
+
+    it.each([
+      ["turned on", ON],
+      ["not said", null],
+    ])("says nothing when it is %s", async (_, rules) => {
+      withRules(rules);
+      for (const tab of ["money", "notifications", "messages", "gallery"] as const) {
+        await renderPhone(tab);
+        expect(container.textContent).not.toContain("does not send");
+      }
+    });
+  });
+
+  describe("history saved for a phone with saving off here (SPEC-35)", () => {
+    const settle = () =>
+      act(async () => {
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+
+    it("is offered and shown while the phone is offline", async () => {
+      useAppStore.setState({ devices: [] });
+      mockPhoneGetSavedNotificationDevices.mockResolvedValue(["HW9"]);
+      mockPhoneGetSavedHistoryDevices.mockResolvedValue(["HW9"]);
+      const change = vi.fn();
+      await renderPhone("overview", change);
+      await settle();
+      const go = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "View saved notifications",
+      );
+      await act(async () => go!.click());
+      expect(change).toHaveBeenCalledWith("notifications");
+      await renderPhone("notifications");
+      await settle();
+      expect(container.textContent).toContain("Offline — showing saved history");
+      expect(mockPhoneGetNotificationHistory).toHaveBeenCalledWith("HW9", 200);
+    });
+
+    it("is shown for a phone on adb without its Companion", async () => {
+      mockPhoneGetSavedNotificationDevices.mockResolvedValue(["192.168.1.50:5555"]);
+      mockPhoneGetSavedHistoryDevices.mockResolvedValue(["192.168.1.50:5555"]);
+      await renderPhone("notifications");
+      await settle();
+      expect(container.textContent).not.toContain("Companion not connected");
     });
   });
 

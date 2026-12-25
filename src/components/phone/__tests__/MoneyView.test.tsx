@@ -600,6 +600,18 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       expect(container.textContent).not.toContain("Set up Money tracking");
     });
 
+    it("never asks for setup when the phone does not send Money", async () => {
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "notSent",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+      });
+      await show();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+    });
+
     it("says the phone is offline and when it last synced", async () => {
       useAppStore.getState().setNotificationStorage(syncedStorage());
       mockPhoneGetTransactions.mockResolvedValue({

@@ -36,8 +36,8 @@ use anyleap_proto::client::short_code;
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::notif::{ActionResult, NotifWire};
 use anyleap_proto::phone::{
-    AdbTransport, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload, PHONE_LINK_PORT,
-    PHONE_PROTO_VERSION,
+    AdbTransport, DataRulesWire, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload,
+    PHONE_LINK_PORT, PHONE_PROTO_VERSION,
 };
 use linking::{companion_serial, CompanionInfo, CompanionPhone, LinkQuestion};
 use pairing::PairingWindow;
@@ -203,6 +203,8 @@ struct PhoneLive {
     /// Whether the phone lets this PC change its settings. `false` until told, and gone
     /// with the connection.
     can_manage: bool,
+    /// What the phone lets this PC have. `None` until told.
+    rules: Option<DataRulesWire>,
 }
 
 #[derive(Default)]
@@ -545,6 +547,8 @@ impl PhoneLink {
             ServerEvent::ForwardingApps { device_id, apps } => {
                 self.forwarding.set(device_id, apps.clone());
             }
+            // Before the rules are known to anyone: the phone's notifications come next.
+            ServerEvent::DataRules { device_id, rules } => self.apply_rules(device_id, *rules),
             ServerEvent::Dnd { device_id, state } => {
                 self.dnd.send_modify(|m| {
                     m.insert(device_id.clone(), *state);
@@ -601,6 +605,18 @@ impl PhoneLink {
                 can_manage,
             } => {
                 live.phones.entry(device_id.clone()).or_default().can_manage = *can_manage;
+            }
+            ServerEvent::DataRules { device_id, rules } => {
+                let old = live
+                    .phones
+                    .entry(device_id.clone())
+                    .or_default()
+                    .rules
+                    .replace(*rules);
+                // Money now open to this PC (or first told so on this link) is asked for.
+                if rules.money && !old.is_some_and(|o| o.money) {
+                    self.forward_money_opened(device_id);
+                }
             }
             ServerEvent::ActionResult {
                 device_id,
@@ -675,6 +691,7 @@ impl PhoneLink {
                         debug,
                         foreign_adb: debug.is_some_and(|d| d.foreign),
                         link_question: live.questions.get(&phone.device_id).cloned(),
+                        rules: state.and_then(|s| s.rules),
                     },
                     record: phone,
                 }
@@ -723,6 +740,10 @@ impl PhoneLink {
             .store
             .update(device_id, |p| p.hw_serial = Some(hw_serial.to_string()));
         if known {
+            // Held back under the new name before its notifications are read again.
+            if self.data_rules(device_id).is_some_and(|r| !r.money) {
+                self.with_vault(|v| v.set_money_blocked(hw_serial, true));
+            }
             (self.notify)(ServerEvent::Linked {
                 device_id: device_id.to_string(),
                 hw_serial: hw_serial.to_string(),
@@ -885,6 +906,11 @@ impl PhoneLink {
             .clone()
     }
 
+    /// What a connected phone said it lets this PC have.
+    pub(crate) fn data_rules(&self, device_id: &str) -> Option<DataRulesWire> {
+        self.live.lock().unwrap().phones.get(device_id)?.rules
+    }
+
     /// The name history is kept under: the adb phone's once linked.
     pub(crate) fn identity_for(&self, device_id: &str) -> String {
         self.store
@@ -1030,6 +1056,10 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
         ServerEvent::MediaAccess { .. } => {}
         ServerEvent::MoneyBatch { .. } | ServerEvent::MoneyConfig { .. } => {}
         ServerEvent::MoneyStored { device_id } => {
+            let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
+        }
+        ServerEvent::DataRules { device_id, .. } => {
+            let _ = app.emit(CHANGED_EVENT, ());
             let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
         }
         ServerEvent::Debug { device_id, .. } => {

@@ -565,7 +565,7 @@ export function formatMoneyTimestamp(timestampMs: number, nowMs = Date.now()): s
 
 /** The phone's Money sync as `MoneyView` states it; `null` when there is nothing to say. */
 export interface MoneyLinkStatus {
-  state: "none" | "tooOld" | "waiting" | "synced" | "offline" | "noSources";
+  state: "none" | "tooOld" | "notSent" | "waiting" | "synced" | "offline" | "noSources";
   lastBatchMs: number | null;
 }
 

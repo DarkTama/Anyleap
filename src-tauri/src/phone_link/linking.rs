@@ -8,7 +8,9 @@ use crate::device_identity::{
 use crate::phone_hub::overview::{
     BytesUsage, CellInfo, OverviewBattery, PhoneOverview, ScreenState, WifiInfo,
 };
-use anyleap_proto::phone::{AdbTransport, DebugStateWire, PhoneOverviewWire, ScreenWire};
+use anyleap_proto::phone::{
+    AdbTransport, DataRulesWire, DebugStateWire, PhoneOverviewWire, ScreenWire,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -96,6 +98,8 @@ pub struct CompanionInfo {
     pub debug: Option<DebugStateWire>,
     pub foreign_adb: bool,
     pub link_question: Option<LinkQuestion>,
+    /// What the phone lets this PC have. `None`: offline, or it has not said.
+    pub rules: Option<DataRulesWire>,
 }
 
 /// A paired phone as the device list sees it.
@@ -542,6 +546,7 @@ mod tests {
             "phone_set_notification_storage_config",
             "phone_get_vault_status",
             "phone_get_saved_notification_devices",
+            "phone_get_saved_history_devices",
             "phone_get_saved_notification_packages",
             "phone_set_notification_hidden",
             "phone_delete_all_notification_data",

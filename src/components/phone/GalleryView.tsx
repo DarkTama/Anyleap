@@ -80,6 +80,8 @@ export function computeGalleryGridMetrics(
 interface GalleryViewProps {
   serial: string;
   onAlbumChange?: (albumLabel: string) => void;
+  /** The phone keeps its photos from this PC, and the view around this one says so. */
+  notSent?: boolean;
 }
 
 function formatDuration(ms: number | null): string {
@@ -203,7 +205,7 @@ const GalleryTile = memo(function GalleryTile({
   );
 });
 
-export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
+export function GalleryView({ serial, onAlbumChange, notSent }: GalleryViewProps) {
   const lastDownloadDir = usePhoneHubStore((s) => s.lastGalleryDownloadDir);
   const blurThumbnails = usePhoneHubStore((s) => s.blurThumbnails);
   const setBlurThumbnails = usePhoneHubStore((s) => s.setBlurThumbnails);
@@ -710,6 +712,8 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
   }
 
   const show = describeGallery(gstate, albums === null ? null : totalAllAlbums);
+  // The line above already says why, and where to turn it on.
+  if (show.kind === "off" && notSent) return null;
   if (show.kind !== "ready") {
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">

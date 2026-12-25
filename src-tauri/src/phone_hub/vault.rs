@@ -100,6 +100,20 @@ pub struct StoredNotification {
     pub captured_unix: i64,
     #[serde(default)]
     pub hidden_local: bool,
+    /// Saved only because the phone asked for history: it follows the phone's days, not
+    /// this PC's rules.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_phone: bool,
+}
+
+/// What one phone said about notification history.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneHistory {
+    /// `None`: this PC decides. `Some(0)`: off. `Some(n)`: every notification, n days.
+    pub rule: Option<u16>,
+    /// The days last chosen: what was saved for the phone goes on expiring after them.
+    pub keep_days: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -109,6 +123,9 @@ pub struct HistoryVault {
     pub version: u32,
     #[serde(default)]
     pub entries: Vec<StoredNotification>,
+    /// By the serial the phone's history is kept under.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phones: BTreeMap<String, PhoneHistory>,
 }
 
 impl Default for HistoryVault {
@@ -116,6 +133,7 @@ impl Default for HistoryVault {
         Self {
             version: VAULT_VERSION,
             entries: Vec::new(),
+            phones: BTreeMap::new(),
         }
     }
 }
@@ -328,6 +346,10 @@ pub fn prune_expired_history(
 ) -> bool {
     let before = vault.entries.len();
     vault.entries.retain(|entry| {
+        // A phone's entries follow its days (`prune_marked_history`), not this PC's rules.
+        if entry.by_phone {
+            return true;
+        }
         let Some(policy) = per_app.get(&entry.package) else {
             return true;
         };
@@ -335,12 +357,7 @@ pub fn prune_expired_history(
             RetentionPolicy::History => {
                 let days = normalize_retention_days(policy.retention_days);
                 let cutoff = now_unix.saturating_sub(days.saturating_mul(SECS_PER_DAY));
-                let ref_ts = if entry.posted_unix > 0 {
-                    entry.posted_unix
-                } else {
-                    entry.captured_unix
-                };
-                ref_ts >= cutoff
+                age_of(entry) >= cutoff
             }
             RetentionPolicy::Transactions => false,
             RetentionPolicy::None => true,
@@ -349,6 +366,35 @@ pub fn prune_expired_history(
     vault.entries.len() != before
 }
 
+fn age_of(entry: &StoredNotification) -> i64 {
+    if entry.posted_unix > 0 {
+        entry.posted_unix
+    } else {
+        entry.captured_unix
+    }
+}
+
+/// Whether a phone's entry is past the days that phone last chose.
+fn marked_expired(
+    entry: &StoredNotification,
+    phones: &BTreeMap<String, PhoneHistory>,
+    now_unix: i64,
+) -> bool {
+    let days = phones.get(&entry.hw_serial).map_or(0, |p| p.keep_days);
+    entry.by_phone && days > 0 && age_of(entry) < now_unix - i64::from(days) * SECS_PER_DAY
+}
+
+fn prune_marked_history(vault: &mut HistoryVault, now_unix: i64) -> bool {
+    let before = vault.entries.len();
+    let HistoryVault {
+        entries, phones, ..
+    } = vault;
+    entries.retain(|e| !marked_expired(e, phones, now_unix));
+    entries.len() != before
+}
+
+/// `HISTORY_CAPACITY` for this PC's own entries, and as much again for each phone's marked
+/// ones, so those never push out the others.
 pub fn enforce_history_capacity(vault: &mut HistoryVault) -> bool {
     if vault.entries.len() <= HISTORY_CAPACITY {
         return false;
@@ -359,8 +405,16 @@ pub fn enforce_history_capacity(vault: &mut HistoryVault) -> bool {
             .then_with(|| b.captured_unix.cmp(&a.captured_unix))
             .then_with(|| a.dedupe_id.cmp(&b.dedupe_id))
     });
-    vault.entries.truncate(HISTORY_CAPACITY);
-    true
+    let before = vault.entries.len();
+    let mut kept: HashMap<Option<String>, usize> = HashMap::new();
+    vault.entries.retain(|e| {
+        let n = kept
+            .entry(e.by_phone.then(|| e.hw_serial.clone()))
+            .or_default();
+        *n += 1;
+        *n <= HISTORY_CAPACITY
+    });
+    vault.entries.len() != before
 }
 
 pub use anyleap_proto::money::retention::{
@@ -402,6 +456,9 @@ pub struct VaultStore {
     /// The apps a connected Companion reads for Money, by the name its history is kept under.
     /// Memory only: it ends with the link.
     money_covered: HashMap<String, HashSet<String>>,
+    /// Phones that send no Money to this PC, by the name their history is kept under.
+    /// Memory only, like `money_covered`.
+    money_blocked: HashSet<String>,
     /// Phones with a correction to send, collected until a command hands them to the link.
     to_send: HashSet<String>,
     seen_dedupe_ids: HashSet<String>,
@@ -646,6 +703,73 @@ impl VaultStore {
             .is_some_and(|apps| apps.contains(package))
     }
 
+    /// What a phone says about notification history, under the serial it is kept under.
+    pub fn set_phone_history(
+        &mut self,
+        serial: &str,
+        rule: Option<u16>,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        if rule.is_none() && !self.has_history_file() {
+            return Ok(());
+        }
+        self.ensure_loaded()?;
+        let old = self.history.phones.get(serial).copied();
+        let new = PhoneHistory {
+            rule,
+            keep_days: rule
+                .filter(|&d| d > 0)
+                .unwrap_or_else(|| old.map_or(0, |p| p.keep_days)),
+        };
+        let changed = old.unwrap_or_default() != new;
+        if changed {
+            self.history.phones.insert(serial.to_string(), new);
+        }
+        if prune_marked_history(&mut self.history, now_unix) || changed {
+            self.write_history()?;
+            self.rebuild_seen_dedupe_ids();
+        }
+        Ok(())
+    }
+
+    /// The phone under `serial` sends no Money: its notifications are not read for it here.
+    #[cfg(test)]
+    pub(crate) fn money_blocked(&self, serial: &str) -> bool {
+        self.money_blocked.contains(serial)
+    }
+
+    pub fn set_money_blocked(&mut self, serial: &str, blocked: bool) {
+        if blocked {
+            self.money_blocked.insert(serial.to_string());
+        } else {
+            self.money_blocked.remove(serial);
+        }
+    }
+
+    /// The phones with notification history that can be shown.
+    pub fn history_serials(&self) -> Vec<String> {
+        let on = self.config.history_enabled;
+        let mut set: HashSet<String> = self
+            .history
+            .entries
+            .iter()
+            .filter(|e| on || e.by_phone)
+            .map(|e| e.hw_serial.clone())
+            .collect();
+        set.remove("");
+        let mut out: Vec<String> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    fn has_history_file(&self) -> bool {
+        self.loaded || self.history_path().is_ok_and(|p| p.exists())
+    }
+
+    fn write_history(&self) -> Result<(), String> {
+        encrypt_and_write(&self.history_path()?, &self.history)
+    }
+
     pub fn set_base_dir_if_unset(&mut self, dir: PathBuf) {
         if self.base_dir.is_none() {
             self.base_dir = Some(dir);
@@ -684,7 +808,8 @@ impl VaultStore {
 
     fn rebuild_seen_dedupe_ids(&mut self) {
         self.seen_dedupe_ids.clear();
-        for entry in &self.history.entries {
+        // Not the phone's entries: they say nothing about what this PC has read for Money.
+        for entry in self.history.entries.iter().filter(|e| !e.by_phone) {
             self.seen_dedupe_ids.insert(entry.dedupe_id.clone());
         }
         for tx in &self.transactions.transactions {
@@ -787,6 +912,7 @@ impl VaultStore {
             set.extend(self.history.entries.iter().map(|e| e.hw_serial.clone()));
             set.extend(txs.iter().map(|t| t.hw_serial.clone()));
         } else {
+            set.extend(self.history_serials());
             let phone = self.phone_row_ids();
             let events = &self.transactions.liability_events;
             set.extend(
@@ -834,14 +960,14 @@ impl VaultStore {
         out
     }
 
-    /// Read the files so the saved phones can be listed. With history off only a phone's Money
-    /// can be listed, so nothing is read without a transactions file, and a file that cannot be
+    /// Read the files so the saved phones can be listed. With history off only what a phone
+    /// asked for can be listed, so nothing is read without a file, and a file that cannot be
     /// read is not an error.
     pub fn load_for_listing(&mut self) -> Result<(), String> {
         if self.config.history_enabled {
             return self.ensure_loaded();
         }
-        if self.transactions_path().is_ok_and(|p| p.exists()) {
+        if self.has_history_file() || self.transactions_path().is_ok_and(|p| p.exists()) {
             let _ = self.ensure_loaded();
         }
         Ok(())
@@ -868,8 +994,13 @@ impl VaultStore {
         self.config = config;
         self.configured = true;
         if !self.config.history_enabled {
-            // History stays as it is and no file is made. Transactions are still aged out.
+            // This PC's history stays as it is and no file is made. Transactions and what the
+            // phones asked for are still aged out.
             self.load_for_listing()?;
+            if self.loaded && prune_marked_history(&mut self.history, now_unix) {
+                // Tried again with the next one if it fails.
+                let _ = self.write_history();
+            }
             if self.loaded
                 && self.prune_rows(
                     self.config.transaction_retention,
@@ -891,6 +1022,7 @@ impl VaultStore {
 
         let mut history_dirty =
             prune_expired_history(&mut self.history, &self.config.per_app, now_unix);
+        history_dirty |= prune_marked_history(&mut self.history, now_unix);
         history_dirty |= enforce_history_capacity(&mut self.history);
 
         let now_ms = now_unix.saturating_mul(1000);
@@ -950,6 +1082,11 @@ impl VaultStore {
         }
 
         let history = rekey!(self.history.entries);
+        let days = self.history.phones.remove(from);
+        let days_moved = days.is_some();
+        if let Some(days) = days {
+            self.history.phones.insert(to.to_string(), days);
+        }
         // A phone's own rows are not dropped when the PC already has them under `to`: they are
         // twins, and the phone's row wins.
         let device = from.strip_prefix(crate::phone_link::linking::SERIAL_PREFIX);
@@ -993,7 +1130,7 @@ impl VaultStore {
                 &phone_money::Names { from, to },
             );
         }
-        if history > 0 {
+        if history > 0 || days_moved {
             let path = self.history_path()?;
             encrypt_and_write(&path, &self.history)?;
         }
@@ -1018,10 +1155,25 @@ impl VaultStore {
         items: &[PhoneHubNotification],
         now_unix: i64,
     ) -> Result<bool, String> {
-        if !self.config.history_enabled {
+        let history_on = self.config.history_enabled;
+        if !history_on && !self.has_history_file() {
             return Ok(false);
         }
         self.ensure_loaded()?;
+        let rule = self.history.phones.get(hw_serial).and_then(|p| p.rule);
+        if !history_on && rule.is_none_or(|d| d == 0) {
+            if prune_marked_history(&mut self.history, now_unix) {
+                self.write_history()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let kept: HashSet<String> = self
+            .history
+            .entries
+            .iter()
+            .map(|e| e.dedupe_id.clone())
+            .collect();
 
         let has_any_enabled_source = self.config.per_app.values().any(|p| {
             p.retention != RetentionPolicy::None && p.money_sources.iter().any(|s| s.enabled)
@@ -1034,44 +1186,56 @@ impl VaultStore {
             None
         };
 
-        let mut history_dirty = false;
+        let mut history_dirty = prune_marked_history(&mut self.history, now_unix);
         let mut tx_dirty = false;
         for item in items {
             let dedupe_id = make_dedupe_id(hw_serial, &item.key, item.identity_unix);
             // The same notification, as a Companion stored it before it sent its `when`.
             let by_post_time = make_dedupe_id(hw_serial, &item.key, item.posted_unix);
-            if self.seen_dedupe_ids.contains(&dedupe_id)
-                || self.seen_dedupe_ids.contains(&by_post_time)
-            {
-                continue;
+            let fresh = !self.seen_dedupe_ids.contains(&dedupe_id)
+                && !self.seen_dedupe_ids.contains(&by_post_time);
+            // This PC's own rules for the app; none while history is off.
+            let policy = self
+                .config
+                .per_app
+                .get(&item.package)
+                .filter(|p| history_on && p.retention != RetentionPolicy::None);
+
+            if !kept.contains(&dedupe_id) && !kept.contains(&by_post_time) && rule != Some(0) {
+                // What this PC saves under its own rules stays its own. The rest is saved only
+                // because the phone asks, unless it is already past the phone's days.
+                let own = fresh && policy.is_some_and(|p| p.retention == RetentionPolicy::History);
+                let by_phone = !own
+                    && rule.is_some_and(|days| {
+                        item.posted_unix >= now_unix - i64::from(days) * SECS_PER_DAY
+                    });
+                if own || by_phone {
+                    self.history.entries.push(StoredNotification {
+                        dedupe_id: dedupe_id.clone(),
+                        hw_serial: hw_serial.to_string(),
+                        key: item.key.clone(),
+                        package: item.package.clone(),
+                        app_label: item.app_label.clone(),
+                        title: item.title.clone(),
+                        text: item.text.clone(),
+                        posted_unix: item.posted_unix,
+                        captured_unix: now_unix,
+                        hidden_local: false,
+                        by_phone,
+                    });
+                    history_dirty = true;
+                }
             }
-            let Some(policy) = self.config.per_app.get(&item.package) else {
+            let Some(policy) = policy.filter(|_| fresh) else {
                 continue;
             };
-            if policy.retention == RetentionPolicy::None {
-                continue;
-            }
-            if policy.retention == RetentionPolicy::History {
-                self.history.entries.push(StoredNotification {
-                    dedupe_id: dedupe_id.clone(),
-                    hw_serial: hw_serial.to_string(),
-                    key: item.key.clone(),
-                    package: item.package.clone(),
-                    app_label: item.app_label.clone(),
-                    title: item.title.clone(),
-                    text: item.text.clone(),
-                    posted_unix: item.posted_unix,
-                    captured_unix: now_unix,
-                    hidden_local: false,
-                });
-                history_dirty = true;
-            }
 
             // A connected Companion reads the apps in its own settings; the rest stay here.
-            let phone_reads = self
-                .money_covered
-                .get(hw_serial)
-                .is_some_and(|apps| apps.contains(&item.package));
+            let phone_reads = self.money_blocked.contains(hw_serial)
+                || self
+                    .money_covered
+                    .get(hw_serial)
+                    .is_some_and(|apps| apps.contains(&item.package));
             if policy.money_sources.iter().any(|s| s.enabled) && !phone_reads {
                 if let Some(ref rules) = loaded_rules {
                     match crate::phone_hub::money::parse_notification_for_sources(
@@ -1120,10 +1284,15 @@ impl VaultStore {
         }
 
         if history_dirty {
-            prune_expired_history(&mut self.history, &self.config.per_app, now_unix);
+            if history_on {
+                prune_expired_history(&mut self.history, &self.config.per_app, now_unix);
+            }
             enforce_history_capacity(&mut self.history);
-            let hist_path = self.history_path()?;
-            encrypt_and_write(&hist_path, &self.history)?;
+            self.write_history()?;
+        }
+        // Money this PC parses, and its aging, stay under this PC's switch.
+        if !history_on {
+            return Ok(true);
         }
 
         if tx_dirty {
@@ -1159,17 +1328,24 @@ impl VaultStore {
         limit: usize,
         before_unix: Option<i64>,
     ) -> Result<Vec<StoredNotification>, String> {
-        if !self.config.history_enabled {
+        // With history off only what a phone asked for is shown.
+        let history_on = self.config.history_enabled;
+        if history_on {
+            self.ensure_loaded()?;
+        } else if !self.has_history_file() || self.ensure_loaded().is_err() {
             return Ok(Vec::new());
         }
-        self.ensure_loaded()?;
+        let now = now_unix_secs();
 
         let mut items: Vec<StoredNotification> = self
             .history
             .entries
             .iter()
             .filter(|n| {
-                n.hw_serial == hw_serial && before_unix.is_none_or(|before| n.posted_unix < before)
+                n.hw_serial == hw_serial
+                    && before_unix.is_none_or(|before| n.posted_unix < before)
+                    && (history_on || n.by_phone)
+                    && !marked_expired(n, &self.history.phones, now)
             })
             .cloned()
             .collect();
@@ -1185,7 +1361,8 @@ impl VaultStore {
     }
 
     pub fn set_notification_hidden(&mut self, dedupe_id: &str, hidden: bool) -> Result<(), String> {
-        if !self.config.history_enabled {
+        let history_on = self.config.history_enabled;
+        if !history_on && !self.has_history_file() {
             return Ok(());
         }
         self.ensure_loaded()?;
@@ -1194,7 +1371,7 @@ impl VaultStore {
             .history
             .entries
             .iter_mut()
-            .find(|n| n.dedupe_id == dedupe_id)
+            .find(|n| n.dedupe_id == dedupe_id && (history_on || n.by_phone))
         else {
             return Ok(());
         };
@@ -1295,6 +1472,14 @@ impl VaultStore {
             {
                 self.phone_sync = file.phone_sync;
             }
+            if let Some(history) = self
+                .history_path()
+                .ok()
+                .filter(|p| p.exists())
+                .and_then(|p| read_and_decrypt::<HistoryVault>(&p).ok())
+            {
+                self.history.phones = history.phones;
+            }
         }
         let result = if self.loaded {
             DeleteResult {
@@ -1319,7 +1504,10 @@ impl VaultStore {
             }
         }
 
+        // What the phones asked for outlives the entries, like their cursors.
+        let phones = std::mem::take(&mut self.history.phones);
         self.history = HistoryVault::default();
+        self.history.phones = phones;
         self.transactions = TransactionsVault::default();
         phone_money::forget_rows(&mut self.phone_sync, |_| true);
         self.seen_dedupe_ids.clear();
@@ -1331,6 +1519,10 @@ impl VaultStore {
             if let Ok(tx_path) = self.transactions_path() {
                 self.write_transactions(&tx_path)?;
             }
+        }
+
+        if !self.history.phones.is_empty() {
+            self.write_history()?;
         }
 
         Ok(result)
@@ -1355,9 +1547,6 @@ pub(crate) fn ingest_notifications_into_vault(
     let Ok(mut store) = state.notification_vault.lock() else {
         return;
     };
-    if !store.config().history_enabled {
-        return;
-    }
     if ensure_vault_dir(app, &mut store).is_err() {
         return;
     }
@@ -1424,6 +1613,22 @@ pub async fn phone_get_saved_notification_devices(app: AppHandle) -> Result<Vec<
         ensure_vault_dir(&app, &mut store)?;
         store.load_for_listing()?;
         Ok(store.saved_hw_serials())
+    })
+    .await
+}
+
+/// The phones with notification history to show, which may be fewer than the phones above.
+#[tauri::command]
+pub async fn phone_get_saved_history_devices(app: AppHandle) -> Result<Vec<String>, String> {
+    crate::phone_hub::money::run_blocking(move || {
+        let state = app.state::<PhoneHubState>();
+        let mut store = state
+            .notification_vault
+            .lock()
+            .map_err(crate::state::poison_error)?;
+        ensure_vault_dir(&app, &mut store)?;
+        store.load_for_listing()?;
+        Ok(store.history_serials())
     })
     .await
 }
@@ -1519,6 +1724,10 @@ pub fn phone_delete_all_notification_data(
     ensure_vault_dir(&app, &mut store)?;
     store.delete_all()
 }
+
+#[cfg(all(test, windows))]
+#[path = "vault_history_tests.rs"]
+mod history_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1911,6 +2120,7 @@ mod tests {
             posted_unix: now_unix - 8 * SECS_PER_DAY,
             captured_unix: now_unix - 8 * SECS_PER_DAY,
             hidden_local: false,
+            by_phone: false,
         });
         hist.entries.push(StoredNotification {
             dedupe_id: "d2".into(),
@@ -1923,6 +2133,7 @@ mod tests {
             posted_unix: now_unix - 3 * SECS_PER_DAY,
             captured_unix: now_unix - 3 * SECS_PER_DAY,
             hidden_local: false,
+            by_phone: false,
         });
 
         let mut per_app = HashMap::new();

@@ -167,6 +167,7 @@ pub fn run() {
             phone_hub::vault::phone_set_notification_storage_config,
             phone_hub::vault::phone_get_vault_status,
             phone_hub::vault::phone_get_saved_notification_devices,
+            phone_hub::vault::phone_get_saved_history_devices,
             phone_hub::vault::phone_get_saved_notification_packages,
             phone_hub::vault::phone_get_notification_history,
             phone_hub::vault::phone_set_notification_hidden,

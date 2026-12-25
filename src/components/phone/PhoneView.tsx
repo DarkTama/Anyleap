@@ -24,6 +24,7 @@ import {
   phoneLinkMoneyStatus,
   phoneGetConversations,
   phoneGetOverview,
+  phoneGetSavedHistoryDevices,
   phoneGetSavedNotificationDevices,
   phoneRepublishNotifications,
 } from "@/services/phoneHubService";
@@ -111,6 +112,8 @@ export function PhoneView({
   const onlineDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
+  // Of those, the ones with notifications, readable even with saving off here.
+  const [historySerials, setHistorySerials] = useState<string[]>([]);
 
   const activeDevice =
     (selectedSerial && onlineDevices.find((d) => d.serial === selectedSerial)) ||
@@ -130,6 +133,13 @@ export function PhoneView({
       .then((serials) => {
         if (!cancelled && Array.isArray(serials)) {
           setSavedHistorySerials(serials);
+        }
+      })
+      .catch(() => {});
+    void phoneGetSavedHistoryDevices()
+      .then((serials) => {
+        if (!cancelled && Array.isArray(serials)) {
+          setHistorySerials(serials);
         }
       })
       .catch(() => {});
@@ -217,10 +227,23 @@ export function PhoneView({
       (subTab === "messages" && !conversations?.length) ||
       (subTab === "notifications" &&
         savedOnly &&
-        !(
-          notificationStorage.historyEnabled &&
-          savedHistorySerials.includes(activeHwSerial ?? "")
+        !(notificationStorage.historyEnabled ? savedHistorySerials : historySerials).includes(
+          activeHwSerial ?? "",
         )));
+  const historyReadable =
+    notificationStorage.historyEnabled || historySerials.includes(activeHwSerial ?? "");
+
+  // What a connected phone keeps back from this PC; said only when it says so.
+  const rules = activeDevice?.companion?.connected ? activeDevice.companion.rules : null;
+  const notSent = !rules
+    ? null
+    : subTab === "money" && !rules.money
+      ? "Money"
+      : (subTab === "notifications" || subTab === "messages") && !rules.notifications
+        ? subTab
+        : subTab === "gallery" && !rules.photos
+          ? "photos"
+          : null;
 
   // Apps the phone itself reads for Money, for the header.
   const [phoneApps, setPhoneApps] = useState<{ serial: string; count: number } | null>(null);
@@ -376,7 +399,7 @@ export function PhoneView({
   }
 
   let subtitle = "";
-  if (isOffline && subTab === "notifications" && notificationStorage.historyEnabled) {
+  if (isOffline && subTab === "notifications" && historyReadable) {
     subtitle = "Offline — showing saved history";
   } else if (isOffline && subTab === "money") {
     subtitle = "Offline — showing saved history";
@@ -536,6 +559,15 @@ export function PhoneView({
         {/* An offline view shows what is saved and asks the phone for nothing. */}
         <IconSerial.Provider value={isOffline ? undefined : activeSerial}>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            {notSent && (
+              <p
+                role="status"
+                className="border-b border-ink-700 bg-ink-900 px-4 py-2 text-xs text-text"
+              >
+                {activeDevice?.companion?.name} does not send {notSent} to this PC. Turn it on in
+                the Companion: PCs, then this PC.
+              </p>
+            )}
             {needsCompanion ? (
               <CompanionNeeded
                 paired={Boolean(activeDevice?.companion)}
@@ -569,20 +601,18 @@ export function PhoneView({
                 </p>
                 <p className="mt-1 max-w-md text-xs text-text-muted">
                   Open AnyLeap on the phone, or pair it with this PC.{" "}
-                  {notificationStorage.historyEnabled
+                  {historyReadable
                     ? "Saved notification history stays readable."
                     : "Saved Money stays readable."}
                 </p>
                 <button
                   type="button"
                   onClick={() =>
-                    onSubTabChange(
-                      notificationStorage.historyEnabled ? "notifications" : "money",
-                    )
+                    onSubTabChange(historyReadable ? "notifications" : "money")
                   }
                   className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
                 >
-                  {notificationStorage.historyEnabled
+                  {historyReadable
                     ? "View saved notifications"
                     : "View saved Money"}
                 </button>
@@ -602,6 +632,7 @@ export function PhoneView({
                 {subTab === "gallery" && (
                   <GalleryView
                     serial={activeSerial}
+                    notSent={notSent !== null}
                     onAlbumChange={setGalleryAlbumLabel}
                   />
                 )}

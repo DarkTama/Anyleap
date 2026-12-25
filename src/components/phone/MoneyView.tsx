@@ -195,6 +195,8 @@ export function MoneyView({
     linkSettled &&
     !error &&
     link?.state !== "waiting" &&
+    // Turned off on the phone: there is nothing to set up here.
+    link?.state !== "notSent" &&
     needsMoneySetup(
       notificationStorage,
       snapshot.transactions.length + snapshot.liabilityEvents.length,

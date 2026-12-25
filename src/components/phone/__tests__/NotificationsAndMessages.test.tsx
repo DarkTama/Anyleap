@@ -605,6 +605,36 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.textContent).toContain("Parcel #42 on the way");
   });
 
+  it("shows, masks and hides what is saved for the phone with saving off here", async () => {
+    const saved = {
+      key: "s1",
+      dedupeId: "HW1::s1::1",
+      package: "com.example.bank",
+      appLabel: "Example Bank",
+      title: "Saved for the phone",
+      text: "Made-up text",
+      postedUnix: Math.floor(Date.now() / 1000) - 60,
+      hwSerial: "HW1",
+      hiddenLocal: false,
+      byPhone: true,
+    };
+    mockPhoneGetNotificationHistory.mockResolvedValue([saved]);
+    useAppStore.getState().setNotificationStorage({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: false,
+      largeIncomeThresholdByCurrency: {},
+      perApp: {},
+    });
+    usePhoneHubStore.getState().setSensitivePackages(["com.example.bank"]);
+    await renderNotifications([]);
+    await act(async () => {});
+    expect(container.textContent).toContain("Sensitive content hidden");
+    expect(container.textContent).not.toContain("Saved for the phone");
+    const hide = container.querySelector<HTMLButtonElement>('button[aria-label^="Hide"]');
+    await act(async () => hide!.click());
+    expect(mockPhoneSetNotificationHidden).toHaveBeenCalledWith("HW1::s1::1", true);
+  });
+
   it("masks sensitive apps, hides toast preview, re-masks on unmount, and supports local Hide", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     useAppStore.setState((s) => ({
