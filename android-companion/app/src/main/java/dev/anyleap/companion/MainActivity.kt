@@ -11,6 +11,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,21 +23,31 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.data.form
 import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.DndSystem
 import dev.anyleap.companion.platform.LinkService
 import dev.anyleap.companion.ui.Screen
+import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.settle
 import dev.anyleap.companion.ui.apps.ForwardedAppsScreen
 import dev.anyleap.companion.ui.home.HomeScreen
+import dev.anyleap.companion.ui.home.PcScreen
+import dev.anyleap.companion.ui.settings.SettingsScreen
 import dev.anyleap.companion.ui.photos.PhotosModel
 import dev.anyleap.companion.ui.photos.PhotosScreen
 import dev.anyleap.companion.ui.onboarding.OnboardingScreen
@@ -49,6 +62,7 @@ import dev.anyleap.companion.ui.money.MoneySourcesScreen
 import dev.anyleap.companion.ui.money.lockDecision
 import dev.anyleap.companion.ui.money.wantsSecureWindow
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,6 +70,8 @@ class MainActivity : ComponentActivity() {
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
+        // The tab bar draws down to the edge.
+        window.isNavigationBarContrastEnforced = false
         // Only on a fresh start: a recreated activity still holds the intent it was first given.
         // Nor when reopened from Recents, which delivers the first intent again.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
@@ -149,9 +165,15 @@ class MainActivity : ComponentActivity() {
             val ready = requiredLeft(onboardingRows(Build.VERSION.SDK_INT, AccessGrants.current(app))) == 0
             mutableStateOf(if (ready) Screen.Home else Screen.Onboarding)
         }
-        var pairedName by rememberSaveable { mutableStateOf("") }
+        /** The PC that the PC page and the question after pairing are about. */
+        var pcId by rememberSaveable { mutableStateOf("") }
+        /** Where Back goes from a page that more than one place opens. */
+        var from by rememberSaveable { mutableStateOf(Screen.Settings) }
         val photosModel = remember { PhotosModel(app.mediaAccess, app.mediaServer) { app.link.transferable.value.isNotEmpty() } }
-        LaunchedEffect(screen, hasHome) { screen = settle(screen, hasHome) }
+        // The system's answer about photos may have changed while the app was away.
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { photosModel.refresh() }
+        // The store itself, not the collected copy: a PC just paired must count at once.
+        LaunchedEffect(screen, hasHome, pcs) { screen = settle(screen, hasHome, app.pcStore.list().any { it.pcId == pcId }) }
         // The window is hidden from Recents and screenshots while a Money screen is up and the lock is on.
         val lockOn by app.moneyPrefs.lockOn.collectAsStateWithLifecycle()
         val secure = wantsSecureWindow(lockOn, screen)
@@ -160,45 +182,104 @@ class MainActivity : ComponentActivity() {
             else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             onDispose { }
         }
-        when (screen) {
-            Screen.Onboarding -> OnboardingScreen(onContinue = {
-                LinkService.start(app)
-                screen = Screen.Home
-            })
-            Screen.Home -> HomeScreen(
-                app.pcStore, app.unpairStore, app.link, app.debug, app.forwardingStore,
-                onOpenApps = { screen = Screen.Apps },
-                onOpenMoney = { screen = Screen.Money },
-                onOpenPhotos = { screen = Screen.Photos },
-                photos = photosModel,
-                onPairAnother = { screen = Screen.Pair },
-            )
-            Screen.Photos -> PhotosScreen(photosModel, onBack = { screen = Screen.Home })
-            Screen.Apps -> ForwardedAppsScreen(app.forwardingStore, app.forwarding, onBack = { screen = Screen.Home })
-            Screen.Pair -> {
-                val back = if (!hasHome) null else ({ screen = Screen.Home })
-                if (back != null) BackHandler(onBack = back)
-                PairScreen(app.link, onBack = back, onOpenMoney = { screen = Screen.Money }, onPaired = {
-                    pairedName = it.name
-                    LinkService.start(app)
-                    screen = Screen.Paired
-                })
-            }
-            Screen.Money, Screen.MoneySources -> MoneyGate(app, lockOn, onBack = { screen = Screen.Home }) { broken ->
-                if (screen == Screen.Money) {
-                    MoneyScreen(
-                        app.money, app.moneyStore, app.moneyPrefs, pcs.size, broken,
-                        onTurnOffLock = { app.moneyPrefs.setLock(false) },
-                        onSources = { screen = Screen.MoneySources },
-                        onBack = { screen = Screen.Home },
-                    )
-                } else {
-                    MoneySourcesScreen(app.money, app.moneyPrefs, app.moneyLock, pcs.size, broken, onBack = { screen = Screen.Money })
+        val scope = rememberCoroutineScope()
+        // Each tab keeps what it showed: its scroll place and its filters.
+        val tabs = rememberSaveableStateHolder()
+        fun open(page: Screen) {
+            from = screen
+            screen = page
+        }
+        // Without a PC, pairing is what the PCs tab shows.
+        val tab = when (screen) {
+            Screen.Home, Screen.Money, Screen.Settings -> screen
+            Screen.Pair -> if (hasHome) null else Screen.Home
+            else -> null
+        }
+        Scaffold(
+            // Only the bar takes room here: each screen handles the other insets itself.
+            contentWindowInsets = WindowInsets(0),
+            bottomBar = {
+                if (tab != null) {
+                    NavigationBar {
+                        TABS.forEach { (target, label, icon) ->
+                            NavigationBarItem(
+                                selected = tab == target,
+                                onClick = { screen = target },
+                                icon = { LineIcon(icon) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
                 }
-            }
-            Screen.Paired -> {
-                BackHandler { screen = Screen.Home }
-                PairedScreen(pairedName, onDone = { screen = Screen.Home })
+            },
+        ) { bar ->
+            Box(Modifier.padding(bar).consumeWindowInsets(bar)) {
+                when (screen) {
+                    Screen.Onboarding -> OnboardingScreen(onContinue = {
+                        LinkService.start(app)
+                        screen = Screen.Home
+                    })
+                    Screen.Home -> tabs.SaveableStateProvider(Screen.Home.name) {
+                        HomeScreen(
+                            app.pcStore, app.unpairStore, app.link, app.debug,
+                            onOpenPc = { pcId = it; screen = Screen.Pc },
+                            onPairAnother = { screen = Screen.Pair },
+                        )
+                    }
+                    Screen.Pc -> pcs.find { it.pcId == pcId }?.let { pc ->
+                        PcScreen(
+                            pc, app.link, app.debug, app.money, photosModel,
+                            onOpenPhotos = { open(Screen.Photos) },
+                            onOpenSources = { open(Screen.MoneySources) },
+                            onBack = { screen = Screen.Home },
+                        )
+                    }
+                    Screen.Settings -> tabs.SaveableStateProvider(Screen.Settings.name) {
+                        SettingsScreen(
+                            app.link, app.forwardingStore, app.historyStore, photosModel, pcs.isNotEmpty(),
+                            onOpenApps = { open(Screen.Apps) },
+                            onOpenPhotos = { open(Screen.Photos) },
+                            onOpenSources = { open(Screen.MoneySources) },
+                            onBack = { screen = Screen.Home },
+                        )
+                    }
+                    Screen.Photos -> PhotosScreen(photosModel, onBack = { screen = from })
+                    Screen.Apps -> ForwardedAppsScreen(app.forwardingStore, app.forwarding, onBack = { screen = from })
+                    Screen.Pair -> {
+                        val back = if (!hasHome) null else ({ screen = Screen.Home })
+                        if (back != null) BackHandler(onBack = back)
+                        PairScreen(app.link, onBack = back, onPaired = {
+                            pcId = it.pcId
+                            LinkService.start(app)
+                            screen = Screen.Paired
+                        })
+                    }
+                    Screen.Money, Screen.MoneySources -> {
+                        val leave = { screen = if (screen == Screen.Money) Screen.Home else from }
+                        MoneyGate(app, lockOn, onBack = leave) { broken ->
+                            if (screen == Screen.Money) {
+                                tabs.SaveableStateProvider(Screen.Money.name) {
+                                    MoneyScreen(
+                                        app.money, app.moneyStore, app.moneyPrefs, pcs.size, broken,
+                                        onTurnOffLock = { app.moneyPrefs.setLock(false) },
+                                        onSources = { open(Screen.MoneySources) },
+                                        onBack = { screen = Screen.Home },
+                                    )
+                                }
+                            } else {
+                                MoneySourcesScreen(app.money, app.moneyPrefs, app.moneyLock, pcs.size, broken, onBack = { screen = from })
+                            }
+                        }
+                    }
+                    // The store itself: the pre-sets are read once and must be those of this pairing.
+                    Screen.Paired -> app.pcStore.list().find { it.pcId == pcId }?.let { pc ->
+                        BackHandler { screen = Screen.Home }
+                        PairedScreen(pc.pcId, pc.name, pc.form()) { choices, mayManage ->
+                            scope.launch { app.link.setSharing(pc.pcId, choices, mayManage) }
+                            screen = Screen.Home
+                        }
+                    }
+                }
             }
         }
         removedBy.firstOrNull()?.let { name ->
@@ -210,3 +291,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+private val TABS = listOf(
+    Triple(Screen.Home, "PCs", R.drawable.ic_pc),
+    Triple(Screen.Money, "Money", R.drawable.ic_money),
+    Triple(Screen.Settings, "Settings", R.drawable.ic_settings),
+)

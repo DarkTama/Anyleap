@@ -21,6 +21,14 @@ data class PairedPc(
     val usedWifiDebugging: Boolean = false,
     /** This PC may change settings on the phone. Off for a new pairing, whatever it was before. */
     val mayManage: Boolean = false,
+    /** What this PC is sent. On for a PC from before the choice existed. */
+    val sendNotifications: Boolean = true,
+    val sendMoney: Boolean = true,
+    val sendPhotos: Boolean = true,
+    /** False until the user has answered what a newly paired PC receives. */
+    val chosen: Boolean = true,
+    /** What a PC paired again was sent before: only what the question is pre-set to. */
+    val earlier: Choices? = null,
 )
 
 /** The paired PCs in `pcs.json`. One instance per file; an unreadable file counts as no PCs. */
@@ -53,6 +61,13 @@ class PairedPcStore(private val file: File) {
                 .put("lastSeenMs", pc.lastSeenMs)
                 .put("usedWifiDebugging", pc.usedWifiDebugging)
                 .put("mayManage", pc.mayManage)
+                .put("sendNotifications", pc.sendNotifications)
+                .put("sendMoney", pc.sendMoney)
+                .put("sendPhotos", pc.sendPhotos)
+                .put("chosen", pc.chosen)
+                .put("earlier", pc.earlier?.let {
+                    JSONObject().put("notifications", it.notifications).put("money", it.money).put("photos", it.photos)
+                })
         })
         file.writeAtomically(json.toString().toByteArray())
         state.value = pcs
@@ -76,6 +91,14 @@ class PairedPcStore(private val file: File) {
                     lastSeenMs = if (o.has("lastSeenMs")) o.getLong("lastSeenMs") else null,
                     usedWifiDebugging = o.optBoolean("usedWifiDebugging"),
                     mayManage = o.optBoolean("mayManage"),
+                    // Missing in a file from before the choice existed: that PC is sent everything.
+                    sendNotifications = o.optBoolean("sendNotifications", true),
+                    sendMoney = o.optBoolean("sendMoney", true),
+                    sendPhotos = o.optBoolean("sendPhotos", true),
+                    chosen = o.optBoolean("chosen", true),
+                    earlier = o.optJSONObject("earlier")?.let {
+                        Choices(it.optBoolean("notifications"), it.optBoolean("money"), it.optBoolean("photos"))
+                    },
                 )
             }
         } catch (e: JSONException) {

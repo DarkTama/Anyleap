@@ -51,7 +51,7 @@ private fun copy(access: Access) = when (access) {
     )
     Access.NotificationAccess -> RowCopy(
         R.drawable.ic_message, "Notification access", "Required",
-        "Sends your notifications to your PCs and lets AnyLeap spot unknown debugging connections.",
+        "Sends your notifications to the PCs you choose and lets AnyLeap spot unknown debugging connections.",
     )
     Access.Background -> RowCopy(
         R.drawable.ic_battery, "Run in background", "Recommended",

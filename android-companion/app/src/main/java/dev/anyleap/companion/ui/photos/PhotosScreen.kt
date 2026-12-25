@@ -13,17 +13,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -32,11 +28,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -52,11 +46,12 @@ import dev.anyleap.companion.data.modeOf
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.Muted
+import dev.anyleap.companion.ui.RadioRow
 import dev.anyleap.companion.ui.theme.InkGold
 import dev.anyleap.companion.ui.theme.rgb
 import uniffi.anyleap_proto.MediaMode
 
-/** What the user lets every paired PC see of the photos and videos. */
+/** Which photos and videos PCs may see: one list, for the PCs that have Photos turned on. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhotosScreen(model: PhotosModel, onBack: () -> Unit) {
@@ -94,15 +89,15 @@ fun PhotosScreen(model: PhotosModel, onBack: () -> Unit) {
         ) {
             item {
                 InkCard {
-                    Option("Off", choice == Choice.Off) { model.select(Choice.Off) }
-                    Option("All photos and videos", choice == Choice.All) {
+                    RadioRow("Off", choice == Choice.Off) { model.select(Choice.Off) }
+                    RadioRow("All photos and videos", choice == Choice.All) {
                         asked = false
                         model.select(Choice.All)
                         // Asked for only here, when the user picks it.
                         if (!(perms.images && perms.videos)) requestAccess()
                     }
-                    Option("Only ones I choose", choice == Choice.Chosen) { model.select(Choice.Chosen) }
-                    Muted("Every paired PC can see what you allow here.")
+                    RadioRow("Only ones I choose", choice == Choice.Chosen) { model.select(Choice.Chosen) }
+                    Muted("PCs with Photos turned on can see what you allow here.")
                 }
             }
             if (choice == Choice.Chosen) {
@@ -167,14 +162,3 @@ fun PhotosScreen(model: PhotosModel, onBack: () -> Unit) {
     }
 }
 
-@Composable
-private fun Option(label: String, selected: Boolean, onSelect: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onSelect),
-        Arrangement.spacedBy(8.dp),
-        Alignment.CenterVertically,
-    ) {
-        RadioButton(selected, onClick = null)
-        Text(label, style = MaterialTheme.typography.bodyLarge)
-    }
-}

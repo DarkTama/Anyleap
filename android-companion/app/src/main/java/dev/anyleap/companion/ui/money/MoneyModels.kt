@@ -47,7 +47,7 @@ fun nicknameOp(row: MoneyRow, text: String): MoneyOp? {
     return MoneyOp.Nickname(key, text.trim().ifEmpty { null })
 }
 
-fun choiceNote(pcCount: Int): String? = if (pcCount > 0) "Your choice is sent to every paired PC." else null
+fun choiceNote(pcCount: Int): String? = if (pcCount > 0) "PCs that receive Money get your choice." else null
 
 // ---- what a row says ----
 

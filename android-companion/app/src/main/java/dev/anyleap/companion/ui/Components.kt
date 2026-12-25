@@ -2,6 +2,19 @@ package dev.anyleap.companion.ui
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import dev.anyleap.companion.data.Choices
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -57,3 +70,73 @@ fun Chip(text: String, ink: Long, fill: Long, @DrawableRes icon: Int? = null) {
 
 @Composable
 fun SuccessChip(text: String) = Chip(text, InkGold.SUCCESS, InkGold.SUCCESS_BG, R.drawable.ic_check)
+
+/** A switch with its title and what it does; the whole row toggles. */
+@Composable
+fun SwitchRow(title: String, note: String, checked: Boolean, description: String, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange)
+            .semantics { contentDescription = description },
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Muted(note)
+        }
+        Switch(checked, onCheckedChange = null)
+    }
+}
+
+/** What one PC is sent: on the question after pairing and on the PC's page. [below] adds to a row. */
+@Composable
+fun SharingSwitches(
+    pcName: String,
+    choices: Choices,
+    onChange: (Choices) -> Unit,
+    belowMoney: @Composable () -> Unit = {},
+    belowPhotos: @Composable () -> Unit = {},
+) {
+    SwitchRow("Notifications", "Also what Messages come from.", choices.notifications, "Send notifications to $pcName") {
+        onChange(choices.copy(notifications = it))
+    }
+    SwitchRow("Money", "Transactions from your Money apps.", choices.money, "Send Money to $pcName") {
+        onChange(choices.copy(money = it))
+    }
+    belowMoney()
+    SwitchRow("Photos", "What you allow under Photos PCs may see.", choices.photos, "Send photos to $pcName") {
+        onChange(choices.copy(photos = it))
+    }
+    belowPhotos()
+}
+
+@Composable
+fun ManageSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
+    SwitchRow("May manage settings", "Lets this PC change AnyLeap settings on this phone.", on, "$pcName may manage settings", onChange)
+
+/** A card that opens another page. */
+@Composable
+fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button, onClick = onOpen)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(summary, color = ink, style = MaterialTheme.typography.bodySmall)
+            }
+            // The back arrow turned round: it points into the page.
+            LineIcon(R.drawable.ic_back, Modifier.rotate(180f))
+        }
+    }
+}
+
+@Composable
+fun RadioRow(label: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onSelect),
+        Arrangement.spacedBy(8.dp),
+        Alignment.CenterVertically,
+    ) {
+        RadioButton(selected, onClick = null)
+        Text(label, style = MaterialTheme.typography.bodyLarge)
+    }
+}

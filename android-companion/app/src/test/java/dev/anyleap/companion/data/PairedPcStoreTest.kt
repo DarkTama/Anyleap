@@ -54,4 +54,21 @@ class PairedPcStoreTest {
         store.upsert(PairedPc(desk.pcId, desk.name, desk.hosts, desk.port, desk.fingerprint, null, 300))
         assertEquals(false, store.list().single().mayManage)
     }
+
+    @Test
+    fun a_pc_from_before_the_choice_is_sent_everything_and_not_asked() {
+        val file = File(tmp.root, "pcs.json")
+        file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1}]""")
+        val pc = PairedPcStore(file).list().single()
+        assertEquals(listOf(true, true, true, true), listOf(pc.sendNotifications, pc.sendMoney, pc.sendPhotos, pc.chosen))
+        assertEquals(null, pc.earlier)
+    }
+
+    @Test
+    fun what_a_pc_is_sent_survives_a_restart() {
+        val file = File(tmp.root, "pcs.json")
+        val pc = desk.copy(sendNotifications = false, sendMoney = false, sendPhotos = true, chosen = false, earlier = Choices(true, false, true))
+        PairedPcStore(file).upsert(pc)
+        assertEquals(listOf(pc), PairedPcStore(file).list())
+    }
 }

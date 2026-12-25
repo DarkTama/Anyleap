@@ -159,9 +159,6 @@ fun MoneyScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Money") },
-                navigationIcon = {
-                    IconButton(onBack, Modifier.semantics { contentDescription = "Back" }) { LineIcon(R.drawable.ic_back) }
-                },
                 actions = { TextButton(onSources) { Text("Money sources") } },
             )
         },

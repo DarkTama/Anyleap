@@ -115,7 +115,7 @@ class MoneyModelsTest {
 
     @Test
     fun the_pcs_are_mentioned_only_when_one_is_paired() {
-        assertEquals("Your choice is sent to every paired PC.", choiceNote(pcCount = 2))
+        assertEquals("PCs that receive Money get your choice.", choiceNote(pcCount = 2))
         assertNull(choiceNote(pcCount = 0))
     }
 

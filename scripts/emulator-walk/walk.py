@@ -93,8 +93,10 @@ def wait_indexed(want, timeout):
     return count
 
 
-def pair():
-    """Walks onboarding and the pairing screen of a fresh install. True once the PC shows the phone connected."""
+def pair(answer=True):
+    """Walks onboarding and the pairing screen of a fresh install. True once the PC shows the phone connected.
+
+    [answer]: on the question after pairing, turn Photos on and save; otherwise leave it with Back."""
     start_app()
     end = time.time() + 150
     typed_addr = typed_pin = False
@@ -133,10 +135,29 @@ def pair():
         print("DEBUG crash log:", [l.split(": ", 1)[-1][:160] for l in crash[:14]], flush=True)
         print("DEBUG app abi/pid:", shell(f"pidof {PKG}").strip(), shell("getprop ro.product.cpu.abilist").strip(), flush=True)
         return False
-    # The app now shows "Paired with ..." until Done is tapped.
-    if visible("Paired with", 20):
-        tap_label("Done", timeout=10, exact=True)
-    return visible("Your PCs", 20)
+    # The question after pairing stays until it is answered or left.
+    if not visible("What may", 20):
+        print("DEBUG no question after pairing:", labels(), flush=True)
+        return False
+    shot("question")
+    if not answer:
+        shell("input keyevent 4")
+        return visible("Choose what this PC receives", 20)
+    # Photos is pre-set off and the parts that browse them need it on.
+    if not (tap_label("Send photos to", timeout=10) and tap_save()):
+        print("DEBUG question screen:", labels(), flush=True)
+        return False
+    # Saving takes a moment: the card stops saying a choice is missing.
+    return visible("Your PCs", 20) and dev.wait(lambda: not visible("Choose what this PC receives"), 20)
+
+
+def tap_save():
+    """"Save" is under the switches: on a small screen it has to be scrolled to."""
+    for _ in range(4):
+        if tap_label("Save", timeout=3, exact=True):
+            return True
+        shell("input swipe 540 1800 540 700 300")
+    return False
 
 
 def type_address(edit, text):
@@ -166,9 +187,9 @@ def type_pin(box, pin):
             shell("input keyevent 67")
 
 
-def prepare():
+def prepare(answer=True):
     setup()
-    ok = check("pairing", pair(), "the phone never showed as connected or Home never came up")
+    ok = check("pairing", pair(answer), "the phone never showed as connected or the PCs tab never came up")
     if ok:
         shot("home")
     return ok
@@ -185,21 +206,40 @@ def reconnect(dropped=False, timeout=120):
 
 
 def open_photos():
+    """Settings, then "Photos PCs may see"."""
     start_app()
     time.sleep(2)
     for _ in range(6):
-        if visible("Photos for your PCs"):
-            tap_label("Photos for your PCs")
-            break
-        if visible("Off", 1) and visible("All photos and videos"):
+        if visible("Off") and visible("All photos and videos"):
             return True
-        shell("input swipe 540 1800 540 700 300")
+        if visible("Photos PCs may see"):
+            tap_label("Photos PCs may see")
+        elif not tap_label("Settings", timeout=3, exact=True):
+            # A page without the tab bar.
+            shell("input keyevent 4")
         time.sleep(1)
     ok = visible("Off", 15)
     if not ok:
-        print("DEBUG home screen:", labels(), flush=True)
-        shot("home-stuck")
+        print("DEBUG screen:", labels(), flush=True)
+        shot("settings-stuck")
     return ok
+
+
+def open_pc_page():
+    """The PCs tab, then the only PC's card (it says that a choice is missing)."""
+    start_app()
+    time.sleep(2)
+    for _ in range(6):
+        if visible("Sent to this PC"):
+            return True
+        if visible("Choose what this PC receives"):
+            tap_label("Choose what this PC receives")
+        elif not tap_label("PCs", timeout=3, exact=True):
+            shell("input keyevent 4")
+        time.sleep(1)
+    print("DEBUG screen:", labels(), flush=True)
+    shot("pc-page-stuck")
+    return False
 
 
 def choose(label):
@@ -370,8 +410,25 @@ def sender_reads_gps(uri):
 # ---- parts ----------------------------------------------------------------------------------
 
 def part_photos():
-    if not prepare():
+    # The question after pairing is left unanswered here: the PC is sent nothing.
+    if not prepare(answer=False):
         return
+    shot("home-unanswered")
+    # All photos allowed on the phone, but not sent to this PC yet: still refused.
+    if not (open_photos() and choose("All photos and videos")):
+        unproven("unanswered-pc-is-sent-nothing", "could not select All through Settings")
+        return
+    time.sleep(3)
+    line, _ = dev.ask("list|")
+    check("unanswered-pc-is-sent-nothing", "answer=NotAllowed" in line, line)
+    choose("Off")
+    shell("input keyevent 4")
+    if not check("pc-page-turns-photos-on", open_pc_page() and tap_label("Send photos to", timeout=10), "no PC page"):
+        return
+    time.sleep(2)
+    shot("pc-page")
+    check("pc-page-names-the-missing-photos", visible("No photos are shared yet", 10), str(labels()))
+    shell("input keyevent 4")
     line, _ = dev.ask("list|")
     check("off-list-refused", "answer=NotAllowed" in line, line)
     line, _ = dev.ask("thumb|img:1|128")

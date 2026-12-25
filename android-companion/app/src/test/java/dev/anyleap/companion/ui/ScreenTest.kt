@@ -15,17 +15,27 @@ class ScreenTest {
     }
 
     @Test
-    fun the_app_screen_goes_back_to_pairing_when_the_last_pc_is_gone() {
-        assertEquals(Screen.Pair, settle(Screen.Apps, hasPcs = false))
-        assertEquals(Screen.Apps, settle(Screen.Apps, hasPcs = true))
-    }
-
-    @Test
     fun money_opens_without_a_pc_and_stays_when_the_last_pc_goes() {
         assertEquals(Screen.Money, settle(Screen.Money, hasPcs = false))
         assertEquals(Screen.MoneySources, settle(Screen.MoneySources, hasPcs = false))
         assertEquals(Screen.Money, settle(Screen.Money, hasPcs = true))
         // Back is Home, and Home with no PC is pairing.
         assertEquals(Screen.Pair, settle(Screen.Home, hasPcs = false))
+    }
+
+    @Test
+    fun settings_and_what_it_opens_need_no_pc() {
+        for (screen in listOf(Screen.Settings, Screen.Apps, Screen.Photos)) {
+            assertEquals(screen, settle(screen, hasPcs = false))
+        }
+    }
+
+    @Test
+    fun a_page_about_a_pc_that_is_gone_goes_home() {
+        for (screen in listOf(Screen.Pc, Screen.Paired)) {
+            assertEquals(Screen.Home, settle(screen, hasPcs = true, pcKnown = false))
+            assertEquals(Screen.Pair, settle(screen, hasPcs = false, pcKnown = false))
+            assertEquals(screen, settle(screen, hasPcs = true, pcKnown = true))
+        }
     }
 }

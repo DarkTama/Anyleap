@@ -6,14 +6,18 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import dev.anyleap.companion.data.Choices
 import dev.anyleap.companion.data.ForwardingStore
+import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.TransferPort
+import dev.anyleap.companion.data.choosing
 import dev.anyleap.companion.data.expireUnpairs
 import dev.anyleap.companion.data.forget
+import dev.anyleap.companion.data.freshPairing
 import dev.anyleap.companion.data.moved
 import dev.anyleap.companion.data.orderedHosts
 import dev.anyleap.companion.data.record
@@ -45,6 +49,7 @@ import uniffi.anyleap_proto.MoneySourceConfig
 import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
+import uniffi.anyleap_proto.PcSharing
 import uniffi.anyleap_proto.PcTarget
 import uniffi.anyleap_proto.PhoneLink
 import uniffi.anyleap_proto.TransferAnswer
@@ -61,6 +66,7 @@ class Link(
     private val transfers: Lazy<Transfers>,
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
+    private val history: HistoryStore,
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -73,6 +79,7 @@ class Link(
         PhoneLink(identity.cert, identity.key, deviceName(), app.longVersionCode.toUInt(), app.versionName.orEmpty(), this).also {
             // Before any PC is set: a PC never sees a mode older than the user's choice.
             it.setMediaAccess(mediaAccess.value.mode())
+            it.setHistoryDays(history.days.value?.toUShort())
         }
     }
     private val mutableStates = MutableStateFlow<Map<String, LinkState>>(emptyMap())
@@ -340,6 +347,8 @@ class Link(
     private fun setPcs() {
         // Before the PCs, so a new session never starts without being told its right.
         phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
+        // Likewise what it is sent: until the core is told, a PC is sent nothing.
+        phone.setSharing(store.list().map { PcSharing(it.pcId, it.sendNotifications, it.sendMoney, it.sendPhotos) })
         phone.setPcs(store.list().map { it.toTarget() })
         unpairs.expireUnpairs(System.currentTimeMillis())
         phone.setPendingUnpairs(unpairs.list().map { it.toTarget() })
@@ -362,10 +371,11 @@ class Link(
         val paired = phone.pair(target, proof)
         pcSet.withLock {
             mutableStates.update { it - paired.pcId }
+            val known = (store.list() + unpairs.list()).find { it.pcId == paired.pcId }
             // Paired again: an old removal still waiting must not be delivered.
             unpairs.remove(paired.pcId)
             store.upsert(
-                PairedPc(
+                freshPairing(PairedPc(
                     pcId = paired.pcId,
                     name = paired.name,
                     hosts = paired.hosts,
@@ -373,7 +383,7 @@ class Link(
                     fingerprint = paired.fingerprint,
                     lastAddress = paired.hosts.singleOrNull(),
                     pairedAtMs = System.currentTimeMillis(),
-                ),
+                ), known),
             )
             setPcs()
         }
@@ -386,6 +396,22 @@ class Link(
             store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayManage = on)) }
             setPcs()
         }
+    }
+
+    /**
+     * The user's answer for one PC: stored, then handed to the core, which stops sending what is
+     * off at once. [mayManage] is left as it is unless given.
+     */
+    suspend fun setSharing(pcId: String, choices: Choices, mayManage: Boolean? = null) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.choosing(choices, mayManage ?: it.mayManage)) }
+            setPcs()
+        }
+    }
+
+    /** How long PCs keep notification history; null leaves it to each PC. */
+    suspend fun setHistoryDays(days: Int?) = withContext(NonCancellable + Dispatchers.IO) {
+        if (history.set(days)) phone.setHistoryDays(days?.toUShort())
     }
 
     /** Forgets the PC. If it cannot be told now, the link keeps trying for 30 days. */

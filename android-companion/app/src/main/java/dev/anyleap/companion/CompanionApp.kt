@@ -3,6 +3,7 @@ package dev.anyleap.companion
 import android.app.Application
 import android.util.Log
 import dev.anyleap.companion.data.ForwardingStore
+import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyStore
@@ -53,8 +54,10 @@ class CompanionApp : Application() {
     val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
+    /** How long PCs keep notification history. */
+    val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
-        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess })
+        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore)
     }
 
     /** What the user lets the PCs see of the photos. */
