@@ -1,4 +1,6 @@
-use super::identity::{client_config, peer_fingerprint, Identity, TrustStore, TrustedPeer};
+use super::identity::{
+    client_config, computer_id_of, peer_fingerprint, Identity, TrustStore, TrustedPeer,
+};
 use super::monitors::MonitorDisplay;
 use super::protocol::{
     encode_delta, read_frame, read_frame_skip_unknown, write_frame, KvmPacket, TransferEvent,
@@ -28,6 +30,8 @@ pub struct KvmClientHandle {
     pub peer_name: String,
     pub peer_monitors: Vec<MonitorDisplay>,
     pub is_connected: Arc<AtomicBool>,
+    /// Set when the other PC ended the session on purpose, not when the link broke.
+    pub unlinked_by_peer: Arc<AtomicBool>,
     pub send_packet_tx: mpsc::Sender<KvmPacket>,
     pub incoming_tx: broadcast::Sender<KvmPacket>,
     pub transfer_tx: broadcast::Sender<TransferEvent>,
@@ -36,7 +40,7 @@ pub struct KvmClientHandle {
     // --- /SPEC-25b ---
     pub conn: quinn::Connection,
     pub delta_seq: Arc<AtomicU32>,
-    _endpoint: quinn::Endpoint,
+    endpoint: quinn::Endpoint,
 }
 
 pub fn send_delta(conn: &quinn::Connection, d: &UdpMouseDelta) {
@@ -70,7 +74,7 @@ pub async fn handshake(
         .parse()
         .map_err(|e| format!("Invalid peer address: {e}"))?;
     let mut endpoint =
-        quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).map_err(|e| e.to_string())?;
+        quinn::Endpoint::client((super::server::BIND_IP, 0).into()).map_err(|e| e.to_string())?;
     endpoint.set_default_client_config(client_config(identity)?);
 
     let connecting = endpoint
@@ -110,10 +114,11 @@ pub async fn handshake(
     match ack {
         Ok(Ok(Some(KvmPacket::PairAck {
             accepted: true,
-            computer_id,
             name,
             monitors,
+            ..
         }))) => {
+            let computer_id = computer_id_of(&fp);
             if pin.is_some() || known.is_some() {
                 trust.add(TrustedPeer {
                     computer_id: computer_id.clone(),
@@ -188,12 +193,14 @@ impl KvmClientHandle {
             }
         });
 
+        let unlinked_by_peer = Arc::new(AtomicBool::new(false));
         let (in_tx, in_connected, in_xfer_tx, in_conn_id) = (
             incoming_tx.clone(),
             Arc::clone(&is_connected),
             transfer_tx.clone(),
             conn.stable_id(),
         );
+        let (in_unlinked, in_conn) = (Arc::clone(&unlinked_by_peer), conn.clone());
         tokio::spawn(async move {
             while let Ok(Some(packet)) = read_frame_skip_unknown::<_, KvmPacket>(&mut recv).await {
                 if let KvmPacket::TransferCancel { ref id } = packet {
@@ -210,7 +217,13 @@ impl KvmClientHandle {
                     }
                     super::open_on_linked::cancel_pending_open(id);
                 }
+                if matches!(packet, KvmPacket::SessionDisconnect) {
+                    in_unlinked.store(true, Ordering::Relaxed);
+                }
                 let _ = in_tx.send(packet);
+            }
+            if super::server::closed_as_unlink(in_conn.close_reason()) {
+                in_unlinked.store(true, Ordering::Relaxed);
             }
             in_connected.store(false, Ordering::Relaxed);
             let _ = in_tx.send(KvmPacket::SessionDisconnect);
@@ -267,6 +280,7 @@ impl KvmClientHandle {
             peer_name: peer_info.name,
             peer_monitors: peer_info.monitors,
             is_connected,
+            unlinked_by_peer,
             send_packet_tx,
             incoming_tx,
             transfer_tx,
@@ -275,8 +289,12 @@ impl KvmClientHandle {
             // --- /SPEC-25b ---
             conn,
             delta_seq: Arc::new(AtomicU32::new(0)),
-            _endpoint: endpoint,
+            endpoint,
         })
+    }
+
+    pub fn endpoint(&self) -> quinn::Endpoint {
+        self.endpoint.clone()
     }
 
     pub async fn send_packet(&self, packet: KvmPacket) -> Result<(), String> {

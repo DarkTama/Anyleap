@@ -4,6 +4,7 @@ import {
   RefreshCw,
   KeyRound,
   AlertTriangle,
+  X,
   ArrowRight,
   Shield,
   Zap,
@@ -32,6 +33,7 @@ export function ComputersView() {
   const activityFeed = useKvmStore((s) => s.activityFeed);
   const isLoading = useKvmStore((s) => s.isLoading);
   const error = useKvmStore((s) => s.error);
+  const setError = useKvmStore((s) => s.setError);
   const init = useKvmStore((s) => s.init);
   const refreshStatus = useKvmStore((s) => s.refreshStatus);
   const setAllowControl = useKvmStore((s) => s.setAllowControl);
@@ -53,6 +55,9 @@ export function ComputersView() {
   );
   const updateSettings = useKvmStore((s) => s.updateSettings);
   const audioState = useKvmStore((s) => s.audioState);
+  const autoLink = useKvmStore((s) => s.autoLink);
+  const autoLinkBlocked = useKvmStore((s) => s.autoLinkBlocked);
+  const setAutoLink = useKvmStore((s) => s.setAutoLink);
 
   const [manualIp, setManualIp] = useState("");
 
@@ -114,6 +119,18 @@ export function ComputersView() {
     remotePeer?.name ||
     status.connected_peers[0] ||
     "the other PC";
+
+  const autoLinkCheckbox = (computerId: string) => (
+    <label className="flex items-center gap-1.5 text-[11px] text-text-muted cursor-pointer">
+      <input
+        type="checkbox"
+        checked={autoLink[computerId]?.enabled ?? false}
+        onChange={(e) => setAutoLink(computerId, e.target.checked)}
+        className="accent-gold-400 cursor-pointer"
+      />
+      <span>Link automatically</span>
+    </label>
+  );
 
   const [linkTone, linkMessage] =
     role === "main"
@@ -204,7 +221,15 @@ export function ComputersView() {
       {error && (
         <div className="flex items-center gap-2 rounded-xl border border-status-danger/40 bg-status-danger-bg p-3 text-xs text-status-danger">
           <AlertTriangle className="h-4 w-4 shrink-0 text-status-danger" />
-          <span>{error}</span>
+          <span className="flex-1">{error}</span>
+          <button
+            type="button"
+            aria-label="Dismiss message"
+            onClick={() => setError(null)}
+            className="shrink-0 rounded p-0.5 hover:opacity-70 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -227,6 +252,8 @@ export function ComputersView() {
               )}
             </span>
           </div>
+
+          {role === "main" && status.linked_peer && autoLinkCheckbox(status.linked_peer.computer_id)}
 
           {sections.showBringCursorBack && (
             <button
@@ -447,6 +474,14 @@ export function ComputersView() {
                       <div className="font-mono text-[10px] text-text-muted">
                         {peer.ip}:{peer.port}
                       </div>
+                      {trustedPeers.some((t) => t.computer_id === peer.id) && (
+                        <div className="mt-1.5">{autoLinkCheckbox(peer.id)}</div>
+                      )}
+                      {autoLinkBlocked[peer.id] && (
+                        <div className="mt-1 text-[11px] text-status-danger">
+                          Automatic link stopped: {autoLinkBlocked[peer.id]}
+                        </div>
+                      )}
                     </div>
                   </div>
 

@@ -1,0 +1,152 @@
+package dev.anyleap.companion
+
+import android.app.Application
+import android.util.Log
+import dev.anyleap.companion.data.ForwardingStore
+import dev.anyleap.companion.data.HistoryStore
+import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.MoneyPrefs
+import dev.anyleap.companion.data.MoneyStore
+import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.platform.CompanionNotificationListener
+import dev.anyleap.companion.platform.DebugView
+import dev.anyleap.companion.platform.Forwarding
+import dev.anyleap.companion.platform.KeystoreKeyWrapper
+import dev.anyleap.companion.platform.BookLedger
+import dev.anyleap.companion.platform.Downloads
+import dev.anyleap.companion.platform.Link
+import dev.anyleap.companion.platform.MediaAccess
+import dev.anyleap.companion.platform.MediaServer
+import dev.anyleap.companion.platform.PcRequests
+import dev.anyleap.companion.platform.MoneyHub
+import dev.anyleap.companion.platform.MoneySender
+import dev.anyleap.companion.platform.Transfers
+import dev.anyleap.companion.ui.money.LockSession
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import uniffi.anyleap_proto.LinkState
+import uniffi.anyleap_proto.MoneyBatch
+import uniffi.anyleap_proto.MoneyBook
+import uniffi.anyleap_proto.MoneyConfigWire
+import uniffi.anyleap_proto.certFingerprint
+import uniffi.anyleap_proto.generateIdentity
+
+/** Holds the one instance of each store. */
+class CompanionApp : Application() {
+    val identityVault by lazy {
+        IdentityVault(
+            filesDir,
+            KeystoreKeyWrapper(),
+            generate = { generateIdentity().let { it.certDer to it.keyDer } },
+            fingerprint = ::certFingerprint,
+        )
+    }
+    val pcStore by lazy { PairedPcStore(File(filesDir, "pcs.json")) }
+    /** PCs removed while unreachable that still have to be told. */
+    val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
+    /** The apps the user turned off. */
+    val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
+    /** How long PCs keep notification history. */
+    val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
+    val link by lazy {
+        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore)
+    }
+
+    /** What the user lets the PCs see of the photos. */
+    val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
+    val mediaServer by lazy { MediaServer(this, mediaAccess) }
+    private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
+    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads) { link.isLauncherApp(it) } }
+
+    /** How many activities of this app are started: a result notice is only needed when none is. */
+    private val startedActivities = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The one set of running transfers, outside any activity. */
+    val transfers: Transfers by lazy { Transfers(this, link, link.transferable) { startedActivities.get() > 0 } }
+
+    /** What only this phone decides about its Money screens: the lock and the dismissed notices. */
+    val moneyPrefs by lazy { MoneyPrefs(File(filesDir, "money-ui.json")) }
+
+    /** Whether Money was opened since the app last went to the background; lost with the process. */
+    val moneyLock = LockSession()
+
+    /** Money has its own Keystore key and its own file; not the identity's. */
+    val moneyStore by lazy { MoneyStore(filesDir, KeystoreKeyWrapper("anyleap_money"), System::currentTimeMillis) }
+
+    /**
+     * The one Money book of this process: the listener and the link may each start the process
+     * without an activity, and both come here.
+     */
+    val money: MoneyHub by lazy {
+        MoneyHub(
+            store = moneyStore,
+            // The records carry `companion-<device id>`, the id a PC knows this phone by.
+            open = { bytes ->
+                val device = "companion-" + identityVault.loadOrCreate().fingerprint.take(16)
+                BookLedger(MoneyBook.open(bytes, device))
+            },
+            sender = object : MoneySender {
+                override fun setConfig(cfg: MoneyConfigWire) = link.setMoneyConfig(cfg)
+                override fun sendBatch(pcId: String, batch: MoneyBatch) = link.sendMoneyBatch(pcId, batch)
+            },
+            // One thing at a time, apart from the link's queue and the main thread.
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1)),
+            now = System::currentTimeMillis,
+            installed = { runCatching { packageManager.getApplicationInfo(it, 0) }.isSuccess },
+            readActive = CompanionNotificationListener::readMoney,
+            // Counts, durations and result codes only.
+            log = { Log.i("AnyLeapMoney", it) },
+        )
+    }
+    val forwarding by lazy { Forwarding(this, forwardingStore, link) }
+
+    /** A PC to stay linked to, or one still to be told it was removed. */
+    val hasLinkWork get() = pcStore.list().isNotEmpty() || unpairStore.list().isNotEmpty()
+
+    /** Set by the notification listener: the system's debugging notice is up. */
+    val adbNotice = MutableStateFlow(false)
+
+    /** Set by the link service's monitor; the UI reads it. */
+    val debug = MutableStateFlow(DebugView())
+
+    override fun onCreate() {
+        super.onCreate()
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: android.app.Activity) { startedActivities.incrementAndGet() }
+            override fun onActivityStopped(activity: android.app.Activity) { startedActivities.decrementAndGet() }
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
+        // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
+        runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
+        val scope = CoroutineScope(Dispatchers.IO)
+        // One reader, off the main thread: bursts collapse and the newest set is sent last.
+        // A change of the user's choices counts like a change of the notifications.
+        scope.launch {
+            combine(CompanionNotificationListener.changes, forwardingStore.blocked) { changes, _ -> changes }
+                .filter { it > 0 }
+                .collect { forwarding.sync() }
+        }
+        // A PC that comes online gets a fresh list of the installed apps.
+        scope.launch {
+            link.states.map { states -> states.filterValues { it is LinkState.Online }.keys }
+                .distinctUntilChanged()
+                .filter { it.isNotEmpty() }
+                .collect {
+                    forwarding.requestRefresh()
+                    link.reportDnd()
+                }
+        }
+    }
+}

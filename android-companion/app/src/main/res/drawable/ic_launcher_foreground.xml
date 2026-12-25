@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The small cut of the app icon (public/favicon.svg), inside the adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.294"
+        android:scaleY="0.294"
+        android:translateX="16.4"
+        android:translateY="16.4">
+        <path
+            android:fillColor="#3B3F59"
+            android:pathData="M 216.29 46.78 L 199.84 37.28 L 83.11 104.67 L 83.11 180.7 L 99.57 190.21 L 216.29 122.82 Z" />
+        <path
+            android:fillColor="#4F5575"
+            android:pathData="M 99.57 113.75 L 216.29 46.35 L 216.29 122.82 L 99.57 190.21 Z" />
+        <path
+            android:fillColor="#6A7196"
+            android:pathData="M 99.57 114.17 L 216.29 46.78 L 199.84 37.28 L 83.11 104.67 Z" />
+        <path
+            android:fillColor="#121420"
+            android:pathData="M 109.29 119.79 L 206.57 63.63 L 206.57 115.52 L 109.29 171.67 Z" />
+        <path
+            android:fillColor="#3B3F59"
+            android:pathData="M 93.58 119.36 L 83.11 113.31 L 39.71 138.37 L 39.71 212.67 L 50.18 218.72 L 93.58 193.66 Z" />
+        <path
+            android:fillColor="#4F5575"
+            android:pathData="M 50.18 143.99 L 93.58 118.93 L 93.58 193.66 L 50.18 218.72 Z" />
+        <path
+            android:fillColor="#6A7196"
+            android:pathData="M 50.18 144.41 L 93.58 119.36 L 83.11 113.31 L 39.71 138.37 Z" />
+        <path
+            android:fillColor="#D8B46A"
+            android:pathData="M 55.05 149.39 L 88.71 129.94 L 88.71 188.7 L 55.05 208.14 Z" />
+        <path
+            android:fillColor="#D8B46A"
+            android:pathData="M 136.93 97.59 Q 138.16 91.12 137.88 86.76 Q 84.96 80.55 65.68 143.5 Q 72.12 140.89 78.09 144.46 Q 96.01 94.02 126.92 101.86 Q 131.16 100.78 136.93 97.59 Z" />
+        <path
+            android:fillColor="#D8B46A"
+            android:pathData="M 180.79 73.57 L 136.14 78.66 L 154.06 89.0 L 154.06 109.68 Z" />
+    </group>
+</vector>

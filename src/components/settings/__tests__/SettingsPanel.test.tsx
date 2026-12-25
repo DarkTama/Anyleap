@@ -41,7 +41,11 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneDeleteAllNotificationData: () => mockPhoneDeleteAllNotificationData(),
 }));
 const mockSetTransferFoldersConfig = vi.fn(async () => {});
+const mockMoneyCovered = vi.fn(async () => [] as string[]);
 vi.mock("@/lib/tauri", () => ({
+  autostartState: vi.fn(async () => ({ enabled: false, disabledByWindows: false })),
+  autostartSet: vi.fn(),
+  phoneLinkMoneyCovered: () => mockMoneyCovered(),
   getSystemResolution: vi.fn(async () => [1920, 1080]),
   getScrollMultiplier: vi.fn(async () => null),
   setScrollFeel: vi.fn(async () => null),
@@ -347,6 +351,36 @@ describe("relabelled controls keep writing the same stored key", () => {
     expect(JSON.stringify(useKvmStore.getState().settings)).toBe(before);
   });
 
+  it("says where the phone decides how long history is kept (SPEC-35)", async () => {
+    const phone = (name: string, history_days: number | null) => ({
+      serial: `companion-${name}`,
+      state: "companion",
+      model: name,
+      product: "",
+      companion: {
+        deviceId: name,
+        name,
+        connected: true,
+        rttMs: null,
+        debug: null,
+        foreignAdb: false,
+        linkQuestion: null,
+        rules: { notifications: true, money: true, photos: true, history_days },
+      },
+    });
+    useAppStore.getState().setDevices([phone("Month", 30), phone("Never", 0), phone("Mine", null)]);
+    await mount();
+    await openSection("General");
+    const text = el.textContent!;
+    // Once under N-01 and once under N-04.
+    expect(text.split("Month: Set on the phone: 30 days")).toHaveLength(3);
+    expect(text.split("Never: Set on the phone: off")).toHaveLength(3);
+    expect(text).not.toContain("Mine: Set on the phone");
+    expect(text).toContain(
+      "Money from a phone's Companion is kept, encrypted, on a paired PC while the phone's Money switch for that PC is on.",
+    );
+  });
+
   it("renders F-01..F-03 transfer folder controls, validates phone path, and persists changes", async () => {
     await mount();
     await openSection("Clipboard");
@@ -457,15 +491,15 @@ describe("relabelled controls keep writing the same stored key", () => {
   it("renders N-01..N-08, supports Add money source, downgrade modal, and Delete all modal", async () => {
     await mount();
 
-    const saveSwitch = sw("Save notification history & transactions on this PC");
-    const bgSwitch = sw("Capture notifications while Phone tab is closed");
+    const saveSwitch = sw("Save notification history on this PC");
     expect(saveSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(bgSwitch.hasAttribute("disabled")).toBe(true);
+    // The two settings of the removed adb poll.
+    expect(el.textContent).not.toContain("Notification check interval");
+    expect(el.textContent).not.toContain("Capture notifications while Phone tab is closed");
 
     await act(async () => saveSwitch.click());
     expect(useAppStore.getState().notificationStorage.historyEnabled).toBe(true);
     expect(mockPhoneSetNotificationStorageConfig).toHaveBeenCalled();
-    expect(sw("Capture notifications while Phone tab is closed").hasAttribute("disabled")).toBe(false);
 
     // Add an app row via the "Add an app that isn't listed" disclosure
     const disclosureBtn = Array.from(el.querySelectorAll("button")).find((b) =>
@@ -700,6 +734,36 @@ describe("relabelled controls keep writing the same stored key", () => {
     expect(mockPhoneDeleteAppNotificationData).not.toHaveBeenCalled();
   });
 
+  it("tells which of its apps the phone reads now, so a switch there does not look broken", async () => {
+    mockMoneyCovered.mockResolvedValue(["com.example.shop"]);
+    const source = {
+      id: "src_bank_1",
+      type: "bank" as const,
+      ruleTemplate: "generic_bank",
+      enabled: true,
+    };
+    const policy = {
+      retention: "transactions" as const,
+      retentionDays: 30 as const,
+      sensitive: true,
+      moneySources: [source],
+    };
+    useAppStore.getState().setNotificationStorage({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: true,
+      perApp: { "com.example.shop": policy, "com.example.bank": policy },
+    });
+    await mount();
+    await act(async () => {});
+    const notes = [...el.querySelectorAll('[data-testid="phone-reads-note"]')];
+    expect(notes).toHaveLength(1);
+    expect(notes[0].textContent).toContain("Your phone reads this app while it is connected");
+    expect(notes[0].closest("[data-app-policy-row]")?.getAttribute("data-app-policy-row")).toBe(
+      "com.example.shop",
+    );
+    mockMoneyCovered.mockResolvedValue([]);
+  });
+
   it("migrates invalid perApp entries on load: drops empty ones and keeps ones with saved data", async () => {
     mockPhoneGetSavedNotificationPackages.mockResolvedValue(["saved_bad_pkg"]);
     useAppStore.getState().setNotificationStorage({
@@ -771,7 +835,10 @@ describe("relabelled controls keep writing the same stored key", () => {
 
     // No internal Phase jargon in the General section
     expect(el.textContent).not.toContain("Phase 3");
-    expect(el.textContent).toContain("Money tracking is coming in a later update");
+    expect(el.textContent).not.toContain("coming in a later update");
+    expect(el.textContent).toContain(
+      "Money sources and limits for a phone with the Companion are set on the phone. These settings cover only what this PC reads itself.",
+    );
 
     // Configured row appears first with expanded Money sources (0)
     const configuredSection = el.querySelector('[data-app-section="configured"]')!;

@@ -19,7 +19,8 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
   const orig = await importOriginal<typeof import("@/lib/tauri")>();
   return {
     ...orig,
-    getPhoneToggles: vi.fn(async () => ({ wifi: false, bluetooth: false, dnd: false })),
+    phoneLinkDnd: vi.fn(async () => null),
+    phoneLinkSetDnd: vi.fn(async () => "done"),
     getScrollStyle: vi.fn(async () => "smooth"),
     getCallActive: vi.fn(async () => false),
     listSessions: vi.fn(async () => []),

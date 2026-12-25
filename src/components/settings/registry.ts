@@ -43,13 +43,12 @@ const e = (
 export const REGISTRY: SettingEntry[] = [
   // General
   e("M-25", "general", "Minimize to tray when closing the window", undefined, ["tray", "close", "background"]),
+  e("M-30", "general", "Start with Windows", "AnyLeap starts in the tray when you sign in.", ["startup", "autostart", "boot", "sign in", "login", "tray"]),
   e("M-26", "general", "Check for updates on launch", undefined, ["update", "version"]),
   e("M-27", "general", "Show phone notifications on this PC", undefined, ["notification", "popup", "toast"]),
   e("M-28", "general", "Battery alerts", "Alerts at 20% and when full.", ["battery", "charge", "low"]),
   e("M-29", "general", "Updates", "Check for a newer version of AnyLeap.", ["update", "version", "release"]),
-  e("N-01", "general", "Save notification history & transactions on this PC", "Off by default. Stored locally and encrypted for your Windows account; never synced.", ["notification", "history", "persist", "store", "privacy", "money"]),
-  e("N-02", "general", "Notification check interval", "How often AnyLeap reads notifications while the phone is connected.", ["poll", "interval", "refresh", "notification"]),
-  e("N-03", "general", "Capture notifications while Phone tab is closed", "Keeps watching for saved history and Money alerts whenever a phone is connected.", ["background", "capture", "watch", "money"]),
+  e("N-01", "general", "Save notification history on this PC", "Off by default. Also needed for Money read from notifications by this PC. Money from a phone's Companion is kept, encrypted, on a paired PC while the phone's Money switch for that PC is on.", ["notification", "history", "persist", "store", "privacy", "money"]),
   e("N-04", "general", "App retention, Money sources & privacy", "Retention and Money sources are independent. Pick which notifications to keep, and add Money sources to track spending without counting unrelated alerts.", ["retention", "policy", "app", "sensitive", "transactions", "money", "source", "bank", "ewallet", "paylater", "credit card", "template", "add money source"]),
   e("N-05", "general", "Transaction retention", "How long parsed Money transactions are kept, separate from notification history.", ["transaction", "retention", "years", "forever", "money", "expiry"]),
   e("N-06", "general", "Transfer match window", "Max time difference to match an Out and In of the same amount across your accounts.", ["transfer", "window", "minutes", "match", "money"]),

@@ -43,9 +43,8 @@ export interface ControlBarState {
   screenOff: boolean;
   torchOn: boolean;
   mirrorHorizontal?: boolean;
-  wifi: boolean;
-  bluetooth: boolean;
-  dnd: boolean;
+  /** Null: not offered (no Companion that may switch it). */
+  dnd: boolean | null;
   /** Show orientation switch button (physical rotate in Mirror, portrait/landscape swap in Flex). */
   showOrient: boolean;
   /** Scroll quick-settings popover applies to mirroring displays, not Camera. */
@@ -61,9 +60,7 @@ export const DEFAULT_CONTROL_BAR_STATE: ControlBarState = {
   isRecording: false,
   screenOff: false,
   torchOn: false,
-  wifi: false,
-  bluetooth: false,
-  dnd: false,
+  dnd: null,
   showOrient: true,
   showScroll: true,
 };
@@ -86,7 +83,7 @@ export const CONTROL_SETTINGS_GROUPS: { id: ControlSettingsGroupId; label: strin
   { id: "capture", label: CONTROL_GROUP_LABELS.capture, buttons: ["screenshot", "record"] },
   { id: "scroll", label: CONTROL_GROUP_LABELS.scroll, buttons: ["scroll"] },
   { id: "call", label: CONTROL_GROUP_LABELS.call, buttons: ["endCall"] },
-  { id: "more", label: CONTROL_GROUP_LABELS.more, buttons: ["notifications", "wifi", "bluetooth", "dnd"] },
+  { id: "more", label: CONTROL_GROUP_LABELS.more, buttons: ["notifications", "dnd"] },
 ];
 
 export const CAMERA_HELP_HINT = "Use AnyLeap Camera in any video-call or streaming app";
@@ -174,9 +171,7 @@ export function controlBarGroups(
     ? []
     : ([
         b.notifications && { id: "notifications", label: "Notifications", kind: "action" },
-        b.wifi && { id: "wifi", label: "Wi-Fi", kind: "toggle", pressed: state.wifi },
-        b.bluetooth && { id: "bluetooth", label: "Bluetooth", kind: "toggle", pressed: state.bluetooth },
-        b.dnd && { id: "dnd", label: "Do Not Disturb", kind: "toggle", pressed: state.dnd },
+        b.dnd && state.dnd !== null && { id: "dnd", label: "Do Not Disturb", kind: "toggle", pressed: state.dnd },
       ].filter(Boolean) as ControlItem[]);
 
   // Collapsed mode (floating control window only): Navigate and More only.

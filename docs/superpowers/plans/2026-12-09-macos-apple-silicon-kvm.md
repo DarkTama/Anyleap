@@ -4,7 +4,7 @@
 - **Date:** 2026-12-09
 - **Target:** `aarch64-apple-darwin` (Apple Silicon) primary — built and manually verified on a MacBook Pro M1 Pro. `x86_64-apple-darwin` uses the same code paths and is expected to build, but is **builds, untested** (no Intel CI runner, no Intel hardware in the matrix).
 - **Scope of this plan:** **Phase 0** (build / packaging / CI) and **Phase 1** (bidirectional Core KVM Windows ↔ macOS). Phases 2–3 get their own plans (PR 1b) and Phase 4 (signing / notarization / release) gets its own plan after Phase 3.
-- **Status:** Draft (2026-12-09). The spec, this plan, and ADR-0009 are in review in PR #151; no implementation branch or PR (PR 2 onward) starts until that docs PR is merged.
+- **Status:** Draft (2026-12-09). The spec, this plan, and ADR-0013 are in review in PR #151; no implementation branch or PR (PR 2 onward) starts until that docs PR is merged.
 - **Recommended Skills for Executor:** `test-driven-development`, `verification-before-completion`
 
 ---
@@ -31,7 +31,7 @@ AGENTS.md §1.5 requires one atomic squashed commit per feature and prohibits di
 
 | # | Branch | Type / Scope | Contents | Depends on |
 |---|---|---|---|---|
-| **PR 1** | `docs/spec-36-macos-kvm` | `docs(kvm)` | `docs/specs/SPEC-36-*.md`, this plan, `docs/adr/0009-macos-cgevent-input-adapter.md`, doc sync in `CONTEXT.md` / `docs/PLAN.md` / `docs/QUEUE.md` (#13 → `spec-draft`). **No code, no README build instructions yet.** | — |
+| **PR 1** | `docs/spec-36-macos-kvm` | `docs(kvm)` | `docs/specs/SPEC-36-*.md`, this plan, `docs/adr/0013-macos-cgevent-input-adapter.md`, doc sync in `CONTEXT.md` / `docs/PLAN.md` / `docs/QUEUE.md` (#13 → `spec-draft`). **No code, no README build instructions yet.** | — |
 | **PR 1b** | `docs/spec-36-phase2-phase3-plans` | `docs(kvm)` | Phase 2 plan (`macos-continuity-parity`) and Phase 3 plan (`macos-audio-bridge`) under `docs/superpowers/plans/`, plus the `CONTEXT.md` / `docs/PLAN.md` entries that reference them. Docs only; drafted **in parallel** with PR 2–5 once PR 1 is merged. | PR 1 |
 | **PR 2** | `feat/kvm-macos-build-phase0` | `feat(kvm)` | Phase 0: `tauri.conf.json` split, `src-tauri/tauri.windows.conf.json`, `src-tauri/Info.plist`, macOS `Cargo.toml` target deps, hostname fallback, `fetch-binaries.js` macOS verification, `macos-14` CI job. | PR 1 |
 | **PR 3** | `feat/kvm-macos-protocol-keymap` | `feat(kvm)` | Phase 1a: `keymap.rs`, platform/capability negotiation + `hid_usage` + `MouseWheelH` in `protocol.rs`, macOS monitor enumeration (`monitors.rs`), capability-aware `kvmStore`, and the macOS-only modifier/pointer settings. **No input hooks or injection yet** — Windows behaviour unchanged. | PR 2 |
@@ -49,7 +49,7 @@ AGENTS.md §1.5 requires one atomic squashed commit per feature and prohibits di
 **Commit message templates:**
 
 ```text
-docs(kvm): author SPEC-36 Apple Silicon macOS Computer Link support, implementation plan, and ADR-0009 (SPEC-36)
+docs(kvm): author SPEC-36 Apple Silicon macOS Computer Link support, implementation plan, and ADR-0013 (SPEC-36)
 feat(kvm): split Tauri bundle config and add macOS Apple Silicon build + CI support (SPEC-36)
 feat(kvm): add canonical HID keymap, platform capability negotiation, and CoreGraphics monitors (SPEC-36)
 feat(kvm): inject mouse, keyboard, and scroll input on macOS Linked PCs (SPEC-36)
@@ -180,7 +180,7 @@ Add a **required** `macos-check` job (`runs-on: macos-14`):
 
 ### P0.7 — Documentation sync for Phase 0
 
-PR 1 already landed the spec, ADR-0009, the `CONTEXT.md` glossary entries, the `docs/PLAN.md` section, and `docs/QUEUE.md` #13 as `spec-draft`. P0.7 only flips and extends that state once the macOS build actually works:
+PR 1 already landed the spec, ADR-0013, the `CONTEXT.md` glossary entries, the `docs/PLAN.md` section, and `docs/QUEUE.md` #13 as `spec-draft`. P0.7 only flips and extends that state once the macOS build actually works:
 
 - `README.md`: add the `### macOS (Apple Silicon) — build from source` section (macOS 13+ / Xcode Command Line Tools / Rust / Node, `npm ci`, `cargo check --target aarch64-apple-darwin`, `npm run tauri build -- --target aarch64-apple-darwin`, and the TCC-grant note). Keep the single `Status & safety` banner sentence at *planned* until Phase 4 ships a signed `.dmg`.
 - `docs/QUEUE.md` #13: `spec-draft` → `in-progress`.
@@ -322,7 +322,7 @@ pub fn remap_modifiers(hid: u16, peer_platform: Platform, policy: ModifierPolicy
 - `docs/PLAN.md`: mark the macOS milestone Phase 0/1 as shipped.
 - `docs/QUEUE.md` #13: update to "Phase 1 shipped, Phases 2–4 pending".
 - `docs/specs/SPEC-36-*.md`: `Status: In Progress` with an `Implemented so far: Phase 0 + Phase 1` line; Phases 2–4 stay listed as pending until their own PRs land.
-- ADR-0009 already landed in PR 1; only flip its `Status:` to `Accepted` if the Phase 1 implementation matches the recorded decisions.
+- ADR-0013 already landed in PR 1; only flip its `Status:` to `Accepted` if the Phase 1 implementation matches the recorded decisions.
 
 ---
 
@@ -381,14 +381,14 @@ Maintainer decisions recorded during review of the docs PR (no implementation st
 | 4 | Phase 2/3 planning | **Draft in parallel** as docs-only PR 1b after PR 1 merges; no Phase 2/3 code before Phase 1 ships. |
 | 5 | Modifier remap ownership | **macOS only**, in both roles (sender and receiver). Windows contains no remap table and injects the legacy fields verbatim, so Windows v1.x peers keep working unchanged. `crossOsModifierMap` is a macOS-only setting and is hidden on Windows. |
 | 6 | Status wording | `SPEC-36` stays **`Draft`** while this docs PR is open, and `docs/QUEUE.md` #13 stays **`spec-draft`**; `docs/PLAN.md` uses **`Proposed:`** until approval. After the PR merges: `Draft` → `In Progress` (PR 2), then `Implemented so far: Phase 0 + Phase 1` once Phase 1 merges. Never write "Settled" before approval. |
-| 7 | Where the ADR lives | **In PR 1** (`docs/adr/0009-macos-cgevent-input-adapter.md`). It is not an implementation-phase deliverable, so P1.9 only flips its `Status:` to `Accepted` if Phase 1 matches the recorded decisions. |
+| 7 | Where the ADR lives | **In PR 1** (`docs/adr/0013-macos-cgevent-input-adapter.md`). It is not an implementation-phase deliverable, so P1.9 only flips its `Status:` to `Accepted` if Phase 1 matches the recorded decisions. |
 
 ---
 
 ## 9. Execution Order (summary)
 
 ```text
-PR 1  docs(spec-36)                    spec + plan + ADR-0009 + doc sync
+PR 1  docs(spec-36)                    spec + plan + ADR-0013 + doc sync
   ├─ PR 1b docs(spec-36 phase 2/3)     parallel: Phase 2 + Phase 3 plans only
   └─ PR 2  feat(kvm) Phase 0           build config, Info.plist, deps, hostname, macos CI
        └─ PR 3  feat(kvm) Phase 1a     keymap + protocol/capabilities + monitors + settings
