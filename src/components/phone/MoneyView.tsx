@@ -79,10 +79,17 @@ function sourceTypeLabel(sourceType: MoneySourceType): string {
 export interface MoneyViewProps {
   hwSerial?: string | null;
   isOffline?: boolean;
+  /** A Companion is connected: Money sources are chosen in it, on the phone. */
+  companion?: boolean;
   onOpenSettings?: () => void;
 }
 
-export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: MoneyViewProps) {
+export function MoneyView({
+  hwSerial,
+  isOffline = false,
+  companion = false,
+  onOpenSettings,
+}: MoneyViewProps) {
   const notificationStorage = useAppStore((s) => s.notificationStorage);
   const vaultError = useAppStore((s) => s.vaultError);
 
@@ -101,28 +108,27 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
 
   // What the phone's Companion says about its Money. Rows from the phone are shown whether or
   // not this PC has Money sources of its own.
-  const [link, setLink] = useState<PhoneMoneyStatus | null>(null);
-  const [settled, setSettled] = useState(false);
-  const canLoad = notificationStorage.historyEnabled;
+  // Kept with the serial it answers for: `status` stays null when the question failed.
+  const [answer, setAnswer] = useState<{
+    serial: string;
+    status: PhoneMoneyStatus | null;
+  } | null>(null);
+  const link = answer && answer.serial === hwSerial ? answer.status : null;
+  const linkSettled = !hwSerial || answer?.serial === hwSerial;
+  // Likewise for the rows: the serial they have been loaded for.
+  const [loadedFor, setLoadedFor] = useState<string | null>();
+  const settled = loadedFor === (hwSerial ?? null);
 
   const loadLink = useCallback(async () => {
-    if (!hwSerial) {
-      setLink(null);
-      return;
-    }
+    if (!hwSerial) return;
     try {
-      setLink(await phoneLinkMoneyStatus(hwSerial));
+      setAnswer({ serial: hwSerial, status: await phoneLinkMoneyStatus(hwSerial) });
     } catch {
-      setLink(null);
+      setAnswer({ serial: hwSerial, status: null });
     }
   }, [hwSerial]);
 
   const loadSnapshot = useCallback(async () => {
-    if (!canLoad) {
-      setSnapshot(EMPTY_SNAPSHOT);
-      setSettled(true);
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
@@ -134,9 +140,9 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       setError(String(e));
     } finally {
       setLoading(false);
-      setSettled(true);
+      setLoadedFor(hwSerial ?? null);
     }
-  }, [canLoad, hwSerial]);
+  }, [hwSerial]);
 
   useEffect(() => {
     void loadSnapshot();
@@ -144,7 +150,6 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
   }, [loadSnapshot, loadLink]);
 
   useEffect(() => {
-    if (!canLoad) return;
     let unlisten: (() => void) | undefined;
     let unlistenLink: (() => void) | undefined;
     let cancelled = false;
@@ -182,17 +187,19 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       if (unlisten) unlisten();
       if (unlistenLink) unlistenLink();
     };
-  }, [canLoad, loadSnapshot, loadLink]);
+  }, [loadSnapshot, loadLink]);
 
-  // With saving off nothing is kept, whatever the phone sends.
+  // Only once both answers are in, so a phone's Money is never preceded by the setup page.
   const showSetup =
-    !canLoad ||
-    (settled &&
-      needsMoneySetup(
-        notificationStorage,
-        snapshot.transactions.length + snapshot.liabilityEvents.length,
-        link?.phoneHasSources ?? false,
-      ));
+    settled &&
+    linkSettled &&
+    !error &&
+    link?.state !== "waiting" &&
+    needsMoneySetup(
+      notificationStorage,
+      snapshot.transactions.length + snapshot.liabilityEvents.length,
+      link?.phoneHasSources ?? false,
+    );
   const linkLine = link ? moneyStatusLine(link) : null;
   const pendingLine = moneyPendingLine(link?.pending);
 
@@ -321,33 +328,6 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     </footer>
   );
 
-  // The phone has sources, but nothing is kept on this PC while saving is off.
-  if (!canLoad && link?.phoneHasSources) {
-    return (
-      <div className="flex flex-1 flex-col justify-between gap-4 p-4">
-        <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-ink-700 bg-ink-900 p-8 text-center">
-          <Wallet className="mb-3 h-9 w-9 text-gold-400" aria-hidden="true" />
-          <h2 className="text-sm font-semibold text-text-strong">Saving is off on this PC</h2>
-          <p className="mt-1.5 max-w-md text-xs text-text-muted">
-            The phone has Money sources, but this PC does not save notification data, so its
-            Money is not kept here. Turn on saving in Settings to see it on this PC.
-          </p>
-          {onOpenSettings && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="btn-tactile mt-4 inline-flex items-center gap-1.5 rounded-lg border border-gold-400 bg-gold-400 px-3.5 py-2 text-xs font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer"
-            >
-              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
-              Open Settings → General
-            </button>
-          )}
-        </div>
-        {disclaimerFooter}
-      </div>
-    );
-  }
-
   if (showSetup) {
     return (
       <div className="flex flex-1 flex-col justify-between gap-4 p-4">
@@ -357,11 +337,15 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
             Set up Money tracking
           </h2>
           <p className="mt-1.5 max-w-md text-xs text-text-muted">
-            {!notificationStorage.historyEnabled
+            {companion
+              ? link?.state === "tooOld"
+                ? linkLine
+                : "Choose your Money sources in the Companion app on the phone. Its transactions then show up here."
+              : !notificationStorage.historyEnabled
               ? "Notification persistence is currently turned off. Enable saving notifications and mark at least one banking or wallet app as a Money source to track spending and income locally."
               : "No apps have an active Money source yet. Enable a Bank, E-wallet, Paylater, or Credit card source in Settings to start tracking."}
           </p>
-          {onOpenSettings && (
+          {onOpenSettings && !companion && (
             <button
               type="button"
               onClick={onOpenSettings}

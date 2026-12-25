@@ -101,10 +101,14 @@ pub fn build_money_snapshot(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<MoneyVaultSnapshot, String> {
-    if !store.config().history_enabled {
+    // With history off only what the phones sent is shown; what this PC parsed stays hidden.
+    let history_on = store.config().history_enabled;
+    if !history_on && !store.transactions_path().is_ok_and(|p| p.exists()) {
         return Ok(MoneyVaultSnapshot::default());
     }
     store.ensure_loaded()?;
+    let phone_rows = (!history_on).then(|| store.phone_row_ids());
+    let is_shown = |id: &String| phone_rows.as_ref().is_none_or(|ids| ids.contains(id));
     let loaded_rules = load_rules_for_dir(store.base_dir().map(|p| p.as_path()));
     let vault = store.transactions_vault();
 
@@ -129,7 +133,10 @@ pub fn build_money_snapshot(
 
     let mut currency_set: HashSet<String> = HashSet::new();
     for tx in &vault.transactions {
-        if is_statement_due_record(tx) || tx.classification == TxClassification::Ignored {
+        if !is_shown(&tx.id)
+            || is_statement_due_record(tx)
+            || tx.classification == TxClassification::Ignored
+        {
             continue;
         }
         if matches_hw_and_range(&tx.hw_serial, tx.timestamp_ms) && !tx.currency.is_empty() {
@@ -143,7 +150,8 @@ pub fn build_money_snapshot(
         .transactions
         .iter()
         .filter(|tx| {
-            !is_statement_due_record(tx)
+            is_shown(&tx.id)
+                && !is_statement_due_record(tx)
                 && matches_hw_and_range(&tx.hw_serial, tx.timestamp_ms)
                 && currency.is_none_or(|c| tx.currency == c)
         })
@@ -159,7 +167,8 @@ pub fn build_money_snapshot(
         .liability_events
         .iter()
         .filter(|ev| {
-            ev.duplicate_of.is_none()
+            is_shown(&ev.id)
+                && ev.duplicate_of.is_none()
                 && matches_hw_and_range(&ev.hw_serial, ev.timestamp_ms)
                 && currency.is_none_or(|c| {
                     ev.resolved_currency
@@ -178,7 +187,11 @@ pub fn build_money_snapshot(
     Ok(MoneyVaultSnapshot {
         transactions,
         liability_events,
-        sub_account_nicknames: vault.sub_account_nicknames.clone(),
+        sub_account_nicknames: if history_on {
+            vault.sub_account_nicknames.clone()
+        } else {
+            store.phone_nicknames()
+        },
         currencies,
         rule_warnings: loaded_rules.warnings,
     })
@@ -190,7 +203,8 @@ pub fn resolve_liability_event_in_vault(
     linked_tx_id: Option<&str>,
     ignore: bool,
 ) -> Result<LiabilityResolveResult, String> {
-    if !store.config().history_enabled {
+    // With history off a phone's rows stay the phone's to change; this PC's own are hidden.
+    if !store.config().history_enabled && !store.is_phone_row(event_id) {
         return Err("Notification storage is disabled".to_string());
     }
     store.ensure_loaded()?;
@@ -232,7 +246,7 @@ pub fn apply_transaction_correction_in_vault(
     _category: Option<&str>,
     _apply_to_similar: bool,
 ) -> Result<CorrectionResult, String> {
-    if !store.config().history_enabled {
+    if !store.config().history_enabled && !store.is_phone_row(tx_id) {
         return Err("Notification storage is disabled".to_string());
     }
     check_manual_class(classification)?;

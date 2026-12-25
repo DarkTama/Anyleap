@@ -689,6 +689,8 @@ pub struct PhoneMoneyStatus {
     pub last_batch_ms: Option<i64>,
     /// The phone has Money sources set up.
     pub phone_has_sources: bool,
+    /// Apps the phone reads for Money; `None` until its settings are known.
+    pub source_apps: Option<usize>,
     /// Corrections made here that the phone has not taken yet.
     pub pending: usize,
 }
@@ -700,6 +702,7 @@ impl PhoneMoneyStatus {
             phone_name: None,
             last_batch_ms: None,
             phone_has_sources: false,
+            source_apps: None,
             pending: 0,
         }
     }
@@ -1063,10 +1066,11 @@ impl PhoneLink {
         }) else {
             return none;
         };
-        let (last_batch, has_config, has_sources, pending) = self
+        let (last_batch, source_apps, pending) = self
             .with_vault(|v| v.money_overview_of(&phone.device_id))
             .flatten()
-            .unwrap_or((0, false, false, 0));
+            .unwrap_or((0, None, 0));
+        let has_sources = source_apps.is_some_and(|n| n > 0);
         let synced_at = Some(last_batch).filter(|&t| t > 0);
         let state = if connected && !self.has_money(&phone.device_id) {
             "tooOld"
@@ -1076,7 +1080,7 @@ impl PhoneLink {
             } else {
                 "offline"
             }
-        } else if has_config && !has_sources {
+        } else if source_apps == Some(0) {
             "noSources"
         } else if connected {
             "waiting"
@@ -1088,11 +1092,12 @@ impl PhoneLink {
             phone_name: Some(phone.name),
             last_batch_ms: synced_at,
             phone_has_sources: has_sources,
+            source_apps,
             pending,
         }
     }
 
-    /// Ask every connected phone again, e.g. after history was turned back on.
+    /// Ask every connected phone again, e.g. once the app's settings are in.
     pub(crate) fn money_resync(&self) {
         self.push_job(Job::AskAll);
     }

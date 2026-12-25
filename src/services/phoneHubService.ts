@@ -181,6 +181,8 @@ export interface PhoneMoneyStatus {
   lastBatchMs: number | null;
   /** The phone has Money sources set up. */
   phoneHasSources: boolean;
+  /** Apps the phone reads for Money; `null` until its settings are known. */
+  sourceApps?: number | null;
   /** Corrections made on this PC that the phone has not taken yet. */
   pending: number;
 }

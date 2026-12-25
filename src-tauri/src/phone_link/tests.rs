@@ -2965,6 +2965,71 @@ mod money_link {
         vault
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_phones_money_syncs_with_history_off_on_the_pc() {
+        let desk = desk();
+        // The app has started but its settings are not in yet.
+        let vault: Vault = Arc::new(Mutex::new(VaultStore::new_with_dir(desk.dir.join("vault"))));
+        let access = vault.clone();
+        desk.link.set_money_vault(Arc::new(move |f| {
+            f(&mut access.lock().unwrap());
+        }));
+        let heard: Arc<Heard> = Arc::default();
+        let id = new_phone();
+        let device = phone_id(&id);
+        let book = MoneyBook::open(None, companion_serial(&device)).unwrap();
+        book.set_config(config());
+        assert!(book.ingest((1..=3).map(spent).collect(), T0 + 5000));
+        *heard.book.lock().unwrap() = Some(book.clone());
+        let (_, token, _) = desk.link.start_pairing().await.unwrap();
+        let states = States::default();
+        let phone = Companion::new(
+            id.cert.to_vec(),
+            id.key,
+            "Stand-in".into(),
+            10300,
+            "1.3.0".into(),
+            Box::new(Recorder(states.clone(), heard.clone())),
+        );
+        *heard.phone.lock().unwrap() = Arc::downgrade(&phone);
+        let t = target(
+            &desk.link.identity.fingerprint(),
+            desk.addr.port(),
+            "127.0.0.1",
+        );
+        let p = phone.clone();
+        let paired = blocking(move || p.pair(t, PairProof::QrToken { token }))
+            .await
+            .unwrap();
+        phone.set_pcs(vec![paired]);
+        phone.set_money_config(config());
+        until("the phone's settings", || {
+            vault.lock().unwrap().money_config_of(&device).is_some()
+        })
+        .await;
+        assert!(heard.money_asks.lock().unwrap().is_empty());
+
+        // The settings arrive, history off.
+        vault
+            .lock()
+            .unwrap()
+            .apply_config(
+                NotificationStorageConfig {
+                    history_enabled: false,
+                    transaction_retention:
+                        anyleap_proto::money::types::TransactionRetention::Forever,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap();
+        desk.link.money_resync();
+        until("the phone's rows", || rows(&vault) == 3).await;
+        let status = desk.link.money_status(&companion_serial(&device));
+        assert!(status.phone_has_sources);
+        assert_eq!(serde_json::to_value(&status).unwrap()["sourceApps"], 1);
+    }
+
     /// What the phone does after each saved change: tell every PC, at the cursor it asked with.
     fn live_update(heard: &Heard, phone: &Companion, book: &MoneyBook, pc_id: &str) {
         let (epoch, seq) = heard.money_asks.lock().unwrap().last().cloned().unwrap();

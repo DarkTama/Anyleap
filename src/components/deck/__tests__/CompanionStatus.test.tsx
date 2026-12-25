@@ -138,10 +138,11 @@ describe("companion status", () => {
     }
   });
 
-  it("says adb is not set up for a phone never seen over adb", () => {
+  it("says what to do for a phone this PC has not reached over adb", () => {
     const text = render(<CompanionPanel device={device({ ...noAdb, hw_serial: null })} />);
     expect(text).toContain("Companion link");
-    expect(text).toContain("Not set up on this PC");
+    expect(text).toContain("Not connected");
+    expect(text).toContain("Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or use Pair Device.");
   });
 
   it("asks once whether an adb device is the same phone and sends the answer", async () => {

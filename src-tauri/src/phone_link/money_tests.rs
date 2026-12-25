@@ -632,9 +632,13 @@ fn the_phones_sources_decide_which_apps_it_covers() {
 #[cfg(windows)]
 mod on_disk {
     use super::*;
-    use crate::phone_hub::vault::{
-        NotificationStorageConfig, VaultStore, TRANSACTIONS_VAULT_FILENAME,
+    use crate::phone_hub::money::{
+        apply_transaction_correction_in_vault as correct, build_money_snapshot, MoneyVaultSnapshot,
     };
+    use crate::phone_hub::vault::{
+        NotificationStorageConfig, VaultStore, HISTORY_VAULT_FILENAME, TRANSACTIONS_VAULT_FILENAME,
+    };
+    use anyleap_proto::money::wire::{MoneyAppSources, SubAccountNickname};
     use std::path::{Path, PathBuf};
 
     fn folder(tag: &str) -> PathBuf {
@@ -720,9 +724,210 @@ mod on_disk {
     }
 
     #[test]
-    fn history_off_on_the_pc_stores_nothing() {
+    fn history_off_without_a_phone_creates_no_file() {
         let dir = folder("off");
         let mut store = store_in(&dir, false);
+        store.apply_config(off(), T0).unwrap();
+        store.delete_all().unwrap();
+        assert!(!dir.join(TRANSACTIONS_VAULT_FILENAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn off() -> NotificationStorageConfig {
+        NotificationStorageConfig {
+            history_enabled: false,
+            // The made-up rows are years old.
+            transaction_retention: TransactionRetention::Forever,
+            ..Default::default()
+        }
+    }
+
+    fn off_store(dir: &Path) -> VaultStore {
+        let mut store = VaultStore::new_with_dir(dir.to_path_buf());
+        store.apply_config(off(), T0).unwrap();
+        store
+    }
+
+    fn phone_settings() -> MoneyConfigWire {
+        MoneyConfigWire {
+            capture_on: true,
+            apps: vec![MoneyAppSources {
+                package: BANK.into(),
+                sources: vec![MoneySourceConfig {
+                    id: "bank_1".into(),
+                    source_type: MoneySourceType::Bank,
+                    rule_template: "generic_bank".into(),
+                    enabled: true,
+                    label: None,
+                }],
+            }],
+            nicknames: vec![SubAccountNickname {
+                sub_account: "1234".into(),
+                name: "From the phone".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn shown(store: &mut VaultStore) -> MoneyVaultSnapshot {
+        build_money_snapshot(store, None, None, None, None).unwrap()
+    }
+
+    #[test]
+    fn history_off_still_keeps_a_phones_money() {
+        let dir = folder("off_keeps");
+        let mut store = off_store(&dir);
+        store.store_money_config("dev1", phone_settings()).unwrap();
+        put(&mut store, one_row("n1", 1));
+        assert_eq!(shown(&mut store).transactions.len(), 1);
+        // Saving a setting keeps the cursor: nothing is fetched again.
+        store.apply_config(off(), T0).unwrap();
+        assert_eq!(
+            store.money_cursor("dev1").unwrap(),
+            Some((Some("e".into()), 1))
+        );
+        // A new run reads it back.
+        let mut again = off_store(&dir);
+        assert_eq!(again.status().saved_hw_serials, vec![TO.to_string()]);
+        assert_eq!(
+            again.money_cursor("dev1").unwrap(),
+            Some((Some("e".into()), 1))
+        );
+        assert!(again.money_config_of("dev1").is_some());
+        let snapshot = shown(&mut again);
+        assert_eq!(snapshot.transactions.len(), 1);
+        assert_eq!(snapshot.currencies, vec!["IDR".to_string()]);
+        assert_eq!(snapshot.sub_account_nicknames["1234"], "From the phone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A vault with this PC's own transaction, bill, nickname and history next to a phone's.
+    fn mixed_vault(dir: &Path) {
+        let mut store = tracking_store(dir);
+        put(&mut store, one_row("n1", 1));
+        let mut own = tx("own", "HW2::k::9", 700);
+        own.hw_serial = "HW2".into();
+        own.currency = "USD".into();
+        let mut bill = event("own_bill", "HW2::e::9");
+        bill.hw_serial = "HW2".into();
+        let vault = store.transactions_vault_mut();
+        vault.transactions.push(own);
+        vault.liability_events.push(bill);
+        vault
+            .sub_account_nicknames
+            .insert("9999".into(), "Named on the PC".into());
+        store.save_transactions_vault().unwrap();
+        let keep = AppNotificationPolicy {
+            retention: RetentionPolicy::History,
+            retention_days: 30,
+            money_sources: Vec::new(),
+            sensitive: false,
+        };
+        store
+            .apply_config(
+                NotificationStorageConfig {
+                    history_enabled: true,
+                    per_app: [("com.example.chat".to_string(), keep)].into(),
+                    ..off()
+                },
+                T0,
+            )
+            .unwrap();
+        let mut seen = notification(T0);
+        seen.package = "com.example.chat".into();
+        store.ingest_notifications("HW3", &[seen], T0 + 10).unwrap();
+    }
+
+    #[test]
+    fn history_off_hides_what_this_pc_parsed_itself() {
+        use crate::phone_hub::money::resolve_liability_event_in_vault as resolve;
+        let dir = folder("off_own");
+        mixed_vault(&dir);
+        let mut store = off_store(&dir);
+        let snapshot = shown(&mut store);
+        let ids: Vec<_> = snapshot.transactions.iter().map(|t| &t.id).collect();
+        assert_eq!(ids, ["n1"]);
+        assert!(snapshot.liability_events.is_empty());
+        assert_eq!(snapshot.currencies, vec!["IDR".to_string()]);
+        assert!(snapshot.sub_account_nicknames.is_empty());
+        assert_eq!(store.status().saved_hw_serials, vec![TO.to_string()]);
+        // Its own rows cannot be changed; the phone's can.
+        let class = Some(TxClassification::Ignored);
+        let err = correct(&mut store, "own", class, None, false).unwrap_err();
+        assert!(err.contains("disabled"), "{err}");
+        let err = resolve(&mut store, "own_bill", None, true).unwrap_err();
+        assert!(err.contains("disabled"), "{err}");
+        correct(&mut store, "n1", class, None, false).unwrap();
+        assert_eq!(store.take_to_send(), vec!["dev1".to_string()]);
+        // On again, everything is listed and shown as before.
+        store
+            .apply_config(
+                NotificationStorageConfig {
+                    history_enabled: true,
+                    ..off()
+                },
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            store.status().saved_hw_serials,
+            ["HW1", "HW2", "HW3"].map(String::from)
+        );
+        assert_eq!(shown(&mut store).transactions.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_off_still_ages_out_a_phones_old_rows() {
+        let dir = folder("off_ages");
+        let mut store = off_store(&dir);
+        put(&mut store, one_row("n1", 1));
+        store
+            .apply_config(
+                NotificationStorageConfig {
+                    history_enabled: false,
+                    ..Default::default()
+                },
+                T0 + 400 * 86_400,
+            )
+            .unwrap();
+        assert!(shown(&mut off_store(&dir)).transactions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_history_file_does_not_fail_a_save_with_history_off() {
+        let dir = folder("off_bad");
+        put(&mut off_store(&dir), one_row("n1", 1));
+        std::fs::write(dir.join(HISTORY_VAULT_FILENAME), b"not a vault").unwrap();
+        let mut store = VaultStore::new_with_dir(dir.clone());
+        store.apply_config(off(), T0).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_money_stays_deleted_after_a_restart_with_history_off() {
+        let dir = folder("off_delete");
+        let mut store = off_store(&dir);
+        store.store_money_config("dev1", phone_settings()).unwrap();
+        put(&mut store, one_row("n1", 1));
+        // A new run that has not read the file yet.
+        VaultStore::new_with_dir(dir.clone()).delete_all().unwrap();
+        let mut again = off_store(&dir);
+        assert!(shown(&mut again).transactions.is_empty());
+        assert_eq!(
+            again.money_cursor("dev1").unwrap(),
+            Some((Some("e".into()), 1))
+        );
+        assert!(again.money_config_of("dev1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_is_asked_for_before_the_settings_arrive() {
+        // The retention choice is not known yet: a row stored now could be aged out wrongly.
+        let dir = folder("early");
+        let mut store = VaultStore::new_with_dir(dir.clone());
         assert_eq!(store.money_cursor("dev1").unwrap(), None);
         assert_eq!(
             store
@@ -734,8 +939,24 @@ mod on_disk {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn an_unpaired_device_stores_nothing() {
+        let dir = folder("unpaired");
+        let link =
+            PhoneLink::new(&dir.join("link"), "127.0.0.1:0".parse().unwrap(), |_| {}).unwrap();
+        let vault = std::sync::Arc::new(Mutex::new(off_store(&dir)));
+        let access = vault.clone();
+        link.set_money_vault(std::sync::Arc::new(move |f| {
+            f(&mut access.lock().unwrap());
+        }));
+        link.money_config("ghost", phone_settings()).await;
+        link.money_batch("ghost", one_row("n1", 1)).await;
+        assert!(!dir.join(TRANSACTIONS_VAULT_FILENAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
-    fn deleted_rows_do_not_come_back_and_reenabling_history_refetches() {
+    fn deleted_rows_do_not_come_back_and_the_cursor_survives_the_switch() {
         let dir = folder("delete");
         let mut store = store_in(&dir, true);
         put(&mut store, one_row("n1", 1));
@@ -750,53 +971,22 @@ mod on_disk {
             store.money_cursor("dev1").unwrap(),
             Some((Some("e".into()), 2))
         );
-        // Off and on again: everything is fetched.
-        store
-            .apply_config(
-                NotificationStorageConfig {
-                    history_enabled: false,
-                    ..Default::default()
-                },
-                T0,
-            )
-            .unwrap();
-        assert_eq!(store.money_cursor("dev1").unwrap(), None);
-        store
-            .apply_config(
-                NotificationStorageConfig {
-                    history_enabled: true,
-                    ..Default::default()
-                },
-                T0,
-            )
-            .unwrap();
-        assert_eq!(store.money_cursor("dev1").unwrap(), Some((None, 0)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn switching_history_off_makes_the_saved_cursor_start_over_too() {
-        let dir = folder("off_saved");
-        let mut store = store_in(&dir, true);
-        put(&mut store, one_row("n1", 1));
-        assert_eq!(
-            store.money_cursor("dev1").unwrap(),
-            Some((Some("e".into()), 1))
-        );
-        // Off: nothing is stored while it is. A restart in between changes nothing.
-        let mut off = store_in(&dir, false);
-        off.apply_config(
-            NotificationStorageConfig {
-                history_enabled: false,
-                ..Default::default()
-            },
-            T0,
-        )
-        .unwrap();
-        let mut back = store_in(&dir, true);
-        assert_eq!(back.money_cursor("dev1").unwrap(), Some((None, 0)));
-        // The rows it had are still there.
-        assert_eq!(back.transactions_vault().transactions.len(), 1);
+        // Off and on again: nothing was missed while off, so the cursor stays.
+        for history_enabled in [false, true] {
+            store
+                .apply_config(
+                    NotificationStorageConfig {
+                        history_enabled,
+                        ..Default::default()
+                    },
+                    T0,
+                )
+                .unwrap();
+            assert_eq!(
+                store.money_cursor("dev1").unwrap(),
+                Some((Some("e".into()), 2))
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

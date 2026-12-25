@@ -289,9 +289,9 @@ describe("Devices tab, phone never seen over adb", () => {
   it("says how to get the adb features and lists the activity", async () => {
     useAppStore.setState({ devices: [phone(null)] });
     await render(<StudioDeck />);
-    expect(container.textContent).toContain("Not set up on this PC");
+    expect(container.textContent).toContain("Not connected");
     expect(container.textContent).toContain(
-      "Mirror, Flex, Audio and Camera need debugging. Use Pair Device to set it up.",
+      "Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or use Pair Device.",
     );
     expect(container.textContent).toContain("No activity yet");
   });

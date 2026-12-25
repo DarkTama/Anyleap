@@ -189,15 +189,16 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
         </section>
       )}
 
-      {/* Never seen over adb. While the link question is open it may well be set up. */}
+      {/* Not reached over adb, saved or not. While the link question is open it may well be. */}
       {!linked && !adb && !question && (
         <section className={CARD} aria-label="adb">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="flex-1 text-xs font-semibold text-text-strong">adb</h3>
-            <Chip>Not set up on this PC</Chip>
+            <Chip>Not connected</Chip>
           </div>
           <p className="mt-1 text-[11px] text-text-muted">
-            Mirror, Flex, Audio and Camera need debugging. Use Pair Device to set it up.
+            Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging.
+            Connect the saved phone under Devices, or use Pair Device.
           </p>
         </section>
       )}

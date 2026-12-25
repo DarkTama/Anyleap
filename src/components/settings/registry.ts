@@ -48,7 +48,7 @@ export const REGISTRY: SettingEntry[] = [
   e("M-27", "general", "Show phone notifications on this PC", undefined, ["notification", "popup", "toast"]),
   e("M-28", "general", "Battery alerts", "Alerts at 20% and when full.", ["battery", "charge", "low"]),
   e("M-29", "general", "Updates", "Check for a newer version of AnyLeap.", ["update", "version", "release"]),
-  e("N-01", "general", "Save notification history & transactions on this PC", "Off by default. Stored locally and encrypted for your Windows account; never synced.", ["notification", "history", "persist", "store", "privacy", "money"]),
+  e("N-01", "general", "Save notification history on this PC", "Off by default. Also needed for Money read from notifications by this PC. Money from a phone's Companion is always kept, encrypted, on PCs paired with it.", ["notification", "history", "persist", "store", "privacy", "money"]),
   e("N-04", "general", "App retention, Money sources & privacy", "Retention and Money sources are independent. Pick which notifications to keep, and add Money sources to track spending without counting unrelated alerts.", ["retention", "policy", "app", "sensitive", "transactions", "money", "source", "bank", "ewallet", "paylater", "credit card", "template", "add money source"]),
   e("N-05", "general", "Transaction retention", "How long parsed Money transactions are kept, separate from notification history.", ["transaction", "retention", "years", "forever", "money", "expiry"]),
   e("N-06", "general", "Transfer match window", "Max time difference to match an Out and In of the same amount across your accounts.", ["transfer", "window", "minutes", "match", "money"]),

@@ -393,6 +393,8 @@ pub struct VaultStore {
     loaded: bool,
     vault_error: Option<String>,
     config: NotificationStorageConfig,
+    /// The app's settings are in; until then `config` is the default, not the user's choice.
+    configured: bool,
     history: HistoryVault,
     transactions: TransactionsVault,
     /// What each paired phone's Money has given this vault, by device id.
@@ -470,10 +472,11 @@ impl VaultStore {
         phone_money::without_phone_rows(&mut self.transactions, &self.phone_sync, f)
     }
 
-    /// What to ask this phone: its book and the last change stored. `None` while history is
-    /// off, when nothing is stored.
+    /// What to ask this phone: its book and the last change stored. A paired phone's Money is
+    /// kept whether history is on or off. `None` before the settings are in: a row stored then
+    /// could be aged out by a retention the user did not choose.
     pub fn money_cursor(&mut self, device_id: &str) -> Result<Option<phone_money::Ask>, String> {
-        if !self.config.history_enabled {
+        if !self.configured {
             return Ok(None);
         }
         self.ensure_loaded()?;
@@ -484,8 +487,8 @@ impl VaultStore {
         ))
     }
 
-    /// Store one batch of a phone's Money. `Ok(None)`: nothing was stored (history is off) or
-    /// nothing more is to be asked. A failed write leaves the cursor where it was.
+    /// Store one batch of a phone's Money. `Ok(None)`: nothing was stored (the settings are not
+    /// in yet) or nothing more is to be asked. A failed write leaves the cursor where it was.
     pub fn store_money_batch(
         &mut self,
         device_id: &str,
@@ -493,7 +496,7 @@ impl VaultStore {
         batch: anyleap_proto::money::wire::MoneyBatch,
         now_ms: i64,
     ) -> Result<Option<phone_money::Ask>, String> {
-        if !self.config.history_enabled {
+        if !self.configured {
             return Ok(None);
         }
         self.ensure_loaded()?;
@@ -523,9 +526,6 @@ impl VaultStore {
         device_id: &str,
         cfg: anyleap_proto::money::wire::MoneyConfigWire,
     ) -> Result<(), String> {
-        if !self.config.history_enabled {
-            return Ok(());
-        }
         self.ensure_loaded()?;
         let sync = self.phone_sync.entry(device_id.to_string()).or_default();
         if phone_money::store_config(&mut self.transactions, sync, cfg) {
@@ -616,21 +616,18 @@ impl VaultStore {
         self.phone_sync.get(device_id)?.config.clone()
     }
 
-    /// `(last batch ms, settings known, has an enabled source)` of a phone, without copying
-    /// its row list.
-    pub fn money_overview_of(&mut self, device_id: &str) -> Option<(i64, bool, bool, usize)> {
+    /// `(last batch ms, apps with an enabled source, corrections waiting)` of a phone, without
+    /// copying its row list. The apps are `None` until the phone's settings are known.
+    pub fn money_overview_of(&mut self, device_id: &str) -> Option<(i64, Option<usize>, usize)> {
         self.ensure_loaded().ok()?;
         let sync = self.phone_sync.get(device_id)?;
-        let has_sources = sync
-            .config
-            .as_ref()
-            .is_some_and(|c| c.apps.iter().any(|a| a.sources.iter().any(|s| s.enabled)));
-        Some((
-            sync.last_batch_ms,
-            sync.config.is_some(),
-            has_sources,
-            sync.pending.len(),
-        ))
+        let apps = sync.config.as_ref().map(|c| {
+            c.apps
+                .iter()
+                .filter(|a| a.sources.iter().any(|s| s.enabled))
+                .count()
+        });
+        Some((sync.last_batch_ms, apps, sync.pending.len()))
     }
 
     /// The apps a connected phone reads for Money, under the name its history is kept under;
@@ -745,18 +742,47 @@ impl VaultStore {
         Ok(())
     }
 
+    /// The ids of the rows that came from a phone.
+    pub fn phone_row_ids(&self) -> HashSet<String> {
+        self.phone_sync
+            .values()
+            .flat_map(|s| s.from_phone.iter().cloned())
+            .collect()
+    }
+
+    /// The names the phones' settings give their sub-accounts.
+    pub fn phone_nicknames(&self) -> HashMap<String, String> {
+        self.phone_sync
+            .values()
+            .filter_map(|s| s.config.as_ref())
+            .flat_map(|c| &c.nicknames)
+            .map(|n| (n.sub_account.clone(), n.name.clone()))
+            .collect()
+    }
+
+    /// The phones something can be shown for. With history off that is only Money a phone sent.
     pub fn saved_hw_serials(&self) -> Vec<String> {
         let mut set: HashSet<String> = HashSet::new();
-        for entry in &self.history.entries {
-            if !entry.hw_serial.is_empty() {
-                set.insert(entry.hw_serial.clone());
-            }
+        let txs = &self.transactions.transactions;
+        if self.config.history_enabled {
+            set.extend(self.history.entries.iter().map(|e| e.hw_serial.clone()));
+            set.extend(txs.iter().map(|t| t.hw_serial.clone()));
+        } else {
+            let phone = self.phone_row_ids();
+            let events = &self.transactions.liability_events;
+            set.extend(
+                txs.iter()
+                    .filter(|t| phone.contains(&t.id))
+                    .map(|t| t.hw_serial.clone()),
+            );
+            set.extend(
+                events
+                    .iter()
+                    .filter(|e| phone.contains(&e.id))
+                    .map(|e| e.hw_serial.clone()),
+            );
         }
-        for tx in &self.transactions.transactions {
-            if !tx.hw_serial.is_empty() {
-                set.insert(tx.hw_serial.clone());
-            }
-        }
+        set.remove("");
         let mut out: Vec<String> = set.into_iter().collect();
         out.sort();
         out
@@ -789,6 +815,19 @@ impl VaultStore {
         out
     }
 
+    /// Read the files so the saved phones can be listed. With history off only a phone's Money
+    /// can be listed, so nothing is read without a transactions file, and a file that cannot be
+    /// read is not an error.
+    pub fn load_for_listing(&mut self) -> Result<(), String> {
+        if self.config.history_enabled {
+            return self.ensure_loaded();
+        }
+        if self.transactions_path().is_ok_and(|p| p.exists()) {
+            let _ = self.ensure_loaded();
+        }
+        Ok(())
+    }
+
     pub fn status(&self) -> VaultStatus {
         VaultStatus {
             history_enabled: self.config.history_enabled,
@@ -808,14 +847,21 @@ impl VaultStore {
     ) -> Result<VaultStatus, String> {
         let prev_window = self.config.transfer_match_window_minutes;
         self.config = config;
+        self.configured = true;
         if !self.config.history_enabled {
-            // Master opt-in off: write nothing to disk and preserve existing vaults if any.
-            // The phones' cursors start over, so turning it on again fetches everything.
-            for sync in self.phone_sync.values_mut() {
-                sync.epoch = None;
-                sync.seq = 0;
+            // History stays as it is and no file is made. A phone's Money is still kept, so
+            // the retention of transactions still applies to it.
+            self.load_for_listing()?;
+            if self.loaded
+                && prune_expired_transactions(
+                    &mut self.transactions,
+                    self.config.transaction_retention,
+                    now_unix.saturating_mul(1000),
+                )
+            {
+                // A save that fails is tried again with the next one; the settings are in.
+                let _ = self.save_or_reload();
             }
-            self.forget_cursors_on_disk();
             return Ok(self.status());
         }
 
@@ -856,35 +902,6 @@ impl VaultStore {
         }
 
         Ok(self.status())
-    }
-
-    /// The cursors in the saved file start over too, so a restart while history is off does not
-    /// bring them back. A file that cannot be read is left as it is: this is no reason to fail.
-    fn forget_cursors_on_disk(&self) {
-        let Ok(path) = self.transactions_path() else {
-            return;
-        };
-        if !path.exists() {
-            return;
-        }
-        let Ok(mut file) = read_and_decrypt::<TxFile>(&path) else {
-            return;
-        };
-        let mut any = false;
-        for sync in file.phone_sync.values_mut() {
-            any |= sync.epoch.is_some() || sync.seq != 0;
-            sync.epoch = None;
-            sync.seq = 0;
-        }
-        if any {
-            let _ = encrypt_and_write(
-                &path,
-                &TxFileRef {
-                    vault: &file.vault,
-                    phone_sync: &file.phone_sync,
-                },
-            );
-        }
     }
 
     /// Move everything saved under `from` to `to`; what `to` already has is dropped.
@@ -1298,7 +1315,8 @@ impl VaultStore {
         self.vault_error = None;
         self.loaded = true;
 
-        if self.config.history_enabled {
+        // With history off the file is only kept for a phone's cursor.
+        if self.config.history_enabled || !self.phone_sync.is_empty() {
             if let Ok(tx_path) = self.transactions_path() {
                 self.write_transactions(&tx_path)?;
             }
@@ -1361,13 +1379,10 @@ pub fn phone_set_notification_storage_config(
         .map_err(crate::state::poison_error)?;
     ensure_vault_dir(&app, &mut store)?;
     let status = store.apply_config(config, now_unix_secs())?;
-    let history_on = store.config().history_enabled;
     drop(store);
-    // Turned on again, the phones are asked for everything the cursor no longer covers.
-    if history_on {
-        if let Some(link) = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>() {
-            link.money_resync();
-        }
+    // A phone that connected before the settings were in has not been asked yet.
+    if let Some(link) = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>() {
+        link.money_resync();
     }
     Ok(status)
 }
@@ -1381,9 +1396,7 @@ pub async fn phone_get_vault_status(app: AppHandle) -> Result<VaultStatus, Strin
             .lock()
             .map_err(crate::state::poison_error)?;
         ensure_vault_dir(&app, &mut store)?;
-        if store.config().history_enabled {
-            let _ = store.ensure_loaded();
-        }
+        let _ = store.load_for_listing();
         Ok(store.status())
     })
     .await
@@ -1397,11 +1410,8 @@ pub async fn phone_get_saved_notification_devices(app: AppHandle) -> Result<Vec<
             .notification_vault
             .lock()
             .map_err(crate::state::poison_error)?;
-        if !store.config().history_enabled {
-            return Ok(Vec::new());
-        }
         ensure_vault_dir(&app, &mut store)?;
-        store.ensure_loaded()?;
+        store.load_for_listing()?;
         Ok(store.saved_hw_serials())
     })
     .await

@@ -461,7 +461,7 @@ describe("relabelled controls keep writing the same stored key", () => {
   it("renders N-01..N-08, supports Add money source, downgrade modal, and Delete all modal", async () => {
     await mount();
 
-    const saveSwitch = sw("Save notification history & transactions on this PC");
+    const saveSwitch = sw("Save notification history on this PC");
     expect(saveSwitch.getAttribute("aria-checked")).toBe("false");
     // The two settings of the removed adb poll.
     expect(el.textContent).not.toContain("Notification check interval");

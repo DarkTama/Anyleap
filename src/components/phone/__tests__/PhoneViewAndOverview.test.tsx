@@ -35,6 +35,18 @@ const mockPhoneLinkDnd = vi.fn<(...args: unknown[]) => Promise<unknown>>(() => P
 const mockCanSendFiles = vi.fn<(serial: string) => Promise<boolean>>(() => Promise.resolve(false));
 const mockSendFiles = vi.fn<(...args: unknown[]) => Promise<unknown[]>>(() => Promise.resolve([]));
 
+const EMPTY_MONEY = {
+  transactions: [],
+  liabilityEvents: [],
+  subAccountNicknames: {},
+  currencies: [],
+  ruleWarnings: [],
+};
+const { mockPhoneGetTransactions, mockPhoneLinkMoneyStatus } = vi.hoisted(() => ({
+  mockPhoneGetTransactions: vi.fn(),
+  mockPhoneLinkMoneyStatus: vi.fn(),
+}));
+
 type DragEventPayload =
   | { type: "enter"; paths: string[] }
   | { type: "over" }
@@ -87,17 +99,9 @@ vi.mock("@/services/phoneHubService", () => ({
   onPhoneAudioState: vi.fn(() => Promise.resolve(() => {})),
   onPhoneMessagesUpdated: vi.fn(() => Promise.resolve(() => {})),
   onPhoneNotifications: vi.fn(() => Promise.resolve(() => {})),
-  phoneGetTransactions: vi.fn(() =>
-    Promise.resolve({
-      transactions: [],
-      liabilityEvents: [],
-      subAccountNicknames: {},
-      currencies: [],
-      ruleWarnings: [],
-    }),
-  ),
+  phoneGetTransactions: mockPhoneGetTransactions,
   onPhoneLinkMoney: vi.fn(() => Promise.resolve(() => {})),
-  phoneLinkMoneyStatus: vi.fn(() => Promise.reject(new Error("not asked here"))),
+  phoneLinkMoneyStatus: mockPhoneLinkMoneyStatus,
   phoneResolveLiabilityEvent: vi.fn(() => Promise.resolve({})),
   phoneApplyTransactionCorrection: vi.fn(() => Promise.resolve({})),
 }));
@@ -134,6 +138,10 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     mockCanSendFiles.mockReset();
     mockCanSendFiles.mockResolvedValue(false);
     mockSendFiles.mockClear();
+    mockPhoneGetTransactions.mockReset();
+    mockPhoneGetTransactions.mockResolvedValue(EMPTY_MONEY);
+    mockPhoneLinkMoneyStatus.mockReset();
+    mockPhoneLinkMoneyStatus.mockRejectedValue(new Error("not asked here"));
     dragListeners = [];
     mockOnDragDropEvent.mockClear();
     usePhoneHubStore.getState().reset();
@@ -680,6 +688,126 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     it("opens Overview for a saved Files tab", async () => {
       await renderPhone("files" as PhoneSubTab);
       expect(container.textContent).toContain("Quick actions");
+    });
+  });
+
+  describe("the phone's Money with saving off on this PC", () => {
+    const phoneRows = {
+      ...EMPTY_MONEY,
+      currencies: ["IDR"],
+      transactions: [
+        {
+          id: "t1",
+          hwSerial: "HW9",
+          package: "com.example.bank",
+          sourceId: "bank_1",
+          appLabel: "Example Bank",
+          sourceType: "bank",
+          direction: "out",
+          amountMinor: 100,
+          scale: 2,
+          currency: "IDR",
+          category: "",
+          classification: "normal",
+          timestampMs: Date.now(),
+        },
+      ],
+    };
+    const status = (over: object) => ({
+      state: "synced",
+      phoneName: "Stand-in",
+      lastBatchMs: Date.now(),
+      phoneHasSources: true,
+      sourceApps: 2,
+      pending: 0,
+      ...over,
+    });
+    const settle = () =>
+      act(async () => {
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+    const companionPhone = (hwSerial: string | null) =>
+      useAppStore.setState({
+        devices: [
+          {
+            serial: "companion-abc",
+            state: "companion",
+            model: "Stand-in",
+            product: "",
+            hw_serial: hwSerial,
+            companion: {
+              deviceId: "abc",
+              name: "Stand-in",
+              connected: true,
+              rttMs: null,
+              debug: null,
+              foreignAdb: false,
+              linkQuestion: null,
+            },
+          },
+        ],
+      });
+
+    it.each([
+      ["never seen over adb", null, "companion-abc"],
+      ["with adb off", "HW9", "HW9"],
+    ])("shows the rows of a phone %s and counts its sources", async (_, hwSerial, asked) => {
+      companionPhone(hwSerial);
+      mockPhoneGetTransactions.mockResolvedValue(phoneRows);
+      mockPhoneLinkMoneyStatus.mockResolvedValue(status({}));
+      await renderPhone("money");
+      await settle();
+      expect(mockPhoneGetTransactions).toHaveBeenCalledWith({ hwSerial: asked });
+      expect(mockPhoneLinkMoneyStatus).toHaveBeenCalledWith(asked);
+      expect(container.textContent).toContain("Example Bank");
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      expect(container.textContent).toContain("wallet notifications · 2 apps");
+    });
+
+    it("leaves the count out while it is unknown", async () => {
+      companionPhone(null);
+      mockPhoneLinkMoneyStatus.mockResolvedValue(status({ state: "waiting", sourceApps: null }));
+      await renderPhone("money");
+      await settle();
+      expect(container.textContent).toContain("wallet notifications");
+      expect(container.textContent).not.toContain("0 apps");
+    });
+
+    it("opens a phone with synced Money while it is offline", async () => {
+      useAppStore.setState({
+        devices: [],
+        savedDevices: [
+          {
+            id: "HW_ADB_ONLY",
+            hw_serial: "HW_ADB_ONLY",
+            label: "Only adb",
+            host: "192.168.1.99",
+            port: 5555,
+            lastSerial: "192.168.1.99:5555",
+          },
+        ],
+      });
+      mockPhoneGetSavedNotificationDevices.mockResolvedValue(["HW9"]);
+      mockPhoneGetTransactions.mockResolvedValue(phoneRows);
+      await renderPhone("money");
+      await settle();
+      expect(container.textContent).toContain("Example Bank");
+      const options = [...container.querySelectorAll<HTMLOptionElement>("#phone-device-select option")].map((o) => o.value);
+      expect(options).toEqual(["HW9"]);
+    });
+
+    it("offers saved Money, not saved notifications, on other offline tabs", async () => {
+      useAppStore.setState({ devices: [] });
+      mockPhoneGetSavedNotificationDevices.mockResolvedValue(["HW9"]);
+      const change = vi.fn();
+      await renderPhone("overview", change);
+      await settle();
+      expect(container.textContent).not.toContain("View saved notifications");
+      const go = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "View saved Money",
+      );
+      await act(async () => go!.click());
+      expect(change).toHaveBeenCalledWith("money");
     });
   });
 

@@ -19,7 +19,9 @@ import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/de
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   onPhoneAudioState,
+  onPhoneLinkMoney,
   onPhoneMessagesUpdated,
+  phoneLinkMoneyStatus,
   phoneGetConversations,
   phoneGetOverview,
   phoneGetSavedNotificationDevices,
@@ -39,7 +41,7 @@ import { NotificationsView } from "./NotificationsView";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
 import { AppsView } from "./AppsView";
-import { countActiveMoneyApps } from "@/lib/moneySummary";
+import { countActiveMoneyApps, isMoneySetupActive } from "@/lib/moneySummary";
 
 export type PhoneSubTab =
   | "overview"
@@ -121,7 +123,8 @@ export function PhoneView({
   );
 
   useEffect(() => {
-    if (!notificationStorage.historyEnabled || (onlineDevices.length > 0 && !unlinked)) return;
+    // With saving off the list holds only phones whose Money is kept here.
+    if (onlineDevices.length > 0 && !unlinked) return;
     let cancelled = false;
     void phoneGetSavedNotificationDevices()
       .then((serials) => {
@@ -136,10 +139,11 @@ export function PhoneView({
   }, [notificationStorage.historyEnabled, onlineDevices.length, unlinked]);
 
   const offlineDevices = (() => {
-    if (onlineDevices.length > 0 || !notificationStorage.historyEnabled) return [];
+    if (onlineDevices.length > 0) return [];
     const seen = new Set<string>();
     const list: Array<{ id: string; label: string }> = [];
-    for (const d of savedDevices) {
+    // With saving off a saved adb device has nothing to show offline.
+    for (const d of notificationStorage.historyEnabled ? savedDevices : []) {
       const hw = d.hw_serial || d.id;
       if (!hw || seen.has(hw)) continue;
       seen.add(hw);
@@ -217,6 +221,34 @@ export function PhoneView({
           notificationStorage.historyEnabled &&
           savedHistorySerials.includes(activeHwSerial ?? "")
         )));
+
+  // Apps the phone itself reads for Money, for the header.
+  const [phoneApps, setPhoneApps] = useState<{ serial: string; count: number } | null>(null);
+  const moneySerial = subTab === "money" ? (activeHwSerial ?? activeSerial) : null;
+  useEffect(() => {
+    if (!moneySerial) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const load = () =>
+      void phoneLinkMoneyStatus(moneySerial)
+        .then((status) => {
+          if (!cancelled) {
+            setPhoneApps({ serial: moneySerial, count: status?.sourceApps ?? 0 });
+          }
+        })
+        .catch(() => {});
+    load();
+    void onPhoneLinkMoney(load)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [moneySerial]);
 
   const [galleryAlbumLabel, setGalleryAlbumLabel] = useState("All albums");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -344,7 +376,7 @@ export function PhoneView({
   }
 
   let subtitle = "";
-  if (isOffline && subTab === "notifications") {
+  if (isOffline && subTab === "notifications" && notificationStorage.historyEnabled) {
     subtitle = "Offline — showing saved history";
   } else if (isOffline && subTab === "money") {
     subtitle = "Offline — showing saved history";
@@ -365,8 +397,12 @@ export function PhoneView({
     const mutedCount = mutedPackages.length;
     subtitle = `${notifCount} ${notifCount === 1 ? "notification" : "notifications"} · ${mutedCount} ${mutedCount === 1 ? "app" : "apps"} muted`;
   } else if (subTab === "money") {
-    const activeApps = countActiveMoneyApps(notificationStorage);
-    subtitle = `Estimate from banking and wallet notifications · ${activeApps} ${activeApps === 1 ? "app" : "apps"}`;
+    // The phone's own sources when it sends Money, else this PC's; no count when unknown.
+    const activeApps =
+      (phoneApps?.serial === moneySerial && phoneApps?.count) ||
+      (isMoneySetupActive(notificationStorage) ? countActiveMoneyApps(notificationStorage) : 0);
+    subtitle = "Estimate from banking and wallet notifications";
+    if (activeApps) subtitle += ` · ${activeApps} ${activeApps === 1 ? "app" : "apps"}`;
   } else if (subTab === "gallery") {
     subtitle = galleryAlbumLabel;
   } else if (subTab === "apps") {
@@ -522,6 +558,7 @@ export function PhoneView({
               <MoneyView
                 hwSerial={activeHwSerial ?? activeSerial}
                 isOffline={isOffline || unlinked}
+                companion={Boolean(activeDevice?.companion?.connected)}
                 onOpenSettings={onOpenSettings}
               />
             ) : isOffline ? (
@@ -531,14 +568,23 @@ export function PhoneView({
                   {SECTION_TITLES[subTab]} requires a live phone connection
                 </p>
                 <p className="mt-1 max-w-md text-xs text-text-muted">
-                  Open AnyLeap on the phone, or pair it with this PC. Saved notification history stays readable.
+                  Open AnyLeap on the phone, or pair it with this PC.{" "}
+                  {notificationStorage.historyEnabled
+                    ? "Saved notification history stays readable."
+                    : "Saved Money stays readable."}
                 </p>
                 <button
                   type="button"
-                  onClick={() => onSubTabChange("notifications")}
+                  onClick={() =>
+                    onSubTabChange(
+                      notificationStorage.historyEnabled ? "notifications" : "money",
+                    )
+                  }
                   className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
                 >
-                  View saved notifications
+                  {notificationStorage.historyEnabled
+                    ? "View saved notifications"
+                    : "View saved Money"}
                 </button>
               </div>
             ) : (
