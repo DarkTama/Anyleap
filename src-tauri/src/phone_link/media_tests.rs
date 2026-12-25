@@ -706,6 +706,31 @@ async fn a_save_goes_through_a_partial_file_under_a_safe_name_and_never_replaces
 }
 
 #[tokio::test]
+async fn a_save_of_what_is_not_a_picture_or_video_asks_nothing_and_leaves_no_file() {
+    let b = bench(vec![item("x", "picture.jpg.exe", false)]).await;
+    b.stand.act("x", Act::Bytes(b"program".to_vec()));
+    b.list(false).await.unwrap();
+    let out = Folder::new();
+    let saved = b.hub.save(&b.rig.server, b.id(), "x", &dir_of(&out)).await;
+    assert_eq!(saved, Err(MediaError::Failed));
+    assert!(out.files().is_empty());
+    assert!(
+        b.seen.progress.lock().unwrap().is_empty(),
+        "nothing was downloaded"
+    );
+}
+
+#[tokio::test]
+async fn a_camera_format_that_cannot_be_opened_here_is_still_saved() {
+    let b = bench(vec![item("r", "IMG.dng", false)]).await;
+    b.stand.act("r", Act::Bytes(b"raw".to_vec()));
+    b.list(false).await.unwrap();
+    let out = Folder::new();
+    let saved = b.hub.save(&b.rig.server, b.id(), "r", &dir_of(&out)).await;
+    assert_eq!(std::fs::read(saved.unwrap()).unwrap(), b"raw");
+}
+
+#[tokio::test]
 async fn a_save_with_the_wrong_size_or_no_room_leaves_no_file() {
     let b = bench(vec![item("s", "a.mp4", true), item("n", "b.mp4", true)]).await;
     b.stand.act(

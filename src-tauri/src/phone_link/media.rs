@@ -230,6 +230,26 @@ fn original_name(device_id: &str, item: &MediaItemWire) -> Option<String> {
     ))
 }
 
+/// Camera RAW, TIFF, JPEG XL and video containers this PC does not open itself but saves.
+const SAVE_ONLY_EXTENSIONS: &[&str] = &[
+    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "iiq", "kdc", "mef", "mos", "mrw",
+    "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f", "tif",
+    "tiff", "jxl", "3g2", "avi", "flv", "m2ts", "m2v", "mpeg", "mpg", "mts", "ts", "vob", "wmv",
+];
+
+/// Whether a file of this name may be saved: pictures and videos only, so the phone cannot
+/// have a program saved as one.
+fn savable(name: &str) -> bool {
+    use crate::phone_hub::media::allowed_media_extension;
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    allowed_media_extension(name, "photo").is_some()
+        || allowed_media_extension(name, "video").is_some()
+        || ext.is_some_and(|e| SAVE_ONLY_EXTENSIONS.contains(&e.as_str()))
+}
+
 /// The list as it is let in: bounded, with ids that can be asked for, each id once.
 fn clean_items(items: Vec<MediaItemWire>) -> Vec<MediaItemWire> {
     let mut seen = HashSet::new();
@@ -854,6 +874,9 @@ impl MediaHub {
         let env = self.env()?;
         let item = self.find(device_id, id).ok_or(MediaError::Gone)?;
         let name = safe_name(&item.name);
+        if !savable(&name) {
+            return Err(MediaError::Failed);
+        }
         let folder = dir.path.clone();
         let made = {
             let folder = folder.clone();
