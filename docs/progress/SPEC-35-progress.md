@@ -286,8 +286,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] (2026-12-25) Money of a paired phone needed the PC's switch for saving notifications, so a second PC asked for a setup that existed on the phone (found by the maintainer). The phone's Money is now kept and shown without it (`5b7e9f3`), and the phone's retention and large-income limits apply to its rows (`dfa8e2c`)
 - [ ] Sharing per PC, tabs and the question after pairing (ADR-0012, [plan](../superpowers/plans/2026-12-25-spec35-per-pc-sharing.md))
   - [x] Protocol 8 and enforcement in the core (`fc4387a`)
-  - [ ] Companion: tabs, a page per PC, the question, notification history on PCs
-  - [ ] Desktop: `DataRules`, history rule, texts
+  - [x] Companion: tabs, a page per PC, the question, notification history on PCs
+  - [x] Desktop: `DataRules`, history rule, texts
   - [ ] (unverified) On the real phone: each switch on and off, a new pairing, history
 - [ ] Final PR to `main`
 

@@ -236,8 +236,8 @@ def open_pc_page():
             tap_save()
         elif visible("Choose what this PC receives"):
             tap_label("Choose what this PC receives")
-        elif visible("Your PCs") and visible("Online"):
-            tap_label("Online")
+        elif visible("Your PCs") and visible("AnyLeap-PC"):
+            tap_label("AnyLeap-PC")
         elif not tap_label("PCs", timeout=3, exact=True):
             shell("input keyevent 4")
         time.sleep(1)
