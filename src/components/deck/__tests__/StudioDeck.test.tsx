@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StudioDeck } from "../StudioDeck";
+import { usePhoneOverviewListener } from "../phoneOverviewStore";
 import { useAppStore } from "@/store/useAppStore";
 import { useActivityStore } from "@/stores/activityStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -115,8 +116,13 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
   });
 
   it("renders battery chip from fallback batteryMap and updates from phone-overview event", async () => {
+    // The app mounts the Overview listener, not the deck.
+    function Deck() {
+      usePhoneOverviewListener();
+      return <StudioDeck onOpenPair={vi.fn()} />;
+    }
     await act(async () => {
-      root.render(<StudioDeck onOpenPair={vi.fn()} />);
+      root.render(<Deck />);
     });
 
     expect(container.textContent).toContain("44%");

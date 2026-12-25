@@ -710,6 +710,8 @@ export function resolveDeviceNickname(
     device?.transports?.usb,
     device?.transports?.wifi,
     serial,
+    // A name given while the phone was only known by its Companion.
+    device?.companion ? `companion-${device.companion.deviceId}` : undefined,
   ];
   for (const key of candidates) {
     if (key && nicknames[key]) return nicknames[key];

@@ -1,3 +1,5 @@
+import { resolveDeviceTarget } from "./deviceStatus";
+import type { DeviceInfo, SavedDevice } from "./types";
 import type { ShellTab } from "@/components/shell/AppHeader";
 import type { StudioMode } from "@/components/deck/LaunchMatrix";
 
@@ -95,11 +97,24 @@ export interface CommandPaletteContext {
   toggleAudioBridge: () => void;
 }
 
+/** The serial Do Not Disturb goes to: the selected phone's own, if its Companion is connected. */
+export function dndSerial(
+  selected: string | null,
+  devices: DeviceInfo[],
+  savedDevices: SavedDevice[],
+): string | null {
+  if (!selected) return null;
+  const { device } = resolveDeviceTarget(selected, devices, savedDevices);
+  return device?.companion?.connected ? device.serial : null;
+}
+
 export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
   const noDeviceReason = !ctx.selectedSerial
     ? "No device selected"
     : !ctx.hasOnlineDevice
-      ? "Selected device is offline"
+      ? ctx.hasCompanion
+        ? "Needs debugging: connect the phone with adb"
+        : "Selected device is offline"
       : undefined;
 
   return [
@@ -219,7 +234,6 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
             label: "Toggle phone Do Not Disturb",
             group: "Device" as const,
             keywords: ["dnd", "mute", "silent", "notifications"],
-            disabled: noDeviceReason,
             run: () => ctx.togglePhoneDnd(),
           },
         ]

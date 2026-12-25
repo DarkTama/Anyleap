@@ -189,6 +189,19 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
         </section>
       )}
 
+      {/* Never seen over adb. While the link question is open it may well be set up. */}
+      {!linked && !adb && !question && (
+        <section className={CARD} aria-label="adb">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="flex-1 text-xs font-semibold text-text-strong">adb</h3>
+            <Chip>Not set up on this PC</Chip>
+          </div>
+          <p className="mt-1 text-[11px] text-text-muted">
+            Mirror, Flex, Audio and Camera need debugging. Use Pair Device to set it up.
+          </p>
+        </section>
+      )}
+
       {wifiOff && (
         <p
           role="status"

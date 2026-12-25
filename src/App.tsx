@@ -38,6 +38,7 @@ import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDe
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
+import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
 import { deviceHealth } from "@/lib/deviceHealth";
 import {
   isPermissionGranted,
@@ -87,7 +88,7 @@ import {
 import { loadAllowControl, useKvmStore } from "@/stores/kvmStore";
 import { kvmDebugNote, kvmOpenUrlOnLinked, kvmSetDebugLog } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
-import { buildCommands, normalizeOpenableUrl } from "@/lib/commandPalette";
+import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
 import type { StudioMode } from "@/components/deck/LaunchMatrix";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -143,6 +144,7 @@ function App() {
   const restartingModesRef = useRef<Map<string, MirrorMode>>(new Map());
 
   const devices = useAppStore((s) => s.devices);
+  const savedDevices = useAppStore((s) => s.savedDevices);
   const selectedSerial = useAppStore((s) => s.selectedSerial);
   const openDoctor = useAppStore((s) => s.openDoctor);
   const setTimelineOpen = useAppStore((s) => s.setTimelineOpen);
@@ -237,6 +239,8 @@ function App() {
       unlistenPromise.then((un) => un()).catch(() => {});
     };
   }, [applyNotifications]);
+
+  usePhoneOverviewListener();
 
   // SPEC-35: Companion phones repeat their Overview only while a view shows it.
   useCompanionEvents(
@@ -985,6 +989,8 @@ function App() {
       if ((await phoneLinkSetDnd(serial, !dnd.on)) === "asked_on_phone") setError(DND_ASKED_LINE);
     };
 
+    const dndTarget = dndSerial(selectedSerial, devices, savedDevices);
+
     return buildCommands({
       selectedSerial,
       hasOnlineDevice,
@@ -1032,11 +1038,9 @@ function App() {
           logActivity({ kind: "device", title: "Opened link on phone", detail: url });
         })().catch((err) => setError(String(err)));
       },
-      hasCompanion: Boolean(
-        devices.find((d) => d.serial === selectedSerial)?.companion?.connected,
-      ),
+      hasCompanion: dndTarget !== null,
       togglePhoneDnd: () => {
-        if (selectedSerial) void toggleDnd(selectedSerial).catch((e) => setError(String(e)));
+        if (dndTarget) void toggleDnd(dndTarget).catch((e) => setError(String(e)));
       },
       takeScreenshot: () => {
         if (!selectedSerial) return;
@@ -1107,7 +1111,7 @@ function App() {
         toastTimerRef.current = setTimeout(() => setToast(null), 2500);
       },
     });
-  }, [selectedSerial, devices, sessions, kvmRunning, kvmHasPeers, openDoctor, setTimelineOpen, setError]);
+  }, [selectedSerial, devices, savedDevices, sessions, kvmRunning, kvmHasPeers, openDoctor, setTimelineOpen, setError]);
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text">

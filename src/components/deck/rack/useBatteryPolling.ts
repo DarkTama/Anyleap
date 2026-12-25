@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import {
   isPermissionGranted,
   requestPermission,
@@ -35,6 +35,25 @@ async function notifyBattery(
   }
 }
 
+// What was last seen per phone. Outlives the views and the links, so a remount, a
+// reconnect or the other source does not repeat an alert.
+const lastBattery = new Map<string, BatteryInfo>();
+
+/** Alerts on a low/full transition of this phone, whether adb or its Companion reported it. */
+export function raiseBatteryAlert(dev: DeviceInfo, info: BatteryInfo, enabled: boolean): void {
+  const keys = [dev.hw_serial || dev.serial, dev.companion?.deviceId].filter(
+    (k): k is string => Boolean(k),
+  );
+  const prev = keys.map((k) => lastBattery.get(k)).find(Boolean);
+  keys.forEach((k) => lastBattery.set(k, info));
+  if (!enabled) return;
+  const alert = nextBatteryAlert(prev, info);
+  if (alert) {
+    const name = dev.model || dev.product || dev.companion?.name || dev.serial;
+    void notifyBattery(name, alert, info.level ?? 0);
+  }
+}
+
 /**
  * Polls battery telemetry every 15 s for all online devices and fires
  * optional low/full battery desktop notifications on state transitions.
@@ -44,8 +63,6 @@ export function useBatteryPolling(
   setBatteryInfo: (serial: string, info: BatteryInfo) => void,
   batteryAlerts: boolean,
 ): void {
-  const prevBatteryRef = useRef<Record<string, BatteryInfo>>({});
-
   useEffect(() => {
     let cancelled = false;
     const fetchBatteries = async () => {
@@ -54,18 +71,7 @@ export function useBatteryPolling(
           try {
             const info = await getBatteryInfo(dev.serial);
             if (!cancelled) {
-              const prev = prevBatteryRef.current[dev.serial];
-              prevBatteryRef.current[dev.serial] = info;
-              if (batteryAlerts) {
-                const alert = nextBatteryAlert(prev, info);
-                if (alert) {
-                  void notifyBattery(
-                    dev.model || dev.product || dev.serial,
-                    alert,
-                    info.level ?? 0,
-                  );
-                }
-              }
+              raiseBatteryAlert(dev, info, batteryAlerts);
               setBatteryInfo(dev.serial, info);
             }
           } catch {

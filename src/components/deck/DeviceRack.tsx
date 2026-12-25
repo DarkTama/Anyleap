@@ -32,7 +32,7 @@ import {
   syncDevicesAndMigrate,
 } from "@/lib/deviceSync";
 import { saveNickname } from "@/lib/settingsStore";
-import type { SavedDevice } from "@/lib/types";
+import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -149,8 +149,18 @@ export function DeviceRack({
     setEditingName(currentVal);
   };
 
-  const handleSaveNickname = async (primaryKey: string, secondaryKey?: string) => {
+  const handleSaveNickname = async (
+    primaryKey: string,
+    secondaryKey?: string,
+    device?: DeviceInfo,
+  ) => {
     try {
+      // The name the phone had under its stand-in serial must not come back.
+      const standIn = device?.companion && `companion-${device.companion.deviceId}`;
+      if (standIn && standIn !== primaryKey && standIn !== secondaryKey && nicknames[standIn]) {
+        await saveNickname(standIn, "");
+        setNickname(standIn, "");
+      }
       await saveNickname(primaryKey, editingName);
       setNickname(primaryKey, editingName);
       if (secondaryKey && secondaryKey !== primaryKey) {
@@ -331,7 +341,7 @@ export function DeviceRack({
               onSelect={() => onSelectDevice(dev.serial)}
               onStartEdit={() => handleStartNicknameEdit(dev.serial, nickname || "")}
               onEditingNameChange={setEditingName}
-              onSaveEdit={() => void handleSaveNickname(nicknameKey, dev.serial)}
+              onSaveEdit={() => void handleSaveNickname(nicknameKey, dev.serial, dev)}
               onCancelEdit={() => setEditingSerial(null)}
               onStop={() => session && void handleStop(session.id, dev.serial)}
               onLaunch={() => void handleMirror(dev.serial)}
@@ -434,7 +444,7 @@ export function DeviceRack({
               onSelect={() => onSelectDevice(targetSerial)}
               onStartEdit={() => handleStartNicknameEdit(targetSerial, nickname || "")}
               onEditingNameChange={setEditingName}
-              onSaveEdit={() => void handleSaveNickname(nicknameKey, serial)}
+              onSaveEdit={() => void handleSaveNickname(nicknameKey, serial, device)}
               onCancelEdit={() => setEditingSerial(null)}
               onOpenPair={onOpenPair}
               onConnect={() => void handleConnect(saved)}

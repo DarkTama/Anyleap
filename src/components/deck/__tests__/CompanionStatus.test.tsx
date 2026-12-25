@@ -138,10 +138,10 @@ describe("companion status", () => {
     }
   });
 
-  it("shows no adb card for a phone never seen over adb", () => {
+  it("says adb is not set up for a phone never seen over adb", () => {
     const text = render(<CompanionPanel device={device({ ...noAdb, hw_serial: null })} />);
     expect(text).toContain("Companion link");
-    expect(text).not.toContain("adb");
+    expect(text).toContain("Not set up on this PC");
   });
 
   it("asks once whether an adb device is the same phone and sends the answer", async () => {

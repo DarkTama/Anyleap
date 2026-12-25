@@ -149,8 +149,9 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       });
   };
 
+  // The list comes from the Companion, so adb does not matter.
   const onlineSerial = useMemo(
-    () => devices.find((d) => d.state === "device")?.serial ?? null,
+    () => devices.find((d) => d.companion?.connected)?.serial ?? null,
     [devices],
   );
 

@@ -40,7 +40,6 @@ import { LaunchMatrix } from "./LaunchMatrix";
 import { DpiVisualizer } from "./DpiVisualizer";
 import { ActivityTabPanel, isFailedActivity } from "./TimelinePanel";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
-import { usePhoneOverviewListener } from "./phoneOverviewStore";
 import { CameraStudioPanel } from "@/components/CameraStudioPanel";
 import { CompanionPanel } from "./CompanionStatus";
 import type { DeviceInfo, SavedDevice } from "@/lib/types";
@@ -117,8 +116,6 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   const reconnectingMap = useAppStore((s) => s.reconnecting);
   const activities = useActivityStore((s) => s.activities);
   const overviewBySerial = usePhoneHubStore((s) => s.overviewsBySerial);
-
-  usePhoneOverviewListener();
 
   const [refreshing, setRefreshing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -372,6 +369,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
             </button>
           </div>
           <CompanionPanel key={resolved.device.serial} device={resolved.device} />
+          <ActivityTabPanel />
         </div>
       ) : (
       <div className="flex flex-1 min-w-0 flex-col overflow-y-auto bg-ink-950 p-5 space-y-4">

@@ -15,12 +15,11 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "@/store/useAppStore";
-import { isCompanionSerial, isWifiSerial } from "@/lib/deviceStatus";
+import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   onPhoneAudioState,
   onPhoneMessagesUpdated,
-  onPhoneOverview,
   phoneGetConversations,
   phoneGetOverview,
   phoneGetSavedNotificationDevices,
@@ -152,9 +151,13 @@ export function PhoneView({
     for (const hw of savedHistorySerials) {
       if (!hw || seen.has(hw)) continue;
       seen.add(hw);
+      // A phone without a hardware serial files its history under its stand-in serial.
+      const device = devices.find((d) => d.serial === hw || d.hw_serial === hw);
       list.push({
         id: hw,
-        label: nicknames[hw] || hw,
+        label:
+          resolveDeviceNickname(nicknames, { serial: hw, device }) ||
+          (isCompanionSerial(hw) ? device?.companion?.name || device?.model || "Phone" : hw),
       });
     }
     return list;
@@ -314,9 +317,6 @@ export function PhoneView({
   // Subscribe to phone hub events while PhoneView is mounted
   useEffect(() => {
     const unlisteners = [
-      onPhoneOverview((payload) => {
-        applyOverview(payload.serial, payload.overview);
-      }),
       onPhoneAudioState((payload) => {
         applyAudioState(payload.serial, payload.playing);
       }),
@@ -329,7 +329,7 @@ export function PhoneView({
     return () => {
       unlisteners.forEach((p) => p.then((un) => un()).catch(() => {}));
     };
-  }, [applyOverview, applyAudioState, applyConversations]);
+  }, [applyAudioState, applyConversations]);
 
   if (!activeSerial || (!activeDevice && !activeOfflineDevice)) {
     return (
@@ -337,7 +337,7 @@ export function PhoneView({
         <Smartphone className="mb-3 h-10 w-10 text-ink-700" />
         <p className="text-sm font-medium text-text-strong">No phone connected</p>
         <p className="mt-1 text-xs text-text-muted">
-          Connect an Android device via USB or wireless ADB to view overview, messages, notifications, gallery, and apps.
+          Open AnyLeap on the phone, or pair it with this PC, to view overview, messages, notifications, gallery, and apps.
         </p>
       </div>
     );
@@ -440,7 +440,10 @@ export function PhoneView({
                   ))
                 : onlineDevices.map((d) => (
                     <option key={d.serial} value={d.serial} className={optionClass}>
-                      {nicknames[d.serial] || d.companion?.name || d.model || d.serial}
+                      {resolveDeviceNickname(nicknames, { serial: d.serial, device: d }) ||
+                        d.companion?.name ||
+                        d.model ||
+                        d.serial}
                     </option>
                   ))}
             </select>
@@ -528,7 +531,7 @@ export function PhoneView({
                   {SECTION_TITLES[subTab]} requires a live phone connection
                 </p>
                 <p className="mt-1 max-w-md text-xs text-text-muted">
-                  Connect your phone via USB or wireless ADB, or view your saved notification history.
+                  Open AnyLeap on the phone, or pair it with this PC. Saved notification history stays readable.
                 </p>
                 <button
                   type="button"

@@ -2,11 +2,13 @@ import { useEffect } from "react";
 import type { BatteryInfo } from "@/lib/types";
 import { onPhoneOverview } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { useAppStore } from "@/store/useAppStore";
+import { raiseBatteryAlert } from "./rack/useBatteryPolling";
 import type { PhoneOverview } from "@/types/phone";
 
 /**
- * Subscribes to `phone-overview` backend events while the Devices tab is mounted,
- * storing updates in the shared Phone Hub store.
+ * Subscribes to `phone-overview` backend events, mounted once by the app: stores them in the
+ * shared Phone Hub store, and raises the battery alerts of phones adb does not reach.
  */
 export function usePhoneOverviewListener(): void {
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
@@ -17,6 +19,15 @@ export function usePhoneOverviewListener(): void {
     void onPhoneOverview((payload) => {
       if (!active || !payload?.serial || !payload?.overview) return;
       applyOverview(payload.serial, payload.overview);
+      const { devices, appPrefs } = useAppStore.getState();
+      const dev = devices.find((d) => d.serial === payload.serial);
+      const battery = payload.overview.battery;
+      if (dev?.state !== "companion" || battery?.level == null) return;
+      raiseBatteryAlert(
+        dev,
+        { level: battery.level, charging: Boolean(battery.charging) },
+        appPrefs.batteryAlerts,
+      );
     })
       .then((fn) => {
         if (active) {
