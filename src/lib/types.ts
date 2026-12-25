@@ -9,6 +9,8 @@ export type DeviceState =
   | "bootloader"
   | "recovery"
   | "sideload"
+  /** Reached over the Companion link, not over adb. */
+  | "companion"
   | (string & {});
 
 export interface DeviceTransports {
@@ -23,6 +25,35 @@ export interface DeviceInfo {
   model: string | null;
   product: string | null;
   transports?: DeviceTransports;
+  /** Set when a paired Companion is this phone. */
+  companion?: CompanionInfo | null;
+}
+
+/** What the Companion reports about adb. Field names as on the wire. */
+export interface CompanionDebugState {
+  usb_enabled: boolean;
+  wifi_enabled: boolean;
+  adb_notice: boolean;
+  wifi_port: number | null;
+  foreign: boolean;
+}
+
+export interface CompanionInfo {
+  deviceId: string;
+  name: string;
+  connected: boolean;
+  rttMs: number | null;
+  debug: CompanionDebugState | null;
+  foreignAdb: boolean;
+  /** adb could not tell whether this adb device is the same phone: ask once. */
+  linkQuestion: { hwSerial: string; model: string } | null;
+  /** What the phone lets this PC have; absent while offline or not yet said. */
+  rules?: {
+    notifications: boolean;
+    money: boolean;
+    photos: boolean;
+    history_days: number | null;
+  } | null;
 }
 
 export interface SessionInfo {
@@ -41,14 +72,6 @@ export interface OpenAppResult {
   outcome: OpenAppOutcome;
   session?: SessionInfo | null;
 }
-
-export interface PhoneToggles {
-  wifi: boolean;
-  bluetooth: boolean;
-  dnd: boolean;
-}
-
-export type PhoneToggleKey = "wifi" | "bluetooth" | "dnd";
 
 export interface SessionExited {
   id: string;
@@ -155,7 +178,7 @@ export interface ReconnectTarget {
 }
 
 export interface ReconnectResult {
-  status: "already_connected" | "reconnected" | "needs_repair";
+  status: "already_connected" | "reconnected" | "needs_repair" | "unreachable";
   serial?: string | null;
   hwSerial?: string | null;
   host?: string | null;
@@ -251,14 +274,6 @@ export interface DoctorCheck {
 
 // --- Phone Tab (SPEC-21) ---
 
-export interface DeviceEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
-  modified_unix: number;
-}
-
 export interface PhoneNotification {
   key: string;
   package: string;
@@ -266,4 +281,5 @@ export interface PhoneNotification {
   title: string;
   text: string;
   posted_unix: number;
+  dismissable?: boolean;
 }

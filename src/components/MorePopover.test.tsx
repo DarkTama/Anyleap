@@ -6,7 +6,7 @@ import type { ControlItem } from "@/lib/controlBarModel";
 
 const items: ControlItem[] = [
   { id: "notifications", label: "Notifications", kind: "action" },
-  { id: "wifi", label: "Wi-Fi", kind: "toggle", pressed: true },
+  { id: "screenOff", label: "Screen off", kind: "toggle", pressed: true },
   { id: "dnd", label: "Do Not Disturb", kind: "toggle", pressed: false },
 ];
 

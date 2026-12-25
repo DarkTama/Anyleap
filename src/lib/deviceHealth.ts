@@ -4,6 +4,7 @@ import {
   findSessionForDevice,
   isWifiSerial,
   matchConnected,
+  mdnsSerialHardware,
   parseHostPort,
   savedHardwareKey,
 } from "./deviceStatus";
@@ -36,13 +37,15 @@ export function isSavedWireless(saved: SavedDevice): boolean {
 
 function findSavedForSerial(serial: string, saved: SavedDevice[]): SavedDevice | undefined {
   const hp = parseHostPort(serial);
+  const hw = mdnsSerialHardware(serial);
   return saved.find(
     (s) =>
       isSavedWireless(s) &&
       (s.lastSerial === serial ||
         s.transports?.wifi === serial ||
         `${s.host}:${s.port}` === serial ||
-        (hp !== null && s.host === hp.host)),
+        (hp !== null && s.host === hp.host) ||
+        (hw !== null && s.hw_serial === hw)),
   );
 }
 

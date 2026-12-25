@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Info,
+  Loader2,
   Lock,
   RefreshCw,
   Search,
@@ -24,8 +25,10 @@ import {
   phoneOpenApp,
   phoneSetNotificationHidden,
 } from "@/services/phoneHubService";
+import { phoneLinkDismiss } from "@/lib/tauri";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { useAppStore } from "@/store/useAppStore";
+import { useDayRollover } from "@/lib/useDayRollover";
 import { saveAppPrefs, saveNotificationStorage } from "@/lib/persist";
 import {
   formatMoneySourceLabel,
@@ -53,9 +56,11 @@ interface NotificationsViewProps {
   serial: string;
   hwSerial?: string;
   isOffline?: boolean;
+  /** Only the Companion reaches the phone, so nothing that needs adb is offered. */
+  noAdb?: boolean;
+  /** Why only saved history is shown, when the phone is not simply offline. */
+  offlineNote?: string;
   notifications: PhoneHubNotification[];
-  loading: boolean;
-  error: string | null;
   onRefresh: () => void;
   onOpenSettings?: () => void;
 }
@@ -68,12 +73,14 @@ interface NotificationRowProps {
   isRevealed: boolean;
   isBodyExpanded: boolean;
   isCopied: boolean;
+  isDismissing: boolean;
   isNested?: boolean;
   onReveal: (id: string) => void;
   onMask: (id: string) => void;
   onToggleExpand: (id: string) => void;
   onCopy: (item: PhoneHubNotification, hideId: string) => void;
   onHide: (hideId: string) => void;
+  onDismiss: (key: string, hideId: string) => void;
 }
 
 function NotificationRow({
@@ -84,12 +91,14 @@ function NotificationRow({
   isRevealed,
   isBodyExpanded,
   isCopied,
+  isDismissing,
   isNested = false,
   onReveal,
   onMask,
   onToggleExpand,
   onCopy,
   onHide,
+  onDismiss,
 }: NotificationRowProps) {
   const relTime = formatRelativeNotificationTime(item.postedUnix, nowMs);
   const fullTime = formatFullNotificationTime(item.postedUnix);
@@ -214,6 +223,23 @@ function NotificationRow({
         >
           <EyeOff className="h-3.5 w-3.5" />
         </button>
+        {item.dismissable && (
+          <button
+            type="button"
+            aria-label="Dismiss on phone"
+            title="Dismiss on phone"
+            aria-busy={isDismissing}
+            disabled={isDismissing}
+            onClick={() => onDismiss(item.key, hideId)}
+            className="btn-tactile flex shrink-0 items-center justify-center rounded-md border border-gold-400/40 bg-ink-800 p-1 text-gold-400 hover:border-gold-400 disabled:opacity-60 cursor-pointer"
+          >
+            {isDismissing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <BellOff className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -223,9 +249,9 @@ export function NotificationsView({
   serial,
   hwSerial,
   isOffline = false,
+  noAdb = false,
+  offlineNote,
   notifications,
-  loading,
-  error,
   onRefresh,
   onOpenSettings,
 }: NotificationsViewProps) {
@@ -257,15 +283,19 @@ export function NotificationsView({
   const [revealedIds, setRevealedIds] = useState<Set<string>>(() => new Set());
   const [visibleLimit, setVisibleLimit] = useState(VISIBLE_BATCH_SIZE);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [dismissing, setDismissing] = useState<Set<string>>(() => new Set());
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
+  const [dismissError, setDismissError] = useState<string | null>(null);
 
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveHwSerial = hwSerial || serial;
 
-  // Hydrate DPAPI-encrypted saved history when master opt-in is enabled.
+  // Hydrate DPAPI-encrypted saved history. With saving off here the backend returns only
+  // what the phone's own rule saved.
   useEffect(() => {
-    if (!notificationStorage.historyEnabled || !effectiveHwSerial) {
+    if (!effectiveHwSerial) {
       setSavedHistory([]);
       return;
     }
@@ -346,11 +376,20 @@ export function NotificationsView({
     return next;
   }, [hiddenNotificationIds, persistedHiddenIds]);
 
+  // Cleared on the phone from here: gone from this list, and not counted as "hidden".
+  const listed = useMemo(
+    () => mergedNotifications.filter((n) => !dismissedIds.has(getNotificationHideId(n))),
+    [mergedNotifications, dismissedIds],
+  );
+  // What is live comes from the Companion; an offline view is saved history.
+  const isCompanion = !isOffline;
+
   // Re-mask ephemeral reveal state and reset per-device transient UI state on device switch.
   useEffect(() => {
     setRevealedIds(new Set());
     setSelectedPackage(null);
     setVisibleLimit(VISIBLE_BATCH_SIZE);
+    setDismissError(null);
   }, [serial]);
 
   // Keep relative timestamps fresh every 30s while viewing Notifications.
@@ -359,6 +398,8 @@ export function NotificationsView({
     const id = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(id);
   }, []);
+  // The day sections change at local midnight, not at the next 30 s tick.
+  useDayRollover(() => setNowMs(Date.now()));
 
   // Remember app labels seen in notifications for muted summary and filter chips.
   const labelByPkg = useMemo(() => {
@@ -372,25 +413,25 @@ export function NotificationsView({
   }, [mergedNotifications]);
 
   const mutedHiddenCount = useMemo(
-    () => mergedNotifications.filter((n) => mutedSet.has(n.package)).length,
-    [mergedNotifications, mutedSet],
+    () => listed.filter((n) => mutedSet.has(n.package)).length,
+    [listed, mutedSet],
   );
 
   const visibleNotifications = useMemo(
     () =>
-      mergedNotifications
+      listed
         .filter((n) => !mutedSet.has(n.package))
         .filter((n) => !hiddenSet.has(getNotificationHideId(n)))
         .sort((a, b) => b.postedUnix - a.postedUnix),
-    [mergedNotifications, mutedSet, hiddenSet],
+    [listed, mutedSet, hiddenSet],
   );
 
   const locallyHiddenCount = useMemo(
     () =>
-      mergedNotifications.filter(
+      listed.filter(
         (n) => !mutedSet.has(n.package) && hiddenSet.has(getNotificationHideId(n)),
       ).length,
-    [mergedNotifications, mutedSet, hiddenSet],
+    [listed, mutedSet, hiddenSet],
   );
 
   // Per-app chips computed from non-muted, non-locally-hidden notifications.
@@ -570,7 +611,7 @@ export function NotificationsView({
   function handleHideItem(hideId: string) {
     hideNotificationLocal(hideId);
     const dedupeId = dedupeIdByHideId.get(hideId);
-    if (notificationStorage.historyEnabled && dedupeId) {
+    if (dedupeId) {
       setSavedHistory((prev) =>
         prev.map((s) => (s.dedupeId === dedupeId ? { ...s, hiddenLocal: true } : s)),
       );
@@ -578,15 +619,30 @@ export function NotificationsView({
     }
   }
 
+  async function handleDismiss(key: string, hideId: string) {
+    setDismissError(null);
+    setDismissing((prev) => new Set(prev).add(hideId));
+    try {
+      await phoneLinkDismiss(serial, key);
+      setDismissedIds((prev) => new Set(prev).add(hideId));
+    } catch (e) {
+      setDismissError(String(e));
+    } finally {
+      setDismissing((prev) => {
+        const next = new Set(prev);
+        next.delete(hideId);
+        return next;
+      });
+    }
+  }
+
   function handleUnhideAll() {
     unhideAllLocal();
-    if (notificationStorage.historyEnabled) {
-      const hiddenSaved = savedHistory.filter((s) => s.hiddenLocal);
-      if (hiddenSaved.length > 0) {
-        setSavedHistory((prev) => prev.map((s) => ({ ...s, hiddenLocal: false })));
-        for (const s of hiddenSaved) {
-          void phoneSetNotificationHidden(s.dedupeId, false).catch(() => {});
-        }
+    const hiddenSaved = savedHistory.filter((s) => s.hiddenLocal);
+    if (hiddenSaved.length > 0) {
+      setSavedHistory((prev) => prev.map((s) => ({ ...s, hiddenLocal: false })));
+      for (const s of hiddenSaved) {
+        void phoneSetNotificationHidden(s.dedupeId, false).catch(() => {});
       }
     }
   }
@@ -673,12 +729,18 @@ export function NotificationsView({
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       <div className="flex items-center justify-between border-b border-ink-700 bg-ink-900 px-4 py-2">
-        <span
-          title="Read-only — replies and dismisses stay on the phone"
-          className="text-xs text-text-muted"
-        >
-          Read-only — replies need the phone
-        </span>
+        {isCompanion ? (
+          <span className="rounded-full border border-gold-400/40 px-2 py-0.5 font-mono text-[11px] text-gold-400">
+            Companion · live
+          </span>
+        ) : (
+          <span
+            title="Read-only — replies and dismisses stay on the phone"
+            className="text-xs text-text-muted"
+          >
+            Read-only — replies need the phone
+          </span>
+        )}
         <div className="flex items-center gap-2">
           {actionMsg && (
             <span className="text-[11px] text-gold-400" role="status">
@@ -687,14 +749,12 @@ export function NotificationsView({
           )}
           <button
             type="button"
-            disabled={loading || isOffline}
+            disabled={isOffline}
             title={isOffline ? "Connect phone to refresh live notifications" : undefined}
             onClick={onRefresh}
             className="btn-tactile inline-flex items-center gap-1.5 rounded-md border border-ink-700 bg-ink-800 px-2.5 py-1 text-xs text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? "animate-spin motion-reduce:animate-none" : ""}`}
-            />
+            <RefreshCw className="h-3.5 w-3.5" />
             Refresh
           </button>
         </div>
@@ -706,7 +766,7 @@ export function NotificationsView({
           className="flex items-center gap-2 border-b border-ink-700 bg-ink-900 px-4 py-2 text-xs text-mist-300"
         >
           <WifiOff className="h-3.5 w-3.5 shrink-0" />
-          <span>Offline — showing saved history</span>
+          <span>{offlineNote ?? "Offline — showing saved history"}</span>
         </div>
       )}
 
@@ -732,9 +792,12 @@ export function NotificationsView({
         </div>
       )}
 
-      {error && (
-        <div className="border-b border-status-danger/40 bg-status-danger-bg px-4 py-2 text-xs text-status-danger">
-          {error}
+      {dismissError && (
+        <div
+          role="alert"
+          className="border-b border-status-danger/40 bg-status-danger-bg px-4 py-2 text-xs text-status-danger"
+        >
+          {dismissError}
         </div>
       )}
 
@@ -865,7 +928,9 @@ export function NotificationsView({
                       ? "All apps with active notifications are muted. Unmute an app on the right to see them here."
                       : locallyHiddenCount > 0
                         ? "All visible notifications are hidden locally in AnyLeap."
-                        : "Read-only — replies and dismisses stay on the phone"}
+                        : isCompanion
+                          ? "New notifications from the phone appear here."
+                          : "Read-only — replies and dismisses stay on the phone"}
                 </p>
                 {hasFiltersActive && (
                   <button
@@ -1018,15 +1083,17 @@ export function NotificationsView({
                                         { "--transform-origin": "top right" } as React.CSSProperties
                                       }
                                     >
-                                      <button
-                                        type="button"
-                                        role="menuitem"
-                                        onClick={() => void handleOpenApp(group.pkg, group.label)}
-                                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-text hover:bg-ink-800 hover:text-text-strong focus-visible:bg-ink-800 focus-visible:text-text-strong cursor-pointer"
-                                      >
-                                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                                        Open {group.label} on PC
-                                      </button>
+                                      {!noAdb && (
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          onClick={() => void handleOpenApp(group.pkg, group.label)}
+                                          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-text hover:bg-ink-800 hover:text-text-strong focus-visible:bg-ink-800 focus-visible:text-text-strong cursor-pointer"
+                                        >
+                                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                                          Open {group.label} on PC
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         role="menuitem"
@@ -1081,6 +1148,8 @@ export function NotificationsView({
                                         isRevealed={latestRevealed}
                                         isBodyExpanded={expandedBodies.has(latestHideId)}
                                         isCopied={copiedKey === latestHideId}
+                                        isDismissing={dismissing.has(latestHideId)}
+                                        onDismiss={(key, id) => void handleDismiss(key, id)}
                                         onReveal={revealItem}
                                         onMask={maskItem}
                                         onToggleExpand={toggleBodyExpand}
@@ -1117,6 +1186,8 @@ export function NotificationsView({
                                                     isRevealed={olderRevealed}
                                                     isBodyExpanded={expandedBodies.has(olderHideId)}
                                                     isCopied={copiedKey === olderHideId}
+                                                    isDismissing={dismissing.has(olderHideId)}
+                                                    onDismiss={(key, id) => void handleDismiss(key, id)}
                                                     isNested
                                                     onReveal={revealItem}
                                                     onMask={maskItem}

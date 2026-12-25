@@ -232,16 +232,24 @@ export function computePeriodTotals(
   };
 }
 
+/** `thresholdByCurrency` is in whole currency, as typed in the settings; amounts are minor units. */
 export function findLargeIncomes(
   transactions: StoredTransaction[],
   currency: string | null,
   period: MoneyPeriod,
   thresholdByCurrency: Record<string, number>,
   nowMs = Date.now(),
+  /** A phone's rows follow the phone's limit, in minor units, not this PC's. */
+  phoneLimitById: Record<string, number> = {},
 ): StoredTransaction[] {
   if (!currency) return [];
   const threshold = thresholdByCurrency[currency] ?? 0;
-  if (threshold <= 0) return [];
+  // The PC's setting is in whole units; a phone's limit is compared as the phone does it.
+  const atLeast = (tx: StoredTransaction) => {
+    const phone = phoneLimitById[tx.id];
+    const limit = phone ?? threshold * 10 ** tx.scale;
+    return limit > 0 && tx.amountMinor >= limit;
+  };
   const startMs = getPeriodStartMs(period, nowMs);
 
   return transactions
@@ -251,7 +259,7 @@ export function findLargeIncomes(
         tx.timestampMs >= startMs &&
         tx.direction === "in" &&
         isIncludedInSpendingTotals(tx) &&
-        tx.amountMinor >= threshold,
+        atLeast(tx),
     )
     .sort((a, b) => {
       if (b.amountMinor !== a.amountMinor) return b.amountMinor - a.amountMinor;
@@ -553,4 +561,48 @@ export function formatMoneyTimestamp(timestampMs: number, nowMs = Date.now()): s
     return `Yesterday · ${hhmm}`;
   }
   return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()} · ${hhmm}`;
+}
+
+/** The phone's Money sync as `MoneyView` states it; `null` when there is nothing to say. */
+export interface MoneyLinkStatus {
+  state: "none" | "tooOld" | "notSent" | "waiting" | "synced" | "offline" | "noSources";
+  lastBatchMs: number | null;
+}
+
+export function moneyStatusLine(status: MoneyLinkStatus, nowMs = Date.now()): string | null {
+  const at = status.lastBatchMs ? formatMoneyTimestamp(status.lastBatchMs, nowMs) : null;
+  switch (status.state) {
+    case "synced":
+      return at ? `Synced from the phone · ${at}` : "Synced from the phone";
+    case "offline":
+      return at ? `Phone is offline, last synced ${at}` : "Phone is offline";
+    case "tooOld":
+      return "This phone's Companion is too old to send Money. Update it on the phone.";
+    case "noSources":
+      return "The phone has no Money sources yet. Add one in the Companion on the phone.";
+    case "waiting":
+      return "Waiting for the phone to send its Money…";
+    default:
+      return null;
+  }
+}
+
+/** What waits for a phone that did not take it yet; `null` when nothing does. */
+export function moneyPendingLine(pending: number | undefined): string | null {
+  if (!pending) return null;
+  return pending === 1
+    ? "1 change waits for the phone"
+    : `${pending} changes wait for the phone`;
+}
+
+/**
+ * Whether to ask for Money tracking: only when neither this PC nor the phone has a source and
+ * there is nothing to show. A PC with rows from the phone never asks.
+ */
+export function needsMoneySetup(
+  storage: NotificationStorageSettings,
+  rowCount: number,
+  phoneHasSources: boolean,
+): boolean {
+  return !isMoneySetupActive(storage) && rowCount === 0 && !phoneHasSources;
 }

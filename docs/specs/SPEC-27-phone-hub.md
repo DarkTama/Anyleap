@@ -1,6 +1,6 @@
 # SPEC-27: Phone Hub
 
-> **Status:** Approved
+> **Status:** Shipped; its `adb` data paths, the Files tab and the radio toggles are removed by SPEC-35 (cutover 2026-12-24, not yet released)
 > **Scope:** `(deck)` — Backend phone-data service (`SPEC-27a`), Phone tab dashboard (`SPEC-27b`), and Devices tab connect-and-mirror tidy (`SPEC-27c`).
 
 ## 1. Summary

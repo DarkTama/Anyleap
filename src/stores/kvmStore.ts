@@ -36,6 +36,7 @@ import {
   kvmSetAudioSettings,
   kvmGetAudioState,
   kvmSetSessionSettings,
+  kvmDebugNote,
   listenKvmTransferProgress,
   listenKvmAudioState,
   listenKvmContinuityNotice,
@@ -55,6 +56,15 @@ import {
   primarySeamSide,
   unionRect as layoutUnionRect,
 } from "@/components/computers/topologyLayout";
+import { applySavedLayout, forgetLayouts, saveLayout } from "./kvmLayouts";
+import {
+  autoSession,
+  loadAutoLink,
+  nextDial,
+  noteFailure,
+  saveAutoLink,
+  type AutoLinkPrefs,
+} from "./kvmAutoLink";
 
 export function unionRect(monitors: MonitorDisplay[]): ScreenRect {
   return layoutUnionRect(monitors);
@@ -77,7 +87,14 @@ export interface KvmState {
   continuityTransfers: KvmTransferProgressPayload[];
   continuityNotice: ContinuityNotice | null;
   audioState: KvmAudioStatePayload;
+  /** "Link automatically", per paired PC. */
+  autoLink: AutoLinkPrefs;
+  /** PCs automatic tries gave up on, with the reason shown on their card. */
+  autoLinkBlocked: Record<string, string>;
 
+  setAutoLink: (computerId: string, enabled: boolean) => void;
+  markUnlinked: (computerId: string) => void;
+  autoLinkTick: () => Promise<void>;
   init: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   dismissMonitorChangeNotice: () => void;
@@ -92,7 +109,8 @@ export interface KvmState {
   connectPeer: (peer: DiscoveredPeer) => Promise<void>;
   disconnectPeer: () => Promise<void>;
   forgetPeer: (computerId: string) => Promise<void>;
-  setTopology: (topology: TopologyConfig) => Promise<void>;
+  /** `userChoice`: the user placed the screens (drag or preset), so remember it. */
+  setTopology: (topology: TopologyConfig, opts?: { userChoice?: boolean }) => Promise<void>;
   emergencyRelease: () => Promise<void>;
   sendFile: (filePath: string) => Promise<void>;
   openPairingModal: (peer?: DiscoveredPeer) => void;
@@ -410,13 +428,18 @@ function reconcileTopologyOnStatus(params: {
     const mainMons = normalizeMonitors(updatedPrimary.monitors, updatedPrimary.bounds, "local");
     const peerMons = normalizeMonitors(nextPeer.monitors, nextPeer.bounds, "peer");
     const peerUnion = unionRect(peerMons);
-    const presetOrigin = computePresetOrigin(mainMons, peerMons, prevSide);
+    const saved =
+      status.linked_peer?.role === "main"
+        ? applySavedLayout(nextPeer.id, status.monitors ?? [], nextPeer.monitors ?? [])
+        : null;
+    const side = saved?.side ?? prevSide;
+    const origin = saved?.origin ?? computePresetOrigin(mainMons, peerMons, prevSide);
 
     const updatedPeerNode: ComputerNode = {
       ...nextPeer,
       bounds: {
-        x: presetOrigin.x + peerUnion.x,
-        y: presetOrigin.y + peerUnion.y,
+        x: origin.x + peerUnion.x,
+        y: origin.y + peerUnion.y,
         width: peerUnion.width,
         height: peerUnion.height,
       },
@@ -426,9 +449,9 @@ function reconcileTopologyOnStatus(params: {
     const nextLinks: TopologyLink[] = [
       {
         from_id: updatedPrimary.id,
-        from_edge: prevSide,
+        from_edge: side,
         to_id: updatedPeerNode.id,
-        to_edge: oppositeEdge(prevSide),
+        to_edge: oppositeEdge(side),
         offset_x: 0,
         offset_y: 0,
         deadzone_px: existingLink?.deadzone_px ?? settings.cornerDeadzonePx,
@@ -447,9 +470,11 @@ function reconcileTopologyOnStatus(params: {
       topology: {
         computers: nextComputers,
         links: nextLinks,
-        remote_origin: presetOrigin,
+        remote_origin: origin,
       },
-      monitorChangeNotice: `Display layout changed on ${whoChanged} — reset to ${prevSide.toUpperCase()} preset.`,
+      monitorChangeNotice: saved
+        ? null
+        : `Display layout changed on ${whoChanged} — reset to ${side.toUpperCase()} preset.`,
       didMonitorFallback: true,
     };
   }
@@ -466,8 +491,138 @@ function reconcileTopologyOnStatus(params: {
 }
 
 let eventListening = false;
+/** The message a failed status poll showed: only that one goes with the next good poll. */
+let pollError: string | null = null;
 
-export const useKvmStore = create<KvmState>((set, get) => ({
+export const useKvmStore = create<KvmState>((set, get) => {
+  /**
+   * The one link path, for the Link button and for automatic tries (`expectedId`).
+   * Resolves false when an automatic try was overtaken by a link made by hand.
+   */
+  const linkPeer = async (peer: DiscoveredPeer, expectedId?: string): Promise<boolean> => {
+    const seq = autoSession.manualSeq;
+    const overtaken = () => expectedId !== undefined && autoSession.manualSeq !== seq;
+    const peerIp = peer.ip;
+    await (expectedId === undefined
+      ? kvmConnectPeer(peerIp, peer.port)
+      : kvmConnectPeer(peerIp, peer.port, expectedId));
+
+    const latestStatus = await kvmGetStatus().catch(() => null);
+    const status = latestStatus ?? get().status;
+    if (overtaken()) return false;
+    const currentTopology = get().topology;
+    const primary = currentTopology.computers.find((c) => c.is_local) || currentTopology.computers[0];
+    const primaryId = status.local_id || primary.id;
+
+    const matchedRemote =
+      latestStatus?.peers?.find((p) => !p.is_local && (p.address === peerIp || p.id === peer.id)) ??
+      latestStatus?.peers?.find((p) => !p.is_local);
+
+    const peerMonitors = matchedRemote?.monitors ?? [];
+    const peerUnion =
+      peerMonitors.length > 0
+        ? unionRect(peerMonitors)
+        : matchedRemote?.bounds ?? {
+            x: 0,
+            y: 0,
+            width: peer.screen_w ?? 0,
+            height: peer.screen_h ?? 0,
+          };
+
+    const savedPlacement = loadSavedPlacement();
+    const peerId = matchedRemote?.id || peer.id;
+    const peerName = matchedRemote?.name || peer.name;
+    // The status is newer than the stored node: monitors may have changed while unlinked.
+    const localMonitors =
+      status.monitors && status.monitors.length > 0
+        ? status.monitors
+        : primary.monitors ?? [];
+    const localUnion =
+      localMonitors.length > 0 ? unionRect(localMonitors) : primary.bounds;
+    const updatedPrimary: ComputerNode = {
+      ...primary,
+      id: primaryId,
+      bounds: localUnion,
+      monitors: localMonitors,
+    };
+    const saved = latestStatus
+      ? applySavedLayout(peerId, latestStatus.monitors ?? [], peerMonitors)
+      : null;
+    const side = saved?.side ?? savedPlacement;
+    const remoteOrigin =
+      saved?.origin ??
+      computePresetOrigin(
+        normalizeMonitors(localMonitors, localUnion, "local"),
+        normalizeMonitors(peerMonitors, peerUnion, "peer"),
+        savedPlacement
+      );
+
+    const peerNode: ComputerNode = {
+      id: peerId,
+      name: peerName,
+      is_local: false,
+      address: peerIp,
+      bounds: {
+        x: remoteOrigin.x + peerUnion.x,
+        y: remoteOrigin.y + peerUnion.y,
+        width: peerUnion.width,
+        height: peerUnion.height,
+      },
+      monitors: peerMonitors,
+    };
+
+    const updatedComputers = [updatedPrimary, peerNode];
+
+    const settings = get().settings;
+    const nextTopology: TopologyConfig = {
+      computers: updatedComputers,
+      links: [
+        {
+          from_id: primaryId,
+          from_edge: side,
+          to_id: peerId,
+          to_edge: oppositeEdge(side),
+          offset_x: 0,
+          offset_y: 0,
+          deadzone_px: settings.cornerDeadzonePx,
+          resistance_ms: settings.edgeResistanceMs,
+        },
+      ],
+      remote_origin: remoteOrigin,
+    };
+
+    await kvmUpdateTopology(nextTopology);
+    // Re-read status so controller_edge reflects the capture just started.
+    const afterStatus = await kvmGetStatus().catch(() => status);
+    if (overtaken()) return false;
+    set({
+      status: afterStatus,
+      topology: nextTopology,
+      selectedPeer: { ...peer, id: peerId, name: peerName },
+      monitorChangeNotice: null,
+      error: null,
+      // A try must not touch the flags of a link being made by hand.
+      ...(expectedId === undefined ? { isLoading: false } : {}),
+    });
+    // Only Link lifts an Unlink: a try never dials an unlinked PC.
+    if (expectedId === undefined) autoSession.unlinked.delete(peerId);
+    autoSession.retry.delete(peerId);
+    const prefs = get().autoLink;
+    const autoLink = {
+      ...prefs,
+      [peerId]: { enabled: prefs[peerId]?.enabled ?? false, lastLinked: Date.now() },
+    };
+    saveAutoLink(autoLink);
+    set({ error: null, autoLink });
+    logActivity({
+      kind: "kvm",
+      title: `Connected KVM peer ${peerName}`,
+      detail: peerIp,
+    });
+    return true;
+  };
+
+  return {
   status: defaultStatus,
   discoveredPeers: [],
   trustedPeers: [],
@@ -483,6 +638,8 @@ export const useKvmStore = create<KvmState>((set, get) => ({
   continuityTransfers: [],
   continuityNotice: null,
   audioState: { streaming: false, level: 0, linkedMute: "unknown" },
+  autoLink: loadAutoLink(),
+  autoLinkBlocked: {},
 
   dismissMonitorChangeNotice: () => set({ monitorChangeNotice: null }),
   dismissContinuityNotice: () => set({ continuityNotice: null }),
@@ -583,6 +740,10 @@ export const useKvmStore = create<KvmState>((set, get) => ({
         });
         void listen<unknown>("kvm-monitors-changed", () => {
           void get().refreshStatus();
+        });
+        // Sent before "kvm-peer-disconnected" when a user ended the link on the other PC.
+        void listen<string>("kvm-peer-unlinked", (event) => {
+          get().markUnlinked(event.payload);
         });
         void listen<string | null>("kvm-peer-disconnected", (event) => {
           const disconnectedId = typeof event.payload === "string" ? event.payload : null;
@@ -790,7 +951,7 @@ export const useKvmStore = create<KvmState>((set, get) => ({
 
         return {
           status,
-          error: null,
+          error: state.error === pollError ? null : state.error,
           selectedPeer: selectedStillPresent ? state.selectedPeer : null,
           topology: reconciled.topology,
           ...(reconciled.didMonitorFallback
@@ -804,7 +965,8 @@ export const useKvmStore = create<KvmState>((set, get) => ({
         await kvmUpdateTopology(fallbackTopology).catch(() => {});
       }
     } catch (e) {
-      set({ error: e instanceof Error ? e.message : String(e) });
+      pollError = e instanceof Error ? e.message : String(e);
+      set({ error: pollError });
     }
   },
 
@@ -859,111 +1021,110 @@ export const useKvmStore = create<KvmState>((set, get) => ({
   },
 
   connectPeer: async (peer: DiscoveredPeer) => {
+    autoSession.unlinked.delete(peer.id);
     set({ isLoading: true, error: null });
+    const trying = autoSession.trying;
+    if (trying && (trying.id === peer.id || trying.ip === peer.ip)) {
+      // Dialling the same PC twice would end the first session as an Unlink.
+      if (await trying.done) {
+        set({ isLoading: false });
+        return;
+      }
+    } else {
+      autoSession.manualSeq++;
+    }
     try {
-      const peerIp = peer.ip;
-      await kvmConnectPeer(peerIp, peer.port);
-
-      const latestStatus = await kvmGetStatus().catch(() => null);
-      const status = latestStatus ?? get().status;
-      const currentTopology = get().topology;
-      const primary = currentTopology.computers.find((c) => c.is_local) || currentTopology.computers[0];
-      const primaryId = status.local_id || primary.id;
-
-      const matchedRemote =
-        latestStatus?.peers?.find((p) => !p.is_local && (p.address === peerIp || p.id === peer.id)) ??
-        latestStatus?.peers?.find((p) => !p.is_local);
-
-      const peerMonitors = matchedRemote?.monitors ?? [];
-      const peerUnion =
-        peerMonitors.length > 0
-          ? unionRect(peerMonitors)
-          : matchedRemote?.bounds ?? {
-              x: 0,
-              y: 0,
-              width: peer.screen_w ?? 0,
-              height: peer.screen_h ?? 0,
-            };
-
-      const savedPlacement = loadSavedPlacement();
-      const peerId = matchedRemote?.id || peer.id;
-      const peerName = matchedRemote?.name || peer.name;
-      const localMonitors =
-        primary.monitors && primary.monitors.length > 0
-          ? primary.monitors
-          : status.monitors ?? [];
-      const localUnion =
-        localMonitors.length > 0 ? unionRect(localMonitors) : primary.bounds;
-      const updatedPrimary: ComputerNode = {
-        ...primary,
-        id: primaryId,
-        bounds: localUnion,
-        monitors: localMonitors,
-      };
-      const remoteOrigin = computePresetOrigin(
-        normalizeMonitors(localMonitors, localUnion, "local"),
-        normalizeMonitors(peerMonitors, peerUnion, "peer"),
-        savedPlacement
-      );
-
-      const peerNode: ComputerNode = {
-        id: peerId,
-        name: peerName,
-        is_local: false,
-        address: peerIp,
-        bounds: {
-          x: remoteOrigin.x + peerUnion.x,
-          y: remoteOrigin.y + peerUnion.y,
-          width: peerUnion.width,
-          height: peerUnion.height,
-        },
-        monitors: peerMonitors,
-      };
-
-      const updatedComputers = [updatedPrimary, peerNode];
-
-      const settings = get().settings;
-      const nextTopology: TopologyConfig = {
-        computers: updatedComputers,
-        links: [
-          {
-            from_id: primaryId,
-            from_edge: savedPlacement,
-            to_id: peerId,
-            to_edge: oppositeEdge(savedPlacement),
-            offset_x: 0,
-            offset_y: 0,
-            deadzone_px: settings.cornerDeadzonePx,
-            resistance_ms: settings.edgeResistanceMs,
-          },
-        ],
-        remote_origin: remoteOrigin,
-      };
-
-      await kvmUpdateTopology(nextTopology);
-      // Re-read status so controller_edge reflects the capture just started.
-      const afterStatus = await kvmGetStatus().catch(() => status);
-      set({
-        status: afterStatus,
-        topology: nextTopology,
-        selectedPeer: { ...peer, id: peerId, name: peerName },
-        monitorChangeNotice: null,
-        isLoading: false,
-      });
-      logActivity({
-        kind: "kvm",
-        title: `Connected KVM peer ${peerName}`,
-        detail: peerIp,
-      });
+      await linkPeer(peer);
+      const linkedId = get().selectedPeer?.id ?? peer.id;
+      const { [linkedId]: _cleared, ...autoLinkBlocked } = get().autoLinkBlocked;
+      set({ autoLinkBlocked });
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e), isLoading: false });
     }
   },
 
+  setAutoLink: (computerId: string, enabled: boolean) => {
+    const prefs = get().autoLink;
+    const autoLink = {
+      ...prefs,
+      [computerId]: { enabled, lastLinked: prefs[computerId]?.lastLinked ?? 0 },
+    };
+    saveAutoLink(autoLink);
+    set({ autoLink });
+  },
+
+  markUnlinked: (computerId: string) => {
+    autoSession.unlinked.add(computerId);
+  },
+
+  autoLinkTick: async () => {
+    const byHand = () => get().isLoading || get().isPairingModalOpen;
+    const wanted = () =>
+      Object.entries(get().autoLink).filter(
+        ([id, p]) => p.enabled && !autoSession.unlinked.has(id) && !get().autoLinkBlocked[id]
+      );
+    if (autoSession.ticking || byHand() || wanted().length === 0) return;
+    autoSession.ticking = true;
+    const seq = autoSession.manualSeq;
+    try {
+      const discovered = await kvmGetDiscoveredPeers();
+      const trustedPeers = await kvmListTrusted();
+      const status = await kvmGetStatus();
+      set({ discoveredPeers: discovered, trustedPeers });
+      for (const id of autoSession.retry.keys()) {
+        if (!discovered.some((d) => d.id === id)) autoSession.retry.delete(id);
+      }
+      if (byHand() || autoSession.manualSeq !== seq) return;
+      if (status.linked_peer || status.connected_peers.length > 0) {
+        autoSession.dueAt.clear();
+        return;
+      }
+      const candidates = wanted()
+        .filter(([id]) => trustedPeers.some((t) => t.computer_id === id))
+        .filter(([id]) => discovered.some((d) => d.id === id))
+        .sort(([, a], [, b]) => b.lastLinked - a.lastLinked)
+        .map(([id]) => id);
+      const id = nextDial(candidates, status.local_id ?? "", Date.now());
+      const peer = discovered.find((d) => d.id === id);
+      if (!id || !peer) return;
+
+      let finish: (linked: boolean) => void = () => {};
+      const done = new Promise<boolean>((resolve) => (finish = resolve));
+      autoSession.trying = { id, ip: peer.ip, done };
+      let linked = false;
+      try {
+        linked = await linkPeer(peer, id);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        if (/not paired|identity changed/i.test(message)) {
+          set({ autoLinkBlocked: { ...get().autoLinkBlocked, [id]: message } });
+        } else {
+          noteFailure(id, Date.now());
+        }
+        void kvmDebugNote(`AUTO_LINK_FAIL ${message}`).catch(() => {});
+      } finally {
+        autoSession.trying = null;
+        finish(linked);
+      }
+    } catch {
+      // The backend is not ready: the next tick tries again.
+    } finally {
+      autoSession.ticking = false;
+    }
+  },
+
   disconnectPeer: async () => {
-    set({ isLoading: true });
+    set({ isLoading: true, error: null });
     try {
       const prevPeer = get().selectedPeer;
+      // Before the call: a tick during it must already see the Unlink.
+      for (const id of [
+        get().status.linked_peer?.computer_id,
+        prevPeer?.id,
+        ...get().topology.computers.filter((c) => !c.is_local).map((c) => c.id),
+      ]) {
+        if (id) get().markUnlinked(id);
+      }
       await kvmDisconnectPeer();
       const currentTopology = get().topology;
       const primary = currentTopology.computers.find((c) => c.is_local) || currentTopology.computers[0];
@@ -1016,6 +1177,11 @@ export const useKvmStore = create<KvmState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       await kvmForgetPeer(computerId);
+      forgetLayouts(computerId);
+      const { [computerId]: _pref, ...autoLink } = get().autoLink;
+      const { [computerId]: _blocked, ...autoLinkBlocked } = get().autoLinkBlocked;
+      saveAutoLink(autoLink);
+      set({ autoLink, autoLinkBlocked });
       const [freshStatus, trustedPeers] = await Promise.all([
         kvmGetStatus().catch(() => null),
         kvmListTrusted().catch(() => get().trustedPeers),
@@ -1032,7 +1198,7 @@ export const useKvmStore = create<KvmState>((set, get) => ({
     }
   },
 
-  setTopology: async (topology: TopologyConfig) => {
+  setTopology: async (topology: TopologyConfig, opts) => {
     set({ topology });
     const localNode = topology.computers.find((c) => c.is_local);
     const peerNode = topology.computers.find((c) => !c.is_local);
@@ -1044,9 +1210,21 @@ export const useKvmStore = create<KvmState>((set, get) => ({
       );
       const side = primarySeamSide(seams, topology.links[0]?.from_edge ?? loadSavedPlacement());
       savePlacement(side);
+      const { status } = get();
+      const peerId = status.linked_peer?.role === "main" ? status.linked_peer.computer_id : null;
+      if (opts?.userChoice && peerId === peerNode.id) {
+        saveLayout(
+          peerId,
+          status.monitors ?? [],
+          status.peers?.find((p) => p.id === peerId)?.monitors ?? [],
+          topology.remote_origin,
+          side
+        );
+      }
     } else if (topology.links[0]?.from_edge) {
       savePlacement(topology.links[0].from_edge);
     }
+    if (opts?.userChoice) set({ error: null });
     try {
       await kvmUpdateTopology(topology);
       const status = await kvmGetStatus().catch(() => null);
@@ -1069,6 +1247,7 @@ export const useKvmStore = create<KvmState>((set, get) => ({
   },
 
   sendFile: async (filePath: string) => {
+    set({ error: null });
     try {
       await kvmSendFile(filePath);
     } catch (e) {
@@ -1085,7 +1264,8 @@ export const useKvmStore = create<KvmState>((set, get) => ({
   setError: (err) => set({ error: err }),
 
   updateSettings: (partial) => {
-    const next = { ...get().settings, ...partial };
+    const prev = get().settings;
+    const next = { ...prev, ...partial };
     set({ settings: next });
     saveSettings(next);
 
@@ -1148,7 +1328,10 @@ export const useKvmStore = create<KvmState>((set, get) => ({
     }
 
     const currentTopology = get().topology;
-    if (currentTopology.links.length > 0) {
+    const linkSettingsChanged =
+      next.cornerDeadzonePx !== prev.cornerDeadzonePx ||
+      next.edgeResistanceMs !== prev.edgeResistanceMs;
+    if (linkSettingsChanged && currentTopology.links.length > 0) {
       const updatedLinks = currentTopology.links.map((link) => ({
         ...link,
         deadzone_px: next.cornerDeadzonePx,
@@ -1180,7 +1363,8 @@ export const useKvmStore = create<KvmState>((set, get) => ({
 
   setCursorPos: (pos) => set({ cursorPos: pos }),
 
-  reset: () =>
+  reset: () => {
+    autoSession.reset();
     set({
       status: defaultStatus,
       discoveredPeers: [],
@@ -1196,5 +1380,9 @@ export const useKvmStore = create<KvmState>((set, get) => ({
       continuityTransfers: [],
       continuityNotice: null,
       audioState: { streaming: false, level: 0, linkedMute: "unknown" },
-    }),
-}));
+      autoLink: loadAutoLink(),
+      autoLinkBlocked: {},
+    });
+  },
+  };
+});

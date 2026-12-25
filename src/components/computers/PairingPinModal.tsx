@@ -12,6 +12,7 @@ export function PairingPinModal() {
   const setAllowControl = useKvmStore((s) => s.setAllowControl);
   const forgetPeer = useKvmStore((s) => s.forgetPeer);
   const refreshStatus = useKvmStore((s) => s.refreshStatus);
+  const refreshTrusted = useKvmStore((s) => s.refreshTrusted);
   const isLoading = useKvmStore((s) => s.isLoading);
   const [copied, setCopied] = useState(false);
   const [targetPin, setTargetPin] = useState("");
@@ -50,6 +51,7 @@ export function PairingPinModal() {
     try {
       await kvmPairPeer(selectedPeer.ip, selectedPeer.port, targetPin.trim());
       setVerifiedSuccess(true);
+      void refreshTrusted();
       setTimeout(() => {
         closeModal();
       }, 1200);

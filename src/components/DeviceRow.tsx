@@ -25,7 +25,11 @@ import {
   savedHardwareKey,
   getNicknameKey,
   isWifiSerial,
+  disconnectArgs,
   MSG_NEEDS_REPAIR,
+  adbActionMessage,
+  isReconnected,
+  refusedWireless,
   resolveDeviceNickname,
 } from "@/lib/deviceStatus";
 import {
@@ -56,11 +60,6 @@ function StatusBadge({ status, mode }: { status: DeviceStatus; mode?: string }) 
     );
   }
   return <Badge className={STATUS_STYLE[status]}>{STATUS_LABEL[status]}</Badge>;
-}
-
-function splitSerial(serial: string): [string, number] {
-  const [host, port] = serial.split(":");
-  return [host, Number(port)];
 }
 
 /** A connected device that is not a saved wireless device (USB or ad-hoc wireless). */
@@ -136,12 +135,12 @@ export function DeviceRow({ device }: { device: DeviceInfo }) {
   }
 
   async function disconnect() {
-    const [host, port] = splitSerial(device.serial);
-    if (!host || !port) return;
+    const args = disconnectArgs(device.transports?.wifi ?? device.serial);
+    if (!args) return;
     setBusy(true);
     setError(null);
     try {
-      await disconnectDevice(host, port);
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",
@@ -329,7 +328,7 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
     status === "offline" || (device && device.state !== "device")
       ? repairNeeded[rKey] ??
         repairNeeded[saved.id] ??
-        (device?.state === "unauthorized" ? MSG_NEEDS_REPAIR : null)
+        (refusedWireless(device) ? MSG_NEEDS_REPAIR : null)
       : null;
 
   async function reconnect() {
@@ -353,10 +352,7 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
     } catch (e) {
       if (isWifiSerial(serial)) {
         const res = await reconnectSavedDevice(saved, { silent: false });
-        if (
-          (res.status === "reconnected" || res.status === "already_connected") &&
-          res.serial
-        ) {
+        if (isReconnected(res) && res.serial) {
           try {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
@@ -365,11 +361,11 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
             return;
           }
         }
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           return;
         }
       }
-      setError(String(e));
+      setError(adbActionMessage(e, serial));
     } finally {
       setBusy(false);
     }
@@ -389,12 +385,12 @@ export function SavedDeviceRow({ row }: { row: SavedRow }) {
 
   async function disconnect() {
     const wifiEp = device?.transports?.wifi ?? (serial && isWifiSerial(serial) ? serial : null);
-    if (!wifiEp) return;
-    const [host, port] = splitSerial(wifiEp);
+    const args = wifiEp ? disconnectArgs(wifiEp) : null;
+    if (!args) return;
     setBusy(true);
     setError(null);
     try {
-      await disconnectDevice(host, port);
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",

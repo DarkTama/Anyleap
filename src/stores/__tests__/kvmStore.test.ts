@@ -12,6 +12,7 @@ import * as kvmService from "@/services/kvmService";
 
 describe("kvmStore", () => {
   beforeEach(() => {
+    localStorage.clear();
     useKvmStore.getState().reset();
     vi.restoreAllMocks();
   });

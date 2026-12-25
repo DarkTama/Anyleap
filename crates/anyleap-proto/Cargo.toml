@@ -1,0 +1,41 @@
+[package]
+name = "anyleap-proto"
+version = "0.1.0"
+description = "Shared AnyLeap phone link primitives (SPEC-35): TLS pinning, PIN gate, framing, UniFFI bindings"
+authors = ["DarkTama"]
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+# UniFFI exports for the Android build; the desktop links the crate without them.
+ffi = ["dep:uniffi"]
+cli = ["ffi", "uniffi/cli"]
+# Tests of dependent crates only: sockets stay on 127.0.0.1, so no firewall prompt per test build.
+loopback = []
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Already in the tree through quinn and rustls: the reset key and the connection ids of the
+# server endpoint.
+quinn-proto = { version = "0.11", default-features = false }
+ring = "0.17"
+rcgen = "0.13"
+sha2 = "0.10"
+rand = "0.8"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+uniffi = { version = "0.33", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+

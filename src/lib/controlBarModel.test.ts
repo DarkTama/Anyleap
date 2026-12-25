@@ -62,7 +62,7 @@ describe("controlBarGroups", () => {
     );
     const hidden = controlBarGroups(DEFAULT_CONTROL_CONFIG, "display", st({ showOrient: false }));
     expect(hidden.groups.flatMap((g) => g.items).some((i) => i.id === "orientToggle")).toBe(false);
-    expect(m.more.map((i) => i.id)).toEqual(["notifications", "wifi", "bluetooth", "dnd"]);
+    expect(m.more.map((i) => i.id)).toEqual(["notifications"]);
     expect(m.more.some((i) => i.label === "Paged scrolling")).toBe(false);
     const noScroll = controlBarGroups(
       { ...DEFAULT_CONTROL_CONFIG, buttons: { ...DEFAULT_CONTROL_CONFIG.buttons, scroll: false } },

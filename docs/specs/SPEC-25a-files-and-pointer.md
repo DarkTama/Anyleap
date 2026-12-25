@@ -40,7 +40,7 @@ Out of scope:
 
 ### Staging Lifecycle, 4096 MB Cap, & Cleanup
 - Total disk usage under `%LOCALAPPDATA%\AnyLeap\staging\` is capped at `4096 MB`. Before accepting new staging allocations, AnyLeap LRU-evicts the oldest **finished** drag/clip entries (`STAGING_EVICT`), never evicting active transfers, `open-*`, or `_cursors`. `OpenFile` (`open-*`) entries count toward the `4096 MB` cap and refuse new incoming opens when cap cannot be satisfied.
-- Staged directories for a `drag_id` / `offer_id` are removed when the drag finishes, when replaced by a newer clip offer, when cancelled, on disconnect/unlink, and any staging entries older than 24 hours are swept automatically. Failed or cancelled transfers remove partial `.part` files.
+- Staged directories for a `drag_id` / `offer_id` are removed when the drag finishes, when replaced by a newer clip offer, when cancelled, and on disconnect/unlink, except that a fully received clip stays (its files are on the clipboard; a `<offer_id>.done` marker records this). Staging entries older than 24 hours are swept at app start and at each new link. Failed or cancelled transfers remove partial `.part` files.
 
 ### Transport Prioritization During Bulk Transfers
 - Bulk file streams (`DragFile`, `ClipFile`, `OpenFile`, `CursorFile`) use `BULK_STREAM_PRIORITY = -10` so mouse datagrams stay prioritized over bulk transfers. Outbound `DragFile`/`ClipFile` streaming reads sequential `64 KiB` chunks in a `spawn_blocking` task over a bounded channel and yields cooperatively between writes, while the Linked PC's mouse-delta injection runs on a dedicated elevated-priority thread (`kvm-delta-inject`) with queue coalescing and `RecvError::Lagged` resilience so outbound bulk transfers never starve receiver cursor updates.

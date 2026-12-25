@@ -119,3 +119,49 @@ mod tests {
         }
     }
 }
+
+/// True when `now` is another arrangement than `seen`, which it then replaces. Geometry only:
+/// Windows renumbers display names; an empty read (secure desktop) says nothing.
+pub fn layout_changed(seen: &mut Vec<MonitorDisplay>, now: Vec<MonitorDisplay>) -> bool {
+    let shape = |list: &[MonitorDisplay]| {
+        let mut all: Vec<_> = list
+            .iter()
+            .map(|m| (m.x, m.y, m.width, m.height, m.is_primary))
+            .collect();
+        all.sort_unstable();
+        all
+    };
+    if now.is_empty() || shape(seen) == shape(&now) {
+        return false;
+    }
+    *seen = now;
+    true
+}
+
+#[cfg(test)]
+mod layout_change_tests {
+    use super::*;
+
+    fn mon(id: &str, x: i32, width: i32) -> MonitorDisplay {
+        MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x,
+            y: 0,
+            width,
+            height: 1080,
+            is_primary: x == 0,
+        }
+    }
+
+    #[test]
+    fn reports_a_new_geometry_once_and_ignores_renames_and_empty_reads() {
+        let mut seen = vec![mon("a", 0, 1920)];
+        assert!(!layout_changed(&mut seen, vec![mon("renumbered", 0, 1920)]));
+        assert!(!layout_changed(&mut seen, Vec::new()), "secure desktop");
+        let two = vec![mon("a", 0, 1920), mon("b", 1920, 1080)];
+        assert!(layout_changed(&mut seen, two.clone()));
+        assert!(!layout_changed(&mut seen, two.into_iter().rev().collect()));
+        assert!(layout_changed(&mut seen, vec![mon("a", 0, 2560)]));
+    }
+}

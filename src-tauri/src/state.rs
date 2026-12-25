@@ -19,6 +19,10 @@ pub struct KvmState {
     pub hooks: HookController,
     pub topology: TopologyConfig,
     pub connected_peers: Vec<String>,
+    /// Releases what the receiver server injected for a controller (used on exit).
+    pub release_receiver: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Links started by hand so far: an automatic one gives way to any newer one.
+    pub manual_dials: u64,
     /// Lazily created on first KVM use (needs the app data dir).
     pub security: Option<(Arc<Identity>, Arc<TrustStore>)>,
 }

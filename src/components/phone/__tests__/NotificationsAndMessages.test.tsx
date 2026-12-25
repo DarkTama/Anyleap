@@ -16,6 +16,15 @@ const mockPhoneGetNotificationHistory = vi.fn<(...args: unknown[]) => Promise<un
 const mockPhoneSetNotificationHidden = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneDeleteAllNotificationData = vi.fn((..._args: unknown[]) => Promise.resolve({}));
 
+const mockPhoneLinkDismiss = vi.fn((..._args: unknown[]) => Promise.resolve());
+const mockPhoneLinkReply = vi.fn((..._args: unknown[]) => Promise.resolve());
+
+vi.mock("@/lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri")>()),
+  phoneLinkDismiss: (...args: unknown[]) => mockPhoneLinkDismiss(...args),
+  phoneLinkReply: (...args: unknown[]) => mockPhoneLinkReply(...args),
+}));
+
 vi.mock("@/services/phoneHubService", () => ({
   phoneOpenApp: (...args: unknown[]) => mockPhoneOpenApp(...args),
   phoneGetConversations: (...args: unknown[]) => mockPhoneGetConversations(...args),
@@ -55,6 +64,9 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     mockPhoneGetNotificationHistory.mockResolvedValue([]);
     mockPhoneSetNotificationHidden.mockClear();
     mockPhoneDeleteAllNotificationData.mockClear();
+    mockPhoneLinkDismiss.mockClear();
+    mockPhoneLinkReply.mockReset();
+    mockPhoneLinkReply.mockResolvedValue(undefined);
     usePhoneHubStore.getState().reset();
     useAppStore.getState().setNotificationStorage({
       ...DEFAULT_NOTIFICATION_STORAGE,
@@ -68,10 +80,286 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
     act(() => {
       root.unmount();
     });
     container.remove();
+  });
+
+  it("does not offer to open an app when the phone has no adb", async () => {
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="companion-abc"
+          noAdb
+          notifications={[
+            {
+              key: "k1",
+              package: "app.example.chat",
+              appLabel: "Chat",
+              title: "Alex",
+              text: "Sample body",
+              postedUnix: Math.floor(Date.now() / 1000),
+            },
+          ]}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+    const menu = container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!;
+    await act(async () => menu.click());
+    expect(container.textContent).toContain("Mute Chat");
+    expect(container.textContent).not.toContain("on PC");
+  });
+
+  const companionItem = (key: string, dismissable: boolean): PhoneHubNotification => ({
+    key,
+    package: "app.example.chat",
+    appLabel: "Chat",
+    title: `Title ${key}`,
+    text: "Sample body",
+    postedUnix: Math.floor(Date.now() / 1000),
+    dismissable,
+  });
+
+  async function renderNotifications(items: PhoneHubNotification[]) {
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="companion-abc"
+          noAdb
+          notifications={items}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+  }
+
+  const dismissButtons = () =>
+    container.querySelectorAll<HTMLButtonElement>('button[aria-label="Dismiss on phone"]');
+
+  it("offers Dismiss on phone only for dismissable notifications", async () => {
+    await renderNotifications([companionItem("a", true), companionItem("b", false)]);
+    expect(dismissButtons()).toHaveLength(1);
+    expect(container.textContent).toContain("Companion · live");
+    await act(async () => dismissButtons()[0].click());
+    expect(mockPhoneLinkDismiss).toHaveBeenCalledWith("companion-abc", "a");
+    expect(container.textContent).not.toContain("Title a");
+    expect(container.textContent).toContain("Title b");
+  });
+
+  it("keeps the notification and says why when the dismiss fails", async () => {
+    mockPhoneLinkDismiss.mockRejectedValueOnce("The phone did not answer");
+    await renderNotifications([companionItem("a", true)]);
+    await act(async () => dismissButtons()[0].click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "The phone did not answer",
+    );
+    expect(container.textContent).toContain("Title a");
+  });
+
+  async function openChat(
+    canReply: boolean,
+    companion = true,
+    serial = "companion-abc",
+    phoneId = "abc",
+    lines: Conversation["messages"] = [{ sender: "Alex", text: "Sample line", timestampMs: 1000 }],
+  ) {
+    const conversation: Conversation = {
+      package: "app.example.chat",
+      appLabel: "Chat",
+      key: "app.example.chat::Alex",
+      title: "Alex",
+      isGroup: false,
+      messages: lines,
+      unread: 0,
+      canReply,
+    };
+    mockPhoneGetConversations.mockResolvedValue([conversation]);
+    await act(async () => {
+      root.render(<MessagesView serial={serial} phoneId={phoneId} companion={companion} />);
+    });
+    const row = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Alex"),
+    )!;
+    await act(async () => row.click());
+  }
+
+  async function typeAndEnter(text: string) {
+    const box = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        box,
+        text,
+      );
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+  }
+
+  it("shows the composer only for a chat the phone can answer, and sends on Enter", async () => {
+    await openChat(true);
+    await typeAndEnter("On my way");
+    expect(mockPhoneLinkReply).toHaveBeenCalledWith(
+      "companion-abc",
+      "app.example.chat::Alex",
+      "On my way",
+    );
+    expect(container.querySelector("textarea")!.value).toBe("");
+    expect(container.textContent).toContain(
+      "Kept in memory until AnyLeap closes or the phone is unpaired.",
+    );
+  });
+
+  it("says a reply was passed to the app until the app shows it", async () => {
+    const mine = { sender: "You", fromMe: true };
+    await openChat(true, true, "companion-abc", "abc", [
+      { ...mine, text: "Seen by the app", timestampMs: 1000 },
+      { ...mine, text: "On its way", timestampMs: 2000, localEcho: true },
+    ]);
+    const thread = container.querySelector('[role="log"]')!;
+    expect(thread.textContent!.match(/Passed to Chat/g)).toHaveLength(1);
+    expect(thread.textContent).toContain("On its way");
+    // The next reply is not held back.
+    await typeAndEnter("And another");
+    expect(mockPhoneLinkReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the draft and shows the error when a reply is rejected", async () => {
+    mockPhoneLinkReply.mockRejectedValue("The phone did not answer");
+    await openChat(true);
+    await typeAndEnter("On my way");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "The phone did not answer",
+    );
+    expect(container.querySelector("textarea")!.value).toBe("On my way");
+  });
+
+  async function stopBeingAnswerable() {
+    const list = usePhoneHubStore.getState().conversationsBySerial["companion-abc"];
+    await act(async () => {
+      usePhoneHubStore.getState().applyConversations(
+        "companion-abc",
+        list.map((c) => ({ ...c, canReply: false })),
+      );
+    });
+  }
+
+  const copyDraftButton = () =>
+    Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Copy draft"),
+    );
+
+  async function type(text: string) {
+    const box = container.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        box,
+        text,
+      );
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("keeps a half-typed reply when the chat stops being answerable", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await openChat(true);
+    await type("Half a thought");
+    await stopBeingAnswerable();
+    expect(container.textContent).toContain(
+      "This chat cannot be answered from the PC right now.",
+    );
+    await act(async () => copyDraftButton()!.click());
+    expect(writeText).toHaveBeenCalledWith("Half a thought");
+    expect(container.textContent).toContain("Draft copied");
+    // Answerable again: the text is back in the box.
+    const list = usePhoneHubStore.getState().conversationsBySerial["companion-abc"];
+    await act(async () => {
+      usePhoneHubStore.getState().applyConversations(
+        "companion-abc",
+        list.map((c) => ({ ...c, canReply: true })),
+      );
+    });
+    expect(container.querySelector("textarea")!.value).toBe("Half a thought");
+  });
+
+  it("keeps the draft when a reply fails because the chat is no longer answerable", async () => {
+    await openChat(true);
+    mockPhoneLinkReply.mockImplementation(async () => {
+      await stopBeingAnswerable();
+      throw "This conversation cannot be answered from the PC right now";
+    });
+    await typeAndEnter("On my way");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "This conversation cannot be answered from the PC right now",
+    );
+    expect(copyDraftButton()).toBeDefined();
+  });
+
+  it("keeps the draft across a lost view and a changed serial, for that phone only", async () => {
+    await openChat(true);
+    await type("Half a thought");
+    // The link drops (the view goes away), then adb gives the same phone another serial.
+    await act(async () => root.render(<div />));
+    await openChat(true, true, "USB1");
+    expect(container.querySelector("textarea")!.value).toBe("Half a thought");
+
+    await act(async () => root.render(<div />));
+    await openChat(true, true, "companion-other", "other");
+    expect(container.querySelector("textarea")!.value).toBe("");
+  });
+
+  it("keeps both texts when a send fails after more was typed", async () => {
+    let fail!: (reason: string) => void;
+    mockPhoneLinkReply.mockImplementation(() => new Promise<void>((_, reject) => (fail = reject)));
+    await openChat(true);
+    await typeAndEnter("First");
+    await type("Second");
+    await act(async () => fail("The phone did not answer"));
+    expect(container.querySelector("textarea")!.value).toBe("First\nSecond");
+  });
+
+  it("says why when the chat cannot be answered, and leaves adb-only copy alone", async () => {
+    await openChat(false);
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).toContain(
+      "This chat cannot be answered from the PC right now.",
+    );
+    await openChat(false, false);
+    expect(container.textContent).toContain("Read-only — replies need the phone.");
+  });
+
+  it("shows the user's own lines as You, whatever name the phone gave them", async () => {
+    mockPhoneGetConversations.mockResolvedValue([
+      {
+        package: "app.example.chat",
+        appLabel: "Chat",
+        key: "app.example.chat::Alex",
+        title: "Alex",
+        isGroup: true,
+        messages: [{ sender: "Robin", text: "Mine from the phone", timestampMs: 1000, fromMe: true }],
+        unread: 0,
+      },
+    ]);
+    await act(async () => {
+      root.render(<MessagesView serial="companion-abc" companion />);
+    });
+    expect(container.textContent).toContain("You: Mine from the phone");
+    const row = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Alex"),
+    )!;
+    await act(async () => row.click());
+    const log = container.querySelector('[role="log"]')!;
+    expect(log.textContent).toContain("You");
+    expect(log.textContent).not.toContain("Robin");
+    expect(log.querySelector(".self-end")).not.toBeNull();
   });
 
   it("excludes muted apps from NotificationsView list and allows muting/unmuting", async () => {
@@ -101,8 +389,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -131,7 +417,42 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(mockPhoneOpenApp).toHaveBeenCalledWith("serial-1", "app.example.chat");
   });
 
+  it("moves items to Yesterday as soon as midnight passes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 5, 15, 23, 59, 50));
+    const items: PhoneHubNotification[] = [
+      {
+        key: "k-late",
+        package: "com.example.chat",
+        appLabel: "Example Chat",
+        title: "Late one",
+        text: "Still up?",
+        postedUnix: Math.floor(Date.now() / 1000) - 60,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        <NotificationsView
+          serial="serial-1"
+          notifications={items}
+          onRefresh={() => {}}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Today");
+
+    // Eleven seconds later: past midnight, well before the 30 s refresh.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_000);
+    });
+    expect(container.textContent).toContain("Yesterday");
+    expect(container.textContent).not.toContain("Today");
+  });
+
   it("renders date sections, stacks same-title items, clamps with Show more, and collapses app groups", async () => {
+    // Midday: the items 2 and 5 minutes old are both "today", whenever the suite runs.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 15, 12, 0));
     const nowSec = Math.floor(Date.now() / 1000);
     const yesterdaySec = nowSec - 24 * 3600;
     const earlierSec = nowSec - 5 * 24 * 3600;
@@ -176,8 +497,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -247,8 +566,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -288,6 +605,36 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     expect(container.textContent).toContain("Parcel #42 on the way");
   });
 
+  it("shows, masks and hides what is saved for the phone with saving off here", async () => {
+    const saved = {
+      key: "s1",
+      dedupeId: "HW1::s1::1",
+      package: "com.example.bank",
+      appLabel: "Example Bank",
+      title: "Saved for the phone",
+      text: "Made-up text",
+      postedUnix: Math.floor(Date.now() / 1000) - 60,
+      hwSerial: "HW1",
+      hiddenLocal: false,
+      byPhone: true,
+    };
+    mockPhoneGetNotificationHistory.mockResolvedValue([saved]);
+    useAppStore.getState().setNotificationStorage({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: false,
+      largeIncomeThresholdByCurrency: {},
+      perApp: {},
+    });
+    usePhoneHubStore.getState().setSensitivePackages(["com.example.bank"]);
+    await renderNotifications([]);
+    await act(async () => {});
+    expect(container.textContent).toContain("Sensitive content hidden");
+    expect(container.textContent).not.toContain("Saved for the phone");
+    const hide = container.querySelector<HTMLButtonElement>('button[aria-label^="Hide"]');
+    await act(async () => hide!.click());
+    expect(mockPhoneSetNotificationHidden).toHaveBeenCalledWith("HW1::s1::1", true);
+  });
+
   it("masks sensitive apps, hides toast preview, re-masks on unmount, and supports local Hide", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     useAppStore.setState((s) => ({
@@ -311,8 +658,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -340,8 +685,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -393,8 +736,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
         <NotificationsView
           serial="serial-1"
           notifications={items}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );
@@ -470,7 +811,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
     useAppStore.getState().setNotificationStorage({
       version: 2,
       historyEnabled: true,
-      backgroundCapture: true,
       transactionRetention: "1y",
       transferMatchWindowMinutes: 15,
       largeIncomeThresholdByCurrency: {},
@@ -512,8 +852,6 @@ describe("NotificationsView & MessagesView (SPEC-27b + SPEC-33 Phase 1)", () => 
           hwSerial="HW1"
           isOffline={true}
           notifications={[]}
-          loading={false}
-          error={null}
           onRefresh={() => {}}
         />,
       );

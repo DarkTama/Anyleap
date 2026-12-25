@@ -34,8 +34,9 @@ export async function kvmGetDiscoveredPeers(): Promise<DiscoveredPeer[]> {
   return await invoke<DiscoveredPeer[]>("kvm_get_discovered_peers");
 }
 
-export async function kvmConnectPeer(ip: string, port = 4177): Promise<void> {
-  return await invoke<void>("kvm_connect_peer", { ip, port });
+/** `expectedId` marks an automatic link: it gives way to a link made by hand. */
+export async function kvmConnectPeer(ip: string, port = 4177, expectedId?: string): Promise<void> {
+  return await invoke<void>("kvm_connect_peer", { ip, port, expectedId });
 }
 
 export async function kvmPairPeer(

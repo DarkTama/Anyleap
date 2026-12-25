@@ -142,7 +142,7 @@ describe("useMirrorOverlayHole", () => {
         <div>
           <ScrollPopover serial="DEV1" mode="mirror" />
           <MorePopover
-            items={[{ id: "wifi", label: "Wi-Fi", kind: "toggle", pressed: false }]}
+            items={[{ id: "dnd", label: "Do Not Disturb", kind: "toggle", pressed: false }]}
             icons={{}}
             onActivate={() => {}}
           />

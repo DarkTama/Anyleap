@@ -2,7 +2,66 @@ import type { DeviceInfo, MdnsService, SavedDevice, SessionInfo } from "./types"
 
 export type DeviceStatus = "offline" | "connected" | "mirroring";
 
-export const MSG_NEEDS_REPAIR = "This phone needs to be paired again";
+export const MSG_NEEDS_REPAIR = "Wireless debugging needs to be paired again";
+export const MSG_UNREACHABLE = "Wireless debugging is not reachable. Turn it on on the phone.";
+export const PAIR_WIRELESS_LABEL = "Pair wireless debugging";
+
+/** A reconnect that left adb connected; every other status stops the action that asked. */
+export function isReconnected(res: { status: string }): boolean {
+  return res.status === "reconnected" || res.status === "already_connected";
+}
+
+/** Every `repairNeeded` key a listed device can be stored under. */
+export function repairKeysOf(d: DeviceInfo, savedDevices: SavedDevice[]): string[] {
+  const saved = savedDevices.find((s) => matchConnected(s, [d]));
+  return [
+    deviceHardwareKey(d),
+    d.serial,
+    d.hw_serial,
+    d.transports?.usb,
+    d.transports?.wifi,
+    ...(saved ? [savedHardwareKey(saved), saved.id, saved.host, saved.lastSerial] : []),
+  ].filter((k): k is string => Boolean(k));
+}
+
+/** `repairNeeded` without the flags of phones whose Companion has just connected. */
+export function repairAfterCompanionConnect(
+  previous: DeviceInfo[],
+  next: DeviceInfo[],
+  savedDevices: SavedDevice[],
+  repairNeeded: Record<string, string>,
+): Record<string, string> {
+  const before = new Set(previous.filter((d) => d.companion?.connected).map((d) => d.companion!.deviceId));
+  const stale = new Set(
+    next
+      .filter((d) => d.companion?.connected && !before.has(d.companion.deviceId))
+      .flatMap((d) => repairKeysOf(d, savedDevices)),
+  );
+  if (!Object.keys(repairNeeded).some((k) => stale.has(k))) return repairNeeded;
+  return Object.fromEntries(Object.entries(repairNeeded).filter(([k]) => !stale.has(k)));
+}
+
+/** adb refused this phone over Wi-Fi. A USB refusal is answered on the phone, not by pairing. */
+export function refusedWireless(device: DeviceInfo | null | undefined): boolean {
+  return device?.state === "unauthorized" && !device.transports?.usb;
+}
+
+/** The text for a failed adb action: a wireless transport that is gone is unreachable. */
+export function adbActionMessage(err: unknown, serial: string): string {
+  const msg = String(err);
+  return isWifiSerial(serial) && /device '[^']+' not found|device offline/i.test(msg)
+    ? MSG_UNREACHABLE
+    : msg;
+}
+export const MSG_DEBUGGING_OFF = "Wireless debugging is off, turn it on on the phone.";
+
+/** The Companion says wireless debugging is off: adb not connecting is then no pairing problem. */
+export function debuggingOff(device: DeviceInfo): boolean {
+  const c = device.companion;
+  return Boolean(
+    device.state !== "device" && c?.connected && c.debug && !c.debug.wifi_enabled,
+  );
+}
 
 export function parseHostPort(serial: string): { host: string; port: number } | null {
   const idx = serial.lastIndexOf(":");
@@ -13,8 +72,38 @@ export function parseHostPort(serial: string): { host: string; port: number } | 
   return { host, port };
 }
 
+/**
+ * A wireless transport: `host:port`, or the mDNS service name adb lists it under
+ * (`adb-<serial>-<suffix>._adb-tls-connect._tcp`). Only `parseHostPort` promises an address.
+ */
 export function isWifiSerial(serial: string): boolean {
-  return parseHostPort(serial) !== null;
+  return parseHostPort(serial) !== null || mdnsSerialHardware(serial) !== null;
+}
+
+/** The hardware serial inside an mDNS service name; null for any other serial. */
+export function mdnsSerialHardware(serial: string): string | null {
+  const m = serial.match(/^adb-(.+?)(?:-[^-.]+)?\._adb-tls-connect\._tcp\.?$/);
+  return m ? m[1] : null;
+}
+
+/**
+ * The arguments of `disconnectDevice` for a wireless serial. Port 0 hands over the whole
+ * serial; the backend resolves a service name to its address.
+ */
+export function disconnectArgs(serial: string): [string, number] | null {
+  const hp = parseHostPort(serial);
+  if (hp) return [hp.host, hp.port];
+  return isWifiSerial(serial) ? [serial, 0] : null;
+}
+
+/** The stand-in serial of a phone only the Companion reaches (SPEC-35). Not an adb serial. */
+export function isCompanionSerial(serial: string): boolean {
+  return serial.startsWith("companion-");
+}
+
+/** True for a serial adb would treat as a USB device. */
+function isUsbSerial(serial: string): boolean {
+  return !isWifiSerial(serial) && !isCompanionSerial(serial);
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -112,7 +201,7 @@ export function dedupeDevices(devices: DeviceInfo[]): DeviceInfo[] {
     if (items.length === 1) {
       const only = items[0];
       const wifi = only.transports?.wifi ?? (isWifiSerial(only.serial) ? only.serial : null);
-      const usb = only.transports?.usb ?? (!isWifiSerial(only.serial) ? only.serial : null);
+      const usb = only.transports?.usb ?? (isUsbSerial(only.serial) ? only.serial : null);
       out.push({
         ...only,
         transports: { usb, wifi },
@@ -155,6 +244,7 @@ export function dedupeDevices(devices: DeviceInfo[]): DeviceInfo[] {
         usb: usbSerial,
         wifi: wifiSerial,
       },
+      companion: items.find((i) => i.companion)?.companion,
     });
   }
 
@@ -338,7 +428,10 @@ export function migrateSavedDevices(
 
     const liveWifi = live?.transports?.wifi ?? (live && isWifiSerial(live.serial) ? live.serial : null);
     const liveWifiHp = liveWifi ? parseHostPort(liveWifi) : null;
-    const liveUsb = live?.transports?.usb ?? (live && !isWifiSerial(live.serial) ? live.serial : null);
+    // A service name is not an address to remember.
+    const liveEndpoint = liveWifiHp ? liveWifi : null;
+    const storedUsb = candidate.transports?.usb;
+    const liveUsb = live?.transports?.usb ?? (live && isUsbSerial(live.serial) ? live.serial : null);
 
     const mdnsConnect = hw
       ? mdns.find((s) => s.serviceType === "_adb-tls-connect._tcp" && s.hwSerial === hw)
@@ -349,7 +442,7 @@ export function migrateSavedDevices(
     const updatedHost = liveWifiHp?.host ?? (live?.state === "device" ? mdnsConnect?.host : undefined) ?? host;
     const updatedPort = liveWifiHp?.port ?? (live?.state === "device" ? mdnsConnect?.port : undefined) ?? port;
     const updatedWifi =
-      liveWifi ??
+      liveEndpoint ??
       (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.transports?.wifi ?? null);
 
     const updated: SavedDevice = {
@@ -358,9 +451,10 @@ export function migrateSavedDevices(
       label: raw.label,
       host: updatedHost,
       port: updatedPort,
-      lastSerial: liveWifi ?? (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.lastSerial),
+      lastSerial: liveEndpoint ?? (updatedHost && updatedPort ? `${updatedHost}:${updatedPort}` : candidate.lastSerial),
       transports: {
-        usb: liveUsb ?? candidate.transports?.usb ?? null,
+        // Earlier versions filed a service name under USB.
+        usb: liveUsb ?? (storedUsb && isUsbSerial(storedUsb) ? storedUsb : null),
         wifi: updatedWifi,
       },
     };
@@ -511,7 +605,7 @@ export function resolveDeviceTarget(
     const activeSerial =
       firstDev?.serial ??
       (firstSaved ? firstSaved.lastSerial || `${firstSaved.host}:${firstSaved.port}` : null);
-    const hasUsb = Boolean(firstDev?.transports?.usb || (firstDev && !isWifiSerial(firstDev.serial)));
+    const hasUsb = Boolean(firstDev?.transports?.usb || (firstDev && isUsbSerial(firstDev.serial)));
     const hasWifi = Boolean(
       firstDev?.transports?.wifi ||
         (firstDev && isWifiSerial(firstDev.serial)) ||
@@ -569,10 +663,13 @@ export function resolveDeviceTarget(
 
   const device = matchedDev ?? null;
   const saved = matchedSaved ?? null;
+  // A saved phone reached only over the Companion keeps its adb address for adb actions.
+  const adbDevice = device && !(saved && isCompanionSerial(device.serial)) ? device : null;
   const activeSerial =
-    device?.serial ?? (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : null);
+    adbDevice?.serial ??
+    (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : null);
   const hwSerial = device?.hw_serial ?? saved?.hw_serial ?? null;
-  const hasUsb = Boolean(device?.transports?.usb || (device && !isWifiSerial(device.serial)));
+  const hasUsb = Boolean(device?.transports?.usb || (device && isUsbSerial(device.serial)));
   const hasWifi = Boolean(
     device?.transports?.wifi ||
       (device && isWifiSerial(device.serial)) ||
@@ -613,6 +710,8 @@ export function resolveDeviceNickname(
     device?.transports?.usb,
     device?.transports?.wifi,
     serial,
+    // A name given while the phone was only known by its Companion.
+    device?.companion ? `companion-${device.companion.deviceId}` : undefined,
   ];
   for (const key of candidates) {
     if (key && nicknames[key]) return nicknames[key];
@@ -651,7 +750,8 @@ export type FrontendReconnectDecision =
   | { kind: "already_connected"; serial: string; host?: string; port?: number }
   | { kind: "reconnect_mdns"; host: string; port: number; hwSerial?: string | null }
   | { kind: "try_stored"; host: string; port: number }
-  | { kind: "needs_repair"; message: string };
+  | { kind: "needs_repair"; message: string }
+  | { kind: "unreachable" };
 
 /** Pure reconnect decision helper for frontend tests and fallback logic. */
 export function decideWirelessReconnect(
@@ -700,5 +800,5 @@ export function decideWirelessReconnect(
   if (saved.host && saved.port > 0) {
     return { kind: "try_stored", host: saved.host, port: saved.port };
   }
-  return { kind: "needs_repair", message: MSG_NEEDS_REPAIR };
+  return { kind: "unreachable" };
 }

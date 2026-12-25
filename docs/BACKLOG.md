@@ -46,6 +46,39 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - ~~**Phase 2:** optional smooth scrolling (eased step interpolation, touchpad bypass).~~ (SPEC-30 phase 2, code done; manual device feel/CPU check pending).
 - ~~**Touchpad follow-up & Phase 3:**~~ separate touchpad classification (`LLMHF_INJECTED` or non-120 delta) with per-mode **Touchpad speed** (`0.5x–3x`, default `1x`) and 1:1 bypass done; Phase 3 synthetic inertia stays unbuilt because the driver already supplies flick momentum.
 
+## Start with Windows
+
+- ~~Start in the tray at sign-in~~ (v1.4.0; checked on a real PC 2026-12-25). Still to check: the switch in Windows Startup apps is shown; an update keeps the entry and an uninstall removes it.
+
+## Android Companion (SPEC-35)
+
+- ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).
+- ~~**Phase 1:** Companion core, pairing, discovery, notifications~~ (done). Open: rewire the KVM code in `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
+- **Notice on the phone when debugging is turned off** (from Phase 1c): today only a row inside the Companion and a message on the PC say so.
+- **Suggest a mirror quality from the measured latency** (from Phase 1c): latency is shown, nothing suggests a preset yet.
+- **Old photo caches of the removed adb Gallery** (`photos/`, `phone_hub_thumbs/` in the app cache) are no longer used, capped or cleaned: delete them once after the update.
+- **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
+- **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
+- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`; Money transactions added by hand. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
+
+## KVM (from the audit, SPEC-37)
+
+- **Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.
+- **Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).
+- **UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.
+- **Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.
+- **Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.
+
+## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)
+
+Not decided yet; brainstorm and mock up first. The rule packs (generic rules plus the user's own rules file) already exist.
+
+- **Semi-automatic learning**: mark a notification that has an amount but matches no rule ("New format"); suggest amount, direction and merchant; the user corrects or confirms. The new rule is tried on that app's other notifications before it is used. Never fully automatic: a promotion read as income is worse than an unread row.
+- **Submit a format (opt-in, per submission)**: only the pattern is sent, never the notification. Sanitising works by allow-list: everything becomes a placeholder except known common words. The user sees exactly what is sent and sends it themselves.
+- **Suggested road**: a prefilled GitHub issue, so no server is needed. It is public, needs an account and shows which app the user has; the screen must say so.
+- Submissions are reviewed before they reach everyone. Limit and check submitted patterns.
+- **Open**: the no-third-party-names rule against rules bound to one app; whether store policy allows it for notification data.
+
 ## Dependencies
 
 Planned manual major upgrades (require two-PC testing and/or release verification):

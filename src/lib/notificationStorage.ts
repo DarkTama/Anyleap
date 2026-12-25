@@ -28,7 +28,6 @@ export interface AppNotificationPolicy {
 export interface NotificationStorageSettings {
   version: 2;
   historyEnabled: boolean;
-  backgroundCapture: boolean;
   transactionRetention: TransactionRetention;
   transferMatchWindowMinutes: number;
   largeIncomeThresholdByCurrency: Record<string, number>;
@@ -75,7 +74,6 @@ export const DEFAULT_APP_POLICY: AppNotificationPolicy = {
 export const DEFAULT_NOTIFICATION_STORAGE: NotificationStorageSettings = {
   version: 2,
   historyEnabled: false,
-  backgroundCapture: false,
   transactionRetention: "1y",
   transferMatchWindowMinutes: 15,
   largeIncomeThresholdByCurrency: {},
@@ -157,8 +155,6 @@ export function normalizeNotificationStorage(raw: unknown): NotificationStorageS
   const obj = raw as Record<string, unknown>;
   const historyEnabled =
     typeof obj.historyEnabled === "boolean" ? obj.historyEnabled : false;
-  const backgroundCapture =
-    typeof obj.backgroundCapture === "boolean" ? obj.backgroundCapture : false;
   const transactionRetention =
     typeof obj.transactionRetention === "string" &&
     VALID_TX_RETENTION.has(obj.transactionRetention)
@@ -196,7 +192,6 @@ export function normalizeNotificationStorage(raw: unknown): NotificationStorageS
   return {
     version: 2,
     historyEnabled,
-    backgroundCapture,
     transactionRetention,
     transferMatchWindowMinutes,
     largeIncomeThresholdByCurrency,
