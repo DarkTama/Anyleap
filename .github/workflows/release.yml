@@ -198,7 +198,7 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseBody: ${{ steps.changelog.outputs.body }}
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           # The overlay adds the staged Companion folder; the base config stays as it is.
           args: ${{ steps.companion.outputs.enabled == 'true' && '--config src-tauri/companion.conf.json' || '' }}

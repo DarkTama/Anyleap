@@ -86,5 +86,3 @@ Planned manual major upgrades (require two-PC testing and/or release verificatio
 - **`windows` / `windows-core` `0.61` → `0.62`**: touches unsafe Win32/COM code across audio loopback, input hooks, and OLE drag & drop; verify `PROPVARIANT` and drop semantics with two-PC testing.
 - **`rcgen` `0.13` → `0.14`**: pairing certificate generation and TLS identity (`identity.rs`); verify pairing and fingerprint pinning across two PCs.
 - **`sha2` `0.10` → `0.11`**: certificate fingerprint hashing; verify pairing and existing trusted peer compatibility across two PCs.
-- **`tauri-apps/tauri-action` `0` → `1`**: release bundling and updater signing; verify with a manual `release` workflow test build.
-- **GitHub Actions (`actions/checkout`, `actions/setup-node`, `actions/upload-artifact`) `v4` → `v7`**: review workflow compatibility and verify with CI and a release test build.
