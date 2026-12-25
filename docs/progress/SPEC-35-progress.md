@@ -29,7 +29,7 @@
 | 3 | Money on the phone and per-PC sync | review | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
 | 4 | Media and sharing | review | — | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
 | 5 | Cutover and final PR | review | — | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
-| v2 | ADB-free camera and view-only mirror | queued | — | |
+| v2 | ADB-free camera and view-only mirror; Money added by hand | queued | — | |
 
 ## Checklists
 
@@ -291,8 +291,9 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
   - [ ] (unverified) On the real phone: each switch on and off, a new pairing, history
 - [ ] Older Money of a PC goes to the phone on a click (protocol 9, ADR-0010 item 6)
   - [x] (2026-12-25) Import in `anyleap-proto`, the message, the PC's card and send, the Companion's answer; automated tests only
-  - [ ] (unverified) On the real phone and PC: the card's count, the click, the same totals on a second PC
-- [ ] Final PR to `main`
+  - [x] (2026-12-25) On the real phone and PC: all 21 older transactions of the first PC came back from the phone, and the second PC's stored Money changed in the same second
+  - [ ] (unverified) The totals compared by eye on the phone and both PCs
+- [x] Final PR to `main` (#154, v1.4.0)
 
 ### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)
 - [ ] With the Companion connected: Overview, Messages, Notifications, Gallery and Apps fill from the phone alone
@@ -304,6 +305,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (SPEC-35 §4.4; nothing is reserved in code yet)
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
+- [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
 
 ## Later (not scheduled)
 

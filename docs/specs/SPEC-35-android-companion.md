@@ -1,6 +1,6 @@
 # SPEC-35: Android Companion App & Companion-Primary Phone Hub
 
-> **Status:** Implemented, Phases 0–5, ships in v1.4.0 (v2, camera and view-only mirror without `adb`, is open)
+> **Status:** Implemented, Phases 0–5, shipped in v1.4.0 (v2, camera and view-only mirror without `adb` and Money added by hand, is open)
 > **Scope:** `crates/anyleap-proto/`, `android-companion/`, `src-tauri/src/phone_link/`, `src-tauri/src/phone_hub/`, `src/components/phone/`, `.github/workflows/android-ci.yml`
 > **Design (detail):** [Companion-primary Phone Hub design](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md)
 > **Related:** [ADR-0009](../adr/0009-companion-primary-phone-hub.md), [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md), [ADR-0003](../adr/0003-quic-transport-for-computer-link.md), [ADR-0007](../adr/0007-dpapi-encrypted-notification-store.md), [SPEC-19](SPEC-19-computer-link-pairing.md), [SPEC-31](SPEC-31-default-transfer-folders.md), [SPEC-32](SPEC-32-native-virtual-camera.md), [SPEC-33](SPEC-33-notifications-and-money.md)
@@ -112,6 +112,6 @@ Everything is built on the integration branch; the `adb` Phone Hub paths are rem
 - **Phase 3 — Money:** shared parser, encrypted history, dashboard and sources on the phone, per-PC sync, manage switch enforced for source edits.
 - **Phase 4 — Media & sharing:** Gallery, Share to PC, PC → phone, clipboard, Apps.
 - **Phase 5 — Cutover:** install over `adb`; remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; remove integration-branch CI triggers; docs sync; final PR.
-- **v2:** ADB-free camera and view-only mirror.
+- **v2:** ADB-free camera and view-only mirror; Money transactions added by hand.
 
 Open items left to each phase plan, and what must be proven on the test phone before cutover, are in design §8. Platform limits in design §5.2 still need confirming against official documentation.

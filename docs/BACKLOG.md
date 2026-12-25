@@ -59,7 +59,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Old photo caches of the removed adb Gallery** (`photos/`, `phone_hub_thumbs/` in the app cache) are no longer used, capped or cleaned: delete them once after the update.
 - **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
-- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
+- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`; Money transactions added by hand. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
 
 ## KVM (from the audit, SPEC-37)
 
