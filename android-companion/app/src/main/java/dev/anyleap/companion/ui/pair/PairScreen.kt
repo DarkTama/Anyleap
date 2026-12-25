@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,8 +88,8 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onOpenMoney: () -> Unit, onPai
     var error by remember { mutableStateOf<String?>(null) }
     var target by remember { mutableStateOf<PcTarget?>(null) }
     var pin by rememberSaveable { mutableStateOf("") }
-    // A refused code stays in front of the camera; do not send it again.
-    var lastScan by remember { mutableStateOf("") }
+    // A scanned code waits here for the user. Not saved: a recreated screen scans again.
+    var scan by remember { mutableStateOf(Scan()) }
     val scope = rememberCoroutineScope()
 
     fun pair(to: PcTarget, proof: PairProof) {
@@ -103,7 +104,7 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onOpenMoney: () -> Unit, onPai
                 if (canRescan(e)) {
                     // A pause, so a code still in view is not retried at once.
                     delay(3000)
-                    lastScan = ""
+                    scan = scan.rearm()
                 }
             } finally {
                 busy = false
@@ -128,7 +129,7 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onOpenMoney: () -> Unit, onPai
                     onClick = { target?.let { pair(it, PairProof.Pin(pin)) } },
                     enabled = canPair(target != null, pin, busy),
                     modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 8.dp),
-                ) { Text(if (busy) "Pairing…" else "Pair") }
+                ) { Text(if (busy) "Pairing…" else "Codes match, pair") }
             }
         },
     ) { padding ->
@@ -164,16 +165,40 @@ fun PairScreen(link: Link, onBack: (() -> Unit)?, onOpenMoney: () -> Unit, onPai
                 QrPairingView(
                     busy = busy,
                     error = error,
-                    onText = { text ->
-                        if (!busy && text != lastScan) {
-                            lastScan = text
-                            scanned(text, ::parsePairingQr)?.let { pair(it.target, PairProof.QrToken(it.token)) }
-                        }
-                    },
+                    onText = { text -> scan = scan.read(text, busy, ::parsePairingQr) },
                     onUsePin = { usePin = true; error = null },
                 )
             }
         }
+    }
+
+    scan.pending?.let { found ->
+        fun cancel() {
+            scan = scan.cancel()
+            // A pause, or the code still in view would open this again at once.
+            scope.launch {
+                delay(3000)
+                scan = scan.rearm()
+            }
+        }
+        AlertDialog(
+            onDismissRequest = ::cancel,
+            title = { Text(confirmTitle(found.target.name)) },
+            text = {
+                Text(
+                    confirmText(found.target.hosts, found.target.port, shortCode(found.target.fingerprint)),
+                    Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    val (next, chosen) = scan.confirm()
+                    scan = next
+                    chosen?.let { pair(it.target, PairProof.QrToken(it.token)) }
+                }) { Text("Codes match, pair") }
+            },
+            dismissButton = { TextButton(::cancel) { Text("Cancel") } },
+        )
     }
 }
 
@@ -267,7 +292,7 @@ private fun PinPairing(
 
     if (target != null) {
         // Shown before the PIN can leave the phone: the user compares it with the PC.
-        Text("Check that your PC shows ${shortCode(target.fingerprint)}", color = rgb(InkGold.MIST_300))
+        Text("Check that your PC shows\n${wrappableCode(shortCode(target.fingerprint))}", color = rgb(InkGold.MIST_300))
         Muted("6-digit PIN shown on ${target.name}")
         PinBoxes(pin, onPin)
     }

@@ -147,7 +147,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 |---|---|
 | **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio, installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. Not built yet; the `adb` Phone Hub remains until cutover. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
-| **Short code** | The first 12 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX`), compared on both screens when pairing. |
+| **Short code** | The first 20 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX-XXXX-XXXX`), compared on both screens when pairing. The phone sends a PIN only from the button "Codes match, pair", and asks the same after a QR scan before it connects. |
 | **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a QR token and a 6-digit PIN, both valid 120 s; one pairing per window (the first successful pairing closes it). |
 | **Manage switch** ("may manage settings") | Per-PC permission, set on the phone and off by default, letting that PC change Companion settings. |
 | **Forwarding filter** ("Notifications sent to PCs") | The phone's one list, for all PCs, of apps whose notifications stay on the phone. Every app is sent until turned off. |

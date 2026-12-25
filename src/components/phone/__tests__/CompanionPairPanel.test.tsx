@@ -8,7 +8,7 @@ const NOW = new Date("2026-12-05T10:00:00Z").getTime();
 const start = vi.fn(async () => ({
   pin: "481306",
   qrUri: "anyleap-phone://pair?v=1",
-  shortCode: "0123-4567-89AB",
+  shortCode: "0123-4567-89AB-CDEF-0123",
   expiresAtMs: Date.now() + 120_000,
 }));
 const cancel = vi.fn(async () => {});
@@ -79,7 +79,9 @@ describe("CompanionPairPanel (SPEC-35)", () => {
     expect(start).toHaveBeenCalledTimes(1);
     expect(container.querySelector("svg[aria-label='Pairing QR code']")).not.toBeNull();
     expect(text()).toContain("481 306");
-    expect(text()).toContain("Check the phone shows 0123-4567-89AB");
+    expect(text()).toContain("Check the phone shows 0123-4567-89AB-CDEF-0123");
+    const groups = [...container.querySelectorAll("b > span.whitespace-nowrap")];
+    expect(groups.map((g) => g.textContent)).toEqual(["0123-", "4567-", "89AB-", "CDEF-", "0123"]);
     expect(text()).toContain("One phone per code");
     await tick(6_000);
     expect(text()).toContain("Expires in 1:54");

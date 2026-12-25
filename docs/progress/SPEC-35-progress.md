@@ -58,6 +58,7 @@
 - [x] Desktop "Pair a phone" dialog: QR, PIN (follows a lockout change), short code, countdown, paired-phone list with Remove
 - [x] Rust link client (`PhoneLink`): pinned connect, reconnect per PC, discover, unpair both ways (UniFFI 0.33)
 - [x] `ForegroundService` (`connectedDevice`), multi-PC, Home, unpair both ways, rediscovery after an address change
+- [x] Pairing security fix: 20-character code, "Codes match, pair", a confirm dialog after a QR scan, and the PC id taken from its certificate (the scan dialog is not covered by the emulator walk)
 - [ ] On-phone check of 1b-2 (partly run 2026-12-04, Android 16 test phone, battery-exempt):
   - passed: pairing, PIN pairing with short code, Remove on the desktop (phone says it was removed and drops the PC), online again after Wi-Fi off/on with the app in front (server list)
   - not run: process death, unpair from the phone, reboot, overnight survival, non-exempt freeze case

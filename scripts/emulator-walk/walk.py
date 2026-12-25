@@ -112,7 +112,7 @@ def pair():
                 type_pin(box, pin)
                 typed_pin = True
                 time.sleep(1)
-                tap_label("Pair", timeout=10, exact=True)
+                tap_label("Codes match, pair", timeout=10, exact=True)
         elif find(nodes, "PC address") and not typed_addr:
             edit = next((n for n in nodes if "EditText" in n.cls), None)
             if edit:

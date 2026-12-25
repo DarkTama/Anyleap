@@ -176,12 +176,13 @@ pub fn parse_pairing_qr(uri: String) -> Option<QrPairing> {
     })
 }
 
-/// What the user compares on both screens: the first 12 hex characters, `XXXX-XXXX-XXXX`.
+/// What the user compares on both screens: the first 20 hex characters, `XXXX-XXXX-XXXX-XXXX-XXXX`.
+/// 80 bits: too many to grind a second certificate that shows the same code.
 #[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn short_code(fingerprint: String) -> String {
     let hex: Vec<char> = fingerprint
         .chars()
-        .take(12)
+        .take(20)
         .map(|c| c.to_ascii_uppercase())
         .collect();
     hex.chunks(4)
@@ -499,15 +500,14 @@ impl Dialer {
         .map_err(|_| unreachable_err("no reply"))?
         .map_err(protocol_err)?;
         match reply {
-            Some(PhoneMsg::Welcome {
-                proto,
-                pc_id,
-                pc_name,
-            }) if proto >= PHONE_PROTO_MIN => {
+            Some(PhoneMsg::Welcome { proto, pc_name, .. }) if proto >= PHONE_PROTO_MIN => {
+                let fingerprint = peer_fingerprint(&conn).unwrap_or_default();
                 let target = PcTarget {
-                    pc_id,
+                    // From the certificate, not from what the PC says: it must not take
+                    // the place of another paired PC.
+                    pc_id: fingerprint.chars().take(16).collect(),
                     name: pc_name,
-                    fingerprint: peer_fingerprint(&conn).unwrap_or_default(),
+                    fingerprint,
                     ..target.clone()
                 };
                 let session = Session {
@@ -2254,6 +2254,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pc_cannot_choose_its_id_at_pairing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pc, endpoint) = pc_endpoint(&rt);
+        let target = target_of("chosen", &pc, &endpoint);
+        let (link, _asked) = new_link();
+        // `welcome` answers with the id "pc", as a PC that claims another one's would.
+        let serve = rt.spawn(async move {
+            let (conn, _send, _recv) = welcome(&endpoint).await;
+            conn.closed().await;
+        });
+        let paired = link
+            .pair(
+                target,
+                PairProof::Pin {
+                    pin: "000000".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(paired.pc_id, fingerprint(&pc.cert)[..16]);
+        rt.block_on(serve).unwrap();
+    }
+
+    #[test]
     fn snapshot_and_actions_over_a_link() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let pc = Identity::generate().unwrap();
@@ -2355,8 +2378,8 @@ mod tests {
 
     #[test]
     fn short_code_format() {
-        let fp = format!("0123456789abcdef{}", "0".repeat(48));
-        assert_eq!(short_code(fp), "0123-4567-89AB");
+        let fp = format!("0123456789abcdef0123{}", "0".repeat(44));
+        assert_eq!(short_code(fp), "0123-4567-89AB-CDEF-0123");
         assert_eq!(short_code("ab".into()), "AB");
     }
 

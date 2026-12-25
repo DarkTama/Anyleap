@@ -172,7 +172,16 @@ export function CompanionPairPanel({ onClose }: { onClose: () => void }) {
                 {info.pin.slice(0, 3)} {info.pin.slice(3)}
               </p>
               <p className="text-xs text-text">
-                Check the phone shows <b className="font-mono text-gold-400">{info.shortCode}</b>
+                Check the phone shows{" "}
+                {/* Its own line, breaking between groups only: never inside one. */}
+                <b className="block font-mono text-gold-400">
+                  {info.shortCode.split("-").map((group, i, all) => (
+                    <span key={i} className="inline-block whitespace-nowrap">
+                      {group}
+                      {i < all.length - 1 && "-"}
+                    </span>
+                  ))}
+                </b>
               </p>
               <p className="text-xs text-text-muted tabular-nums">
                 Expires in {mmss} · One phone per code

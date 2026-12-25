@@ -19,7 +19,7 @@
 - Private key never on disk in plaintext: wrapped with an Android Keystore AES-256-GCM key, alias `anyleap_identity_wrap`.
 - UI follows the approved mockup screens 1, 2a, 2b, 3, 5, 6, 7 with Ink & Gold tokens from `src/index.css`. **No placeholder UI**: these mockup parts are NOT built in 1b-2 because their logic lands later — the "May manage settings" switch (first manageable setting arrives in Phase 2), latency chips and adb lines (1c), foreign-device banner and notification (1c), the amber debugging row (1c). Copy fix on screen 1: Notification access = "Sends your notifications to your PCs and lets AnyLeap spot unknown debugging connections." The restricted-settings hint shows only when the toggle is actually blocked.
 - PC discovery: UDP beacon on port **4182**, sent by the desktop every 2 s **whenever the phone-link server listens** (a phone is paired or a pairing window is open), only on private-LAN IPv4 interfaces (10/8, 172.16/12, 192.168/16; skip VPN/virtual adapters). Reconnect order: last known address, then all stored hosts, with backoff (5 s doubling to 5 min) and immediate retry on network change, screen-on and boot. When every stored host fails and the screen is on (or the app is open), the phone runs `discover(3)` and, for a beacon whose `pc_id` and fingerprint match a paired PC, replaces that PC's stored hosts. **Ceiling (recorded, not fixed):** if a PC's address changes while the phone's screen stays off, the phone reconnects only at the next screen-on or network change, because broadcasts are mostly lost with the screen off (1b-1: 3 of ~125 received).
-- Short code = first **12** hex of the PC fingerprint as `XXXX-XXXX-XXXX` (uppercase).
+- Short code = first **20** hex of the PC fingerprint as `XXXX-XXXX-XXXX-XXXX-XXXX` (uppercase; 12 until the pairing security fix).
 - UniFFI 0.33 has never run on a device; if the on-phone check fails because of it, fall back to 0.29.5 and report.
 - Disk: check `C:` free space ≥ 6 GB before any cargo or Gradle build; stop and report if lower.
 - Privacy: no notification content anywhere in this phase; logs carry device/PC ids only.
@@ -64,7 +64,7 @@ impl PhoneLink {
 }
 pub struct QrPairing { pub target: PcTarget, pub token: String } // uniffi::Record
 pub fn parse_pairing_qr(uri: String) -> Option<QrPairing>;
-pub fn short_code(fingerprint: String) -> String;      // "XXXX-XXXX-XXXX" uppercase, first 12 hex
+pub fn short_code(fingerprint: String) -> String;      // "XXXX-XXXX-XXXX-XXXX-XXXX" uppercase, first 20 hex
 // beacon.rs (plain Rust, used by desktop): pub struct PcBeacon { proto, pc_id, name, port, fingerprint } with encode()/decode() as JSON ≤ 512 bytes
 ```
 Behaviour: after the TLS handshake compare `peer_fingerprint` with `target.fingerprint` (when non-empty) and close with `FingerprintMismatch` before writing anything; then `Hello{proto, device_id, name, proof}`; `Welcome` → Online; `Refused{NotPaired}` on a reconnect → `Removed` and stop that loop; other refusals → `Offline{reason}` with backoff. `Unpair` received from the PC → `Removed`.
@@ -80,7 +80,7 @@ Skills: `ui-ux-pro-max`, `emil-design-eng`, `test-driven-development`.
 
 **Files:** modify `src-tauri/src/phone_link/mod.rs` (beacon sender task per Global Constraints: every 2 s while the server listens, private-LAN interfaces only), `PairingInfo` gains `shortCode: String`; the panel also lists paired phones (`phone_link_list_phones`, connected state from `phone-link-status`) with a Remove button calling `phone_link_unpair` after a confirm; `src/components/PairDialog.tsx` (add a "Phone (Companion)" choice next to the existing adb pairing — do not change the adb flow) + new `src/components/phone/CompanionPairPanel.tsx`; QR rendering with an already-installed dependency if one exists, otherwise a small vetted one (state which and why); tests `src/components/phone/__tests__/CompanionPairPanel.test.tsx`.
 
-Behaviour per mockup 7: QR + PIN `481 306` style + short code "Check the phone shows XXXX-XXXX" + countdown from `expiresAtMs`, "Code expired" + New code at 0, "One phone per code", Cancel calls `phone_link_cancel_pairing`; listens to `phone-link-status` and on a newly paired phone shows "Paired with <name>" and closes after 2 s.
+Behaviour per mockup 7: QR + PIN `481 306` style + short code "Check the phone shows XXXX-XXXX-XXXX-XXXX-XXXX" + countdown from `expiresAtMs`, "Code expired" + New code at 0, "One phone per code", Cancel calls `phone_link_cancel_pairing`; listens to `phone-link-status` and on a newly paired phone shows "Paired with <name>" and closes after 2 s.
 
 - [ ] Tests: renders PIN and short code from mocked `phone_link_start_pairing`; countdown reaches "Code expired" with fake timers and New code calls start again; Cancel calls cancel; paired event shows success; Remove asks to confirm then calls `phone_link_unpair`. Rust: `beacon_only_while_listening`, `beacon_skips_non_private_interfaces` (pure function over an interface list).
 - [ ] Gates; commit `feat(companion): add desktop pairing beacon and Pair a phone dialog (SPEC-35)`.
