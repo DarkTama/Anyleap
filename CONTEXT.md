@@ -42,6 +42,7 @@ The spatial transition mechanism that lets a cursor move seamlessly between PCs 
 - **Saved layout**: the `remote_origin` and side the user chose (drag or preset), kept on the Main PC per Linked PC and per monitor geometry of both PCs (`anyleap_kvm_layouts`, 8 per PC). Device names are not part of the key. Automatic changes never write it.
 - **Automatic link**: the per-PC **Link automatically** choice (`anyleap_kvm_auto_link`). Paced by the backend `kvm-tick` event; it dials a discovered, paired PC through the same path as **Link** and gives way to a link made by hand.
 - **Unlinked vs lost**: a session ended by a user (the `SessionDisconnect` frame, or the QUIC close reason `unlinked`, `disconnect` or `shutdown`) raises `kvm-peer-unlinked` and stops automatic tries; any other end is a lost link and is retried.
+- **Silent peer**: the other PC sent no datagram for 1.5 s while the cursor is over there (3 s on the controlled PC). The cursor and held keys are released and no leap starts until it answers; the link itself stays until the QUIC idle timeout (`kvm/link_watch.rs`).
 
 ### Continuity (`SPEC-25`)
 Cross-PC workstation continuity features layered over the authenticated QUIC link (Windows):

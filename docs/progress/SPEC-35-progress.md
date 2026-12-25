@@ -4,7 +4,7 @@
 - **ADR:** [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md)
 - **Design:** [Companion-primary Phone Hub](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md), [ADR-0009](../adr/0009-companion-primary-phone-hub.md)
 - **Integration branch:** `feat/spec35-companion`
-- **Last updated:** 2026-12-04
+- **Last updated:** 2026-12-25
 
 **Status legend:** `queued` · `spec-draft` · `spec-approved` · `in-progress` · `review` · `merged` · `shipped` · `blocked`
 
@@ -24,12 +24,12 @@
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
-| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | queued | — | Needs the Android SDK and the test phone. |
-| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | in progress | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | in progress | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
-| 3 | Money on the phone and per-PC sync | code done | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
-| 4 | Media and sharing | code done | — | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
-| 5 | Cutover and final PR | in progress | — | 5a (install the Companion from the PC) code done and proven on emulators; the rest waits for the real phone and the signing key. |
+| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | review | — | Done; findings below. |
+| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | review | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | review | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
+| 3 | Money on the phone and per-PC sync | review | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
+| 4 | Media and sharing | review | — | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
+| 5 | Cutover and final PR | review | — | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
 | v2 | ADB-free camera and view-only mirror | queued | — | |
 
 ## Checklists
@@ -276,7 +276,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] Emulator proof of the install (Phase 5a Task 4, release build, API 36, 34 and 30, runs 51411786578 and 51412403749): an emulator without the app gets the bundled version from the PC code, the PC opens it, it pairs and the PC shows it connected; an APK with another key is refused and the installed app stays unchanged (path, install times, signature; the files inside could not be read in a release build). The walk granted the onboarding permissions with shell commands, not through the Settings screens; the install card itself was not clicked.
 - [x] Guide for the signing key and the four secrets: `docs/RELEASING.md` (the release workflow with real secrets has not run)
 - [x] (2026-12-24, automated tests only) Remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; keep `phone_link/end_dnd.rs`, which the Do Not Disturb card uses to end what the user turned on or a running schedule (only while `adb` is already connected). Messages, Notifications, Gallery and Apps of a phone without a connected Companion show one shared line on how to connect it; saved history and Money stay readable
-- [ ] Remove the integration-branch CI push triggers (made as a separate commit; pushed only with the final PR, CI has to run on the branch until then)
+- [x] (2026-12-25) Remove the integration-branch CI push triggers (`ci`, `android-ci`, `companion-emulator`)
+- [x] (2026-12-25) Two-PC check by the maintainer on build `6c7be38`: automatic link, kept layout, return height after a Main PC restart, cursor back when AnyLeap on the Linked PC is closed or ended, a copied file pastes after Unlink, Start with Windows
 - [x] (2026-12-24) Docs sync (README, CONTEXT, PLAN/BACKLOG, privacy audit, manual checklist)
 - [ ] Final PR to `main`
 

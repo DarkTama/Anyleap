@@ -48,18 +48,18 @@ Items observed during M2 testing, to be sequenced into future milestones.
 
 ## Start with Windows
 
-- Shipped on `feat/spec35-companion` (2026-12-24, unreleased). To check on a real install: sign in starts in the tray without a window flash; the switch in Windows Startup apps is shown; an update keeps the entry and an uninstall removes it.
+- ~~Start in the tray at sign-in~~ (v1.4.0; checked on a real PC 2026-12-25). Still to check: the switch in Windows Startup apps is shown; an update keeps the entry and an uninstall removes it.
 
 ## Android Companion (SPEC-35)
 
 - ~~**Phase 0:** `anyleap-proto` crate and Android build pipeline~~ (done).
-- **Phase 1:** Companion core, pairing, discovery, notifications. Also rewire `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
+- ~~**Phase 1:** Companion core, pairing, discovery, notifications~~ (done). Open: rewire the KVM code in `src-tauri` onto `anyleap-proto` to remove the duplicated code (needs a two-PC KVM regression test).
 - **Notice on the phone when debugging is turned off** (from Phase 1c): today only a row inside the Companion and a message on the PC say so.
 - **Suggest a mirror quality from the measured latency** (from Phase 1c): latency is shown, nothing suggests a preset yet.
 - **Old photo caches of the removed adb Gallery** (`photos/`, `phone_hub_thumbs/` in the app cache) are no longer used, capped or cleaned: delete them once after the update.
 - **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
-- **Phases 2–4:** offline Money sync; Gallery and Share Sheet; camera and view-only mirror. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
+- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
 
 ## KVM (from the audit, SPEC-37)
 

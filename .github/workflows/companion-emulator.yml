@@ -4,12 +4,6 @@ name: companion-emulator
 # one fresh emulator per part and Android version. Made-up data only: the logs and artifacts of
 # this workflow are public.
 on:
-  push:
-    branches:
-      - feat/spec35-companion
-    paths:
-      - 'scripts/emulator-walk/**'
-      - '.github/workflows/companion-emulator.yml'
   workflow_dispatch:
     inputs:
       apk:

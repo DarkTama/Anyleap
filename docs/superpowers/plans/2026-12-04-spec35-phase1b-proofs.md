@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- Probe project lives at `C:\Users\WORKPLUS\AppData\Local\Temp\claude\f377008d65f3ea6e\9a62dba6-926d-4405-84d0-cc59a00c28d7\scratchpad\probe\` — never inside the repo. Package id `dev.anyleap.probe`. Debug build only (`run-as` must work).
+- Probe project lives at a local scratch folder — never inside the repo. Package id `dev.anyleap.probe`. Debug build only (`run-as` must work).
 - **Phone rules (anyleap-android skill):** the phone is the maintainer's work phone. Before ANY adb command to the phone, run `orca orchestration ask` with the exact steps and an estimate; one block of at most 20 minutes, after the probe builds. Do not change phone settings other than what the maintainer taps himself; do not run Flex/Mirror.
 - **Privacy:** nothing the probe or scripts print, log, store or report may contain notification titles/texts, message content, amounts or contact names. Use lengths and SHA-256 hashes of normalised text only. Third-party package names may appear in the private report to the coordinator, but NEVER in the repo (AGENTS.md §1.3) — the committed findings use categories ("money-source apps", "chat apps", "system").
 - Uninstall the probe at the end of the overnight check (`adb uninstall dev.anyleap.probe`) unless the coordinator says otherwise.
