@@ -353,18 +353,23 @@ pub fn cleanup_staging_entry(root: &Path, id: &str) {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
+        let _ = std::fs::remove_file(done_marker(&dir));
     }
 }
 
-/// Entries preserved across peer disconnects: `_cursors` (cleared by cursor_scheme)
-/// and `open-<transfer_id>` (Open-on-Linked temporary copies, swept only after 24 h).
+/// Entries preserved across peer disconnects: `_cursors` (cleared by cursor_scheme),
+/// `open-<transfer_id>` (Open-on-Linked temporary copies) and fully received clips with
+/// their markers. The last two are swept only after 24 h.
 fn is_preserved_on_disconnect(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == "_cursors" || name.starts_with("open-"))
+        || (done_marker(path).is_file() && path.is_dir())
+        || (path.extension().is_some_and(|e| e == "done") && path.with_extension("").is_dir())
 }
 
-/// Remove all transfer staging subdirectories inside `root`, preserving `_cursors` and `open-*`.
+/// Remove the staging entries inside `root`, preserving `_cursors`, `open-*` and fully
+/// received clips.
 pub fn cleanup_all_staging(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -649,6 +654,9 @@ pub fn record_file_received(
     let progress = Some((entry.received_bytes, entry.total_bytes));
     if entry.received_files >= entry.expected_files {
         let done = reg.remove(id).unwrap();
+        if done.kind == TransferKind::Clip && done.destination == TransferDestination::Staging {
+            let _ = std::fs::write(done_marker(&done.base_dir), []);
+        }
         (
             Some(TransferCompletion {
                 id: id.to_string(),
@@ -663,6 +671,14 @@ pub fn record_file_received(
     } else {
         (None, progress)
     }
+}
+
+/// Marks a fully received staged clip, `<dir>.done`: its files are on the clipboard, so they
+/// outlive the link (and an app restart) until the 24 h sweep.
+fn done_marker(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_os_string();
+    name.push(".done");
+    PathBuf::from(name)
 }
 
 pub fn cancel_transfer(id: &str) {
@@ -1192,8 +1208,11 @@ mod tests {
         std::fs::create_dir_all(root.join("open-y")).unwrap();
         std::fs::write(root.join("open-y").join("doc.pdf"), b"open").unwrap();
         std::fs::create_dir_all(root.join("_cursors")).unwrap();
+        std::fs::create_dir_all(root.join("clip-z")).unwrap();
+        std::fs::write(done_marker(&root.join("clip-z")), []).unwrap();
 
         cleanup_all_staging(&root);
+        assert!(root.join("clip-z").exists());
         assert!(!root.join("drag-x").exists());
         assert!(root.join("open-y").exists());
         assert!(root.join("_cursors").exists());
@@ -1201,11 +1220,53 @@ mod tests {
         let now = SystemTime::now();
         let removed =
             cleanup_expired_staging(&root, STAGING_MAX_AGE, now + Duration::from_secs(25 * 3600));
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 3, "the opened copy, the clip and its marker");
         assert!(!root.join("open-y").exists());
         assert!(root.join("_cursors").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_end_keeps_fully_received_clipboard_files_only() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-keep-clip");
+        let one = [FileMeta {
+            rel_path: "a.txt".into(),
+            size: 4,
+            is_dir: false,
+        }];
+        let two = [
+            one[0].clone(),
+            FileMeta {
+                rel_path: "b.txt".into(),
+                size: 4,
+                is_dir: false,
+            },
+        ];
+        let stage = |id: &str, kind, files: &[FileMeta]| {
+            let plan =
+                register_transfer_offer(id, kind, files, tmp.path(), tmp.path(), 100).unwrap();
+            std::fs::create_dir_all(&plan.base_dir).unwrap();
+            std::fs::write(plan.base_dir.join("a.txt"), b"data").unwrap();
+            record_file_received(id, 4);
+            plan.base_dir
+        };
+        let whole = stage("keep-whole", TransferKind::Clip, &one);
+        let half = stage("keep-half", TransferKind::Clip, &two);
+        let drag = stage("keep-drag", TransferKind::Drag, &one);
+
+        cancel_transfer("keep-half");
+        cleanup_all_staging(tmp.path());
+
+        assert!(whole.join("a.txt").exists(), "still on the clipboard");
+        assert!(!half.exists());
+        assert!(!drag.exists());
+        cleanup_staging_entry(tmp.path(), "keep-whole");
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "no leftovers"
+        );
     }
 
     #[test]

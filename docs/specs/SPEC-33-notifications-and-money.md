@@ -1,6 +1,6 @@
 # SPEC-33: Notification Tidy-Up, Per-App Retention, and Money Dashboard
 
-> **Status:** Phases 1–3 Implemented (2026-11-26); Phase 4 Draft
+> **Status:** Phases 1–3 Implemented (2026-11-26); Phase 4 Draft. SPEC-35 removed the `adb` poll, and with it `N-02` and `N-03`; notifications now come from the Companion
 > **Scope:** Phone Hub notifications (`src/components/phone/NotificationsView.tsx`, `src/components/phone/MoneyView.tsx`, `src/components/phone/PhoneView.tsx`, `src/stores/phoneHubStore.ts`), backend notification store, DPAPI vault, transaction parser & transfer matcher (`src-tauri/src/phone_files.rs`, `src-tauri/src/phone_hub/`), and Settings (`src/components/settings/`).
 > **Related:** SPEC-21 (Phone Files & Notifications), SPEC-26 (Ink & Gold Theme), SPEC-27 (Phone Hub), SPEC-28 (Settings Redesign), SPEC-31 (Default Transfer Folders), ADR-0007 (DPAPI Encrypted Notification Store).
 > **Plan:** `docs/superpowers/plans/2026-11-25-spec33-notifications-money.md`
@@ -162,7 +162,7 @@ All claims below were verified directly in the repository:
    - Composite key `(hw_serial, key, posted_unix)` (where `hw_serial` comes from `resolve_device_identity`, falling back to `serial` only if hardware serial is unavailable).
    - Polling the same active notification every 10 s produces the same `(hw_serial, key, posted_unix)` → ignored as duplicate.
    - If Android updates an existing notification `key` in place with a newer `postTime` (`posted_unix` changes), the new `(hw_serial, key, posted_unix)` is evaluated once.
-   - **Master gate (`historyEnabled`):** When `false` (default), **nothing** is persisted to disk for any app.
+   - **Master gate (`historyEnabled`):** When `false` (default), nothing this PC reads from notifications is persisted to disk for any app. Money sent by a paired phone's Companion is not covered by this gate (ADR-0010 item 7).
    - **Transactions-only & identifier privacy guarantee:** Card numbers and account numbers are **never** stored in `TransactionsVault` (and for apps set to `"transactions"`, `title`, `text`, `bigText`, sender names, and card/account numbers exist **only** transiently in memory during the poll cycle, are never serialized to logs or disk, and are dropped immediately after extracting `StoredTransaction` / `LiabilityEvent` including `similarity_hash` and `sub_account` computed in memory using `TransactionsVault.rule_salt`).
 
 ### 5.3 Encrypted Local Store (Phase 2 — see ADR-0007)
@@ -180,7 +180,7 @@ All claims below were verified directly in the repository:
 ### 5.4 Transaction Parser, Rule Format, `sub_account` Keys & Amount-less Liability Events (Phase 3)
 
 1. **External JSON rule format (`TransactionRulePack` v1):**
-   - Built-in generic rules and rule templates live in a bundled JSON asset (`src-tauri/resources/transaction_rules.default.json`), **not** hardcoded bank/brand names in Rust.
+   - Built-in generic rules and rule templates live in a bundled JSON asset (`crates/anyleap-proto/resources/transaction_rules.default.json`, shared with the phone), **not** hardcoded bank/brand names in Rust.
    - Optional user overrides/extensions live in `<app_local_data_dir>/transaction_rules.user.json` (loaded and merged ahead of defaults; invalid rules are skipped with a non-sensitive diagnostic warning naming only the rule `id`).
    - **Per-notification, per-source evaluation:**
      - Only apps where `retention != "none"` and at least one `source` in `moneySources` has `enabled == true` enter the parser.
@@ -331,7 +331,7 @@ Transfers between the user's own accounts must not inflate In or Out totals, and
 - **Disclaimer banner (always visible):** `"Estimate only — calculated from captured phone notifications while connected. Cash, missed notifications, and unrecognized formats are excluded."`
 - **Multi-currency rule:** Never sum different currencies together. Default to the most recent/most frequent currency; render a currency switcher pill when `> 1` currency exists.
 - **Phase 3 (Sources, Parser, Transfer/Bill Matching & Money Basic):**
-  - **View empty/setup state:** When `historyEnabled === false` or zero apps have an enabled Money source, show a clear CTA linking to **Settings → General** (`N-01` / `N-04`).
+  - **View empty/setup state:** Shown only when there is nothing to show: no rows, no sources on the phone, and no Money setup on this PC. With a Companion connected it points to the Money sources on the phone; otherwise to **Settings → General** (`N-01` / `N-04`).
   - **Summary cards:** **Today** (since local `00:00`), **This week** (Monday `00:00` local), and **This month** (1st of month `00:00` local), each showing **In**, **Out**, and **Net** (`In - Out`) with matched transfers excluded.
   - **Large income highlight:** When `largeIncomeThreshold > 0`, incoming transactions `>= threshold` receive a `"Large income"` gold badge (`--gold-400`) and a top highlight strip.
   - **Review queue pill:** Surface count of **Possible transfer** rows and unmatched **`"Bill paid (amount unknown)"`** `LiabilityEvent` items (`"N items to review"`) so the user can inspect, link, or reclassify them quickly.
@@ -602,7 +602,7 @@ pub struct CorrectionRule {
    - `history` → `transactions`: immediately purge `StoredNotification` entries for that `package` while **retaining** all `StoredTransaction` and `LiabilityEvent` entries.
    - `history` or `transactions` → `none`: prompt the user `"Also delete existing saved data for <App>?"` (default checked); confirming deletes that app's stored history, transactions, and liability events.
    - Disabling or removing a `MoneySourceConfig` on an app: stops parsing new notifications for that source; existing transactions remain until deleted or expired unless the user clicks **Delete** for that app.
-   - Turning `historyEnabled` off (`N-01`): stops all new writes and hides Money/History until re-enabled; does **not** silently destroy existing vaults (user can re-enable or click **Delete all**).
+   - Turning `historyEnabled` off (`N-01`): stops new writes from notifications and hides History and the Money this PC read itself until re-enabled; Money from a paired phone stays (ADR-0010 item 7); does **not** silently destroy existing vaults (user can re-enable or click **Delete all**).
 3. **Hard limits:** Cap `HistoryVault` at `5,000` entries and `TransactionsVault` at `50,000` entries (oldest non-rule-protected transaction evicted first if cap is reached, with a non-blocking Settings notice if `Forever` nears the cap) to guarantee bounded disk size and sub-15 ms DPAPI operations.
 4. **Local Hide vs Phone:** `hidden_local` affects only AnyLeap's rendering. Dismissing a notification on Android does **not** delete persisted `history` or `transactions` within their retention window.
 

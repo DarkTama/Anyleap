@@ -1,0 +1,240 @@
+name: companion-emulator
+
+# The Companion walked on emulators against the stand-in PC (`dev_server`): one build job, then
+# one fresh emulator per part and Android version. Made-up data only: the logs and artifacts of
+# this workflow are public.
+on:
+  workflow_dispatch:
+    inputs:
+      apk:
+        description: 'Which build to walk: debug or release (empty: the word in scripts/emulator-walk/apk)'
+        required: false
+        default: ''
+
+concurrency:
+  # One group per commit: two people may walk different parts at the same time.
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the APK and the stand-in PC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      kind: ${{ steps.kind.outputs.kind }}
+      parts: ${{ steps.kind.outputs.parts }}
+      matrix: ${{ steps.kind.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The release run adds the part `extras`: what a shrunk build must still do.
+      - name: Decide which build to walk
+        id: kind
+        run: |
+          KIND="${{ inputs.apk }}"
+          [ -n "$KIND" ] || KIND=$(tr -d '[:space:]' < scripts/emulator-walk/apk)
+          case "$KIND" in debug|release) ;; *) echo "apk must be debug or release, not '$KIND'"; exit 1;; esac
+          PARTS='["photos","chosen","files","share","many"]'
+          [ "$KIND" = release ] && PARTS='["photos","chosen","files","share","many","extras","install"]'
+          MATRIX=$(python3 - "$PARTS" <<'PY'
+          import json, os, sys
+          parts = json.loads(sys.argv[1])
+          apis = [36, 34, 30]
+          entries = []
+          path = "scripts/emulator-walk/only"
+          if os.path.exists(path):
+              for raw in open(path):
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  p, a = line.split()
+                  if p not in parts:
+                      raise SystemExit(f"unknown part {p!r} for this build ({parts})")
+                  ai = int(a)
+                  if ai not in apis:
+                      raise SystemExit(f"unknown api {a!r} ({apis})")
+                  entries.append({"part": p, "api": ai})
+          if not entries:
+              entries = [{"part": p, "api": a} for a in apis for p in parts]
+          print(json.dumps(entries))
+          PY
+          )
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
+          echo "parts=$PARTS" >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the Companion APK
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./gradlew assembleDebug --no-daemon
+        working-directory: android-companion
+
+      # A throwaway key made here, with the same four variables the release workflow sets.
+      - name: Build the release APK
+        if: steps.kind.outputs.kind == 'release'
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/t.jks" -storepass throwaway1 -keypass throwaway1 -alias t -keyalg RSA -keysize 2048 -validity 2 -dname "CN=throwaway"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANYLEAP_ANDROID_KEYSTORE="$RUNNER_TEMP/t.jks" ANYLEAP_ANDROID_KEYSTORE_PASSWORD=throwaway1 ANYLEAP_ANDROID_KEY_ALIAS=t ANYLEAP_ANDROID_KEY_PASSWORD=throwaway1
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p ../walk-build/bundle
+          cp app/build/outputs/apk/release/app-release.apk ../walk-build/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk ../walk-build/bundle/companion.apk
+          cp app/build/outputs/apk/release/output-metadata.json ../walk-build/bundle/output-metadata.json
+        working-directory: android-companion
+
+      - name: Build the test sender app
+        run: mkdir -p walk-build && bash scripts/emulator-walk/sender/build.sh walk-build/sender.apk 34 && bash scripts/emulator-walk/sender/build.sh walk-build/sender36.apk 36 && bash scripts/emulator-walk/a11y/build.sh walk-build/a11y.apk
+
+      # tauri_build validates frontendDist, externalBin, and resource globs at compile time.
+      - name: Build the stand-in PC
+        run: |
+          mkdir -p dist src-tauri/binaries/dll src-tauri/binaries/vcam
+          touch dist/index.html
+          touch \
+            src-tauri/binaries/adb-x86_64-unknown-linux-gnu \
+            src-tauri/binaries/scrcpy-x86_64-unknown-linux-gnu \
+            src-tauri/binaries/scrcpy-server \
+            src-tauri/binaries/dll/placeholder.dll \
+            src-tauri/binaries/vcam/anyleap_vcam.dll \
+            src-tauri/binaries/placeholder.png
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --locked --message-format=json > build.json
+          python3 - <<'PY'
+          import json, shutil
+          for line in open("build.json"):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("executable"):
+                  print("artifact", m["target"]["name"], m["target"]["kind"], m.get("profile", {}).get("test"))
+                  if m["target"]["name"].startswith("anyleap") and m.get("profile", {}).get("test"):
+                      shutil.copy(m["executable"], "walk-build/dev-server")
+          PY
+          test -s walk-build/dev-server
+          cp android-companion/app/build/outputs/apk/debug/app-debug.apk walk-build/app-debug.apk
+
+      - name: Hand over the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: walk-build
+          path: walk-build/
+          if-no-files-found: error
+          retention-days: 3
+
+  walk:
+    name: ${{ matrix.part }} on API ${{ matrix.api }}
+    needs: build
+    env:
+      APK_KIND: ${{ needs.build.outputs.kind }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch the build
+        uses: actions/download-artifact@v4
+        with:
+          name: walk-build
+          path: walk-build
+
+      # The stand-in PC is a test binary of the desktop crate: it links the same shared libraries.
+      - name: Install the stand-in PC runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libxdo3 libayatana-appindicator3-1 librsvg2-2 ffmpeg
+
+      - name: Allow KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install the emulator and the system image
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p "$HOME/.android/avd"
+          echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "emulator" "platform-tools" "system-images;android-${{ matrix.api }};google_apis;x86_64" > /dev/null
+          echo no | avdmanager create avd -n walk -k "system-images;android-${{ matrix.api }};google_apis;x86_64" -d pixel_6 --force
+          CONFIG=$(find "$HOME" -path '*walk.avd/config.ini' | head -1)
+          printf 'disk.dataPartition.size=6G\nhw.ramSize=3072\n' >> "$CONFIG"
+
+      - name: Boot the emulator
+        timeout-minutes: 12
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          nohup emulator -avd walk -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on > emulator.log 2>&1 &
+          sleep 20
+          timeout 180 adb wait-for-device || { tail -40 emulator.log; exit 1; }
+          for i in $(seq 1 120); do
+            [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = "1" ] || { tail -40 emulator.log; exit 1; }
+          adb -s emulator-5554 shell getprop ro.build.version.sdk
+          adb -s emulator-5554 shell getprop ro.product.cpu.abilist
+
+      # The release build is installed by the desktop's own install code: missing, current, another key, newer.
+      # The debug build has another key and serves as the one that must be refused. The test starts from an
+      # emulator without the app and `adb uninstall` clears what it leaves.
+      - name: Install test of the desktop (release build)
+        if: matrix.part == 'extras'
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          chmod +x walk-build/dev-server
+          adb -s emulator-5554 uninstall dev.anyleap.companion || true
+          ANYLEAP_E2E_SERIAL=emulator-5554 ANYLEAP_ADB="$(command -v adb)" \
+            ANYLEAP_E2E_APK="$PWD/walk-build/bundle" ANYLEAP_E2E_OTHER_KEY_APK="$PWD/walk-build/app-debug.apk" \
+            walk-build/dev-server on_an_emulator_missing_to_current --ignored --nocapture
+          adb -s emulator-5554 uninstall dev.anyleap.companion || true
+
+      - name: Walk
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          chmod +x walk-build/dev-server
+          pip install --quiet pillow
+          export WALK_SENDER_APK="$PWD/walk-build/sender.apk" WALK_SENDER36_APK="$PWD/walk-build/sender36.apk" WALK_A11Y_APK="$PWD/walk-build/a11y.apk" WALK_BUNDLE_DIR="$PWD/walk-build/bundle" WALK_OTHER_KEY_APK="$PWD/walk-build/app-debug.apk"
+          bash scripts/emulator-walk/run.sh "walk-build/app-$APK_KIND.apk" walk-build/dev-server ${{ matrix.part }}
+
+      - name: Upload screenshots and the stand-in PC log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: walk-${{ env.APK_KIND }}-${{ matrix.part }}-api-${{ matrix.api }}
+          path: walk-out/
+          if-no-files-found: ignore

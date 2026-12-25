@@ -28,7 +28,6 @@ function memoryStore(initial: Record<string, unknown> = {}): KeyValueStore {
 describe("notificationStorage (SPEC-33 Phase 2)", () => {
   it("defaults to opt-in off, background capture off, 1y transaction retention, and 15 min window", () => {
     expect(DEFAULT_NOTIFICATION_STORAGE.historyEnabled).toBe(false);
-    expect(DEFAULT_NOTIFICATION_STORAGE.backgroundCapture).toBe(false);
     expect(DEFAULT_NOTIFICATION_STORAGE.transactionRetention).toBe("1y");
     expect(DEFAULT_NOTIFICATION_STORAGE.transferMatchWindowMinutes).toBe(15);
     expect(DEFAULT_NOTIFICATION_STORAGE.perApp).toEqual({});
@@ -75,7 +74,8 @@ describe("notificationStorage (SPEC-33 Phase 2)", () => {
     });
 
     expect(normalized.historyEnabled).toBe(true);
-    expect(normalized.backgroundCapture).toBe(true);
+    // A switch saved by an older version is dropped, the rest loads.
+    expect(normalized).not.toHaveProperty("backgroundCapture");
     expect(normalized.transactionRetention).toBe("2y");
     expect(normalized.transferMatchWindowMinutes).toBe(60);
     expect(normalized.largeIncomeThresholdByCurrency).toEqual({ IDR: 1_000_000 });

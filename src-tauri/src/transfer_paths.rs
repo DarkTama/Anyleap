@@ -306,7 +306,10 @@ pub fn set_transfer_folders(
     receive_dir: Option<String>,
     phone_upload_dir: String,
 ) -> Result<(), String> {
-    set_config(receive_dir, &phone_upload_dir)
+    set_config(receive_dir, &phone_upload_dir)?;
+    // The folder the user chose may hold a crash leftover of sharing from an earlier run.
+    crate::phone_link::transfers::clean_configured_folder();
+    Ok(())
 }
 
 #[tauri::command]

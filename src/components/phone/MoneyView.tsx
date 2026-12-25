@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, AlertCircle, Settings, Wallet } from "lucide-react";
+import { useDayRollover } from "@/lib/useDayRollover";
 import {
   MONEY_SOURCE_TYPE_LABELS,
   type MoneySourceType,
@@ -17,21 +18,28 @@ import {
   formatMinorAmount,
   formatMoneyTimestamp,
   getSubAccountDisplayLabel,
-  isMoneySetupActive,
+  moneyPendingLine,
+  moneyStatusLine,
+  needsMoneySetup,
   pickPrimaryCurrency,
   type MoneyDirectionFilter,
   type MoneyPeriod,
 } from "@/lib/moneySummary";
 import { optionClass, selectClass } from "@/lib/styles";
 import {
+  onPhoneLinkMoney,
   onPhoneNotifications,
   phoneApplyTransactionCorrection,
   phoneGetTransactions,
+  phoneLinkMoneyAdd,
+  phoneLinkMoneyStatus,
   phoneResolveLiabilityEvent,
+  type PhoneMoneyStatus,
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import type { MoneyVaultSnapshot, TxClassification } from "@/types/phone";
 import { AppAvatar } from "./AppAvatar";
+import { OlderMoneyCard } from "./OlderMoneyCard";
 
 const INITIAL_VISIBLE_ROWS = 50;
 const REFRESH_INTERVAL_MS = 15_000;
@@ -73,10 +81,17 @@ function sourceTypeLabel(sourceType: MoneySourceType): string {
 export interface MoneyViewProps {
   hwSerial?: string | null;
   isOffline?: boolean;
+  /** A Companion is connected: Money sources are chosen in it, on the phone. */
+  companion?: boolean;
   onOpenSettings?: () => void;
 }
 
-export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: MoneyViewProps) {
+export function MoneyView({
+  hwSerial,
+  isOffline = false,
+  companion = false,
+  onOpenSettings,
+}: MoneyViewProps) {
   const notificationStorage = useAppStore((s) => s.notificationStorage);
   const vaultError = useAppStore((s) => s.vaultError);
 
@@ -84,19 +99,38 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [period, setPeriod] = useState<MoneyPeriod>("month");
+  // Totals are taken from the clock at each render: render again when the date changes.
+  const [, setDay] = useState(0);
+  useDayRollover(() => setDay((n) => n + 1));
   const [selectedCurrency, setSelectedCurrency] = useState<string | null>(null);
   const [directionFilter, setDirectionFilter] = useState<MoneyDirectionFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_ROWS);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
 
-  const setupActive = isMoneySetupActive(notificationStorage);
+  // What the phone's Companion says about its Money. Rows from the phone are shown whether or
+  // not this PC has Money sources of its own.
+  // Kept with the serial it answers for: `status` stays null when the question failed.
+  const [answer, setAnswer] = useState<{
+    serial: string;
+    status: PhoneMoneyStatus | null;
+  } | null>(null);
+  const link = answer && answer.serial === hwSerial ? answer.status : null;
+  const linkSettled = !hwSerial || answer?.serial === hwSerial;
+  // Likewise for the rows: the serial they have been loaded for.
+  const [loadedFor, setLoadedFor] = useState<string | null>();
+  const settled = loadedFor === (hwSerial ?? null);
+
+  const loadLink = useCallback(async () => {
+    if (!hwSerial) return;
+    try {
+      setAnswer({ serial: hwSerial, status: await phoneLinkMoneyStatus(hwSerial) });
+    } catch {
+      setAnswer({ serial: hwSerial, status: null });
+    }
+  }, [hwSerial]);
 
   const loadSnapshot = useCallback(async () => {
-    if (!setupActive) {
-      setSnapshot(EMPTY_SNAPSHOT);
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
@@ -108,16 +142,18 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       setError(String(e));
     } finally {
       setLoading(false);
+      setLoadedFor(hwSerial ?? null);
     }
-  }, [setupActive, hwSerial]);
+  }, [hwSerial]);
 
   useEffect(() => {
     void loadSnapshot();
-  }, [loadSnapshot]);
+    void loadLink();
+  }, [loadSnapshot, loadLink]);
 
   useEffect(() => {
-    if (!setupActive) return;
     let unlisten: (() => void) | undefined;
+    let unlistenLink: (() => void) | undefined;
     let cancelled = false;
 
     void onPhoneNotifications(() => {
@@ -131,6 +167,18 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       })
       .catch(() => {});
 
+    // A batch from the phone, or the link coming or going.
+    void onPhoneLinkMoney((what) => {
+      if (cancelled) return;
+      if (what === "data") void loadSnapshot();
+      void loadLink();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenLink = fn;
+      })
+      .catch(() => {});
+
     const timer = setInterval(() => {
       void loadSnapshot();
     }, REFRESH_INTERVAL_MS);
@@ -139,8 +187,25 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
       cancelled = true;
       clearInterval(timer);
       if (unlisten) unlisten();
+      if (unlistenLink) unlistenLink();
     };
-  }, [setupActive, loadSnapshot]);
+  }, [loadSnapshot, loadLink]);
+
+  // Only once both answers are in, so a phone's Money is never preceded by the setup page.
+  const showSetup =
+    settled &&
+    linkSettled &&
+    !error &&
+    link?.state !== "waiting" &&
+    // Turned off on the phone: there is nothing to set up here.
+    link?.state !== "notSent" &&
+    needsMoneySetup(
+      notificationStorage,
+      snapshot.transactions.length + snapshot.liabilityEvents.length,
+      link?.phoneHasSources ?? false,
+    );
+  const linkLine = link ? moneyStatusLine(link) : null;
+  const pendingLine = moneyPendingLine(link?.pending);
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_ROWS);
@@ -166,8 +231,10 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
         period,
         notificationStorage.largeIncomeThresholdByCurrency,
         nowMs,
+        snapshot.phoneLargeIncomeById,
       ),
     [
+      snapshot.phoneLargeIncomeById,
       snapshot.transactions,
       activeCurrency,
       period,
@@ -247,6 +314,15 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     }
   };
 
+  const addOlder = async () => {
+    if (!hwSerial) return;
+    try {
+      await phoneLinkMoneyAdd(hwSerial);
+    } finally {
+      await Promise.all([loadLink(), loadSnapshot()]);
+    }
+  };
+
   const handleDismissBillPaid = async (eventId: string) => {
     setBusyRowId(eventId);
     setError(null);
@@ -267,7 +343,7 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     </footer>
   );
 
-  if (!setupActive) {
+  if (showSetup) {
     return (
       <div className="flex flex-1 flex-col justify-between gap-4 p-4">
         <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-ink-700 bg-ink-900 p-8 text-center">
@@ -276,11 +352,15 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
             Set up Money tracking
           </h2>
           <p className="mt-1.5 max-w-md text-xs text-text-muted">
-            {!notificationStorage.historyEnabled
+            {companion
+              ? link?.state === "tooOld"
+                ? linkLine
+                : "Choose your Money sources in the Companion app on the phone. Its transactions then show up here."
+              : !notificationStorage.historyEnabled
               ? "Notification persistence is currently turned off. Enable saving notifications and mark at least one banking or wallet app as a Money source to track spending and income locally."
               : "No apps have an active Money source yet. Enable a Bank, E-wallet, Paylater, or Credit card source in Settings to start tracking."}
           </p>
-          {onOpenSettings && (
+          {onOpenSettings && !companion && (
             <button
               type="button"
               onClick={onOpenSettings}
@@ -300,6 +380,19 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
     <div className="flex flex-1 flex-col gap-4 p-4">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-end gap-3">
+        {linkLine && (
+          <span
+            data-testid="money-link-status"
+            className="mr-auto text-xs text-text-muted"
+          >
+            {linkLine}
+          </span>
+        )}
+        {pendingLine && (
+          <span data-testid="money-pending" className="text-xs text-status-warning">
+            {pendingLine}
+          </span>
+        )}
         {isOffline && <span className="text-xs text-text-muted">Offline</span>}
         <div className="flex flex-wrap items-center gap-2">
           {snapshot.currencies.length > 1 && (
@@ -373,6 +466,15 @@ export function MoneyView({ hwSerial, isOffline = false, onOpenSettings }: Money
           )}
         </div>
       )}
+
+      {/* Keyed by phone, so one phone's error is never shown under another. */}
+      <OlderMoneyCard
+        key={hwSerial}
+        count={link?.older ?? 0}
+        refused={link?.olderRefused ?? 0}
+        adding={link?.adding ?? false}
+        onAdd={addOlder}
+      />
 
       {/* Three summary cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

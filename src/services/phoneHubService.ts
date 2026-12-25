@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { OpenAppResult } from "@/lib/types";
 import type { NotificationStorageSettings } from "@/lib/notificationStorage";
 import { resolveSelectedLaunchSettings } from "@/lib/modeActions";
+import type { GalleryState } from "@/lib/galleryState";
 import type {
   Album,
   Conversation,
@@ -14,7 +15,6 @@ import type {
   MoneyVaultSnapshot,
   PhoneApp,
   PhoneAudioStateEvent,
-  PhoneHubSection,
   PhoneMessagesUpdatedEvent,
   PhoneNotificationsEvent,
   PhoneOverview,
@@ -24,17 +24,12 @@ import type {
   VaultStatus,
 } from "@/types/phone";
 
-export const phoneHubWatch = (serial: string, sections: PhoneHubSection[]) =>
-  invoke<void>("phone_hub_watch", { serial, sections });
+/** Ask for the notification list the phone's Companion last sent, again. */
+export const phoneRepublishNotifications = (serial: string) =>
+  invoke<void>("phone_link_republish", { serial });
 
-export const phoneHubUnwatch = (serial: string) =>
-  invoke<void>("phone_hub_unwatch", { serial });
-
-export const phoneGetOverview = (serial: string, refresh = false) =>
-  invoke<PhoneOverview>("phone_get_overview", { serial, refresh });
-
-export const phoneHubSetSettings = (notificationPollSecs: number) =>
-  invoke<void>("phone_hub_set_settings", { notificationPollSecs });
+export const phoneGetOverview = (serial: string) =>
+  invoke<PhoneOverview>("phone_get_overview", { serial });
 
 export const phoneListApps = (serial: string, refresh = false) =>
   invoke<PhoneApp[]>("phone_list_apps", { serial, refresh });
@@ -76,6 +71,44 @@ export const phoneMediaThumbnail = (serial: string, id: string) =>
 export const phoneOpenMedia = (serial: string, id: string) =>
   invoke<void>("phone_open_media", { serial, id });
 
+/** Puts one item on the clipboard; `name` is what the copied file is called. */
+export const phoneCopyMedia = (serial: string, id: string, name: string) =>
+  invoke<void>("phone_copy_media", { serial, id, name });
+
+/** Which road the Gallery takes for this phone and what the phone allows. */
+export const phoneGalleryState = (serial: string) =>
+  invoke<GalleryState>("phone_gallery_state", { serial });
+
+/** Saves into `dest` (a folder) or the receive folder. */
+export const phoneSaveMedia = (serial: string, id: string, dest: string | null) =>
+  invoke<{ savedPath: string; fallbackFrom: string | null }>("phone_save_media", {
+    serial,
+    id,
+    dest,
+  });
+
+export const phoneCancelMedia = (serial: string, id: string) =>
+  invoke<boolean>("phone_cancel_media", { serial, id });
+
+/** An app's icon from the Companion as a `data:` url, or null. */
+export const phoneAppIcon = (serial: string, packageName: string) =>
+  invoke<string | null>("phone_app_icon", { serial, package: packageName });
+
+/** What the phone allows, or its list, changed. */
+export const onPhoneLinkMedia = (cb: () => void): Promise<UnlistenFn> =>
+  listen("phone-link-media", () => cb());
+
+export interface MediaProgress {
+  deviceId: string;
+  id: string;
+  state: "running" | "saved" | "failed" | "cancelled";
+  done: number;
+  size: number | null;
+}
+
+export const onPhoneLinkMediaProgress = (cb: (p: MediaProgress) => void): Promise<UnlistenFn> =>
+  listen<MediaProgress>("phone-link-media-progress", (e) => cb(e.payload));
+
 export const phoneAudioStart = (serial: string) =>
   invoke<void>("phone_audio_start", { serial });
 
@@ -110,6 +143,10 @@ export const phoneGetVaultStatus = () =>
 export const phoneGetSavedNotificationDevices = () =>
   invoke<string[]>("phone_get_saved_notification_devices");
 
+/** The phones with saved notifications on this PC, whatever its own switch says. */
+export const phoneGetSavedHistoryDevices = () =>
+  invoke<string[]>("phone_get_saved_history_devices");
+
 export const phoneGetSavedNotificationPackages = () =>
   invoke<string[]>("phone_get_saved_notification_packages");
 
@@ -140,6 +177,47 @@ export const phoneDeleteAppNotificationData = (
 
 export const phoneDeleteAllNotificationData = () =>
   invoke<DeleteResult>("phone_delete_all_notification_data");
+
+/** What the Companion's Money sync looks like for the phone behind a serial. */
+export interface PhoneMoneyStatus {
+  state: "none" | "tooOld" | "notSent" | "waiting" | "synced" | "offline" | "noSources";
+  phoneName: string | null;
+  lastBatchMs: number | null;
+  /** The phone has Money sources set up. */
+  phoneHasSources: boolean;
+  /** Apps the phone reads for Money; `null` until its settings are known. */
+  sourceApps?: number | null;
+  /** Corrections made on this PC that the phone has not taken yet. */
+  pending: number;
+  /** Rows only this PC has that can be added to the phone now. */
+  older?: number;
+  /** Rows only this PC has that the phone cannot take. */
+  olderRefused?: number;
+  /** They are being sent. */
+  adding?: boolean;
+}
+
+export const phoneLinkMoneyStatus = (serial: string) =>
+  invoke<PhoneMoneyStatus>("phone_link_money_status", { serial });
+
+/** Adds the rows only this PC has to the phone; rejects with what to tell the user. */
+export const phoneLinkMoneyAdd = (serial: string) =>
+  invoke<void>("phone_link_money_add", { serial });
+
+/**
+ * Something about the phone's Money changed: `"data"` when its rows in this PC's vault did,
+ * `"link"` when the phone came or went. Latency samples are not a change.
+ */
+export const onPhoneLinkMoney = (cb: (what: "data" | "link") => void): Promise<UnlistenFn> =>
+  Promise.all([
+    listen("phone-link-money", () => cb("data")),
+    listen<{ rttMs?: number | null }>("phone-link-status", (e) => {
+      if (e.payload?.rttMs == null) cb("link");
+    }),
+  ]).then(([a, b]) => () => {
+    a();
+    b();
+  });
 
 export const phoneGetTransactions = (params?: {
   hwSerial?: string | null;

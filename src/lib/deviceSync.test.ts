@@ -21,6 +21,7 @@ import {
   shouldReuseRecentDeviceSync,
   syncDevicesAndMigrate,
 } from "./deviceSync";
+import { MSG_NEEDS_REPAIR, MSG_UNREACHABLE } from "./deviceStatus";
 import { discoverWireless, listDevices, reconnectWireless } from "./tauri";
 import type { SavedDevice } from "./types";
 
@@ -134,6 +135,44 @@ describe("deviceSync", () => {
     expect(setErrorSpy.mock.calls[0][0]).toContain("Could not start ADB server on port 5037");
   });
 
+  it("does not ask to pair again while the Companion says wireless debugging is off", async () => {
+    const phone = (wifi_enabled: boolean) => ({
+      serial: "companion-abc",
+      hw_serial: "HW1",
+      state: "companion",
+      model: "Model",
+      product: null,
+      companion: {
+        deviceId: "abc",
+        name: "Phone",
+        connected: true,
+        rttMs: 5,
+        debug: { usb_enabled: false, wifi_enabled, adb_notice: false, wifi_port: null, foreign: false },
+        foreignAdb: false,
+        linkQuestion: null,
+      },
+    });
+    const saved: SavedDevice = { id: "HW1", hw_serial: "HW1", label: "Phone", host: "10.0.0.2", port: 1, lastSerial: "10.0.0.2:1" };
+    vi.mocked(discoverWireless).mockResolvedValue([]);
+    vi.mocked(reconnectWireless).mockResolvedValue({
+      status: "needs_repair", serial: null, hwSerial: "HW1", host: null, port: null,
+      message: MSG_NEEDS_REPAIR,
+    });
+
+    useAppStore.setState({ devices: [phone(false)], savedDevices: [saved] });
+    await reconnectSavedDevice(saved);
+    expect(useAppStore.getState().repairNeeded).toEqual({});
+    expect(useAppStore.getState().error).toContain("Wireless debugging is off");
+
+    // With debugging on it stays a pairing problem, until the phone says it was switched off.
+    useAppStore.setState({ devices: [phone(true)] });
+    await reconnectSavedDevice(saved);
+    expect(useAppStore.getState().repairNeeded.HW1).toBe(MSG_NEEDS_REPAIR);
+    vi.mocked(listDevices).mockResolvedValue([phone(false)]);
+    await syncDevicesAndMigrate(undefined, undefined, { force: true });
+    expect(useAppStore.getState().repairNeeded).toEqual({});
+  });
+
   it("shouldReuseRecentDeviceSync enforces cooldown window unless forced", () => {
     expect(shouldReuseRecentDeviceSync(null, 5000)).toBe(false);
     expect(shouldReuseRecentDeviceSync(1000, 1000)).toBe(true);
@@ -159,5 +198,66 @@ describe("deviceSync", () => {
 
     await refreshAndReconnectDevices({ silentRepair: true, force: true });
     expect(listDevices).toHaveBeenCalledTimes(3);
+  });
+
+  describe("unreachable and refused", () => {
+    const saved: SavedDevice = {
+      id: "HW1", hw_serial: "HW1", label: "Phone", host: "10.0.0.2", port: 1, lastSerial: "10.0.0.2:1",
+    };
+    const result = (status: "needs_repair" | "unreachable") => ({
+      status, serial: null, hwSerial: "HW1", host: null, port: null, message: null,
+    });
+    const companion = (connected: boolean) => ({
+      serial: "companion-abc", hw_serial: "HW1", state: "companion", model: "Model", product: null,
+      companion: {
+        deviceId: "abc", name: "Phone", connected, rttMs: null, debug: null,
+        foreignAdb: false, linkQuestion: null,
+      },
+    });
+
+    it("says nothing when a background reconnect cannot reach the phone", async () => {
+      vi.mocked(reconnectWireless).mockResolvedValue(result("unreachable"));
+      await reconnectSavedDevice(saved, { silent: true, skipSync: true });
+      expect(useAppStore.getState().repairNeeded).toEqual({});
+      expect(useAppStore.getState().error).toBeNull();
+    });
+
+    it("tells a user action that the phone is not reachable, without a pairing flag", async () => {
+      vi.mocked(reconnectWireless).mockResolvedValue(result("unreachable"));
+      const res = await reconnectSavedDevice(saved, { silent: false, skipSync: true });
+      expect(res.status).toBe("unreachable");
+      expect(useAppStore.getState().error).toBe(MSG_UNREACHABLE);
+      expect(useAppStore.getState().repairNeeded).toEqual({});
+    });
+
+    it("does not call a failed adb command a pairing problem", async () => {
+      vi.mocked(reconnectWireless).mockRejectedValue("adb server did not start");
+      const res = await reconnectSavedDevice(saved, { silent: true });
+      expect(res.status).toBe("unreachable");
+      expect(useAppStore.getState().repairNeeded).toEqual({});
+    });
+
+    it("clears a stored flag when the phone's Companion connects after the failed reconnect", async () => {
+      useAppStore.setState({ savedDevices: [saved] });
+      vi.mocked(reconnectWireless).mockResolvedValue(result("needs_repair"));
+      await reconnectSavedDevice(saved, { silent: true, skipSync: true });
+      expect(useAppStore.getState().repairNeeded.HW1).toBe(MSG_NEEDS_REPAIR);
+
+      useAppStore.getState().setDevices([companion(false)]);
+      expect(useAppStore.getState().repairNeeded.HW1).toBe(MSG_NEEDS_REPAIR);
+      useAppStore.getState().setDevices([companion(true)]);
+      expect(useAppStore.getState().repairNeeded).toEqual({});
+    });
+
+    it("keeps showing a real refusal while the Companion stays connected", async () => {
+      useAppStore.setState({ savedDevices: [saved], devices: [companion(true)] });
+      vi.mocked(reconnectWireless).mockResolvedValue(result("needs_repair"));
+      await reconnectSavedDevice(saved, { silent: true, skipSync: true });
+      useAppStore.getState().setDevices([companion(true)]);
+      vi.mocked(listDevices).mockResolvedValue([companion(true)]);
+      vi.mocked(discoverWireless).mockResolvedValue([]);
+      await syncDevicesAndMigrate(undefined, undefined, { force: true });
+      expect(useAppStore.getState().repairNeeded.HW1).toBe(MSG_NEEDS_REPAIR);
+    });
   });
 });

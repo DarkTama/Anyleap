@@ -17,7 +17,6 @@ vi.mock("@/lib/tauri", () => ({
   setScrollFeel: vi.fn(async () => null),
   setMirrorOverlayHole: vi.fn(async () => {}),
   showMainWindow: vi.fn(async () => {}),
-  getPhoneToggles: vi.fn(async () => ({ wifi: false, bluetooth: false, dnd: false })),
   getCallActive: vi.fn(async () => false),
   listSessions: vi.fn(async () => []),
   getVcamStatus: vi.fn(async () => ({

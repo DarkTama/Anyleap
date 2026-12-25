@@ -32,3 +32,7 @@ Thumbs.db
 # pnpm (project uses npm; CI runs npm ci)
 pnpm-lock.yaml
 pnpm-workspace.yaml
+
+# Signing keys never belong in the repository
+*.jks
+*.keystore

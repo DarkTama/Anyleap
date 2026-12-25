@@ -219,6 +219,9 @@ import {
   resolveDeviceTarget,
   decideWirelessReconnect,
   MSG_NEEDS_REPAIR,
+  MSG_UNREACHABLE,
+  adbActionMessage,
+  isAuthConnectError,
 } from "./deviceStatus";
 import type { MdnsService } from "./types";
 
@@ -425,5 +428,27 @@ describe("hw_serial grouping, migration, and wireless reconnect", () => {
       kind: "needs_repair",
       message: MSG_NEEDS_REPAIR,
     });
+  });
+});
+
+describe("unreachable is not a pairing problem", () => {
+  it("does not read the unreachable text as an authentication error", () => {
+    expect(isAuthConnectError(MSG_UNREACHABLE)).toBe(false);
+    expect(isAuthConnectError(MSG_NEEDS_REPAIR)).toBe(true);
+  });
+
+  it("has nothing to pair when there is no endpoint to try", () => {
+    expect(decideWirelessReconnect({ hw_serial: "HW1", host: "", port: 0 }, [], [])).toEqual({
+      kind: "unreachable",
+    });
+  });
+
+  it("says a vanished wireless device is unreachable and leaves other errors alone", () => {
+    expect(adbActionMessage("error: device '10.0.0.2:5555' not found", "10.0.0.2:5555")).toBe(
+      MSG_UNREACHABLE,
+    );
+    expect(adbActionMessage("error: device offline", "10.0.0.2:5555")).toBe(MSG_UNREACHABLE);
+    expect(adbActionMessage("error: device offline", "R58M123")).toBe("error: device offline");
+    expect(adbActionMessage("no such camera", "10.0.0.2:5555")).toBe("no such camera");
   });
 });
