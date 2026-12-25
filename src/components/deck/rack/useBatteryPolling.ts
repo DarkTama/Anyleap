@@ -71,7 +71,8 @@ export function useBatteryPolling(
           try {
             const info = await getBatteryInfo(dev.serial);
             if (!cancelled) {
-              raiseBatteryAlert(dev, info, batteryAlerts);
+              // A connected Companion reports every change itself.
+              if (!dev.companion?.connected) raiseBatteryAlert(dev, info, batteryAlerts);
               setBatteryInfo(dev.serial, info);
             }
           } catch {

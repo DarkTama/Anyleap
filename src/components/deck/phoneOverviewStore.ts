@@ -8,7 +8,7 @@ import type { PhoneOverview } from "@/types/phone";
 
 /**
  * Subscribes to `phone-overview` backend events, mounted once by the app: stores them in the
- * shared Phone Hub store, and raises the battery alerts of phones adb does not reach.
+ * shared Phone Hub store, and raises the battery alerts of these phones, whichever tab is open.
  */
 export function usePhoneOverviewListener(): void {
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
@@ -22,7 +22,7 @@ export function usePhoneOverviewListener(): void {
       const { devices, appPrefs } = useAppStore.getState();
       const dev = devices.find((d) => d.serial === payload.serial);
       const battery = payload.overview.battery;
-      if (dev?.state !== "companion" || battery?.level == null) return;
+      if (!dev || battery?.level == null) return;
       raiseBatteryAlert(
         dev,
         { level: battery.level, charging: Boolean(battery.charging) },

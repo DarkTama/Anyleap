@@ -281,6 +281,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] (2026-12-24) Docs sync (README, CONTEXT, PLAN/BACKLOG, privacy audit, manual checklist)
 - [x] (2026-12-25) Security review of the whole branch, desktop and Android: nothing high. Two medium (a QR code paired without asking, a 48-bit code) and three low findings (declared ids on the phone link and between PCs, any file type through Gallery Save) are fixed in `2531f4d`, `4cdefb8`, `ac2e9ee`. Not reviewed: the Money modules, `phone_hub/messages.rs`, most of `vault.rs`, `secure_watch.rs`, KVM hooks, input, monitors and clipboard, parts of the link client and file transfer, several Android platform files, third-party dependencies
 - [x] (2026-12-25) Money was missing on a PC that had never seen the phone over `adb` (found by the maintainer on the second PC): the Phone tab still hid it there, although the phone's Money is stored under the Companion's own id. The view no longer calls such a connected phone "Offline" either. On that PC saving notification data must be on (off by default). Unit tests only so far
+- [x] (2026-12-25) Audit of what a phone without `adb` was still refused, on a PC that never had it on `adb` and on one where `adb` is off. Fixed: app pins (they also follow the phone once it is linked), the Settings app picker, battery alerts (from the Companion, whichever tab is open), Do Not Disturb in the command palette, nicknames, the Activity list and an `adb` hint on the Devices tab, wording that still named `adb`. A test now fails when a new `phone_` command is not decided for such a phone
+- [ ] (unverified) The same on a real PC that has never had the phone on `adb`: Money fills after saving is turned on, a pin stays after a restart, the Settings app list fills, a battery alert appears at 20%, Do Not Disturb works from the command palette
 - [ ] Final PR to `main`
 
 ### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)
@@ -290,7 +292,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Do Not Disturb: the card, the control bar and the command palette switch it through the Companion
 
 ### v2
-- [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (`StreamKind::VideoH264`)
+- [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (SPEC-35 §4.4; nothing is reserved in code yet)
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
 

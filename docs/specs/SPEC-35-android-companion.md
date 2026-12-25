@@ -84,8 +84,10 @@ Anyleap/
 - On the PC: DPAPI (ADR-0007).
 - **Android auto-backup and device-transfer backup are disabled for Companion data.**
 
-### 4.4 Reserved v2 Video Framing (`StreamKind::VideoH264`)
-- `anyleap-proto` reserves `StreamKind::VideoH264` with the exact `[pts_flags: u64 BE][size: u32 BE][H.264 Annex-B]` packet framing used by `src-tauri/src/vcam/scrcpy_stream.rs`, allowing v2 `Camera2`/`MediaCodec` webcam streaming to plug into `mf_decoder.rs` → `anyleap_vcam.dll` (SPEC-32).
+### 4.4 Video framing planned for v2
+- Nothing is reserved in code yet. Each transfer on the phone link is its own stream with a tagged head (`FromPhone` / `FromPc` in `crates/anyleap-proto/src/transfer.rs`), so v2 adds a video head there and raises the protocol version; an older peer is never sent one.
+- Planned packets: `[pts_flags: u64 BE][size: u32 BE][H.264 Annex-B]`, the framing `src-tauri/src/vcam/scrcpy_stream.rs` already reads, so `Camera2`/`MediaCodec` video can feed `mf_decoder.rs` → `anyleap_vcam.dll` (SPEC-32). Still to do on the PC: that reader is tied to a TCP socket opened over `adb`.
+- The Devices tab gives a phone without `adb` no launch controls; v2 adds the ones that no longer need it.
 
 ---
 

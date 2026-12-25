@@ -209,11 +209,27 @@ describe("battery alerts from pushed Overviews", () => {
     expect(sent).toHaveBeenCalledTimes(2);
   });
 
-  it("leaves a phone on adb to the adb check", async () => {
-    const id = "bbbbbbbbbbbbbbbb";
-    useAppStore.setState({ devices: [phone("HW2", { state: "device", serial: "USB2" }, id)] });
+  it.each([
+    ["is on adb too", "device", "bbbbbbbbbbbbbbbb"],
+    ["is still listed as offline after a reconnect", "offline", "cccccccccccccccc"],
+  ])("alerts for a phone that %s", async (_name, state, id) => {
+    useAppStore.setState({ devices: [phone(`HW-${id}`, { state, serial: `USB-${id}` }, id)] });
     await render(<Listener />);
-    await push("USB2", 10);
+    await push(`USB-${id}`, 10);
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a phone with a connected Companion out of the adb alerts", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_battery_info") return { level: 10, charging: false };
+      throw new Error(`no answer for ${cmd}`);
+    });
+    const id = "dddddddddddddddd";
+    const onAdb = phone("HW4", { state: "device", serial: "USB4" }, id);
+    useAppStore.setState({ devices: [onAdb], appPrefs: { ...useAppStore.getState().appPrefs, batteryAlerts: true } });
+    await render(<DeviceRack selectedSerial="USB4" onSelectDevice={() => {}} />);
+    expect(useAppStore.getState().batteryMap.USB4?.level).toBe(10);
     expect(sent).not.toHaveBeenCalled();
   });
 });
