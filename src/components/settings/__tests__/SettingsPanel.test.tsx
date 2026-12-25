@@ -805,7 +805,10 @@ describe("relabelled controls keep writing the same stored key", () => {
 
     // No internal Phase jargon in the General section
     expect(el.textContent).not.toContain("Phase 3");
-    expect(el.textContent).toContain("Money tracking is coming in a later update");
+    expect(el.textContent).not.toContain("coming in a later update");
+    expect(el.textContent).toContain(
+      "Money sources and limits for a phone with the Companion are set on the phone. These settings cover only what this PC reads itself.",
+    );
 
     // Configured row appears first with expanded Money sources (0)
     const configuredSection = el.querySelector('[data-app-section="configured"]')!;

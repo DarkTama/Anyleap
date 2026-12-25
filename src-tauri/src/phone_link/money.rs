@@ -464,15 +464,13 @@ fn rewrite_links(
     }
 }
 
-/// The PC's retention and cap after rows came in; forgets phone ids that went with them.
-pub fn trim(
-    vault: &mut TransactionsVault,
-    sync: &mut PhoneMoneySync,
-    retention: TransactionRetention,
-    now_ms: i64,
-) -> bool {
-    let mut changed = prune_expired_transactions(vault, retention, now_ms);
-    changed |= enforce_transactions_capacity(vault);
+/// The cap after rows came in; forgets phone ids that went with them.
+pub fn trim(vault: &mut TransactionsVault, sync: &mut PhoneMoneySync) -> bool {
+    let changed = enforce_transactions_capacity(vault);
+    forget_dead_ids(vault, sync) || changed
+}
+
+fn forget_dead_ids(vault: &TransactionsVault, sync: &mut PhoneMoneySync) -> bool {
     let alive: HashSet<&str> = vault
         .transactions
         .iter()
@@ -481,7 +479,34 @@ pub fn trim(
         .collect();
     let known = sync.from_phone.len();
     sync.from_phone.retain(|id| alive.contains(id.as_str()));
-    changed || sync.from_phone.len() != known
+    sync.from_phone.len() != known
+}
+
+/// Age the rows out, each by the retention of whoever owns it: a phone's rows by what that
+/// phone last said (nothing is removed until it has), this PC's own by `pc`.
+pub fn prune_by_owner(
+    vault: &mut TransactionsVault,
+    syncs: &mut PhoneSyncs,
+    pc: TransactionRetention,
+    now_ms: i64,
+) -> bool {
+    let mut changed =
+        without_phone_rows(vault, syncs, |v| prune_expired_transactions(v, pc, now_ms));
+    for sync in syncs.values_mut() {
+        let Some(keep) = sync.config.as_ref().map(|c| c.retention) else {
+            continue;
+        };
+        if keep == TransactionRetention::Forever {
+            continue;
+        }
+        changed |= with_rows(
+            vault,
+            |id| sync.from_phone.contains(id),
+            |v| prune_expired_transactions(v, keep, now_ms),
+        );
+        forget_dead_ids(vault, sync);
+    }
+    changed
 }
 
 /// What storing a batch came to.
@@ -513,7 +538,6 @@ pub fn store_batch(
     sync: &mut PhoneMoneySync,
     batch: MoneyBatch,
     names: &Names,
-    retention: TransactionRetention,
     now_ms: i64,
 ) -> Stored {
     let batch = cap_batch(batch);
@@ -534,7 +558,7 @@ pub fn store_batch(
     for op in sync.pending.clone() {
         overlay(vault, &op);
     }
-    let trimmed = trim(vault, sync, retention, now_ms);
+    let trimmed = trim(vault, sync);
     Stored {
         ask: (batch.more || had_rows || went_down).then(|| (sync.epoch.clone(), sync.seq)),
         changed: had_rows || moved || trimmed,
@@ -599,17 +623,26 @@ pub fn without_phone_rows<R>(
     if phone.is_empty() {
         return f(vault);
     }
-    let (tx_phone, tx_own): (Vec<_>, Vec<_>) = std::mem::take(&mut vault.transactions)
+    with_rows(vault, |id| !phone.contains(id), f)
+}
+
+/// Run `f` on the rows `mine` picks, and only those. The others are put back afterwards.
+fn with_rows<R>(
+    vault: &mut TransactionsVault,
+    mine: impl Fn(&str) -> bool,
+    f: impl FnOnce(&mut TransactionsVault) -> R,
+) -> R {
+    let (tx_mine, tx_rest): (Vec<_>, Vec<_>) = std::mem::take(&mut vault.transactions)
         .into_iter()
-        .partition(|t| phone.contains(t.id.as_str()));
-    let (ev_phone, ev_own): (Vec<_>, Vec<_>) = std::mem::take(&mut vault.liability_events)
+        .partition(|t| mine(&t.id));
+    let (ev_mine, ev_rest): (Vec<_>, Vec<_>) = std::mem::take(&mut vault.liability_events)
         .into_iter()
-        .partition(|e| phone.contains(e.id.as_str()));
-    vault.transactions = tx_own;
-    vault.liability_events = ev_own;
+        .partition(|e| mine(&e.id));
+    vault.transactions = tx_mine;
+    vault.liability_events = ev_mine;
     let out = f(vault);
-    vault.transactions.extend(tx_phone);
-    vault.liability_events.extend(ev_phone);
+    vault.transactions.extend(tx_rest);
+    vault.liability_events.extend(ev_rest);
     out
 }
 

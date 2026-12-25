@@ -918,14 +918,18 @@ export function GeneralSection({ show }: { show: ShowFn }) {
             />
           )}
 
+          {(show("N-04") || show("N-05") || show("N-06") || show("N-07")) && (
+            <p className="border-t border-ink-700 pt-3 text-[11px] leading-snug text-text-muted">
+              Money sources and limits for a phone with the Companion are set on the phone. These
+              settings cover only what this PC reads itself.
+            </p>
+          )}
+
           {show("N-04") && (
             <div className="space-y-2.5 border-t border-ink-700 pt-3">
               <div>
                 <div className="text-sm text-text-strong">{entry("N-04").label}</div>
                 <p className="text-[11px] leading-snug text-text-muted">{entry("N-04").helper}</p>
-                <p className="mt-1 text-[11px] leading-snug text-text-muted">
-                  Transactions only saves nothing yet. Money tracking is coming in a later update.
-                </p>
               </div>
 
               <div className="relative">

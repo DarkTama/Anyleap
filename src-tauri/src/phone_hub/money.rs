@@ -39,6 +39,9 @@ pub struct MoneyVaultSnapshot {
     pub sub_account_nicknames: HashMap<String, String>,
     pub currencies: Vec<String>,
     pub rule_warnings: Vec<String>,
+    /// Transactions a phone sent, by id, with the phone's large-income limit in minor units
+    /// (0: none). The rest follow this PC's setting.
+    pub phone_large_income_by_id: HashMap<String, i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -194,6 +197,7 @@ pub fn build_money_snapshot(
         },
         currencies,
         rule_warnings: loaded_rules.warnings,
+        phone_large_income_by_id: store.phone_large_income(),
     })
 }
 

@@ -682,6 +682,18 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       expect(container.textContent).not.toContain("Set up Money tracking");
     });
 
+    it("highlights a phone's income by the phone's limit, not this PC's", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx({ id: "t1", direction: "in", amountMinor: 600_000, scale: 2 })],
+        currencies: ["IDR"],
+        phoneLargeIncomeById: { t1: 500_000 },
+      });
+      await show();
+      expect(container.querySelector('[aria-label="Large income"]')).not.toBeNull();
+    });
+
     it("does not show the setup page while the phone's answer is on its way", async () => {
       useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
       mockPhoneGetTransactions.mockResolvedValue(EMPTY);

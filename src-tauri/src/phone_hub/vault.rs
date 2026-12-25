@@ -473,8 +473,8 @@ impl VaultStore {
     }
 
     /// What to ask this phone: its book and the last change stored. A paired phone's Money is
-    /// kept whether history is on or off. `None` before the settings are in: a row stored then
-    /// could be aged out by a retention the user did not choose.
+    /// kept whether history is on or off. `None` before the settings are in: storing also ages
+    /// out this PC's rows, and its retention is not known yet.
     pub fn money_cursor(&mut self, device_id: &str) -> Result<Option<phone_money::Ask>, String> {
         if !self.configured {
             return Ok(None);
@@ -500,17 +500,10 @@ impl VaultStore {
             return Ok(None);
         }
         self.ensure_loaded()?;
-        let retention = self.config.transaction_retention;
         let sync = self.phone_sync.entry(device_id.to_string()).or_default();
-        let stored = phone_money::store_batch(
-            &mut self.transactions,
-            sync,
-            batch,
-            names,
-            retention,
-            now_ms,
-        );
-        if stored.changed {
+        let stored = phone_money::store_batch(&mut self.transactions, sync, batch, names, now_ms);
+        let pruned = self.prune_rows(self.config.transaction_retention, now_ms);
+        if stored.changed || pruned {
             // ponytail: the whole file is encrypted and rewritten per batch, with the vault lock
             // held. Measured (release): 3,000 rows into 3,000 in six batches ~0.6 s in all (20 to
             // 210 ms each), a 500-row batch into 50,000 rows ~1.75 s, most of it DPAPI. Split
@@ -529,9 +522,15 @@ impl VaultStore {
         self.ensure_loaded()?;
         let sync = self.phone_sync.entry(device_id.to_string()).or_default();
         if phone_money::store_config(&mut self.transactions, sync, cfg) {
+            // The phone may keep less than before. This PC's rows are not judged here.
+            self.prune_rows(TransactionRetention::Forever, now_unix_ms());
             self.save_or_reload()?;
         }
         Ok(())
+    }
+
+    fn prune_rows(&mut self, pc: TransactionRetention, now_ms: i64) -> bool {
+        phone_money::prune_by_owner(&mut self.transactions, &mut self.phone_sync, pc, now_ms)
     }
 
     /// The corrections this phone has not confirmed yet.
@@ -750,6 +749,26 @@ impl VaultStore {
             .collect()
     }
 
+    /// For every transaction a phone sent: that phone's large-income limit for its currency,
+    /// in minor units, 0 when the phone has none.
+    pub fn phone_large_income(&self) -> HashMap<String, i64> {
+        let mut out = HashMap::new();
+        for sync in self.phone_sync.values() {
+            let limits = sync.config.as_ref().map(|c| c.large_income.as_slice());
+            for tx in &self.transactions.transactions {
+                if sync.from_phone.contains(&tx.id) {
+                    let limit = limits
+                        .into_iter()
+                        .flatten()
+                        .find(|l| l.currency == tx.currency)
+                        .map_or(0, |l| l.minor);
+                    out.insert(tx.id.clone(), limit);
+                }
+            }
+        }
+        out
+    }
+
     /// The names the phones' settings give their sub-accounts.
     pub fn phone_nicknames(&self) -> HashMap<String, String> {
         self.phone_sync
@@ -849,12 +868,10 @@ impl VaultStore {
         self.config = config;
         self.configured = true;
         if !self.config.history_enabled {
-            // History stays as it is and no file is made. A phone's Money is still kept, so
-            // the retention of transactions still applies to it.
+            // History stays as it is and no file is made. Transactions are still aged out.
             self.load_for_listing()?;
             if self.loaded
-                && prune_expired_transactions(
-                    &mut self.transactions,
+                && self.prune_rows(
                     self.config.transaction_retention,
                     now_unix.saturating_mul(1000),
                 )
@@ -877,11 +894,7 @@ impl VaultStore {
         history_dirty |= enforce_history_capacity(&mut self.history);
 
         let now_ms = now_unix.saturating_mul(1000);
-        let mut tx_dirty = prune_expired_transactions(
-            &mut self.transactions,
-            self.config.transaction_retention,
-            now_ms,
-        );
+        let mut tx_dirty = self.prune_rows(self.config.transaction_retention, now_ms);
         if prev_window != self.config.transfer_match_window_minutes {
             tx_dirty |= phone_money::recompute_own(
                 &mut self.transactions,
@@ -1119,8 +1132,7 @@ impl VaultStore {
                 &self.phone_sync,
                 self.config.transfer_match_window_minutes,
             );
-            prune_expired_transactions(
-                &mut self.transactions,
+            self.prune_rows(
                 self.config.transaction_retention,
                 now_unix.saturating_mul(1000),
             );
@@ -1128,8 +1140,7 @@ impl VaultStore {
             let tx_path = self.transactions_path()?;
             self.write_transactions(&tx_path)?;
         } else {
-            let tx_pruned = prune_expired_transactions(
-                &mut self.transactions,
+            let tx_pruned = self.prune_rows(
                 self.config.transaction_retention,
                 now_unix.saturating_mul(1000),
             );

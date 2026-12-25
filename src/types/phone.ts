@@ -230,6 +230,8 @@ export interface MoneyVaultSnapshot {
   subAccountNicknames: Record<string, string>;
   currencies: string[];
   ruleWarnings: string[];
+  /** Transactions a phone sent, with the phone's large-income limit in minor units (0: none). */
+  phoneLargeIncomeById?: Record<string, number>;
 }
 
 export interface LiabilityResolveResult {

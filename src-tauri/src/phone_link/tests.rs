@@ -2901,6 +2901,8 @@ mod money_link {
                     label: None,
                 }],
             }],
+            // The made-up rows are years old.
+            retention: anyleap_proto::money::types::TransactionRetention::Forever,
             ..Default::default()
         }
     }

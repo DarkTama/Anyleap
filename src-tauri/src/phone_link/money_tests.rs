@@ -98,15 +98,7 @@ fn built_from(from: u64, mut b: MoneyBatch) -> MoneyBatch {
 }
 
 fn store(vault: &mut TransactionsVault, sync: &mut PhoneMoneySync, b: MoneyBatch) -> Option<Ask> {
-    store_batch(
-        vault,
-        sync,
-        b,
-        &names(),
-        TransactionRetention::Forever,
-        NOW_MS,
-    )
-    .ask
+    store_batch(vault, sync, b, &names(), NOW_MS).ask
 }
 
 #[test]
@@ -638,7 +630,7 @@ mod on_disk {
     use crate::phone_hub::vault::{
         NotificationStorageConfig, VaultStore, HISTORY_VAULT_FILENAME, TRANSACTIONS_VAULT_FILENAME,
     };
-    use anyleap_proto::money::wire::{MoneyAppSources, SubAccountNickname};
+    use anyleap_proto::money::wire::{LargeIncomeLimit, MoneyAppSources, SubAccountNickname};
     use std::path::{Path, PathBuf};
 
     fn folder(tag: &str) -> PathBuf {
@@ -882,6 +874,7 @@ mod on_disk {
         let dir = folder("off_ages");
         let mut store = off_store(&dir);
         put(&mut store, one_row("n1", 1));
+        store.store_money_config("dev1", phone_settings()).unwrap();
         store
             .apply_config(
                 NotificationStorageConfig {
@@ -920,6 +913,145 @@ mod on_disk {
             Some((Some("e".into()), 1))
         );
         assert!(again.money_config_of("dev1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn phone_keeps(retention: TransactionRetention) -> MoneyConfigWire {
+        MoneyConfigWire {
+            retention,
+            ..phone_settings()
+        }
+    }
+
+    fn pc(history_enabled: bool, retention: TransactionRetention) -> NotificationStorageConfig {
+        NotificationStorageConfig {
+            history_enabled,
+            transaction_retention: retention,
+            ..Default::default()
+        }
+    }
+
+    /// A row of the phone's and one of this PC's, equally old.
+    fn old_pair(dir: &Path, phone: Option<TransactionRetention>) -> VaultStore {
+        let mut store = store_in(dir, true);
+        if let Some(retention) = phone {
+            store
+                .store_money_config("dev1", phone_keeps(retention))
+                .unwrap();
+        }
+        store
+            .apply_config(pc(true, TransactionRetention::Forever), T0)
+            .unwrap();
+        put(&mut store, one_row("n1", 1));
+        store
+            .transactions_vault_mut()
+            .transactions
+            .push(tx("own", "HW1::k::9", 700));
+        store.save_transactions_vault().unwrap();
+        store
+    }
+
+    fn row_ids(store: &VaultStore) -> Vec<String> {
+        let rows = &store.transactions_vault().transactions;
+        let mut ids: Vec<_> = rows.iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    const YEAR_LATER: i64 = T0 + 400 * 86_400;
+
+    #[test]
+    fn the_phones_retention_keeps_its_rows_on_a_pc_that_keeps_less() {
+        for history_enabled in [true, false] {
+            let dir = folder(&format!("phone_forever_{history_enabled}"));
+            let mut store = old_pair(&dir, Some(TransactionRetention::Forever));
+            let cfg = pc(history_enabled, TransactionRetention::OneYear);
+            store.apply_config(cfg, YEAR_LATER).unwrap();
+            assert_eq!(row_ids(&store), ["n1"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_phones_retention_removes_its_rows_on_a_pc_that_keeps_all() {
+        for history_enabled in [true, false] {
+            let dir = folder(&format!("phone_year_{history_enabled}"));
+            let mut store = old_pair(&dir, Some(TransactionRetention::Forever));
+            store
+                .store_money_config("dev1", phone_keeps(TransactionRetention::OneYear))
+                .unwrap();
+            // The new setting is applied to the rows as it arrives.
+            assert_eq!(row_ids(&store), ["own"]);
+            assert!(store.money_sync_of("dev1").unwrap().from_phone.is_empty());
+            // And to rows that are only now too old.
+            let cfg = pc(history_enabled, TransactionRetention::Forever);
+            store.apply_config(cfg, YEAR_LATER).unwrap();
+            assert_eq!(row_ids(&store), ["own"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_phone_that_has_not_said_how_long_to_keep_loses_nothing_to_age() {
+        let dir = folder("no_config");
+        let mut store = old_pair(&dir, None);
+        store
+            .apply_config(pc(true, TransactionRetention::OneYear), YEAR_LATER)
+            .unwrap();
+        assert_eq!(row_ids(&store), ["n1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_and_a_notification_leave_the_phones_old_rows_to_the_phone() {
+        let dir = folder("batch_keeps");
+        let mut store = tracking_store(&dir);
+        store
+            .store_money_config("dev1", phone_keeps(TransactionRetention::Forever))
+            .unwrap();
+        put(&mut store, one_row("n1", 1));
+        // Two more years: past the PC's one year.
+        let later = T0 + 800 * 86_400;
+        store
+            .store_money_batch("dev1", &names(), one_row("n2", 2), later * 1000)
+            .unwrap();
+        store
+            .ingest_notifications("HW1", &[notification(later)], later + 10)
+            .unwrap();
+        let ids = row_ids(&store);
+        assert!(ids.contains(&"n1".to_string()) && ids.contains(&"n2".to_string()));
+        assert_eq!(ids.len(), 3, "and the PC's new row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshot_says_the_phones_limit_for_each_of_its_rows() {
+        let dir = folder("limits");
+        let mut store = store_in(&dir, true);
+        let mut settings = phone_keeps(TransactionRetention::Forever);
+        // Minor units, unlike this PC's own setting.
+        settings.large_income = vec![LargeIncomeLimit {
+            currency: "IDR".into(),
+            minor: 500_000,
+        }];
+        store.store_money_config("dev1", settings).unwrap();
+        put(&mut store, one_row("n1", 1));
+        store
+            .transactions_vault_mut()
+            .transactions
+            .push(tx("own", "HW1::k::9", 700));
+        store.save_transactions_vault().unwrap();
+        let json = serde_json::to_value(shown(&mut store)).unwrap();
+        assert_eq!(
+            json["phoneLargeIncomeById"],
+            serde_json::json!({ "n1": 500_000 })
+        );
+        // No limit on the phone: the row is listed with none, so this PC's is not used.
+        store
+            .store_money_config("dev1", phone_keeps(TransactionRetention::Forever))
+            .unwrap();
+        let json = serde_json::to_value(shown(&mut store)).unwrap();
+        assert_eq!(json["phoneLargeIncomeById"], serde_json::json!({ "n1": 0 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1300,7 +1432,7 @@ mod on_disk {
             merge_records(&mut vault, &mut sync, new, &names());
             eprintln!("merge only: {} ms", started.elapsed().as_millis());
             let started = std::time::Instant::now();
-            trim(&mut vault, &mut sync, TransactionRetention::Forever, NOW_MS);
+            trim(&mut vault, &mut sync);
             eprintln!("trim only: {} ms", started.elapsed().as_millis());
             let started = std::time::Instant::now();
             store.save_transactions_vault().unwrap();

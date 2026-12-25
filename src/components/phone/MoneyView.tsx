@@ -227,8 +227,10 @@ export function MoneyView({
         period,
         notificationStorage.largeIncomeThresholdByCurrency,
         nowMs,
+        snapshot.phoneLargeIncomeById,
       ),
     [
+      snapshot.phoneLargeIncomeById,
       snapshot.transactions,
       activeCurrency,
       period,

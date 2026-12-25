@@ -172,6 +172,31 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
     expect(ids).toHaveLength(2);
   });
 
+  it("marks a phone's rows by the phone's limit and the PC's rows by the PC's", () => {
+    const txs = [
+      // 6,000.00: over the phone's 5,000.00, under the PC's 10,000.
+      makeTx({ id: "phone_over", direction: "in", amountMinor: 600_000, scale: 2 }),
+      makeTx({ id: "phone_under", direction: "in", amountMinor: 400_000, scale: 2 }),
+      makeTx({ id: "phone_whole", direction: "in", amountMinor: 5_000, scale: 0 }),
+      makeTx({ id: "phone_no_limit", direction: "in", amountMinor: 90_000_000, scale: 2 }),
+      makeTx({ id: "pc_over", direction: "in", amountMinor: 1_000_000, scale: 2 }),
+      makeTx({ id: "pc_under", direction: "in", amountMinor: 600_000, scale: 2 }),
+    ];
+    const phone = {
+      phone_over: 500_000,
+      phone_under: 500_000,
+      phone_whole: 500_000,
+      phone_no_limit: 0,
+    };
+    const marked = (pc: Record<string, number>) =>
+      findLargeIncomes(txs, "IDR", "month", pc, nowMs, phone)
+        .map((t) => t.id)
+        .sort();
+    // The phone compares its limit with the amount as it is, whatever the row's scale.
+    expect(marked({ IDR: 10_000 })).toEqual(["pc_over", "phone_over"]);
+    expect(marked({})).toEqual(["phone_over"]);
+  });
+
   it("finds large incomes at or above currency threshold and computes chart + category summaries", () => {
     const dayAgo = nowMs - 86_400_000;
     const txs = [
@@ -318,6 +343,16 @@ describe("shared summary cases", () => {
       expect(countReviewItems(transactions, liabilityEvents, currency)).toBe(expected.review);
       expect(
         findLargeIncomes(transactions, currency, period, wholeLimits, nowMs).map((t) => t.id),
+      ).toEqual(expected.largeIncomeIds);
+      // The same as rows a phone sent: its minor-unit limit, and nothing set on this PC.
+      const phoneLimits = Object.fromEntries(
+        transactions.map((t) => [
+          t.id,
+          (c.largeIncome as Record<string, number>)[t.currency] ?? 0,
+        ]),
+      );
+      expect(
+        findLargeIncomes(transactions, currency, period, {}, nowMs, phoneLimits).map((t) => t.id),
       ).toEqual(expected.largeIncomeIds);
       expect(daily.map((d) => [d.dateKey, d.inMinor, d.outMinor])).toEqual(
         expected.daily.map(([k, i, o]) => [k, i, o]),

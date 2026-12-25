@@ -239,10 +239,17 @@ export function findLargeIncomes(
   period: MoneyPeriod,
   thresholdByCurrency: Record<string, number>,
   nowMs = Date.now(),
+  /** A phone's rows follow the phone's limit, in minor units, not this PC's. */
+  phoneLimitById: Record<string, number> = {},
 ): StoredTransaction[] {
   if (!currency) return [];
   const threshold = thresholdByCurrency[currency] ?? 0;
-  if (threshold <= 0) return [];
+  // The PC's setting is in whole units; a phone's limit is compared as the phone does it.
+  const atLeast = (tx: StoredTransaction) => {
+    const phone = phoneLimitById[tx.id];
+    const limit = phone ?? threshold * 10 ** tx.scale;
+    return limit > 0 && tx.amountMinor >= limit;
+  };
   const startMs = getPeriodStartMs(period, nowMs);
 
   return transactions
@@ -252,7 +259,7 @@ export function findLargeIncomes(
         tx.timestampMs >= startMs &&
         tx.direction === "in" &&
         isIncludedInSpendingTotals(tx) &&
-        tx.amountMinor >= threshold * 10 ** tx.scale,
+        atLeast(tx),
     )
     .sort((a, b) => {
       if (b.amountMinor !== a.amountMinor) return b.amountMinor - a.amountMinor;
