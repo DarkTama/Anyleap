@@ -1,11 +1,14 @@
 use super::files::send_image;
-use super::identity::{ct_eq, peer_fingerprint, server_config, Identity, TrustStore, TrustedPeer};
+use super::identity::{
+    computer_id_of, ct_eq, peer_fingerprint, server_endpoint, Identity, TrustStore, TrustedPeer,
+};
 use super::monitors::MonitorDisplay;
 use super::protocol::{
     decode_delta, read_frame_capped, read_frame_skip_unknown, write_frame, KvmPacket, Outbound,
     TransferEvent, UdpMouseDelta,
 };
 use rand::{rngs::OsRng, Rng};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
@@ -46,9 +49,45 @@ struct ServerContext {
     // --- SPEC-25b ---
     audio_out_tx: broadcast::Sender<bytes::Bytes>,
     // --- /SPEC-25b ---
+    unlinked: Arc<Mutex<HashSet<String>>>,
+    /// Newest connection of each controller, by `stable_id`.
+    current: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl ServerContext {
+    /// Makes `conn_id` the session of `computer_id`. A controller that restarted is back
+    /// before its dead session times out: that one ends here, so that its late end cannot
+    /// take the new session down with it.
+    fn begin_session(&self, computer_id: &str, conn_id: usize, hello: Option<KvmPacket>) {
+        let mut current = self.current.lock().unwrap();
+        if current.insert(computer_id.to_string(), conn_id).is_some() {
+            self.unlinked.lock().unwrap().remove(computer_id);
+            let _ = self.incoming_tx.send(KvmPacket::PeerDisconnected {
+                computer_id: computer_id.to_string(),
+            });
+        }
+        if let Some(hello) = hello {
+            let _ = self.incoming_tx.send(hello);
+        }
+    }
+
+    /// Reports the end of a session unless a newer one has replaced it.
+    fn end_session(&self, computer_id: String, conn_id: usize, unlinked: bool) {
+        let mut current = self.current.lock().unwrap();
+        if current.get(&computer_id) != Some(&conn_id) {
+            return;
+        }
+        current.remove(&computer_id);
+        if unlinked {
+            self.unlinked.lock().unwrap().insert(computer_id.clone());
+        } else {
+            self.unlinked.lock().unwrap().remove(&computer_id);
+        }
+        let _ = self
+            .incoming_tx
+            .send(KvmPacket::PeerDisconnected { computer_id });
+    }
+
     fn check_pin(&self, attempt: &str) -> bool {
         // Whole check runs under the PIN lock so parallel attempts cannot exceed the limit.
         let mut pin = self.security_pin.lock().unwrap();
@@ -75,6 +114,7 @@ pub fn generate_pin() -> String {
 
 pub struct KvmServerHandle {
     pub port: u16,
+    pub endpoint: quinn::Endpoint,
     pub security_pin: Arc<Mutex<String>>,
     pub is_running: Arc<AtomicBool>,
     pub incoming_tx: broadcast::Sender<KvmPacket>,
@@ -86,9 +126,25 @@ pub struct KvmServerHandle {
     // --- SPEC-25b ---
     pub audio_out_tx: broadcast::Sender<bytes::Bytes>,
     // --- /SPEC-25b ---
+    /// Controllers whose last session ended because their user unlinked.
+    unlinked: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Whether the peer's close reason says a user ended the link. Anything else (timeout,
+/// app exit, sleep) is a lost link. "shutdown" is this PC's "Allow other PCs" switch.
+pub(crate) fn closed_as_unlink(reason: Option<quinn::ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if matches!(&close.reason[..], b"unlinked" | b"disconnect" | b"shutdown")
+    )
 }
 
 impl KvmServerHandle {
+    pub fn take_unlinked(&self, computer_id: &str) -> bool {
+        self.unlinked.lock().unwrap().remove(computer_id)
+    }
+
     pub fn pin(&self) -> String {
         self.security_pin.lock().unwrap().clone()
     }
@@ -98,6 +154,13 @@ impl KvmServerHandle {
         let _ = self.disconnect_tx.send(computer_id.map(str::to_string));
     }
 }
+
+/// All interfaces; loopback in test builds, where each new test binary would raise a firewall prompt.
+pub(super) const BIND_IP: [u8; 4] = if cfg!(test) {
+    [127, 0, 0, 1]
+} else {
+    [0, 0, 0, 0]
+};
 
 pub async fn start_kvm_server(
     port: u16,
@@ -120,10 +183,12 @@ pub async fn start_kvm_server(
     let security_pin = Arc::new(Mutex::new(generate_pin()));
     let is_running = Arc::new(AtomicBool::new(true));
 
-    let addr: SocketAddr = ([0, 0, 0, 0], port).into();
-    let endpoint = quinn::Endpoint::server(server_config(identity)?, addr)
+    let addr: SocketAddr = (BIND_IP, port).into();
+    let endpoint = server_endpoint(identity, addr)
         .map_err(|e| format!("Failed to bind UDP port {port}: {e}"))?;
     let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
+
+    let unlinked = Arc::new(Mutex::new(HashSet::new()));
 
     let ctx = ServerContext {
         security_pin: Arc::clone(&security_pin),
@@ -142,7 +207,11 @@ pub async fn start_kvm_server(
         // --- SPEC-25b ---
         audio_out_tx: audio_out_tx.clone(),
         // --- /SPEC-25b ---
+        unlinked: Arc::clone(&unlinked),
+        current: Arc::default(),
     };
+
+    let exit_endpoint = endpoint.clone();
 
     tokio::spawn(async move {
         loop {
@@ -151,8 +220,10 @@ pub async fn start_kvm_server(
                     Some(inc) => { tokio::spawn(handle_connection(inc, ctx.clone())); }
                     None => break,
                 },
-                _ = shutdown_rx.changed() => {
-                    endpoint.close(0u32.into(), b"shutdown");
+                changed = shutdown_rx.changed() => {
+                    // Only the switch reads as an Unlink, not a handle that is dropped.
+                    let reason: &[u8] = if changed.is_ok() { b"shutdown" } else { b"bye" };
+                    endpoint.close(0u32.into(), reason);
                     break;
                 }
             }
@@ -161,6 +232,7 @@ pub async fn start_kvm_server(
 
     Ok(KvmServerHandle {
         port,
+        endpoint: exit_endpoint,
         security_pin,
         is_running,
         incoming_tx,
@@ -172,6 +244,7 @@ pub async fn start_kvm_server(
         // --- SPEC-25b ---
         audio_out_tx,
         // --- /SPEC-25b ---
+        unlinked,
     })
 }
 
@@ -210,11 +283,12 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
 
     match first {
         KvmPacket::Pair {
-            computer_id,
             name,
             pin,
             monitors,
+            ..
         } => {
+            let computer_id = computer_id_of(&fp);
             let accepted = trusted || ctx.check_pin(&pin);
             let ack = KvmPacket::PairAck {
                 accepted,
@@ -244,15 +318,22 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                     address: remote_ip,
                 });
             }
-            let _ = ctx.incoming_tx.send(KvmPacket::Pair {
-                computer_id,
-                name,
-                pin: String::new(),
-                monitors,
-            });
+            ctx.begin_session(
+                &computer_id.clone(),
+                conn.stable_id(),
+                Some(KvmPacket::Pair {
+                    computer_id,
+                    name,
+                    pin: String::new(),
+                    monitors,
+                }),
+            );
         }
         other if trusted => {
-            peer_computer_id = trusted_entry.as_ref().map(|p| p.computer_id.clone());
+            peer_computer_id = Some(computer_id_of(&fp));
+            if let Some(id) = &peer_computer_id {
+                ctx.begin_session(id, conn.stable_id(), None);
+            }
             if let Some(mut entry) = trusted_entry {
                 if entry.address != remote_ip {
                     entry.address = remote_ip;
@@ -337,6 +418,9 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         });
     }
 
+    let mut disconnected_by_server = false;
+    // The controller's own Unlink (frame here, close reason below).
+    let mut unlink_frame = disconnected_early;
     if !disconnected_early {
         // Authorised session from here on.
         let mut tasks = Vec::new();
@@ -345,6 +429,26 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         let (disc_done_tx, mut disc_done_rx) = tokio::sync::oneshot::channel::<()>();
         let out_peer_id = peer_computer_id.clone();
 
+        // The controller's pointer is over here: it may have keys and buttons held.
+        let holding = Arc::new(AtomicBool::new(false));
+        let (silent_holding, silent_tx) = (holding.clone(), ctx.incoming_tx.clone());
+        tasks.push(tokio::spawn(super::link_watch::watch(
+            conn.clone(),
+            Arc::new(AtomicBool::new(true)),
+            super::link_watch::LINKED_SILENT_TICKS,
+            {
+                let holding = holding.clone();
+                move || holding.load(Ordering::Relaxed)
+            },
+            move |change| {
+                if change == super::link_watch::Change::WentSilent {
+                    silent_holding.store(false, Ordering::Relaxed);
+                    let _ = silent_tx.send(KvmPacket::ReleaseAll);
+                }
+            },
+        )));
+
+        let out_holding = holding.clone();
         let mut out_rx = ctx.outgoing_tx.subscribe();
         let out_conn = conn.clone();
         let out_xfer_tx = ctx.transfer_tx.clone();
@@ -355,6 +459,9 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                 tokio::select! {
                     res = out_rx.recv() => match res {
                         Ok(Outbound::Packet(p)) => {
+                            if matches!(p, KvmPacket::CursorReturn { .. }) {
+                                out_holding.store(false, Ordering::Relaxed);
+                            }
                             if write_frame(&mut send, &p).await.is_err() {
                                 break;
                             }
@@ -505,12 +612,12 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         }));
 
         let conn_id = conn.stable_id();
-        let mut disconnected_by_server = false;
         loop {
             tokio::select! {
                 res = read_frame_skip_unknown::<_, KvmPacket>(&mut recv) => match res {
                     Ok(Some(packet)) => {
                         if matches!(packet, KvmPacket::SessionDisconnect) {
+                            unlink_frame = true;
                             break;
                         }
                         if let KvmPacket::TransferCancel { ref id } = packet {
@@ -526,6 +633,13 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                                 });
                             }
                             super::open_on_linked::cancel_pending_open(id);
+                        }
+                        match packet {
+                            KvmPacket::CursorEnter { .. } => holding.store(true, Ordering::Relaxed),
+                            KvmPacket::EmergencyRelease | KvmPacket::ReleaseAll => {
+                                holding.store(false, Ordering::Relaxed)
+                            }
+                            _ => {}
                         }
                         if !matches!(
                             packet,
@@ -562,11 +676,17 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         }
     }
 
-    conn.close(0u32.into(), b"bye");
+    let unlinked_by_peer =
+        !disconnected_by_server && (unlink_frame || closed_as_unlink(conn.close_reason()));
+    // The reason reaches the peer even when the SessionDisconnect frame does not.
+    let reason: &[u8] = if disconnected_by_server {
+        b"unlinked"
+    } else {
+        b"bye"
+    };
+    conn.close(0u32.into(), reason);
     if let Some(computer_id) = peer_computer_id {
-        let _ = ctx
-            .incoming_tx
-            .send(KvmPacket::PeerDisconnected { computer_id });
+        ctx.end_session(computer_id, conn.stable_id(), unlinked_by_peer);
     } else {
         let _ = ctx.incoming_tx.send(KvmPacket::SessionDisconnect);
     }
@@ -586,6 +706,7 @@ mod tests {
         cli_id: Identity,
         cli_trust: TrustStore,
         dir: PathBuf,
+        _guard: crate::test_dir::TempDir,
     }
 
     fn default_mons() -> Vec<MonitorDisplay> {
@@ -601,8 +722,8 @@ mod tests {
     }
 
     async fn rig(tag: &str) -> Rig {
-        let dir = std::env::temp_dir().join(format!("anyleap-quic-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new(&format!("anyleap-quic-{tag}"));
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let srv_trust = Arc::new(TrustStore::load(None));
@@ -623,6 +744,7 @@ mod tests {
             cli_id,
             cli_trust: TrustStore::load(None),
             dir,
+            _guard: guard,
         }
     }
 
@@ -639,7 +761,7 @@ mod tests {
         KvmClientHandle::connect(
             "127.0.0.1",
             r.srv.port,
-            "cli".into(),
+            r.cli_id.computer_id(),
             "Client".into(),
             default_mons(),
             pin,
@@ -662,8 +784,8 @@ mod tests {
 
     #[tokio::test]
     async fn pair_ack_carries_monitor_layout_at_pairing_time() {
-        let dir = std::env::temp_dir().join(format!("anyleap-quic-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-quic-fresh");
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let mon = |w: i32, h: i32| MonitorDisplay {
@@ -734,6 +856,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trusted_peer_that_declares_another_pcs_id_does_not_take_its_trust_entry() {
+        let r = rig("claimed-id").await;
+        let other_id = Identity::load_or_create(&r.dir.join("other")).unwrap();
+        let (a, b) = (r.cli_id.computer_id(), other_id.computer_id());
+        drop(connect(&r, Some(r.srv.pin())).await.unwrap());
+        let mut rx = r.srv.incoming_tx.subscribe();
+        // Pairs with its own certificate, then comes back without a PIN, both times as `a`.
+        for pin in [Some(r.srv.pin()), None] {
+            let c = KvmClientHandle::connect(
+                "127.0.0.1",
+                r.srv.port,
+                a.clone(),
+                "Other".into(),
+                default_mons(),
+                pin,
+                &other_id,
+                &r.cli_trust,
+                Some(r.dir.join("other-dl")),
+            )
+            .await
+            .unwrap();
+            let declared = loop {
+                match timeout(Duration::from_secs(3), rx.recv()).await {
+                    Ok(Ok(KvmPacket::Pair { computer_id, .. })) => break computer_id,
+                    Ok(Ok(_)) => continue,
+                    other => panic!("expected Pair, got {other:?}"),
+                }
+            };
+            assert_eq!(declared, b, "the session is named by its certificate");
+            drop(c);
+        }
+        let entry = |id: &Identity| {
+            let fp = crate::kvm::identity::fingerprint(&id.cert);
+            r.srv_trust.by_fingerprint(&fp).map(|p| p.computer_id)
+        };
+        assert_eq!(entry(&r.cli_id), Some(a));
+        assert_eq!(entry(&other_id), Some(b));
+    }
+
+    #[tokio::test]
     async fn correct_pin_pairs_and_delivers_input_then_reconnects_without_pin() {
         let r = rig("pair").await;
         let mut rx = r.srv.incoming_tx.subscribe();
@@ -743,7 +905,7 @@ mod tests {
         assert_eq!(next_key(&mut rx).await, Some(65));
         assert_eq!(
             r.srv_trust.by_address("127.0.0.1").unwrap().computer_id,
-            "cli"
+            r.cli_id.computer_id()
         );
         drop(c);
 
@@ -797,7 +959,7 @@ mod tests {
     #[tokio::test]
     async fn oversize_hello_closes_connection() {
         let r = rig("bighello").await;
-        let mut ep = quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).unwrap();
+        let mut ep = quinn::Endpoint::client((BIND_IP, 0).into()).unwrap();
         ep.set_default_client_config(client_config(&r.cli_id).unwrap());
         let conn = ep
             .connect(([127, 0, 0, 1], r.srv.port).into(), "anyleap-kvm")
@@ -819,7 +981,7 @@ mod tests {
     async fn unpaired_key_event_closes_connection() {
         let r = rig("unpaired").await;
         let mut rx = r.srv.incoming_tx.subscribe();
-        let mut ep = quinn::Endpoint::client(([0, 0, 0, 0], 0).into()).unwrap();
+        let mut ep = quinn::Endpoint::client((BIND_IP, 0).into()).unwrap();
         ep.set_default_client_config(client_config(&r.cli_id).unwrap());
         let conn = ep
             .connect(([127, 0, 0, 1], r.srv.port).into(), "anyleap-kvm")
@@ -931,8 +1093,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_transfer_paths_update_changes_file_destination_without_restart() {
-        let dir = std::env::temp_dir().join(format!("anyleap-live-dl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-live-dl");
+        let dir = guard.path().to_path_buf();
         let dir_a = dir.join("dest-a");
         let dir_b = dir.join("dest-b");
         std::fs::create_dir_all(&dir_a).unwrap();
@@ -1077,8 +1239,8 @@ mod tests {
                 paired_ids.push(computer_id);
             }
         }
-        assert!(paired_ids.contains(&"cli-1".to_string()));
-        assert!(paired_ids.contains(&"cli-2".to_string()));
+        assert!(paired_ids.contains(&r.cli_id.computer_id()));
+        assert!(paired_ids.contains(&cli2_id.computer_id()));
 
         // Controller enters receiver from left edge
         c1.send_packet(KvmPacket::CursorEnter {
@@ -1173,13 +1335,160 @@ mod tests {
                 other => panic!("expected PeerDisconnected, got {other:?}"),
             }
         };
-        assert_eq!(disc, "cli-1");
+        assert_eq!(disc, r.cli_id.computer_id());
 
         // cli-2 still works
         c2.send_packet(key(77)).await.unwrap();
         assert_eq!(next_key(&mut srv_in_rx).await, Some(77));
 
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// The client's view of how its session ended.
+    async fn ended_by_unlink(c: &KvmClientHandle) -> bool {
+        timeout(Duration::from_secs(3), async {
+            while c.is_connected.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session should end");
+        c.unlinked_by_peer.load(Ordering::Relaxed)
+    }
+
+    async fn peer_gone(rx: &mut broadcast::Receiver<KvmPacket>) -> String {
+        loop {
+            match timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Ok(KvmPacket::PeerDisconnected { computer_id })) => return computer_id,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected PeerDisconnected, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlink_on_the_server_is_told_to_the_client() {
+        let r = rig("unlink-by-server").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        r.srv.disconnect_sessions(None);
+        assert!(ended_by_unlink(&c).await);
+        // The side that unlinked learns it from its own button, not from the session.
+        let id = peer_gone(&mut rx).await;
+        assert!(!r.srv.take_unlinked(&id));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn switching_the_server_off_counts_as_an_unlink() {
+        let r = rig("unlink-by-stop").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        r.srv.shutdown_tx.send(true).unwrap();
+        assert!(ended_by_unlink(&c).await);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_just_goes_away_is_a_lost_link() {
+        let r = rig("lost-by-drop").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        // The process is torn down without anyone using the switch.
+        drop(r.srv);
+        assert!(!ended_by_unlink(&c).await);
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn the_server_tells_an_unlinking_client_from_a_lost_one() {
+        let r = rig("unlink-vs-lost").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+
+        let c = connect(&r, Some(r.srv.pin())).await.unwrap();
+        c.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+        // What the Unlink button does: the frame may not leave before the close.
+        let _ = c.send_packet_tx.try_send(KvmPacket::SessionDisconnect);
+        c.conn.close(0u32.into(), b"disconnect");
+        drop(c);
+        let id = peer_gone(&mut rx).await;
+        assert!(r.srv.take_unlinked(&id));
+
+        let c = connect(&r, None).await.unwrap();
+        c.send_packet(key(2)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(2));
+        drop(c);
+        let id = peer_gone(&mut rx).await;
+        assert!(!r.srv.take_unlinked(&id));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[tokio::test]
+    async fn the_late_end_of_a_replaced_session_leaves_the_new_one_alone() {
+        let r = rig("replaced-session").await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let old = connect(&r, Some(r.srv.pin())).await.unwrap();
+        old.send_packet(key(1)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(1));
+
+        // The controller restarted: it is back while the dead session still counts.
+        let new = connect(&r, None).await.unwrap();
+        new.send_packet(key(2)).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Ok(KvmPacket::PeerDisconnected { .. })) => seen.push("gone"),
+                Ok(Ok(KvmPacket::Pair { .. })) => seen.push("here"),
+                Ok(Ok(KvmPacket::KeyEvent { .. })) => break,
+                Ok(Ok(_)) => {}
+                other => panic!("expected the new session, got {other:?}"),
+            }
+        }
+        assert_eq!(seen, ["gone", "here"]);
+
+        drop(old);
+        let late = timeout(Duration::from_millis(500), async {
+            loop {
+                if let Ok(KvmPacket::PeerDisconnected { .. }) = rx.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(late.is_err(), "the old session must end silently");
+
+        drop(new);
+        peer_gone(&mut rx).await;
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn only_a_deliberate_close_reads_as_unlink() {
+        let closed = |reason: &'static [u8]| {
+            Some(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: 0u32.into(),
+                    reason: bytes::Bytes::from_static(reason),
+                },
+            ))
+        };
+        for reason in [b"unlinked".as_slice(), b"disconnect", b"shutdown"] {
+            assert!(closed_as_unlink(closed(reason)));
+        }
+        assert!(!closed_as_unlink(closed(b"bye")));
+        assert!(!closed_as_unlink(closed(b"superseded")));
+        assert!(!closed_as_unlink(Some(quinn::ConnectionError::TimedOut)));
+        assert!(!closed_as_unlink(None));
     }
 
     #[tokio::test]
@@ -1262,9 +1571,8 @@ mod tests {
         ];
         let origin = Point { x: 0, y: 1080 };
 
-        let dir =
-            std::env::temp_dir().join(format!("anyleap-quic-spec24_seams-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = crate::test_dir::TempDir::new("anyleap-quic-spec24_seams");
+        let dir = guard.path().to_path_buf();
         let srv_id = Identity::load_or_create(&dir.join("srv")).unwrap();
         let cli_id = Identity::load_or_create(&dir.join("cli")).unwrap();
         let srv_trust = Arc::new(TrustStore::load(None));
@@ -2628,6 +2936,21 @@ mod tests {
             send_res1.as_ref().map_err(String::as_str),
             Err(TRANSFER_CANCELLED_ERR)
         );
+        // The sender can see the receiver's stream stop before the TransferCancel
+        // packet arrives; its registry entry is then gone and the packet handler
+        // emits nothing. The product reports the cancel itself when the send
+        // returns the cancelled error (`emit_cancelled_once`, deduplicated), so
+        // the test does the same instead of depending on packet-vs-stream order.
+        let _ = crate::kvm::files::emit_cancelled_once(
+            c.conn.stable_id(),
+            &crate::kvm::files::TransferCancelMeta {
+                id: id_rx.clone(),
+                kind: "clip".into(),
+                name: "clip-big.bin".into(),
+                size_bytes: size,
+            },
+            Some(&c.transfer_tx),
+        );
 
         let mut srv_saw_cancel = false;
         let mut cli_saw_cancel = false;
@@ -2765,6 +3088,138 @@ mod tests {
         cleanup_staging_entry(&staging_root, &id_rx);
         cleanup_staging_entry(&staging_root, &id_tx);
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+    /// Forced order: the receiver stops the stream and the sender returns the cancelled
+    /// error while no `TransferCancel` packet has arrived. The packet handler then has
+    /// nothing to report (the registry entry is gone), so the sender's cancel is reported
+    /// by `emit_cancelled_once`, exactly once, also when the late packet comes after it.
+    #[tokio::test]
+    async fn sender_cancel_is_reported_once_when_the_stream_stops_before_the_packet() {
+        use crate::kvm::files::{
+            emit_cancelled_once, global_cancel_registry, send_clip_file, TransferCancelMeta,
+            TRANSFER_CANCELLED_ERR,
+        };
+        use crate::kvm::protocol::{FileMeta, TransferEvent};
+        use crate::kvm::staging::{
+            cleanup_staging_entry, default_staging_root, register_transfer_offer, TransferKind,
+        };
+
+        let r = rig("clip-cancel-order").await;
+        let pin = r.srv.security_pin.lock().unwrap().clone();
+        let c = connect(&r, Some(pin)).await.unwrap();
+        let mut srv_pkt_rx = r.srv.incoming_tx.subscribe();
+        let mut srv_trx = r.srv.transfer_tx.subscribe();
+        let mut cli_trx = c.transfer_tx.subscribe();
+
+        let size: u64 = 128 * 1024 * 1024;
+        let src_file = r.dir.join("clip-order.bin");
+        std::fs::File::create(&src_file)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let staging_root = default_staging_root();
+        let id = format!("clip-order-{}", std::process::id());
+        c.send_packet(KvmPacket::FileClipOffer {
+            offer_id: id.clone(),
+            files: vec![FileMeta {
+                rel_path: "clip-order.bin".into(),
+                size,
+                is_dir: false,
+            }],
+        })
+        .await
+        .unwrap();
+        let files = loop {
+            match timeout(Duration::from_secs(3), srv_pkt_rx.recv()).await {
+                Ok(Ok(KvmPacket::FileClipOffer { offer_id, files })) if offer_id == id => {
+                    break files
+                }
+                Ok(Ok(_)) => continue,
+                other => panic!("expected FileClipOffer, got {other:?}"),
+            }
+        };
+        register_transfer_offer(
+            &id,
+            TransferKind::Clip,
+            &files,
+            &staging_root,
+            &r.dir.join("downloads"),
+            2048,
+        )
+        .unwrap();
+
+        let (conn, id2, src) = (c.conn.clone(), id.clone(), src_file.clone());
+        let send = tokio::spawn(async move {
+            send_clip_file(&conn, id2, "clip-order.bin".to_string(), &src, size).await
+        });
+        loop {
+            match timeout(Duration::from_secs(5), srv_trx.recv()).await {
+                Ok(Ok(TransferEvent::Progress { id: pid, .. })) if pid == id => break,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected Progress before cancel, got {other:?}"),
+            }
+        }
+
+        // Receiver side only: stops its stream. No TransferCancel packet is sent.
+        assert!(!global_cancel_registry()
+            .cancel_except_conn(c.conn.stable_id(), &id)
+            .is_empty());
+        let res = timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            res.as_ref().map_err(String::as_str),
+            Err(TRANSFER_CANCELLED_ERR)
+        );
+
+        let cancelled_on_client = |rx: &mut tokio::sync::broadcast::Receiver<TransferEvent>| {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(&ev, TransferEvent::Cancelled { id: cid, .. } if *cid == id) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            cancelled_on_client(&mut cli_trx),
+            0,
+            "without the send-side report the client sees no cancelled event"
+        );
+
+        let meta = TransferCancelMeta {
+            id: id.clone(),
+            kind: "clip".into(),
+            name: "clip-order.bin".into(),
+            size_bytes: size,
+        };
+        assert!(emit_cancelled_once(
+            c.conn.stable_id(),
+            &meta,
+            Some(&c.transfer_tx)
+        ));
+        // The late packet and a second report add nothing.
+        r.srv
+            .outgoing_tx
+            .send(Outbound::Packet(KvmPacket::TransferCancel {
+                id: id.clone(),
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!emit_cancelled_once(
+            c.conn.stable_id(),
+            &meta,
+            Some(&c.transfer_tx)
+        ));
+        assert_eq!(
+            cancelled_on_client(&mut cli_trx),
+            1,
+            "exactly one cancelled event"
+        );
+
+        cleanup_staging_entry(&staging_root, &id);
     }
     // --- end SPEC-25a ---
 }

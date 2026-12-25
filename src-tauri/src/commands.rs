@@ -11,9 +11,10 @@ use tauri_plugin_shell::ShellExt;
 pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
     decide_reconnect, finalize_reconnect_result, find_mdns_connect_match, is_auth_connect_error,
-    is_wifi_serial, merge_devices, parse_adb_devices, parse_hw_serial_shell_output,
-    parse_mdns_services, DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult,
-    ReconnectTarget, HW_SERIAL_PROP_SEP,
+    is_wifi_serial, mdns_connect_instance, merge_devices, parse_adb_devices,
+    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, wireless_endpoint,
+    DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
+    HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::state::{poison_error, AppState, Session};
@@ -783,7 +784,7 @@ async fn list_devices_with_mdns(
     };
     if raw.is_empty() {
         // --- SPEC-27a ---
-        crate::phone_hub::poller::reconcile_connected_serials(app, &[]);
+        crate::phone_hub::feed::reconcile_connected_serials(app, &[]);
         // --- end SPEC-27a ---
         return Ok((Vec::new(), mdns));
     }
@@ -806,6 +807,11 @@ async fn list_devices_with_mdns(
         }
     }
 
+    let live_transports: Vec<String> = raw
+        .iter()
+        .filter(|d| d.state == "device")
+        .map(|d| d.serial.clone())
+        .collect();
     let merged = merge_devices(raw, &hw_serials, &mdns);
     // --- SPEC-27a ---
     let live_serials: Vec<String> = merged
@@ -814,17 +820,15 @@ async fn list_devices_with_mdns(
         .filter(|d| d.state == "device")
         .map(|d| d.serial.clone())
         .collect();
-    crate::phone_hub::poller::reconcile_connected_serials(app, &live_serials);
-    crate::phone_hub::apps::trigger_apps_prefetch_for_serials(app, &live_serials);
+    crate::phone_hub::feed::reconcile_connected_serials(app, &live_serials);
     // --- end SPEC-27a ---
     for dead in &merged.dead_serials {
-        if let Ok(cmd) = adb_cmd(app).await {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                cmd.args(["disconnect", dead]).output(),
-            )
-            .await;
-        }
+        let targets = disconnect_candidates(dead, &mdns, &live_transports);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            adb_disconnect(dead, targets, |t| run_adb_disconnect(app.clone(), t)),
+        )
+        .await;
     }
     Ok((merged.devices, mdns))
 }
@@ -832,8 +836,9 @@ async fn list_devices_with_mdns(
 /// List USB/TCP devices known to adb, merged by hardware serial (preferring live USB).
 #[tauri::command]
 pub async fn list_devices(app: AppHandle) -> Result<Vec<DeviceInfo>, String> {
-    let (devices, _) = list_devices_with_mdns(&app).await?;
-    Ok(devices)
+    let (devices, mdns) = list_devices_with_mdns(&app).await?;
+    // --- SPEC-35 ---
+    Ok(crate::phone_link::with_companions(&app, devices, mdns))
 }
 
 /// scrcpy stderr patterns that suggest a (possibly transient) encoder/connection
@@ -2739,6 +2744,70 @@ async fn try_adb_connect(app: &AppHandle, host: &str, port: u16) -> Result<Strin
     }
 }
 
+/// Port 0: `host` is a whole adb serial, such as an mDNS service name.
+fn disconnect_target(host: String, port: u16) -> String {
+    if port == 0 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+const MSG_CANNOT_DISCONNECT: &str = "adb could not disconnect this wireless debugging connection. Turn Wireless debugging off on the phone to end it.";
+
+/// What to hand `adb disconnect`, in order. adb appends `:5555` to a target without a
+/// port, so a service name is tried by its advertised address first, unless that address
+/// is a `live` transport of its own.
+fn disconnect_candidates(serial: &str, mdns: &[MdnsService], live: &[String]) -> Vec<String> {
+    // A live transport may itself be listed by a name, so compare where each one connects.
+    let in_use = |endpoint: &(String, u16)| {
+        live.iter()
+            .any(|l| wireless_endpoint(l, mdns).as_ref() == Some(endpoint))
+    };
+    let address = mdns_connect_instance(serial)
+        .and_then(|_| wireless_endpoint(serial, mdns))
+        .filter(|endpoint| !in_use(endpoint))
+        .map(|(host, port)| format!("{host}:{port}"));
+    address.into_iter().chain([serial.to_string()]).collect()
+}
+
+/// `run` is one `adb disconnect`: whether it succeeded, and its output in lower case.
+/// "no such device" means already gone for an address, but nothing matched for a name.
+async fn adb_disconnect<F, Fut>(serial: &str, targets: Vec<String>, run: F) -> Result<(), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(bool, String), String>>,
+{
+    for target in targets {
+        let (ok, out) = run(target).await?;
+        if ok || out.contains("disconnected") {
+            return Ok(());
+        }
+        if !out.contains("no such device") {
+            return Err(out.trim().to_string());
+        }
+    }
+    match mdns_connect_instance(serial) {
+        Some(_) => Err(MSG_CANNOT_DISCONNECT.to_string()),
+        None => Ok(()),
+    }
+}
+
+async fn run_adb_disconnect(app: AppHandle, target: String) -> Result<(bool, String), String> {
+    let output = adb_cmd(&app)
+        .await?
+        .args(["disconnect", &target])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output.status.success(), combined.to_lowercase()))
+}
+
 /// Connect to a wireless device (`adb connect host:port`).
 #[tauri::command]
 pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<String, String> {
@@ -2747,8 +2816,8 @@ pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<S
 
 /// Smart wireless reconnect: checks live devices and `_adb-tls-connect` mDNS
 /// entries matching `hw_serial` before falling back to stored `host:port`.
-/// Returns `"needs_repair"` with `"This phone needs to be paired again"` when
-/// no mDNS match exists and stored endpoint is unreachable or fails auth.
+/// Returns `"needs_repair"` only when adb refuses the authentication, and `"unreachable"`
+/// when nothing answers.
 #[tauri::command]
 pub async fn reconnect_wireless(
     app: AppHandle,
@@ -2870,22 +2939,28 @@ pub async fn reconnect_wireless(
                 }
             }
         }
-        ReconnectDecision::NeedsRepair { message } => Ok(ReconnectResult {
-            status: "needs_repair".to_string(),
-            serial: None,
-            hw_serial: target.hw_serial,
-            host: if target.host.is_empty() {
-                None
-            } else {
-                Some(target.host)
-            },
-            port: if target.port > 0 {
-                Some(target.port)
-            } else {
-                None
-            },
-            message: Some(message),
-        }),
+        decision @ (ReconnectDecision::NeedsRepair { .. } | ReconnectDecision::Unreachable) => {
+            let (status, message) = match decision {
+                ReconnectDecision::NeedsRepair { message } => ("needs_repair", message),
+                _ => ("unreachable", MSG_UNREACHABLE.to_string()),
+            };
+            Ok(ReconnectResult {
+                status: status.to_string(),
+                serial: None,
+                hw_serial: target.hw_serial,
+                host: if target.host.is_empty() {
+                    None
+                } else {
+                    Some(target.host)
+                },
+                port: if target.port > 0 {
+                    Some(target.port)
+                } else {
+                    None
+                },
+                message: Some(message),
+            })
+        }
     }
 }
 
@@ -2937,7 +3012,7 @@ pub(crate) fn end_sessions_for_unexpected_disconnect(app: &AppHandle, serial: &s
 /// Disconnect a wireless device (idempotent).
 #[tauri::command]
 pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Result<(), String> {
-    let target = format!("{host}:{port}");
+    let target = disconnect_target(host, port);
     let ended = app
         .try_state::<AppState>()
         .and_then(|st| {
@@ -2961,28 +3036,17 @@ pub async fn disconnect_device(app: AppHandle, host: String, port: u16) -> Resul
             run_flex_end_cleanup(&app, req).await;
         }
     }
-    let output = adb_cmd(&app)
-        .await?
-        .args(["disconnect", &target])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout).to_lowercase(),
-        String::from_utf8_lossy(&output.stderr).to_lowercase()
-    );
-    if output.status.success()
-        || combined.contains("disconnected")
-        || combined.contains("no such device")
-    {
-        // --- SPEC-27a ---
-        crate::phone_hub::poller::on_disconnect(&app, &target);
-        // --- end SPEC-27a ---
-        Ok(())
-    } else {
-        Err(combined.trim().to_string())
-    }
+    // Only a service name needs the advertised address.
+    let mdns = match mdns_connect_instance(&target) {
+        Some(_) => discover_wireless(app.clone()).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let targets = disconnect_candidates(&target, &mdns, &[]);
+    adb_disconnect(&target, targets, |t| run_adb_disconnect(app.clone(), t)).await?;
+    // --- SPEC-27a ---
+    crate::phone_hub::feed::on_disconnect(&app, &target);
+    // --- end SPEC-27a ---
+    Ok(())
 }
 
 /// Keycodes that act on a specific display and must be `-d`-targeted when the
@@ -3417,7 +3481,10 @@ fn parse_installed_packages(text: &str) -> Vec<String> {
 pub async fn list_installed_apps(app: AppHandle, serial: String) -> Result<Vec<String>, String> {
     let output = adb_cmd(&app)
         .await?
-        .args(["-s", &serial, "shell", "pm", "list", "packages", "-3"])
+        // Without `--user` it asks every user, and a phone with cloned apps refuses that.
+        .args([
+            "-s", &serial, "shell", "pm", "list", "packages", "--user", "current", "-3",
+        ])
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -4670,7 +4737,7 @@ pub(crate) fn sequence_doctor_checks(input: &DoctorCheckInput) -> Vec<DoctorChec
 
     // 5. Wireless only: TCP connect to host:port within 2 s
     match target_serial {
-        Some(serial) if is_wifi_serial(serial) => match &input.wireless_tcp {
+        Some(serial) if split_wifi_serial(serial).is_some() => match &input.wireless_tcp {
             Some(Ok(())) => {
                 checks.push(DoctorCheck {
                     id: "wireless_tcp".into(),
@@ -4925,7 +4992,7 @@ pub async fn run_connection_doctor(
     // 5. Wireless TCP connect within 2s
     let target_serial = serial.as_deref().filter(|s| !s.is_empty());
     let wireless_tcp = match target_serial {
-        Some(s) if is_wifi_serial(s) => {
+        Some(s) if split_wifi_serial(s).is_some() => {
             let addr = s.to_string();
             let res = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -5040,6 +5107,80 @@ mod spec18_tests {
         assert_eq!(checks[4].status, "skip"); // wireless_tcp (usb)
         assert_eq!(checks[5].status, "skip"); // device_shell
         assert_eq!(checks[6].status, "skip"); // android_version
+    }
+
+    #[test]
+    fn disconnect_target_keeps_a_service_name() {
+        let named = "adb-HW1-abc123._adb-tls-connect._tcp";
+        assert_eq!(disconnect_target(named.into(), 0), named);
+        assert_eq!(disconnect_target("10.0.0.5".into(), 5555), "10.0.0.5:5555");
+    }
+
+    const NAMED: &str = "adb-HW1-abc123._adb-tls-connect._tcp";
+
+    fn advertised() -> Vec<MdnsService> {
+        parse_mdns_services("adb-HW1-abc123\t_adb-tls-connect._tcp\t192.168.1.5:37000\n")
+    }
+
+    #[test]
+    fn disconnect_argument_per_serial_form() {
+        let mdns = advertised();
+        // A service name: its address first, then the name.
+        assert_eq!(
+            disconnect_candidates(NAMED, &mdns, &[]),
+            ["192.168.1.5:37000", NAMED]
+        );
+        // Nothing advertised: only the name is left.
+        assert_eq!(disconnect_candidates(NAMED, &[], &[]), [NAMED]);
+        // The address belongs to a live connection of its own: it must not be cut.
+        let live = ["192.168.1.5:37000".to_string()];
+        assert_eq!(disconnect_candidates(NAMED, &mdns, &live), [NAMED]);
+        // So is a live transport listed under another service name: a stale name resolves to
+        // that same address through its hardware serial.
+        let live = ["adb-HW1-abc123._adb-tls-connect._tcp".to_string()];
+        let stale = "adb-HW1-old999._adb-tls-connect._tcp";
+        assert_eq!(disconnect_candidates(stale, &mdns, &live), [stale]);
+
+        // Every other serial is handed over as it is.
+        for serial in ["192.168.1.5:37000", "HW1"] {
+            assert_eq!(disconnect_candidates(serial, &mdns, &[]), [serial]);
+        }
+    }
+
+    /// Answers as the bundled adb (37.0.1) words them; `gone` lists what it knows.
+    async fn disconnect_with(serial: &str, gone: &[&str]) -> (Result<(), String>, Vec<String>) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let result = adb_disconnect(
+            serial,
+            disconnect_candidates(serial, &advertised(), &[]),
+            |target| {
+                asked.lock().unwrap().push(target.clone());
+                let answer = if gone.contains(&target.as_str()) {
+                    (true, format!("disconnected {target}"))
+                } else if target.contains(':') {
+                    (false, format!("error: no such device '{target}'"))
+                } else {
+                    (false, format!("error: no such device '{target}:5555'"))
+                };
+                async move { Ok(answer) }
+            },
+        )
+        .await;
+        (result, asked.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn service_named_disconnect_falls_back_and_never_fakes_success() {
+        let (result, asked) = disconnect_with(NAMED, &["192.168.1.5:37000"]).await;
+        assert_eq!((result, asked.len()), (Ok(()), 1));
+
+        let (result, asked) = disconnect_with(NAMED, &[]).await;
+        assert_eq!(asked, ["192.168.1.5:37000", NAMED]);
+        assert_eq!(result, Err(MSG_CANNOT_DISCONNECT.to_string()));
+
+        // An address that is already gone is still a success, as before.
+        let (result, _) = disconnect_with("10.0.0.9:5555", &[]).await;
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
@@ -5284,103 +5425,6 @@ pub(crate) async fn spawn_app_window(
         WakeOpts::default(),
     )
     .await
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct PhoneToggles {
-    pub wifi: bool,
-    pub bluetooth: bool,
-    pub dnd: bool,
-}
-
-pub(crate) fn parse_setting_bool(output: &str) -> bool {
-    output
-        .trim()
-        .parse::<i32>()
-        .map(|v| v != 0)
-        .unwrap_or(false)
-}
-
-async fn adb_settings_get_global(app: &AppHandle, serial: &str, key: &str) -> Result<bool, String> {
-    let out = adb_cmd(app)
-        .await?
-        .args(["-s", serial, "shell", "settings", "get", "global", key])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(parse_setting_bool(&String::from_utf8_lossy(&out.stdout)))
-}
-
-#[tauri::command]
-pub async fn get_phone_toggles(app: AppHandle, serial: String) -> Result<PhoneToggles, String> {
-    let (wifi, bluetooth, dnd) = tokio::join!(
-        adb_settings_get_global(&app, &serial, "wifi_on"),
-        adb_settings_get_global(&app, &serial, "bluetooth_on"),
-        adb_settings_get_global(&app, &serial, "zen_mode"),
-    );
-    Ok(PhoneToggles {
-        wifi: wifi?,
-        bluetooth: bluetooth?,
-        dnd: dnd?,
-    })
-}
-
-#[tauri::command]
-pub async fn set_phone_toggle(
-    app: AppHandle,
-    serial: String,
-    toggle: String,
-    on: bool,
-) -> Result<(), String> {
-    if toggle == "wifi" && !on && is_wifi_serial(&serial) {
-        return Err("Turning Wi-Fi off would disconnect this wireless session".into());
-    }
-    let args: Vec<&str> = match toggle.as_str() {
-        "wifi" => vec![
-            "-s",
-            &serial,
-            "shell",
-            "svc",
-            "wifi",
-            if on { "enable" } else { "disable" },
-        ],
-        "bluetooth" => vec![
-            "-s",
-            &serial,
-            "shell",
-            "svc",
-            "bluetooth",
-            if on { "enable" } else { "disable" },
-        ],
-        "dnd" => vec![
-            "-s",
-            &serial,
-            "shell",
-            "cmd",
-            "notification",
-            "set_dnd",
-            if on { "on" } else { "off" },
-        ],
-        other => return Err(format!("Unknown toggle: {}", other)),
-    };
-    let out = adb_cmd(&app)
-        .await?
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("Failed to set {} toggle", toggle)
-        } else {
-            err
-        });
-    }
-    Ok(())
 }
 
 pub(crate) fn toggle_record_args(args: &[String], record_path: Option<&str>) -> Vec<String> {
@@ -5749,12 +5793,6 @@ mod call_state_tests {
 }
 
 // --- SPEC-27a ---
-pub(crate) async fn spec27_adb_cmd(
-    app: &AppHandle,
-) -> Result<tauri_plugin_shell::process::Command, String> {
-    adb_cmd(app).await
-}
-
 pub(crate) async fn spec27_scrcpy_cmd(
     app: &AppHandle,
 ) -> Result<tauri_plugin_shell::process::Command, String> {
@@ -5822,18 +5860,6 @@ mod spec20_tests {
         assert!(validate_phone_number("123456789012345678901").is_err());
         assert!(validate_phone_number("abc123").is_err());
         assert!(validate_phone_number("---").is_err());
-    }
-
-    #[test]
-    fn toggle_state_parser() {
-        assert!(!parse_setting_bool("0"));
-        assert!(!parse_setting_bool("0\n"));
-        assert!(parse_setting_bool("1"));
-        assert!(parse_setting_bool("1\r\n"));
-        assert!(parse_setting_bool("2"));
-        assert!(!parse_setting_bool("null"));
-        assert!(!parse_setting_bool("garbage"));
-        assert!(!parse_setting_bool(""));
     }
 
     #[test]

@@ -21,6 +21,8 @@ const mockPhoneApplyTransactionCorrection = vi.fn<
 const mockPhoneResolveLiabilityEvent = vi.fn<
   (...args: unknown[]) => Promise<unknown>
 >();
+const mockPhoneLinkMoneyStatus = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockPhoneLinkMoneyAdd = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockOnPhoneNotifications = vi.fn<
   (...args: unknown[]) => Promise<() => void>
 >(() => Promise.resolve(() => {}));
@@ -32,6 +34,9 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneResolveLiabilityEvent: (...args: unknown[]) =>
     mockPhoneResolveLiabilityEvent(...args),
   onPhoneNotifications: (...args: unknown[]) => mockOnPhoneNotifications(...args),
+  phoneLinkMoneyStatus: (...args: unknown[]) => mockPhoneLinkMoneyStatus(...args),
+  onPhoneLinkMoney: () => Promise.resolve(() => {}),
+  phoneLinkMoneyAdd: (...args: unknown[]) => mockPhoneLinkMoneyAdd(...args),
 }));
 
 import { MoneyView } from "../MoneyView";
@@ -132,6 +137,14 @@ function enabledStorage(
   };
 }
 
+const EMPTY: MoneyVaultSnapshot = {
+  transactions: [],
+  liabilityEvents: [],
+  subAccountNicknames: {},
+  currencies: [],
+  ruleWarnings: [],
+};
+
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -144,11 +157,22 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
   let root: Root;
 
   beforeEach(() => {
+    // Fixtures are seconds old and the view totals "this month": mid-month, so they are
+    // in it whenever the suite runs. Only Date is faked; timers stay real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 15, 12, 0));
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     mockPhoneGetTransactions.mockReset();
     mockPhoneApplyTransactionCorrection.mockReset();
     mockPhoneResolveLiabilityEvent.mockReset();
     mockOnPhoneNotifications.mockClear();
+    mockPhoneLinkMoneyStatus.mockReset();
+    mockPhoneLinkMoneyStatus.mockResolvedValue({
+      state: "none",
+      phoneName: null,
+      lastBatchMs: null,
+      phoneHasSources: false,
+    });
 
     useAppStore.getState().setVaultError(null);
     useAppStore.getState().setNotificationStorage({
@@ -167,6 +191,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       root.unmount();
     });
     container.remove();
+    vi.useRealTimers();
   });
 
   it("renders setup empty state when history is off and navigates to Settings", async () => {
@@ -190,7 +215,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
   });
 
   it("excludes transfers and debt payments from totals, switches currencies, shows large income strip, and exposes accessible summaries", async () => {
-    useAppStore.getState().setNotificationStorage(enabledStorage({ IDR: 1_000_000_00 }));
+    useAppStore.getState().setNotificationStorage(enabledStorage({ IDR: 1_000_000 }));
 
     const snap: MoneyVaultSnapshot = {
       transactions: [
@@ -284,6 +309,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
 
     const vaTx1 = makeTx({
       id: "va_1",
+      timestampMs: Date.now() - 1_000,
       direction: "out",
       amountMinor: 200_000_00,
       classification: "possible_transfer",
@@ -292,6 +318,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     });
     const vaTx2 = makeTx({
       id: "va_2",
+      timestampMs: Date.now() - 2_000,
       direction: "out",
       amountMinor: 100_000_00,
       classification: "possible_transfer",
@@ -300,6 +327,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     });
     const vaTx3 = makeTx({
       id: "va_3",
+      timestampMs: Date.now() - 3_000,
       direction: "out",
       amountMinor: 50_000_00,
       classification: "possible_transfer",
@@ -455,5 +483,400 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     });
     await flush();
     expect(container.textContent).toContain("Item 55");
+  });
+  describe("a tab left open across a day or month boundary", () => {
+    const EMPTY = "No matching transactions in this period.";
+
+    /** Shows one expense made a minute before `now`, with timers faked too. */
+    async function openAt(now: Date) {
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      useAppStore.getState().setNotificationStorage(enabledStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        transactions: [makeTx({ timestampMs: Date.now() - 60_000 })],
+        liabilityEvents: [],
+        subAccountNicknames: {},
+        currencies: ["IDR"],
+        ruleWarnings: [],
+      });
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" />);
+      });
+      await flush();
+      expect(container.textContent).not.toContain(EMPTY);
+    }
+
+    const pass = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+
+    it("rolls the Today totals over at midnight, and again the next night", async () => {
+      await openAt(new Date(2026, 5, 15, 23, 59, 59));
+      const today = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Today",
+      );
+      await act(async () => {
+        today!.click();
+      });
+      expect(container.textContent).toContain("IDR 120,000");
+
+      await pass(2_000);
+      expect(container.textContent).toContain(EMPTY);
+
+      // Re-armed: an expense of the new day leaves Today at the following midnight.
+      mockPhoneGetTransactions.mockResolvedValue({
+        transactions: [makeTx({ id: "new", timestampMs: Date.now() })],
+        liabilityEvents: [],
+        subAccountNicknames: {},
+        currencies: ["IDR"],
+        ruleWarnings: [],
+      });
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW2" />);
+      });
+      await flush();
+      expect(container.textContent).not.toContain(EMPTY);
+      await pass(24 * 3600 * 1000);
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it("rolls the month totals over at a month end", async () => {
+      await openAt(new Date(2026, 5, 30, 23, 59, 59));
+      await pass(2_000);
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it.each([
+      ["focus", () => window.dispatchEvent(new Event("focus"))],
+      ["visibilitychange", () => document.dispatchEvent(new Event("visibilitychange"))],
+    ])("catches up on %s after sleeping past the boundary", async (_name, wake) => {
+      await openAt(new Date(2026, 5, 30, 22, 0));
+      // Asleep: the clock jumps, no timer has fired.
+      vi.setSystemTime(new Date(2026, 6, 1, 9, 0));
+      await act(async () => {
+        wake();
+      });
+      expect(container.textContent).toContain(EMPTY);
+    });
+
+    it("leaves no timer behind when closed", async () => {
+      await openAt(new Date(2026, 5, 15, 12, 0));
+      await act(async () => {
+        root.render(<div />);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("the phone's Money", () => {
+    const syncedStorage = (): NotificationStorageSettings => ({
+      ...DEFAULT_NOTIFICATION_STORAGE,
+      historyEnabled: true,
+      perApp: {},
+    });
+
+    async function show() {
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" />);
+      });
+      await flush();
+    }
+
+    describe("rows only this PC has", () => {
+      const status = (more: object) => ({
+        state: "synced",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now(),
+        phoneHasSources: true,
+        pending: 0,
+        older: 0,
+        olderRefused: 0,
+        adding: false,
+        ...more,
+      });
+      const card = () => container.querySelector('[data-testid="money-older"]');
+      const button = () => card()?.querySelector("button") ?? null;
+      async function open(more: object) {
+        useAppStore.getState().setNotificationStorage(syncedStorage());
+        mockPhoneGetTransactions.mockResolvedValue({
+          ...EMPTY,
+          transactions: [makeTx()],
+          currencies: ["IDR"],
+        });
+        mockPhoneLinkMoneyStatus.mockResolvedValue(status(more));
+        await show();
+      }
+      // Braces: a returned function would be run as the test's cleanup.
+      beforeEach(() => {
+        mockPhoneLinkMoneyAdd.mockReset();
+      });
+
+      it("shows no card when the phone has everything", async () => {
+        await open({});
+        expect(card()).toBeNull();
+      });
+
+      it("offers to add them, in plural", async () => {
+        await open({ older: 21 });
+        expect(card()?.textContent).toContain("21 transactions are only on this PC");
+        expect(card()?.textContent).toContain(
+          "Add them to the phone and every PC paired with it shows the same Money. Nothing is removed here.",
+        );
+        expect(button()?.textContent).toBe("Add to the phone");
+        expect(card()?.textContent).not.toContain("can't be added");
+        expect(mockPhoneLinkMoneyAdd).not.toHaveBeenCalled();
+      });
+
+      it("uses the singular for one, and says how many cannot go", async () => {
+        await open({ older: 1, olderRefused: 2 });
+        expect(card()?.textContent).toContain("1 transaction is only on this PC");
+        expect(card()?.textContent).toContain("Add it to the phone");
+        expect(card()?.textContent).toContain("2 can't be added");
+      });
+
+      it("has no button when none can go", async () => {
+        await open({ olderRefused: 1 });
+        expect(card()?.textContent).toContain("1 can't be added");
+        expect(button()).toBeNull();
+      });
+
+      it("is disabled while running and goes away when done", async () => {
+        let done: (v?: unknown) => void = () => {};
+        mockPhoneLinkMoneyAdd.mockReturnValue(new Promise((r) => (done = r)));
+        await open({ older: 3 });
+        await act(async () => button()?.click());
+        expect(mockPhoneLinkMoneyAdd).toHaveBeenCalledWith("HW1");
+        expect(button()?.textContent).toBe("Adding…");
+        expect(button()?.disabled).toBe(true);
+        mockPhoneLinkMoneyStatus.mockResolvedValue(status({}));
+        await act(async () => done());
+        await flush();
+        expect(card()).toBeNull();
+      });
+
+      it("stays disabled for a send that was already running", async () => {
+        await open({ older: 3, adding: true });
+        expect(button()?.textContent).toBe("Adding…");
+        expect(button()?.disabled).toBe(true);
+      });
+
+      it("keeps the card with the reason after a failure", async () => {
+        mockPhoneLinkMoneyAdd.mockRejectedValue("The phone did not take them. Try again.");
+        await open({ older: 3 });
+        await act(async () => button()?.click());
+        await flush();
+        expect(card()?.textContent).toContain("The phone did not take them. Try again.");
+        expect(button()?.textContent).toBe("Add to the phone");
+        expect(button()?.disabled).toBe(false);
+      });
+    });
+
+    it("says it is synced from the phone, with the time of the last batch", async () => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "synced",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now() - 5 * 60_000,
+        phoneHasSources: true,
+      });
+      await show();
+      const line = container.querySelector('[data-testid="money-link-status"]');
+      expect(line?.textContent).toMatch(/^Synced from the phone · /);
+      expect(container.textContent).not.toContain("Set up Money tracking");
+    });
+
+    it("never asks for setup when the phone does not send Money", async () => {
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "notSent",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+      });
+      await show();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+    });
+
+    it("says the phone is offline and when it last synced", async () => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "offline",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now() - 3 * 3_600_000,
+        phoneHasSources: true,
+      });
+      await show();
+      const line = container.querySelector('[data-testid="money-link-status"]');
+      expect(line?.textContent).toMatch(/^Phone is offline, last synced /);
+    });
+
+    it.each([
+      [1, "1 change waits for the phone"],
+      [3, "3 changes wait for the phone"],
+      [0, null],
+    ])("shows %i pending changes for a phone that did not take them yet", async (pending, text) => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "offline",
+        phoneName: "Stand-in",
+        lastBatchMs: Date.now() - 3_600_000,
+        phoneHasSources: true,
+        pending,
+      });
+      await show();
+      const line = container.querySelector('[data-testid="money-pending"]');
+      expect(line?.textContent ?? null).toBe(text);
+    });
+
+    it("never asks a PC with synced rows to set up Money tracking", async () => {
+      // This PC has no sources of its own; the rows are the phone's.
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      await show();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      expect(container.textContent).toContain("Money in");
+    });
+
+    it("waits for a phone that has sources instead of asking for setup", async () => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "waiting",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: true,
+      });
+      await show();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      expect(container.textContent).toContain("Waiting for the phone");
+    });
+
+    it("shows the phone's rows with saving off on this PC, never the setup page", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx()],
+        currencies: ["IDR"],
+      });
+      await show();
+      expect(mockPhoneGetTransactions).toHaveBeenCalledWith({ hwSerial: "HW1" });
+      expect(container.textContent).toContain("Money in");
+      expect(container.textContent).toContain("Example Bank");
+      expect(container.textContent).not.toContain("Set up Money tracking");
+    });
+
+    it("highlights a phone's income by the phone's limit, not this PC's", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [makeTx({ id: "t1", direction: "in", amountMinor: 600_000, scale: 2 })],
+        currencies: ["IDR"],
+        phoneLargeIncomeById: { t1: 500_000 },
+      });
+      await show();
+      expect(container.querySelector('[aria-label="Large income"]')).not.toBeNull();
+    });
+
+    it("does not show the setup page while the phone's answer is on its way", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      let answer: (status: unknown) => void = () => {};
+      mockPhoneLinkMoneyStatus.mockReturnValue(new Promise((r) => (answer = r)));
+      await show();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      await act(async () =>
+        answer({ state: "waiting", phoneName: "Stand-in", lastBatchMs: null, phoneHasSources: false }),
+      );
+      await flush();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+      expect(container.textContent).toContain("Waiting for the phone");
+    });
+
+    it("does not flash the setup page when another phone is selected", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      await show();
+      expect(container.textContent).toContain("Set up Money tracking");
+      // The next phone's rows are still on their way.
+      mockPhoneGetTransactions.mockReturnValue(new Promise(() => {}));
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW2" />);
+      });
+      await flush();
+      expect(container.textContent).not.toContain("Set up Money tracking");
+    });
+
+    it("tells a phone with a connected Companion to choose sources on the phone", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "noSources",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+      });
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" companion onOpenSettings={() => {}} />);
+      });
+      await flush();
+      expect(container.textContent).toContain("Set up Money tracking");
+      expect(container.textContent).toContain("Companion app on the phone");
+      expect(container.textContent).not.toContain("turned off");
+      expect(container.textContent).not.toContain("Open Settings");
+    });
+
+    it("still asks to set up Money tracking when saving is off and the phone has no sources", async () => {
+      useAppStore.getState().setNotificationStorage(DEFAULT_NOTIFICATION_STORAGE);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "noSources",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+        pending: 0,
+      });
+      await show();
+      expect(container.textContent).toContain("Set up Money tracking");
+      expect(container.textContent).not.toContain("Saving is off on this PC");
+    });
+
+    it("tells a phone that is too old, or has no sources, instead of showing nothing", async () => {
+      useAppStore.getState().setNotificationStorage(enabledStorage());
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({
+        state: "tooOld",
+        phoneName: "Stand-in",
+        lastBatchMs: null,
+        phoneHasSources: false,
+      });
+      await show();
+      expect(container.textContent).toContain("too old");
+    });
+
+    it("still asks for setup when neither side has a source and there are no rows", async () => {
+      useAppStore.getState().setNotificationStorage(syncedStorage());
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      await show();
+      expect(container.textContent).toContain("Set up Money tracking");
+    });
   });
 });

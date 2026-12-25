@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { phoneLinkMoneyCovered } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -35,7 +36,6 @@ import {
   phoneDeleteAllNotificationData,
   phoneDeleteAppNotificationData,
   phoneGetSavedNotificationPackages,
-  phoneHubSetSettings,
   phoneListApps,
   phoneSetNotificationStorageConfig,
 } from "@/services/phoneHubService";
@@ -43,14 +43,9 @@ import { selectClass, optionClass } from "@/lib/styles";
 import { entry } from "./registry";
 import { Panel } from "./Panel";
 import { SegmentedControl } from "./SegmentedControl";
+import { AutostartRow } from "./AutostartRow";
 import { SwitchRow } from "./SwitchRow";
 import type { ShowFn } from "./SettingsShell";
-
-const POLL_INTERVAL_SEGMENTS = [
-  { value: 5, label: "5 s" },
-  { value: 10, label: "10 s" },
-  { value: 30, label: "30 s" },
-];
 
 const TX_RETENTION_SEGMENTS: Array<{ value: TransactionRetention; label: string }> = [
   { value: "1y", label: "1 year" },
@@ -95,7 +90,7 @@ interface AppPolicyRow {
   isConfigured: boolean;
 }
 
-/** General (M-25..M-29, N-01..N-08): tray, updates, notifications, battery alerts, notification storage & Money setup. */
+/** General (M-25..M-30, N-01..N-08): tray, updates, notifications, battery alerts, notification storage & Money setup. */
 export function GeneralSection({ show }: { show: ShowFn }) {
   const appPrefs = useAppStore((s) => s.appPrefs);
   const setAppPrefs = useAppStore((s) => s.setAppPrefs);
@@ -105,8 +100,6 @@ export function GeneralSection({ show }: { show: ShowFn }) {
   const vaultError = useAppStore((s) => s.vaultError);
   const setVaultError = useAppStore((s) => s.setVaultError);
 
-  const notificationPollSecs = usePhoneHubStore((s) => s.notificationPollSecs);
-  const setNotificationPollSecs = usePhoneHubStore((s) => s.setNotificationPollSecs);
   const notificationsBySerial = usePhoneHubStore((s) => s.notificationsBySerial);
   const sensitivePackages = usePhoneHubStore((s) => s.sensitivePackages);
   const setPackageSensitive = usePhoneHubStore((s) => s.setPackageSensitive);
@@ -156,8 +149,9 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       });
   };
 
+  // The list comes from the Companion, so adb does not matter.
   const onlineSerial = useMemo(
-    () => devices.find((d) => d.state === "device")?.serial ?? null,
+    () => devices.find((d) => d.companion?.connected)?.serial ?? null,
     [devices],
   );
 
@@ -178,6 +172,24 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       cancelled = true;
     };
   }, [onlineSerial]);
+
+  // The apps a connected phone reads for Money now: this PC leaves them to the phone.
+  const [phoneReads, setPhoneReads] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      void Promise.resolve(phoneLinkMoneyCovered?.())
+        .then((list) => {
+          if (!cancelled && Array.isArray(list)) setPhoneReads(new Set(list));
+        })
+        .catch(() => {});
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", load);
+    };
+  }, []);
 
   // Drop invalid per-app entries that have no saved vault data; keep those with saved data.
   useEffect(() => {
@@ -461,7 +473,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
   };
 
   const showTopPanel =
-    show("M-25") || show("M-26") || show("M-27") || show("M-28") || show("M-29");
+    show("M-25") || show("M-26") || show("M-27") || show("M-28") || show("M-29") || show("M-30");
   const showStoragePanel =
     show("N-01") ||
     show("N-02") ||
@@ -471,6 +483,19 @@ export function GeneralSection({ show }: { show: ShowFn }) {
     show("N-06") ||
     show("N-07") ||
     show("N-08");
+
+  // Phones whose owner chose how long history is kept: that overrules the switch here.
+  const phoneHistory = devices.flatMap(({ companion }) => {
+    const days = companion?.connected ? companion.rules?.history_days : null;
+    return days == null
+      ? []
+      : [`${companion!.name}: Set on the phone: ${days ? `${days} days` : "off"}`];
+  });
+  const phoneHistoryLines = phoneHistory.map((line) => (
+    <p key={line} className="text-[11px] leading-snug text-text">
+      {line}
+    </p>
+  ));
 
   const currentThreshold =
     notificationStorage.largeIncomeThresholdByCurrency[selectedCurrency] ?? 0;
@@ -624,6 +649,13 @@ export function GeneralSection({ show }: { show: ShowFn }) {
             )}
           </div>
         </div>
+
+        {phoneReads.has(pkg) && policy.moneySources.some((s) => s.enabled) && (
+          <p data-testid="phone-reads-note" className="text-[11px] text-text-muted">
+            Your phone reads this app while it is connected, so this PC leaves it to the phone.
+            The sources here apply again when the phone is away.
+          </p>
+        )}
 
         {isConfigured &&
           policy.retention === "transactions" &&
@@ -809,6 +841,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
       {showTopPanel && (
         <Panel>
           {row("M-25", "minimizeToTrayOnClose")}
+          {show("M-30") && <AutostartRow />}
           {row("M-26", "checkUpdates")}
           {row("M-27", "desktopNotifications")}
           {row("M-28", "batteryAlerts")}
@@ -897,38 +930,13 @@ export function GeneralSection({ show }: { show: ShowFn }) {
               onChange={(v) => commitStorage({ ...notificationStorage, historyEnabled: v })}
             />
           )}
+          {show("N-01") && phoneHistoryLines}
 
-          {show("N-02") && (
-            <SegmentedControl
-              label={entry("N-02").label}
-              hint={entry("N-02").helper}
-              segments={POLL_INTERVAL_SEGMENTS}
-              value={
-                POLL_INTERVAL_SEGMENTS.some((s) => s.value === notificationPollSecs)
-                  ? notificationPollSecs
-                  : null
-              }
-              customLabel={
-                POLL_INTERVAL_SEGMENTS.some((s) => s.value === notificationPollSecs)
-                  ? undefined
-                  : `${notificationPollSecs} s`
-              }
-              onChange={(secs) => {
-                setNotificationPollSecs(secs);
-                void phoneHubSetSettings(secs).catch(() => {});
-              }}
-            />
-          )}
-
-          {show("N-03") && (
-            <SwitchRow
-              label={entry("N-03").label}
-              hint={entry("N-03").helper}
-              checked={notificationStorage.backgroundCapture}
-              disabled={!notificationStorage.historyEnabled}
-              disabledReason="Turn on notification saving above first."
-              onChange={(v) => commitStorage({ ...notificationStorage, backgroundCapture: v })}
-            />
+          {(show("N-04") || show("N-05") || show("N-06") || show("N-07")) && (
+            <p className="border-t border-ink-700 pt-3 text-[11px] leading-snug text-text-muted">
+              Money sources and limits for a phone with the Companion are set on the phone. These
+              settings cover only what this PC reads itself.
+            </p>
           )}
 
           {show("N-04") && (
@@ -936,9 +944,7 @@ export function GeneralSection({ show }: { show: ShowFn }) {
               <div>
                 <div className="text-sm text-text-strong">{entry("N-04").label}</div>
                 <p className="text-[11px] leading-snug text-text-muted">{entry("N-04").helper}</p>
-                <p className="mt-1 text-[11px] leading-snug text-text-muted">
-                  Transactions only saves nothing yet. Money tracking is coming in a later update.
-                </p>
+                {phoneHistoryLines}
               </div>
 
               <div className="relative">

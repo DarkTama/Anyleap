@@ -15,7 +15,6 @@ vi.mock("@/lib/settingsStore", () => ({
 }));
 
 import {
-  clampPollSecs,
   getTotalUnreadMessages,
   usePhoneHubStore,
 } from "../phoneHubStore";
@@ -149,13 +148,15 @@ describe("phoneHubStore", () => {
     expect(usePhoneHubStore.getState().mutedPackages).toEqual(["app.example.b"]);
   });
 
-  it("clamps notificationPollSecs to minimum 5", () => {
-    expect(clampPollSecs(2)).toBe(5);
-    expect(clampPollSecs(15.6)).toBe(16);
-    expect(clampPollSecs(Number.NaN)).toBe(10);
+  it("loads settings saved with the removed poll interval", async () => {
+    storeBacking.set("phoneHubNotificationPollSecs", 30);
+    storeBacking.set("phoneHubMutedPackages", ["app.example.muted"]);
 
-    usePhoneHubStore.getState().setNotificationPollSecs(1);
-    expect(usePhoneHubStore.getState().notificationPollSecs).toBe(5);
+    await usePhoneHubStore.getState().loadPersistedSettings();
+
+    expect(usePhoneHubStore.getState().settingsLoaded).toBe(true);
+    expect(usePhoneHubStore.getState().mutedPackages).toEqual(["app.example.muted"]);
+    expect(usePhoneHubStore.getState()).not.toHaveProperty("notificationPollSecs");
   });
 
   it("defaults blurThumbnails to false and persists changes via shared store", async () => {

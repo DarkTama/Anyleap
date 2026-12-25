@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
-  Bluetooth,
   Camera,
   Circle,
   Disc,
@@ -19,7 +18,6 @@ import {
   Video,
   Volume1,
   Volume2,
-  Wifi,
   X,
   Zap,
   ZoomIn,
@@ -27,6 +25,7 @@ import {
 } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "@/store/useAppStore";
+import { DND_ASKED_LINE, useCompanionDnd } from "@/components/phone/useCompanionDnd";
 import { logActivity } from "@/stores/activityStore";
 import {
   openNotifications,
@@ -40,8 +39,7 @@ import {
   restartWithScreenOff,
   listSessions,
   stopMirror,
-  getPhoneToggles,
-  setPhoneToggle,
+  phoneLinkSetDnd,
   startRecording,
   stopRecording,
   endCall,
@@ -49,7 +47,7 @@ import {
   getVcamStatus,
   setVcamMirror,
 } from "@/lib/tauri";
-import type { PhoneToggleKey, PhoneToggles, SessionMode } from "@/lib/types";
+import type { SessionMode } from "@/lib/types";
 import type { DisplayMode } from "@/lib/modeSettings";
 import { editMode } from "@/lib/modeActions";
 import { launchMode } from "@/lib/modeActions";
@@ -84,8 +82,6 @@ function iconFor(id: ControlItemId, screenOff: boolean, cls: string): ReactNode 
     case "record": return <Disc className={cls} />;
     case "endCall": return <PhoneOff className={cls} />;
     case "notifications": return <Bell className={cls} />;
-    case "wifi": return <Wifi className={cls} />;
-    case "bluetooth": return <Bluetooth className={cls} />;
     case "dnd": return <BellOff className={cls} />;
     case "scroll": return <Mouse className={cls} />;
     case "torch": return <Zap className={cls} />;
@@ -147,7 +143,9 @@ export function ControlBar({
   const screenOff = !!toggles?.screenOff;
   const [torchOn, setTorchOn] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
-  const [phoneToggles, setPhoneToggles] = useState<PhoneToggles | null>(null);
+  // Do Not Disturb is the Companion's: without one that may switch it, there is no button.
+  const dnd = useCompanionDnd(serial);
+  const dndOn = dnd?.connected && dnd.canSet ? dnd.on : null;
   const [recBusy, setRecBusy] = useState(false);
   const [inCall, setInCall] = useState(false);
   const [localNotice, setLocalNotice] = useState<ControlBarNotice | null>(null);
@@ -168,13 +166,6 @@ export function ControlBar({
 
   useEffect(() => {
     let cancelled = false;
-    getPhoneToggles(serial)
-      .then((res) => {
-        if (!cancelled) setPhoneToggles(res);
-      })
-      .catch(() => {
-        // best-effort when device is offline/unauthorized
-      });
     if (!camera && typeof listSessions === "function") {
       listSessions()
         .then((list) => {
@@ -283,17 +274,12 @@ export function ControlBar({
       .finally(() => setRecBusy(false));
   };
 
-  const handlePhoneToggle = (k: PhoneToggleKey) => {
-    const next = !(phoneToggles?.[k] ?? false);
-    setPhoneToggle(serial, k, next)
-      .then(() =>
-        setPhoneToggles((prev) => ({
-          wifi: prev?.wifi ?? false,
-          bluetooth: prev?.bluetooth ?? false,
-          dnd: prev?.dnd ?? false,
-          [k]: next,
-        })),
-      )
+  const toggleDnd = () => {
+    if (dndOn === null) return;
+    phoneLinkSetDnd(serial, !dndOn)
+      .then((outcome) => {
+        if (outcome === "asked_on_phone") notify({ text: DND_ASKED_LINE });
+      })
       .catch(err);
   };
 
@@ -380,9 +366,7 @@ export function ControlBar({
       case "record": toggleRecord(); break;
       case "endCall": endCall(serial).catch(err); break;
       case "notifications": openNotifications(serial).catch(err); break;
-      case "wifi": handlePhoneToggle("wifi"); break;
-      case "bluetooth": handlePhoneToggle("bluetooth"); break;
-      case "dnd": handlePhoneToggle("dnd"); break;
+      case "dnd": toggleDnd(); break;
       case "torch": toggleTorch(); break;
       case "zoomIn": sendCameraShortcut(serial, "zoom_in").catch(err); break;
       case "zoomOut": sendCameraShortcut(serial, "zoom_out").catch(err); break;
@@ -400,15 +384,13 @@ export function ControlBar({
         screenOff,
         torchOn,
         mirrorHorizontal,
-        wifi: !!phoneToggles?.wifi,
-        bluetooth: !!phoneToggles?.bluetooth,
-        dnd: !!phoneToggles?.dnd,
+        dnd: dndOn,
         showOrient: showOrientToggle,
         flexDisplay,
         isLandscape,
         showScroll,
       }, surface),
-    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, mirrorHorizontal, phoneToggles, showOrientToggle, flexDisplay, isLandscape, showScroll],
+    [config, sessionMode, surface, inCall, isRecording, screenOff, torchOn, mirrorHorizontal, dndOn, showOrientToggle, flexDisplay, isLandscape, showScroll],
   );
 
   const vertical = orientation === "vertical";

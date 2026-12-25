@@ -58,6 +58,8 @@ export interface PhoneHubNotification {
   title: string;
   text: string;
   postedUnix: number;
+  /** Only the Companion can clear a notification on the phone. */
+  dismissable?: boolean;
 }
 
 export interface PhoneNotificationsEvent {
@@ -69,6 +71,9 @@ export interface ChatMessage {
   sender: string;
   text: string;
   timestampMs: number;
+  fromMe?: boolean;
+  /** Sent from this PC; the app has not shown its own copy yet. */
+  localEcho?: boolean;
 }
 
 export interface Conversation {
@@ -79,6 +84,7 @@ export interface Conversation {
   isGroup: boolean;
   messages: ChatMessage[];
   unread: number;
+  canReply?: boolean;
 }
 
 export interface PhoneMessagesUpdatedEvent {
@@ -118,7 +124,6 @@ export interface PhoneAudioStateEvent {
   playing: boolean;
 }
 
-export type PhoneHubSection = "overview" | "notifications";
 
 export interface StoredNotification {
   dedupeId: string;
@@ -225,6 +230,8 @@ export interface MoneyVaultSnapshot {
   subAccountNicknames: Record<string, string>;
   currencies: string[];
   ruleWarnings: string[];
+  /** Transactions a phone sent, with the phone's large-income limit in minor units (0: none). */
+  phoneLargeIncomeById?: Record<string, number>;
 }
 
 export interface LiabilityResolveResult {

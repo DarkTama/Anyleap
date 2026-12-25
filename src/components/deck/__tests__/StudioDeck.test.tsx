@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StudioDeck } from "../StudioDeck";
+import { usePhoneOverviewListener } from "../phoneOverviewStore";
 import { useAppStore } from "@/store/useAppStore";
 import { useActivityStore } from "@/stores/activityStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
@@ -115,8 +116,13 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
   });
 
   it("renders battery chip from fallback batteryMap and updates from phone-overview event", async () => {
+    // The app mounts the Overview listener, not the deck.
+    function Deck() {
+      usePhoneOverviewListener();
+      return <StudioDeck onOpenPair={vi.fn()} />;
+    }
     await act(async () => {
-      root.render(<StudioDeck onOpenPair={vi.fn()} />);
+      root.render(<Deck />);
     });
 
     expect(container.textContent).toContain("44%");
@@ -164,6 +170,43 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
       btn?.click();
     });
     expect(onViewPhoneDetails).toHaveBeenCalledWith("192.168.1.24:5555");
+  });
+
+  it("shows a phone only the Companion reaches as connected, with its details", async () => {
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "companion-abc",
+          state: "companion",
+          model: "Model",
+          product: null,
+          hw_serial: "HW1",
+          companion: {
+            deviceId: "abc",
+            name: "Phone",
+            connected: true,
+            rttMs: 5,
+            debug: null,
+            foreignAdb: false,
+            linkQuestion: null,
+          },
+        },
+      ],
+      batteryMap: {},
+      selectedSerial: "companion-abc",
+    });
+    const onViewPhoneDetails = vi.fn();
+    await act(async () => {
+      root.render(<StudioDeck onViewPhoneDetails={onViewPhoneDetails} />);
+    });
+    expect(container.textContent).not.toContain("Offline");
+    expect(container.textContent).not.toContain("Phone details need a connection");
+    act(() => {
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("View phone details"))
+        ?.click();
+    });
+    expect(onViewPhoneDetails).toHaveBeenCalledWith("companion-abc");
   });
 
   it("shows Activity as a tab with red failed count and switches tabpanel", async () => {

@@ -431,6 +431,32 @@ async fn write_part_with_progress<R: AsyncRead + Unpin, F: FnMut(u64, u64)>(
     f.flush().await.map_err(WritePartError::Io)
 }
 
+/// A `.part` next to `target` that no other transfer can be writing.
+fn part_path(target: &Path) -> PathBuf {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    PathBuf::from(format!("{}.{}.part", target.display(), &tag[..8]))
+}
+
+/// Gives a finished part the name `name` in `dir`, or "name (1)", never replacing a file:
+/// the name is taken with `create_new` first, because `rename` alone overwrites.
+async fn keep_part(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    loop {
+        let target = crate::transfer_paths::unique_dest_path(dir, name);
+        match std::fs::File::create_new(&target) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        return match tokio::fs::rename(part, &target).await {
+            Ok(()) => Ok(target),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&target).await;
+                Err(e)
+            }
+        };
+    }
+}
+
 /// Handle one incoming uni stream: header, then raw bytes.
 pub async fn receive<R: AsyncRead + Unpin>(r: &mut R, dir: &Path) -> Result<TransferEvent, String> {
     receive_with_events(r, dir, None).await
@@ -520,8 +546,7 @@ async fn receive_with_policies_and_conn<R: AsyncRead + Unpin>(
                     .await
                     .map_err(|e| e.to_string())??,
             };
-            let target = crate::transfer_paths::unique_dest_path(&resolved.path, &safe);
-            let part = PathBuf::from(format!("{}.part", target.display()));
+            let part = part_path(&resolved.path.join(&safe));
             if let Err(e) = write_part_with_progress(r, &part, size, None, |_, _| {}).await {
                 let _ = tokio::fs::remove_file(&part).await;
                 return Err(match e {
@@ -529,9 +554,13 @@ async fn receive_with_policies_and_conn<R: AsyncRead + Unpin>(
                     WritePartError::Io(ioe) => ioe.to_string(),
                 });
             }
-            tokio::fs::rename(&part, &target)
-                .await
-                .map_err(|e| e.to_string())?;
+            let target = match keep_part(&part, &resolved.path, &safe).await {
+                Ok(target) => target,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(e.to_string());
+                }
+            };
             let name = target
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -606,8 +635,7 @@ async fn receive_with_policies_and_conn<R: AsyncRead + Unpin>(
                 }
                 return Err(msg);
             }
-            let target = crate::transfer_paths::unique_dest_path(&open_dir, &safe);
-            let part = PathBuf::from(format!("{}.part", target.display()));
+            let part = part_path(&open_dir.join(&safe));
             let mut throttle = ProgressThrottle::new();
             if let Some(tx) = transfer_tx {
                 if let Some(pct) = throttle.should_emit(0, false) {
@@ -676,20 +704,23 @@ async fn receive_with_policies_and_conn<R: AsyncRead + Unpin>(
                 emit_cancelled_once(conn_id, &meta, transfer_tx);
                 return Err(TRANSFER_CANCELLED_ERR.to_string());
             }
-            if let Err(e) = tokio::fs::rename(&part, &target).await {
-                let _ = tokio::fs::remove_file(&part).await;
-                let _ = tokio::fs::remove_dir_all(&open_dir).await;
-                let msg = e.to_string();
-                if let Some(tx) = transfer_tx {
-                    let _ = tx.send(TransferEvent::Failed {
-                        id: transfer_id,
-                        kind: "open".to_string(),
-                        name: safe,
-                        reason: msg.clone(),
-                    });
+            let target = match keep_part(&part, &open_dir, &safe).await {
+                Ok(target) => target,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    let _ = tokio::fs::remove_dir_all(&open_dir).await;
+                    let msg = e.to_string();
+                    if let Some(tx) = transfer_tx {
+                        let _ = tx.send(TransferEvent::Failed {
+                            id: transfer_id,
+                            kind: "open".to_string(),
+                            name: safe,
+                            reason: msg.clone(),
+                        });
+                    }
+                    return Err(msg);
                 }
-                return Err(msg);
-            }
+            };
             if let Some(tx) = transfer_tx {
                 if let Some(p) = throttle.should_emit(100, true) {
                     let _ = tx.send(TransferEvent::Progress {
@@ -999,7 +1030,7 @@ async fn receive_staged_bulk_file<R: AsyncRead + Unpin>(
             return Err(msg);
         }
     }
-    let part = PathBuf::from(format!("{}.part", target.display()));
+    let part = part_path(&target);
     let mut throttle = ProgressThrottle::new();
     let mut last_pct = 0u8;
     if let Err(e) = write_part_with_progress(r, &part, size, Some(&cancel_handle), |delta, got| {
@@ -1451,6 +1482,45 @@ mod tests {
         }
         assert_eq!(sanitize_name("tail. .").as_deref(), Some("tail"));
         assert!(sanitize_name("COM0").is_some() && sanitize_name("CONSOLE.txt").is_some());
+    }
+
+    // Two files of the same name arriving at once are both saved, neither overwritten.
+    #[tokio::test]
+    async fn two_same_name_files_at_once_stay_intact() {
+        use tokio::io::AsyncWriteExt;
+        let tmp = crate::test_dir::TempDir::new("anyleap-same-name");
+        let header = StreamHeader::File {
+            name: "a.txt".into(),
+            size: 8,
+        };
+        let (mut tx1, mut rx1) = tokio::io::duplex(1024);
+        let (mut tx2, mut rx2) = tokio::io::duplex(1024);
+        let feed = async move {
+            let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+            write_frame(&mut tx1, &header).await.unwrap();
+            tx1.write_all(b"1111").await.unwrap();
+            pause().await;
+            write_frame(&mut tx2, &header).await.unwrap();
+            tx2.write_all(b"2222").await.unwrap();
+            pause().await;
+            tx1.write_all(b"1111").await.unwrap();
+            drop(tx1);
+            pause().await;
+            tx2.write_all(b"2222").await.unwrap();
+            drop(tx2);
+        };
+        let run =
+            |rx| receive_with_policies_and_conn(rx, Some(tmp.path()), true, true, true, None, 0);
+        let (a, b, ()) = tokio::join!(run(&mut rx1), run(&mut rx2), feed);
+        let mut saved: Vec<Vec<u8>> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        saved.sort();
+        assert_eq!(
+            (a.err(), b.err(), saved),
+            (None, None, vec![b"11111111".to_vec(), b"22222222".to_vec()])
+        );
     }
 
     #[test]

@@ -76,6 +76,12 @@ Settled: each mirroring mode owns its settings (`modeDefaults`), launch settings
 
 Settled: `transferFolders` in `settings.json` + `src-tauri/src/transfer_paths.rs` provide one configurable PC receive folder (default `<Downloads>\AnyLeap`), an opt-in **Ask where to save each time** switch (default off), a configurable phone upload folder (default `/sdcard/Download`), automatic collision renaming (`name (1).ext`), fallback notices on missing/unwritable folders, and **Show in folder** actions across Phone Hub, screenshots, and multi-PC transfers.
 
+## Optional Android Companion (SPEC-35)
+
+Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection.
+
+Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented; v2 (camera and view-only mirror without `adb`) is open.
+
 ## Milestones
 
 1. **M0 — Docs & decisions** (this commit): plan, architecture, wireless flows, settings map.

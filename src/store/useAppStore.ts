@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { repairAfterCompanionConnect } from "@/lib/deviceStatus";
 import type {
   BatteryInfo,
   DeviceDetails,
@@ -172,7 +173,11 @@ export const useAppStore = create<AppStore>((set) => ({
       return { nicknames: next };
     }),
 
-  setDevices: (devices) => set({ devices }),
+  setDevices: (devices) =>
+    set((st) => ({
+      devices,
+      repairNeeded: repairAfterCompanionConnect(st.devices, devices, st.savedDevices, st.repairNeeded),
+    })),
   setSessions: (sessions) => set({ sessions }),
   upsertSession: (s, modeOverride) =>
     set((st) => {
