@@ -65,6 +65,20 @@ impl PinnedApps {
         self.pinned.get(identity).cloned().unwrap_or_default()
     }
 
+    /// Move the pins of `from` behind those already under `to`.
+    pub fn rekey(&mut self, from: &str, to: &str) {
+        let Some(moved) = self.pinned.remove(from) else {
+            return;
+        };
+        let list = self.pinned.entry(to.to_string()).or_default();
+        for package in moved {
+            if !list.contains(&package) {
+                list.push(package);
+            }
+        }
+        self.persist();
+    }
+
     pub fn set_pinned(&mut self, identity: &str, package: &str, pinned: bool) -> Vec<String> {
         let list = self.pinned.entry(identity.to_string()).or_default();
         list.retain(|p| p != package);
@@ -80,7 +94,7 @@ impl PinnedApps {
     }
 }
 
-fn with_pins<R>(
+pub(crate) fn with_pins<R>(
     app: &AppHandle,
     state: &PhoneHubState,
     f: impl FnOnce(&mut PinnedApps) -> R,
@@ -491,6 +505,31 @@ mod tests {
         assert!(PinnedApps::load_from_path(path)
             .get_pinned("HW1")
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pins_follow_the_phone_to_its_hardware_serial() {
+        let dir = std::env::temp_dir().join(format!("anyleap_pins_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("phone_hub_apps.json");
+        let mut pins = PinnedApps::load_from_path(path.clone());
+        // Nothing to move: no empty entry, no file.
+        pins.rekey("companion-a", "HW1");
+        assert!(pins.pinned.is_empty() && !path.exists());
+
+        pins.set_pinned("HW1", "com.example.mail", true);
+        pins.set_pinned("HW1", "com.example.chat", true);
+        pins.set_pinned("companion-a", "com.example.maps", true);
+        pins.set_pinned("companion-a", "com.example.mail", true);
+        pins.rekey("companion-a", "HW1");
+
+        let pins = PinnedApps::load_from_path(path);
+        assert_eq!(
+            pins.get_pinned("HW1"),
+            ["com.example.mail", "com.example.chat", "com.example.maps"]
+        );
+        assert!(pins.get_pinned("companion-a").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

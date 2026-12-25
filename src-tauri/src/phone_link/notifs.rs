@@ -3,6 +3,7 @@
 use super::linking::companion_serial;
 use super::store::now_ms;
 use crate::phone_files::{ParsedChatEntry, ParsedNotificationRecord, PhoneNotification};
+use crate::phone_hub::apps::with_pins;
 use crate::phone_hub::feed::{
     publish_notifications, PhoneMessagesUpdatedEvent, PhoneNotificationsEvent,
 };
@@ -343,21 +344,23 @@ pub(crate) fn lost(app: &AppHandle, device_id: &str) {
     messages_updated(app, &serial, "");
 }
 
-/// History captured before the phone was linked joins the phone's own.
+/// Pins and history kept before the phone was linked join the phone's own.
 pub(crate) fn linked(app: &AppHandle, device_id: &str, hw_serial: &str) {
     let Some(state) = app.try_state::<PhoneHubState>() else {
         return;
     };
+    // First: the returns below are about history only.
+    let from = companion_serial(device_id);
+    if with_pins(app, &state, |pins| pins.rekey(&from, hw_serial)).is_err() {
+        eprintln!("[phone-link] pins of {device_id} were not moved");
+    }
     let Ok(mut vault) = state.notification_vault.lock() else {
         return;
     };
     if crate::phone_hub::vault::ensure_vault_dir(app, &mut vault).is_err() {
         return;
     }
-    if vault
-        .rekey_device(&companion_serial(device_id), hw_serial)
-        .is_err()
-    {
+    if vault.rekey_device(&from, hw_serial).is_err() {
         eprintln!("[phone-link] history of {device_id} was not moved");
     }
 }

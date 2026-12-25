@@ -52,6 +52,9 @@ const SERVES_COMPANION: &[&str] = &[
     "phone_list_apps",
     "phone_app_icon",
     "phone_link_install_state",
+    "phone_get_pinned_apps",
+    "phone_set_app_pinned",
+    "phone_delete_app_notification_data",
 ];
 
 /// The one check in front of every command: a `companion-` serial never reaches adb.
@@ -506,6 +509,74 @@ mod tests {
         assert_eq!(
             companion_guard("phone_get_notification_history", &history),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn companion_serial_guard_lets_the_pin_commands_through() {
+        use serde_json::json;
+        let args = json!({"serial": "companion-a", "package": "com.example.chat"});
+        for command in ["phone_get_pinned_apps", "phone_set_app_pinned"] {
+            assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
+    }
+
+    #[test]
+    fn companion_serial_guard_lets_deleting_an_apps_history_through() {
+        use serde_json::json;
+        let args = json!({"package": "com.example.chat", "hwSerial": "companion-a"});
+        assert_eq!(
+            companion_guard("phone_delete_app_notification_data", &args),
+            Ok(())
+        );
+    }
+
+    /// A new `phone_` command is refused for a phone without adb unless somebody decides.
+    #[test]
+    fn every_phone_command_is_decided_for_a_companion_serial() {
+        // These run adb, or take no `companion-` serial.
+        const NOT_SERVED: &[&str] = &[
+            "phone_open_app",
+            "phone_audio_start",
+            "phone_audio_stop",
+            "phone_set_notification_storage_config",
+            "phone_get_vault_status",
+            "phone_get_saved_notification_devices",
+            "phone_get_saved_notification_packages",
+            "phone_set_notification_hidden",
+            "phone_delete_all_notification_data",
+            "phone_resolve_liability_event",
+            "phone_apply_transaction_correction",
+            "phone_link_start_pairing",
+            "phone_link_cancel_pairing",
+            "phone_link_list_phones",
+            "phone_link_current_pin",
+            "phone_link_unpair",
+            // Its `hw_serial` is the adb phone's, never a `companion-` one.
+            "phone_link_answer",
+            "phone_link_watch",
+            "phone_link_cancel_transfer",
+            "phone_link_install_companion",
+            "phone_link_open_companion",
+            "phone_link_money_covered",
+        ];
+        let registered: Vec<&str> = include_str!("../lib.rs")
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(',')?.rsplit("::").next())
+            .filter(|name| name.starts_with("phone_"))
+            .collect();
+        assert!(
+            registered.contains(&"phone_get_overview"),
+            "lib.rs was not read"
+        );
+        let undecided: Vec<_> = registered
+            .into_iter()
+            .filter(|name| !SERVES_COMPANION.contains(name) && !NOT_SERVED.contains(name))
+            .collect();
+        assert!(
+            undecided.is_empty(),
+            "decide for {undecided:?}: add to SERVES_COMPANION if it answers a `companion-` \
+             serial without adb, else to NOT_SERVED in this test"
         );
     }
 
