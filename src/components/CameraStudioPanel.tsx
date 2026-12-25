@@ -31,6 +31,7 @@ import {
   stopVcam,
   updateVcamSettings,
 } from "@/lib/tauri";
+import { adbActionMessage } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, VcamStatus } from "@/lib/types";
 import { editMode } from "@/lib/modeActions";
 import { toCameraSettings, type CameraBitrate } from "@/lib/modeSettings";
@@ -215,7 +216,7 @@ export function CameraStudioPanel({
         title: `Started Camera Studio on ${deviceName ?? serial}`,
       });
     } catch (e) {
-      setError(String(e));
+      setError(adbActionMessage(e, serial));
     } finally {
       setBusy(false);
     }

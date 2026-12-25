@@ -20,10 +20,13 @@ import {
 } from "@/lib/tauri";
 import {
   findSessionForDevice,
+  isCompanionSerial,
   isWifiSerial,
   parseHostPort,
   resolveDeviceNickname,
   resolveDeviceTarget,
+  adbActionMessage,
+  isReconnected,
 } from "@/lib/deviceStatus";
 import { adbErrorDeduper, surfaceAdbError } from "@/lib/adbError";
 import {
@@ -37,8 +40,8 @@ import { LaunchMatrix } from "./LaunchMatrix";
 import { DpiVisualizer } from "./DpiVisualizer";
 import { ActivityTabPanel, isFailedActivity } from "./TimelinePanel";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
-import { usePhoneOverviewListener } from "./phoneOverviewStore";
 import { CameraStudioPanel } from "@/components/CameraStudioPanel";
+import { CompanionPanel } from "./CompanionStatus";
 import type { DeviceInfo, SavedDevice } from "@/lib/types";
 
 type DeckSectionTab = "presets" | "activity";
@@ -113,8 +116,6 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   const reconnectingMap = useAppStore((s) => s.reconnecting);
   const activities = useActivityStore((s) => s.activities);
   const overviewBySerial = usePhoneHubStore((s) => s.overviewsBySerial);
-
-  usePhoneOverviewListener();
 
   const [refreshing, setRefreshing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -221,7 +222,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       let targetSerial = activeSerial;
       if (!isLive && resolved.saved) {
         const res = await reconnectSavedDevice(resolved.saved, { silent: false });
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           return;
         }
         if (res.serial) {
@@ -240,21 +241,18 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       } catch (launchErr) {
         if (resolved.saved && isWifiSerial(targetSerial)) {
           const res = await reconnectSavedDevice(resolved.saved, { silent: false });
-          if (
-            (res.status === "reconnected" || res.status === "already_connected") &&
-            res.serial
-          ) {
+          if (isReconnected(res) && res.serial) {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
           }
-          if (res.status === "needs_repair") {
+          if (!isReconnected(res)) {
             return;
           }
         }
         throw launchErr;
       }
     } catch (e) {
-      const msg = String(e);
+      const msg = adbActionMessage(e, activeSerial);
       setError(msg);
       logActivity({
         kind: "mirror",
@@ -284,11 +282,20 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
               port: parsed.port,
               lastSerial: activeSerial!,
             }
-          : null);
+          : activeSerial && resolved.hwSerial && isWifiSerial(activeSerial)
+            ? {
+                id: resolved.hwSerial,
+                hw_serial: resolved.hwSerial,
+                label: activeSerial,
+                host: "",
+                port: 0,
+                lastSerial: activeSerial,
+              }
+            : null);
       if (!savedTarget) return;
 
       const res = await reconnectSavedDevice(savedTarget, { silent: false });
-      if (res.status !== "needs_repair") {
+      if (isReconnected(res)) {
         const nextSerial = res.serial ?? activeSerial;
         if (nextSerial) setSelectedSerial(nextSerial);
         logActivity({
@@ -305,8 +312,16 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
     }
   };
 
+  // The Companion's own values are keyed by its entry's serial.
+  const entrySerial = resolved.device?.serial ?? activeSerial;
+  // SPEC-35: never seen over adb (or never saved) and not on adb now: no adb controls.
+  const companionOnly = Boolean(
+    resolved.device && !resolved.saved && isCompanionSerial(resolved.device.serial),
+  );
+
   const targetDisplayName = resolved.device
-    ? resolved.device.model || resolved.device.product || resolved.device.serial
+    ? resolved.device.companion?.name ||
+      resolved.device.model || resolved.device.product || resolved.device.serial
     : resolved.saved
       ? resolved.saved.label ||
         resolved.saved.lastSerial ||
@@ -336,6 +351,27 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
       />
 
       {/* Right Column: Connect & Mirror Workbench */}
+      {companionOnly && resolved.device ? (
+        <div className="flex flex-1 min-w-0 flex-col overflow-y-auto bg-ink-950 p-5 space-y-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-sm font-semibold text-text-strong">
+                {targetDisplayName}
+              </h2>
+              <p className="truncate text-[11px] text-text-muted">{resolved.device.model}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleViewPhoneDetails(resolved.device!.serial)}
+              className="btn-tactile rounded-lg border border-ink-700 bg-ink-800 px-2.5 py-1.5 text-xs font-medium text-text hover:border-text-muted hover:text-text-strong cursor-pointer"
+            >
+              View phone details
+            </button>
+          </div>
+          <CompanionPanel key={resolved.device.serial} device={resolved.device} />
+          <ActivityTabPanel />
+        </div>
+      ) : (
       <div className="flex flex-1 min-w-0 flex-col overflow-y-auto bg-ink-950 p-5 space-y-4">
         {/* Device Hero Card */}
         <DeviceHeroCard
@@ -358,7 +394,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
           activeSession={activeSession}
           currentMode={currentMode}
           battery={activeSerial ? batteryMap[activeSerial] : undefined}
-          overview={activeSerial ? overviewBySerial[activeSerial] : undefined}
+          overview={entrySerial ? overviewBySerial[entrySerial] : undefined}
           launching={launching}
           reconnecting={reconnecting}
           refreshing={refreshing}
@@ -368,6 +404,10 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
           onOpenPair={onOpenPair}
           onViewPhoneDetails={handleViewPhoneDetails}
         />
+
+        {resolved.device?.companion && (
+          <CompanionPanel key={resolved.device.companion.deviceId} device={resolved.device} />
+        )}
 
         {/* Section Tabs: Mirroring presets | Activity */}
         <div>
@@ -568,6 +608,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }

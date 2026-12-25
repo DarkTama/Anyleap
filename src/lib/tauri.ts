@@ -8,15 +8,11 @@ import type {
   CameraSettings,
   CoreSettings,
   DeviceDetails,
-  DeviceEntry,
   DeviceInfo,
   DoctorCheck,
   MdnsService,
   OpenAppResult,
   MirrorRect,
-  PhoneNotification,
-  PhoneToggleKey,
-  PhoneToggles,
   ReconnectResult,
   ReconnectTarget,
   SessionExited,
@@ -134,6 +130,16 @@ export const onMirrorScrollStep = (
 ): Promise<UnlistenFn> => listen<MirrorScrollStep>("mirror-scroll-step", cb);
 
 export const showMainWindow = () => invoke<void>("show_main_window");
+
+export interface AutostartState {
+  /** The Windows `Run` entry exists and starts this exe. */
+  enabled: boolean;
+  disabledByWindows: boolean;
+}
+export const autostartState = () => invoke<AutostartState>("autostart_state");
+export const autostartSet = (on: boolean) => invoke<AutostartState>("autostart_set", { on });
+/** Before an update the user asked for: the restarted app shows its window. */
+export const showOnNextStart = () => invoke<void>("show_on_next_start");
 
 export interface MirrorNoticeEvent {
   serial: string;
@@ -326,29 +332,12 @@ export const runConnectionDoctor = (serial?: string | null) =>
 
 // --- Phone Tab (SPEC-21) ---
 
-export const listDeviceDir = (serial: string, path: string) =>
-  invoke<DeviceEntry[]>("list_device_dir", { serial, path });
 
-export const pullDeviceFile = (
-  serial: string,
-  devicePath: string,
-  destDir?: string | null,
-) => invoke<PullResult>("pull_device_file", { serial, devicePath, destDir: destDir ?? null });
 
-export const pushToDevice = (serial: string, localPaths: string[], deviceDir: string) =>
-  invoke<void>("push_to_device", { serial, localPaths, deviceDir });
 
-export const deleteDevicePath = (serial: string, devicePath: string) =>
-  invoke<void>("delete_device_path", { serial, devicePath });
 
-export const listDevicePhotos = (serial: string, offset: number, limit: number) =>
-  invoke<DeviceEntry[]>("list_device_photos", { serial, offset, limit });
 
-export const cacheDevicePhoto = (serial: string, devicePath: string, modifiedUnix?: number) =>
-  invoke<string>("cache_device_photo", { serial, devicePath, modifiedUnix });
 
-export const getDeviceNotifications = (serial: string) =>
-  invoke<PhoneNotification[]>("get_device_notifications", { serial });
 
 // --- ADB Quick Actions Pack (SPEC-20) ---
 
@@ -361,11 +350,7 @@ export const launchAppWindow = (
   settings: CoreSettings = resolveSelectedLaunchSettings(),
 ) => invoke<OpenAppResult>("launch_app_window", { serial, package: packageName, settings });
 
-export const getPhoneToggles = (serial: string) =>
-  invoke<PhoneToggles>("get_phone_toggles", { serial });
 
-export const setPhoneToggle = (serial: string, toggle: PhoneToggleKey, on: boolean) =>
-  invoke<void>("set_phone_toggle", { serial, toggle, on });
 
 export const startRecording = (serial: string) =>
   invoke<SessionInfo>("start_recording", { serial });
@@ -396,3 +381,183 @@ export const setTransferFoldersConfig = (
 
 export const getDefaultTransferFolders = () =>
   invoke<DefaultTransferFolders>("get_default_transfer_folders");
+
+// --- SPEC-35 ---
+export interface PhonePairingInfo {
+  pin: string;
+  shortCode: string;
+  qrUri: string;
+  expiresAtMs: number;
+}
+
+export interface PhoneLinkPhone {
+  deviceId: string;
+  name: string;
+  connected: boolean;
+}
+
+export const phoneLinkStartPairing = () => invoke<PhonePairingInfo>("phone_link_start_pairing");
+export const phoneLinkCancelPairing = () => invoke<void>("phone_link_cancel_pairing");
+export const phoneLinkListPhones = () => invoke<PhoneLinkPhone[]>("phone_link_list_phones");
+export const phoneLinkCurrentPin = () => invoke<string | null>("phone_link_current_pin");
+export const phoneLinkUnpair = (deviceId: string) =>
+  invoke<void>("phone_link_unpair", { deviceId });
+export const phoneLinkWatch = (overview: boolean) =>
+  invoke<void>("phone_link_watch", { overview });
+export const phoneLinkDismiss = (serial: string, key: string) =>
+  invoke<void>("phone_link_dismiss", { serial, key });
+export const phoneLinkReply = (serial: string, conversationKey: string, text: string) =>
+  invoke<void>("phone_link_reply", { serial, conversationKey, text });
+export const phoneLinkAnswer = (deviceId: string, hwSerial: string, same: boolean) =>
+  invoke<void>("phone_link_answer", { deviceId, hwSerial, same });
+export interface ForwardingApp {
+  package: string;
+  label: string;
+  forwarded: boolean;
+}
+
+/** The phone's last known forwarding list, for any alias of a paired phone. */
+export interface CompanionSettings {
+  apps: ForwardingApp[];
+  /** This PC may change the list. False while the phone is offline. */
+  canManage: boolean;
+  connected: boolean;
+}
+
+/** `null`: not a paired phone, or it has sent no list yet. */
+export const phoneLinkSettings = (serial: string) =>
+  invoke<CompanionSettings | null>("phone_link_settings", { serial });
+export const phoneLinkSetForwarding = (serial: string, pkg: string, forwarded: boolean) =>
+  invoke<void>("phone_link_set_forwarding", { serial, package: pkg, forwarded });
+
+/** One Money source on the phone: the same fields as this PC's own. */
+export interface PhoneMoneySource {
+  id: string;
+  type: "bank" | "ewallet" | "paylater" | "credit_card";
+  ruleTemplate: string;
+  enabled: boolean;
+  label?: string | null;
+}
+
+/** What the Money sources card shows, from the phone's last Money settings. */
+export interface PhoneMoneySources {
+  /** Apps with at least one source. */
+  apps: Array<{ package: string; label: string; sources: PhoneMoneySource[] }>;
+  /** Every app on the phone, to add a source to. */
+  phoneApps: Array<{ package: string; label: string }>;
+  captureOn: boolean;
+  /** This PC may change the sources. False while the phone is offline. */
+  canManage: boolean;
+  connected: boolean;
+}
+
+/** How a copy of this PC's sources to the phone went. */
+export interface MoneySourcesCopyReport {
+  /** Apps whose sources the phone took. */
+  copied: number;
+  /** Apps of this PC that the phone does not have (packages). */
+  missing: string[];
+  /** Why it stopped before the end, if it did. */
+  stopped: string | null;
+}
+
+/** `null`: not a paired phone, or it sent no Money settings (too old for Money). */
+export const phoneLinkMoneySources = (serial: string) =>
+  invoke<PhoneMoneySources | null>("phone_link_money_sources", { serial });
+/** Replace the sources of one app. Nothing changes here until the phone's next settings. */
+export const phoneLinkSetMoneySources = (
+  serial: string,
+  pkg: string,
+  sources: PhoneMoneySource[],
+) => invoke<void>("phone_link_set_money_sources", { serial, package: pkg, sources });
+export const phoneLinkCopyMoneySources = (serial: string) =>
+  invoke<MoneySourcesCopyReport>("phone_link_copy_money_sources", { serial });
+/** The apps the connected phones read for Money now. */
+export const phoneLinkMoneyCovered = () => invoke<string[]>("phone_link_money_covered");
+
+/** The phone's last reported Do Not Disturb state. */
+export interface CompanionDnd {
+  on: boolean;
+  /** The phone lets AnyLeap switch it (notification access granted). */
+  canSet: boolean;
+  connected: boolean;
+}
+
+/** `null`: not a paired phone, or it has not reported yet. */
+export const phoneLinkDnd = (serial: string) =>
+  invoke<CompanionDnd | null>("phone_link_dnd", { serial });
+/** `asked_on_phone`: Android only lets the user end it; the phone was asked to show the setting. */
+export const phoneLinkSetDnd = (serial: string, on: boolean) =>
+  invoke<"done" | "asked_on_phone">("phone_link_set_dnd", { serial, on });
+
+/** What a phone has of the Companion (over adb, else as it told), next to what this build brings. */
+export type InstallState =
+  | { state: "noPackage" }
+  | { state: "missing"; bundled: string }
+  | { state: "outdated"; installed: string; bundled: string }
+  | { state: "current"; installed: string }
+  /** An install for this phone is running now (started here, perhaps from another view). */
+  | { state: "installing" }
+  | { state: "newer"; installed: string; bundled: string }
+  | { state: "unsupported"; why: "abi" | "android" };
+
+/** The class of a failed install; the phone's own text never reaches the screen. */
+export type InstallError =
+  | "signature"
+  | "storage"
+  | "refused"
+  | "timeout"
+  | "disconnected"
+  | "busy"
+  | "failed";
+
+export const phoneLinkInstallState = (serial: string) =>
+  invoke<InstallState>("phone_link_install_state", { serial });
+export const phoneLinkInstallCompanion = (serial: string) =>
+  invoke<InstallState>("phone_link_install_companion", { serial });
+export const phoneLinkOpenCompanion = (serial: string) =>
+  invoke<void>("phone_link_open_companion", { serial });
+// --- end SPEC-35 ---
+
+/** Sending files to a phone over the Companion (SPEC-35 Phase 4). */
+export interface OutgoingFile {
+  id: number;
+  batch: number;
+  name: string;
+  /** Set when the file was not sent at all, for example `folder`. */
+  refused: string | null;
+}
+export interface PhoneTransferEvent {
+  id: number;
+  deviceId: string;
+  outgoing: boolean;
+  batch: number;
+  index: number;
+  count: number;
+  name: string | null;
+  size: number | null;
+  state: "waiting" | "running" | "saved" | "failed" | "cancelled";
+  done: number;
+  why: "notAllowed" | "gone" | "noSpace" | "failed" | null;
+}
+/** What a phone sent to this PC: one notice per batch, or per text. */
+export interface PhoneReceived {
+  deviceId: string;
+  phoneName: string;
+  kind: "files" | "text";
+  saved: number;
+  total: number;
+  folder: string | null;
+  first: string | null;
+  fallback: string | null;
+}
+export const phoneLinkCanSendFiles = (serial: string) =>
+  invoke<boolean>("phone_link_can_send_files", { serial });
+export const phoneLinkSendFiles = (serial: string, paths: string[]) =>
+  invoke<OutgoingFile[]>("phone_link_send_files", { serial, paths });
+export const phoneLinkCancelTransfer = (id: number) =>
+  invoke<boolean>("phone_link_cancel_transfer", { id });
+export const onPhoneLinkTransfer = (cb: (e: PhoneTransferEvent) => void) =>
+  listen<PhoneTransferEvent>("phone-link-transfer", (e) => cb(e.payload));
+export const onPhoneLinkReceived = (cb: (e: PhoneReceived) => void) =>
+  listen<PhoneReceived>("phone-link-received", (e) => cb(e.payload));

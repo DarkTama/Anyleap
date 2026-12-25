@@ -291,7 +291,7 @@ export function TopologyCanvas() {
       ],
       remote_origin: roundedOrigin,
     };
-    void setTopology(nextTopology);
+    void setTopology(nextTopology, { userChoice: true });
   };
 
   const handlePresetSide = (side: EdgeSide) => {

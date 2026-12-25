@@ -1,3 +1,4 @@
+mod autostart;
 mod commands;
 mod device_identity;
 mod embed;
@@ -7,10 +8,14 @@ pub mod kvm;
 mod mirror_keep_alive;
 mod phone_files;
 mod proc_util;
+mod safe_file;
 pub mod secure_watch;
+#[cfg(test)]
+mod test_dir;
 // --- SPEC-27a ---
 pub mod phone_hub;
 // --- end SPEC-27a ---
+pub mod phone_link;
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
@@ -19,7 +24,7 @@ mod wheel_swipe;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Bring the main window back to the foreground (from tray / minimized).
 fn show_main(app: &tauri::AppHandle) {
@@ -43,7 +48,7 @@ pub fn run() {
             if let Some(raw_path) = kvm::open_on_linked::parse_open_on_linked_arg(&args) {
                 let resolved = kvm::open_on_linked::resolve_cli_file_path(&raw_path, &cwd);
                 kvm::open_on_linked::handle_cli_open_on_linked(app, resolved);
-            } else {
+            } else if !autostart::has_flag(&args) {
                 show_main(app);
             }
         }))
@@ -61,7 +66,7 @@ pub fn run() {
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guard_companion_serials(tauri::generate_handler![
             commands::list_devices,
             commands::start_mirror,
             commands::stop_mirror,
@@ -94,8 +99,6 @@ pub fn run() {
             commands::reset_device_display,
             commands::open_url_on_device,
             commands::launch_app_window,
-            commands::get_phone_toggles,
-            commands::set_phone_toggle,
             commands::start_recording,
             commands::stop_recording,
             commands::place_call,
@@ -142,18 +145,8 @@ pub fn run() {
             kvm::dragdrop::kvm_set_files_settings,
             kvm::commands::kvm_fetch_clip,
             // --- end SPEC-25a ---
-            phone_files::list_device_dir,
-            phone_files::pull_device_file,
-            phone_files::push_to_device,
-            phone_files::delete_device_path,
-            phone_files::list_device_photos,
-            phone_files::cache_device_photo,
-            phone_files::get_device_notifications,
             // --- SPEC-27a ---
-            phone_hub::poller::phone_hub_watch,
-            phone_hub::poller::phone_hub_unwatch,
-            phone_hub::poller::phone_hub_set_settings,
-            phone_hub::poller::phone_get_overview,
+            phone_hub::feed::phone_get_overview,
             phone_hub::apps::phone_list_apps,
             phone_hub::apps::phone_open_app,
             phone_hub::apps::phone_get_pinned_apps,
@@ -164,11 +157,17 @@ pub fn run() {
             phone_hub::media::phone_list_media,
             phone_hub::media::phone_media_thumbnail,
             phone_hub::media::phone_open_media,
+            phone_hub::media::phone_copy_media,
+            phone_hub::media::phone_save_media,
+            phone_link::media::phone_gallery_state,
+            phone_link::media::phone_cancel_media,
+            phone_link::media::phone_app_icon,
             phone_hub::audio_only::phone_audio_start,
             phone_hub::audio_only::phone_audio_stop,
             phone_hub::vault::phone_set_notification_storage_config,
             phone_hub::vault::phone_get_vault_status,
             phone_hub::vault::phone_get_saved_notification_devices,
+            phone_hub::vault::phone_get_saved_history_devices,
             phone_hub::vault::phone_get_saved_notification_packages,
             phone_hub::vault::phone_get_notification_history,
             phone_hub::vault::phone_set_notification_hidden,
@@ -195,8 +194,39 @@ pub fn run() {
             vcam::capture_vcam_photo,
             vcam::update_vcam_settings,
             // --- end SPEC-32 ---
+            // --- SPEC-35 ---
+            phone_link::phone_link_start_pairing,
+            phone_link::phone_link_cancel_pairing,
+            phone_link::phone_link_list_phones,
+            phone_link::phone_link_current_pin,
+            phone_link::phone_link_unpair,
+            phone_link::phone_link_answer,
+            phone_link::phone_link_watch,
+            phone_link::transfers::phone_link_send_files,
+            phone_link::transfers::phone_link_cancel_transfer,
+            phone_link::transfers::phone_link_can_send_files,
+            phone_link::notifs::phone_link_dismiss,
+            phone_link::notifs::phone_link_republish,
+            phone_link::notifs::phone_link_reply,
+            phone_link::dnd::phone_link_dnd,
+            phone_link::install::phone_link_install_state,
+            phone_link::install::phone_link_install_companion,
+            phone_link::install::phone_link_open_companion,
+            phone_link::money::phone_link_money_status,
+            phone_link::money::phone_link_money_add,
+            phone_link::money_sources::phone_link_money_sources,
+            phone_link::money_sources::phone_link_set_money_sources,
+            phone_link::money_sources::phone_link_copy_money_sources,
+            phone_link::money_sources::phone_link_money_covered,
+            phone_link::dnd::phone_link_set_dnd,
+            phone_link::settings::phone_link_settings,
+            phone_link::settings::phone_link_set_forwarding,
+            // --- end SPEC-35 ---
             show_main_window,
-        ])
+            autostart::autostart_state,
+            autostart::autostart_set,
+            autostart::show_on_next_start,
+        ]))
         .setup(|app| {
             transfer_paths::init_defaults(app.path().download_dir().ok());
             if let Ok(log_dir) = app.path().app_log_dir() {
@@ -206,8 +236,24 @@ pub fn run() {
                     std::time::SystemTime::now(),
                 );
             }
+            // The window is created hidden (tauri.conf.json), so a start in the tray
+            // never flashes; every other start shows it here.
+            if !autostart::init(app.handle()) {
+                show_main(app.handle());
+            }
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
+            // --- SPEC-35 ---
+            phone_link::init(app.handle());
+            // --- end SPEC-35 ---
+            // Staged files live 24 h at most, also when no link is made this run.
+            kvm::staging::cleanup_expired_staging(
+                &kvm::staging::default_staging_root(),
+                kvm::staging::STAGING_MAX_AGE,
+                std::time::SystemTime::now(),
+            );
+            // A crash may have left a controller's pointer images; "Allow" may be off now.
+            kvm::cursor_scheme::restore_if_crash_marker(&kvm::staging::default_staging_root());
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---
@@ -225,6 +271,21 @@ pub fn run() {
                 kvm::open_on_linked::handle_cli_open_on_linked(app.handle(), resolved);
             }
             // --- end SPEC-25c ---
+
+            // SPEC-37: paces the automatic link. WebView timers slow to once a minute
+            // while the window is hidden in the tray; events are not slowed.
+            let tick_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut monitors = kvm::monitors::get_local_monitors();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let now = kvm::monitors::get_local_monitors();
+                    if kvm::monitors::layout_changed(&mut monitors, now) {
+                        let _ = tick_app.emit("kvm-monitors-changed", ());
+                    }
+                    let _ = tick_app.emit("kvm-tick", ());
+                }
+            });
 
             // System-tray icon: left-click restores the window; the menu offers
             // Show / Quit. Pairs with the frontend's close-to-tray handler.
@@ -334,12 +395,37 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                // Before the rest of the cleanup, so the phones hear it first.
+                phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---
                 phone_hub::on_app_exit(app_handle);
                 // --- end SPEC-27a ---
+                kvm::commands::on_app_exit(app_handle);
                 kvm::audio::on_app_exit();
                 kvm::debug_log::flush();
                 vcam::on_app_exit(app_handle);
             }
         });
+}
+
+/// SPEC-35: a phone reached only over the Companion has no adb serial, so its stand-in
+/// serial is refused here, before any command runs.
+fn guard_companion_serials(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let refused = match invoke.message.payload() {
+            tauri::ipc::InvokeBody::Json(args) => {
+                phone_link::linking::companion_guard(invoke.message.command(), args).err()
+            }
+            _ => None,
+        };
+        match refused {
+            Some(message) => {
+                invoke.resolver.reject(message);
+                true
+            }
+            None => handler(invoke),
+        }
+    }
 }

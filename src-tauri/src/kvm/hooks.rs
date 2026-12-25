@@ -321,6 +321,9 @@ impl TrapState {
 }
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The peer stopped answering (`link_watch`): no leap until it answers again.
+static PEER_SILENT: AtomicBool = AtomicBool::new(false);
+
 static TRAP_STATE_WORD: AtomicU64 = AtomicU64::new(TrapState::new().encode());
 static PENDING_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static RETURN_MAIN_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
@@ -329,6 +332,21 @@ static LAST_RETURN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_LEAP_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// Counts hook threads: only the newest may keep running.
+static HOOK_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the hook thread of `mine` should keep going. Checked after it publishes its id and
+/// on every message (the watchdog timer brings one regularly), so a stop whose `WM_QUIT` was
+/// lost still ends it.
+fn hook_thread_current(active: &AtomicBool, generation: &AtomicU32, mine: u32) -> bool {
+    active.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == mine
+}
+
+/// Clears the published thread id only if it is still this thread's.
+fn retire_hook_thread(slot: &AtomicU32, tid: u32) -> bool {
+    slot.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
 
 fn pack_pos(x: i32, y: i32) -> u64 {
     ((x as u32 as u64) << 32) | (y as u32 as u64)
@@ -1210,6 +1228,7 @@ impl HookController {
             LAST_KBD_HOOK_US.store(0, Ordering::Relaxed);
         }
 
+        let my_generation = HOOK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(windows)]
         std::thread::spawn(move || unsafe {
             struct ReturnVerifyPending {
@@ -1226,7 +1245,7 @@ impl HookController {
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
 
             let tid = GetCurrentThreadId();
-            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
             let our_pid = GetCurrentProcessId();
 
             let h_mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0);
@@ -1235,7 +1254,7 @@ impl HookController {
             refresh_e2e_accept_injected();
             let mut return_verify: Option<ReturnVerifyPending> = None;
 
-            while HOOK_ACTIVE.load(Ordering::Relaxed) {
+            while hook_thread_current(&HOOK_ACTIVE, &HOOK_GENERATION, my_generation) {
                 let res = GetMessageW(&mut msg, None, 0, 0);
                 if res.0 <= 0 {
                     break;
@@ -1346,8 +1365,10 @@ impl HookController {
             if let Ok(hook) = h_kbd {
                 let _ = UnhookWindowsHookEx(hook);
             }
-            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-            restore_cursor_visibility();
+            // A newer thread owns the id and the cursor by now.
+            if retire_hook_thread(&HOOK_THREAD_ID, tid) {
+                restore_cursor_visibility();
+            }
         });
     }
 
@@ -1357,6 +1378,7 @@ impl HookController {
             self.emergency_release();
         }
         HAS_ACTIVE_LINK.store(false, Ordering::Release);
+        set_peer_silent(false);
         reset_trapped_runtime_state();
         clear_post_return_hysteresis();
         LAST_HANDOFF_MS.store(0, Ordering::Relaxed);
@@ -1845,6 +1867,22 @@ fn check_dwell_resistance(resistance_ms: u64) -> bool {
     }
 }
 
+/// True while the pointer is on the other PC, or about to be.
+pub fn is_remote_active() -> bool {
+    load_trap_state().phase.is_trapped_like()
+}
+
+pub fn set_peer_silent(silent: bool) {
+    PEER_SILENT.store(silent, Ordering::Release);
+}
+
+/// The same release as the emergency keys, for a peer that stopped answering.
+pub fn release_for_silent_peer() {
+    set_peer_silent(true);
+    HookController::default().emergency_release();
+    super::dragdrop::hide_edge_catcher();
+}
+
 /// Callback-safe leap transition: updates atomics and posts `WM_KVM_ENGAGE` to
 /// the hook thread so Win32 cursor/SendInput work runs outside hook callbacks.
 #[cfg(windows)]
@@ -1859,6 +1897,9 @@ fn request_engage_leap(
     relative_y: f32,
     seam_target: Option<(String, i32)>,
 ) -> bool {
+    if PEER_SILENT.load(Ordering::Acquire) {
+        return false;
+    }
     let (_, effect) = apply_trap_event(TrapEvent::RequestEngage);
     let TrapEffect::Accepted { new_gen, .. } = effect else {
         return false;
@@ -3353,6 +3394,44 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn no_leap_toward_a_peer_that_stopped_answering() {
+        set_peer_silent(true);
+        let before = load_trap_state().generation;
+        assert!(!request_engage_leap(
+            0,
+            0,
+            1920,
+            1080,
+            Edge::Right,
+            Edge::Left,
+            0.5,
+            None
+        ));
+        assert_eq!(load_trap_state().generation, before, "never even requested");
+        assert!(!is_remote_active());
+        set_peer_silent(false);
+    }
+
+    #[test]
+    fn an_old_hook_thread_neither_keeps_running_nor_takes_the_new_id_with_it() {
+        let active = AtomicBool::new(true);
+        let generation = AtomicU32::new(2);
+        assert!(hook_thread_current(&active, &generation, 2));
+        assert!(
+            !hook_thread_current(&active, &generation, 1),
+            "a lost WM_QUIT must not leave two hook threads"
+        );
+        let slot = AtomicU32::new(200);
+        assert!(!retire_hook_thread(&slot, 100));
+        assert_eq!(slot.load(Ordering::SeqCst), 200);
+        assert!(retire_hook_thread(&slot, 200));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+        active.store(false, Ordering::SeqCst);
+        assert!(!hook_thread_current(&active, &generation, 2));
+    }
 
     #[test]
     fn compute_trap_center_handles_origin_and_offset_monitors() {

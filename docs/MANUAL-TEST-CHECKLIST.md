@@ -63,7 +63,7 @@ Equipment: 2 Windows PCs on the same LAN (ideally one with 2 monitors of differe
 
 - [ ] Open link on phone (http/https); `file:` / `intent:` URLs rejected
 - [ ] App drawer → "Open in window" opens the app in its own window; two apps side by side
-- [ ] Wi-Fi / Bluetooth / DND toggles reflect real state and work; Wi-Fi-off refused when connected over wireless adb
+- [ ] The Do Not Disturb switch is offered only with a linked Companion and reflects the real state
 - [ ] Battery alert toast at ≤ 20 % (not charging) and at 100 % (charging), once per crossing; setting can disable it
 - [ ] Screen recording → MP4 in `Videos\AnyLeap` plays to the end
 - [ ] Toggle screen-off **while recording** → recording stops cleanly, file plays fully, no overwrite
@@ -137,7 +137,7 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 - [ ] Mirror and Flex: sidebar is 60 px; 40 px icon buttons grouped Navigate / Sound / Screen / Capture with dividers; More at the bottom.
 - [ ] Tab through the bar: each button shows a tooltip on keyboard focus; More opens with Enter, arrows move, Escape closes and focus returns to More.
 - [ ] Volume down shows the volume-down icon; no Sleep button; Rotate hidden in Flex.
-- [ ] Screen-off, Record, Wi-Fi, Bluetooth, Do Not Disturb, Mouse wheel swipes show `aria-pressed` and a gold outline when on; Record is red while recording.
+- [ ] Screen-off, Record, Do Not Disturb, Mouse wheel swipes show `aria-pressed` and a gold outline when on; Record is red while recording.
 - [ ] Stopping a recording shows a toast with "Show in folder".
 - [ ] End call appears (red) only during a call.
 - [ ] Camera mode: torch, zoom, stop camera group; help text names no third-party apps.
@@ -145,7 +145,7 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 
 ## I. Default transfer folders (SPEC-31)
 
-- [ ] Phone Hub Gallery & Files download with default settings → saves straight to `Downloads\AnyLeap` without prompting; **Show in folder** opens Explorer at the file.
+- [ ] Phone Hub Gallery download with default settings → saves straight to `Downloads\AnyLeap` without prompting; **Show in folder** opens Explorer at the file.
 - [ ] Toggle **Ask where to save each time** on → Gallery and Files prompt once per click; cancelling leaves no file.
 - [ ] Command Palette **Take screenshot** → saves PNG to the configured receive folder and shows **Show in folder** toast.
 - [ ] Set **Save files sent to phone in** to `/sdcard/Documents`, drop a non-APK onto the mirror window and paste an image (`Ctrl+V`) → lands in `/sdcard/Documents/` on phone.
@@ -161,7 +161,7 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 
 ## K. Per-App Retention & DPAPI Encrypted Vault (SPEC-33 Phase 2) — needs phone
 
-- [ ] **Settings → General → Phone notifications & Money**: confirm **Save notification history & transactions on this PC** (`N-01`) and **Capture notifications while Phone tab is closed** (`N-03`) default to **off**, and `%LOCALAPPDATA%\id.co.dak.anyleap\phone_hub_history.v1.dpapi` does not exist while off.
+- [ ] **Settings → General → Phone notifications & Money**: confirm **Save notification history & transactions on this PC** (`N-01`) defaults to **off**, and `%LOCALAPPDATA%\id.co.dak.anyleap\phone_hub_history.v1.dpapi` does not exist while off.
 - [ ] Turn on `N-01`, configure one app to **Keep history (30 days)** and one app to **Transactions only** with a Money source (`Bank` / `Credit card`), trigger notifications, and verify `phone_hub_history.v1.dpapi` and `phone_hub_transactions.v1.dpapi` contain zero plaintext strings and only the `Keep history` app is hydrated after restarting AnyLeap.
 - [ ] Disconnect the phone while `N-01` is on → open **Phone → Notifications** and verify `"Offline — showing saved history"` renders saved notifications for the known device.
 - [ ] Downgrade the app from **Keep history** to **Don't keep** → confirm the prompt `"Also delete existing saved data for <App>?"` (checked by default) clears its saved history; test **Search apps** (filters live, `Esc` clears, `Enter` never adds), **Other apps (N)** collapse/expand, **"Add an app that isn't listed"** package validation, **Remove from list**, and **Delete all saved data** (`N-08`) confirmation modal removes both `.dpapi` files.

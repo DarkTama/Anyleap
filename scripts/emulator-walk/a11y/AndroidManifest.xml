@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.walk.a11y">
+    <application android:label="walk a11y" android:hasCode="true" />
+    <instrumentation android:name=".A" android:targetPackage="test.walk.a11y" />
+</manifest>

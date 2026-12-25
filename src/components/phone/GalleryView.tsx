@@ -4,6 +4,7 @@ import { downloadDir } from "@tauri-apps/api/path";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  Copy,
   Check,
   Download,
   Eye,
@@ -17,7 +18,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { pullDeviceFile } from "@/lib/tauri";
+import { describeGallery, type GalleryState } from "@/lib/galleryState";
 import {
   applyRangeSelection,
   emptyRangeSelection,
@@ -28,10 +29,16 @@ import { useAppStore } from "@/store/useAppStore";
 import { reportDeviceError } from "@/lib/deviceHealth";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
+  onPhoneLinkMedia,
+  onPhoneLinkMediaProgress,
+  phoneCancelMedia,
+  phoneCopyMedia,
+  phoneGalleryState,
   phoneListAlbums,
   phoneListMedia,
   phoneMediaThumbnail,
   phoneOpenMedia,
+  phoneSaveMedia,
 } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { logActivity } from "@/stores/activityStore";
@@ -73,6 +80,8 @@ export function computeGalleryGridMetrics(
 interface GalleryViewProps {
   serial: string;
   onAlbumChange?: (albumLabel: string) => void;
+  /** The phone keeps its photos from this PC, and the view around this one says so. */
+  notSent?: boolean;
 }
 
 function formatDuration(ms: number | null): string {
@@ -196,7 +205,7 @@ const GalleryTile = memo(function GalleryTile({
   );
 });
 
-export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
+export function GalleryView({ serial, onAlbumChange, notSent }: GalleryViewProps) {
   const lastDownloadDir = usePhoneHubStore((s) => s.lastGalleryDownloadDir);
   const blurThumbnails = usePhoneHubStore((s) => s.blurThumbnails);
   const setBlurThumbnails = usePhoneHubStore((s) => s.setBlurThumbnails);
@@ -204,12 +213,21 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
 
   const [kind, setKind] = useState<MediaKind>("all");
   const [album, setAlbum] = useState<string>("__all");
-  const [albums, setAlbums] = useState<Album[]>([]);
+  const [albums, setAlbums] = useState<Album[] | null>(null);
   const [items, setItems] = useState<MediaItem[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Which road the pictures come from and what the phone allows; read again whenever the
+  // phone says it changed, and the list is then loaded again by itself.
+  const [gstate, setGstate] = useState<GalleryState>({ road: "companion", mode: null });
+  const [reloadKey, setReloadKey] = useState(0);
+  const [saveProgress, setSaveProgress] = useState<{ done: number; size: number | null } | null>(
+    null,
+  );
+  const savingIdRef = useRef<string | null>(null);
 
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const thumbQueueRef = useRef<ThumbnailQueue | null>(null);
@@ -227,6 +245,8 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     fallbackNotice?: string;
   }>({ state: "idle", message: "" });
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [copy, setCopy] = useState<{ id: string; note: string; failed?: boolean } | null>(null);
+  const copyingRef = useRef(false);
 
   // Virtualization / windowing state
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -236,6 +256,50 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
 
   const queryGenerationRef = useRef(0);
 
+  useEffect(() => {
+    let gone = false;
+    const read = () =>
+      void phoneGalleryState(serial)
+        .then((s) => !gone && setGstate(s))
+        .catch(() => {});
+    read();
+    const unlisten: Array<() => void> = [];
+    const keep = (un: () => void) => (gone ? un() : unlisten.push(un));
+    onPhoneLinkMedia(() => {
+      read();
+      setReloadKey((k) => k + 1);
+    })
+      .then(keep)
+      .catch(() => {});
+    onPhoneLinkMediaProgress((p) => {
+      if (p.id !== savingIdRef.current) return;
+      setSaveProgress(p.state === "running" ? { done: p.done, size: p.size } : null);
+    })
+      .then(keep)
+      .catch(() => {});
+    return () => {
+      gone = true;
+      unlisten.forEach((un) => un());
+    };
+  }, [serial]);
+
+  // What the phone allows changed: the albums are read again (the list reloads itself).
+  useEffect(() => {
+    if (reloadKey === 0) return;
+    let cancelled = false;
+    phoneListAlbums(serial)
+      .then((list) => {
+        if (cancelled) return;
+        setAlbums(list);
+        // The album that was chosen may be gone: back to all albums, not an empty list.
+        setAlbum((cur) => (cur !== "__all" && !list.some((a) => a.name === cur) ? "__all" : cur));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey, serial]);
+
   // Notify parent header subtitle when album changes
   useEffect(() => {
     onAlbumChange?.(album === "__all" ? "All albums" : album);
@@ -244,7 +308,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
   // Load albums and reset thumbnail queue on serial change
   useEffect(() => {
     let cancelled = false;
-    setAlbums([]);
+    setAlbums(null);
     setAlbum("__all");
     setKind("all");
     setThumbs({});
@@ -265,7 +329,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
         if (!cancelled) setAlbums(list);
       })
       .catch(() => {
-        if (!cancelled) setAlbums([]);
+        if (!cancelled) setAlbums(null);
       });
 
     return () => {
@@ -352,7 +416,8 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
         }
       }
     },
-    [serial, kind, album],
+    // `reloadKey` makes a change on the phone load the first page again.
+    [serial, kind, album, reloadKey],
   );
 
   // Reset & load first page whenever serial, kind, or album changes
@@ -441,7 +506,6 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     const baseIndex = startRow * cols;
     for (let idx = 0; idx < visibleItems.length; idx += 1) {
       const item = visibleItems[idx];
-      if (item.kind !== "photo") continue;
       const globalIdx = baseIndex + idx;
       const row = Math.floor(globalIdx / cols);
       let priority: number;
@@ -467,7 +531,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
   ]);
 
   const totalAllAlbums = useMemo(
-    () => albums.reduce((sum, a) => sum + a.photoCount + a.videoCount, 0),
+    () => (albums ?? []).reduce((sum, a) => sum + a.photoCount + a.videoCount, 0),
     [albums],
   );
 
@@ -482,6 +546,49 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     },
     [serial],
   );
+
+  const handleCopy = useCallback(
+    async (item: MediaItem) => {
+      // One at a time: an earlier copy that ends later must not win the clipboard.
+      if (copyingRef.current) return;
+      copyingRef.current = true;
+      setError(null);
+      const say = (note: string, failed = false) => {
+        setCopy({ id: item.id, note, failed });
+        setStatusToast(failed ? null : note);
+      };
+      say("Copying…");
+      try {
+        await phoneCopyMedia(serial, item.id, item.name);
+        say("Copied");
+        setTimeout(() => setStatusToast((t) => (t === "Copied" ? null : t)), 2500);
+      } catch (e) {
+        say(String(e), true);
+        setError(String(e));
+      } finally {
+        copyingRef.current = false;
+      }
+    },
+    [serial],
+  );
+
+  // Ctrl+C copies the open item, else the only selected one; text keeps its own copy.
+  useEffect(() => {
+    const only = selectedIds.size === 1 ? items.find((i) => selectedIds.has(i.id)) : undefined;
+    const target = viewerItem ?? only;
+    if (!target) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== "c" || !(e.ctrlKey || e.metaKey)) return;
+      if (e.shiftKey || e.altKey || e.defaultPrevented) return;
+      const from = e.target as HTMLElement | null;
+      if (from?.closest?.("input, textarea, select, [contenteditable]")) return;
+      if (window.getSelection()?.toString()) return;
+      e.preventDefault();
+      void handleCopy(target);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewerItem, selectedIds, items, handleCopy]);
 
   const selectWithModifiers = useCallback(
     (id: string, modifiers: RangeSelectionModifiers) => {
@@ -562,7 +669,9 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
     let fallbackNotice: string | undefined;
     try {
       for (const item of targets) {
-        const res = await pullDeviceFile(serial, item.path, explicitDest);
+        savingIdRef.current = item.id;
+        setSaveProgress(null);
+        const res = await phoneSaveMedia(serial, item.id, explicitDest);
         completed += 1;
         lastSavedPath = res.savedPath;
         if (res.fallbackFrom && !fallbackNotice) {
@@ -589,12 +698,35 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
       });
       setSelection(emptyRangeSelection());
     } catch (e) {
+      const cancelled = String(e).includes("Cancelled");
       setDownloadStatus({
         state: "failed",
-        message: `Download failed (${completed}/${targets.length}): ${String(e)}`,
+        message: cancelled
+          ? `Download cancelled (${completed}/${targets.length} saved)`
+          : `Download failed (${completed}/${targets.length}): ${String(e)}`,
       });
+    } finally {
+      savingIdRef.current = null;
+      setSaveProgress(null);
     }
   }
+
+  const show = describeGallery(gstate, albums === null ? null : totalAllAlbums);
+  // The line above already says why, and where to turn it on.
+  if (show.kind === "off" && notSent) return null;
+  if (show.kind !== "ready") {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+        <Images className="mb-2 h-10 w-10 text-ink-700" />
+        <h2 className="text-sm font-semibold text-text-strong">{show.title}</h2>
+        <p className="mt-1 max-w-md text-xs text-text">{show.hint}</p>
+      </div>
+    );
+  }
+  const savePct =
+    saveProgress?.size && saveProgress.size > 0
+      ? Math.min(100, Math.floor((saveProgress.done * 100) / saveProgress.size))
+      : null;
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -639,7 +771,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
             <option value="__all" className={optionClass}>
               All albums{totalAllAlbums > 0 ? ` (${totalAllAlbums})` : ""}
             </option>
-            {albums.map((a) => (
+            {(albums ?? []).map((a) => (
               <option key={a.name} value={a.name} className={optionClass}>
                 {a.name} ({a.photoCount + a.videoCount})
               </option>
@@ -705,6 +837,12 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
         </button>
       </div>
 
+      {show.banner && (
+        <div className="border-b border-ink-700 bg-ink-900 px-4 py-1.5 text-xs text-text">
+          {show.banner}
+        </div>
+      )}
+
       {/* Download / error feedback */}
       {downloadStatus.state !== "idle" && (
         <div
@@ -719,6 +857,7 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
         >
           <span className="truncate">
             {downloadStatus.fallbackNotice || downloadStatus.message}
+            {downloadStatus.state === "downloading" && savePct !== null ? ` ${savePct}%` : ""}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             {downloadStatus.state === "done" && downloadStatus.savedPath && (
@@ -729,6 +868,18 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
               >
                 <FolderOpen className="h-3 w-3" />
                 Show in folder
+              </button>
+            )}
+            {downloadStatus.state === "downloading" && gstate.road === "companion" && (
+              <button
+                type="button"
+                onClick={() => {
+                  const id = savingIdRef.current;
+                  if (id) void phoneCancelMedia(serial, id).catch(() => {});
+                }}
+                className="btn-tactile rounded border border-ink-700 bg-ink-950/60 px-2 py-0.5 text-[11px] font-medium text-text-strong hover:border-text-muted cursor-pointer"
+              >
+                Cancel
               </button>
             )}
             {downloadStatus.state !== "downloading" && (
@@ -963,6 +1114,14 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleCopy(viewerItem)}
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-text-strong hover:border-text-muted cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy
+                </button>
+                <button
+                  type="button"
                   disabled={downloadStatus.state === "downloading"}
                   onClick={() => void handleDownloadItems([viewerItem])}
                   className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-text-strong hover:border-text-muted disabled:opacity-50 cursor-pointer"
@@ -970,8 +1129,17 @@ export function GalleryView({ serial, onAlbumChange }: GalleryViewProps) {
                   <Download className="h-3.5 w-3.5" />
                   Download
                 </button>
-                <span className="text-[11px] text-text-muted">
-                  Pulled to a temporary cache, then opened with your default PC app.
+                <span
+                  role="status"
+                  className={`text-[11px] ${
+                    copy?.id === viewerItem.id && copy.failed
+                      ? "text-status-danger"
+                      : "text-text-muted"
+                  }`}
+                >
+                  {copy?.id === viewerItem.id
+                    ? copy.note
+                    : "Pulled to a temporary cache, then opened with your default PC app."}
                 </span>
               </div>
             </div>

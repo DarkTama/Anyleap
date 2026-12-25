@@ -1,0 +1,226 @@
+package dev.anyleap.companion.ui.home
+
+import android.text.format.DateUtils
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.R
+import dev.anyleap.companion.data.DebugVerdict
+import dev.anyleap.companion.data.Latency
+import dev.anyleap.companion.data.PairedPc
+import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.data.debuggingName
+import dev.anyleap.companion.data.debuggingOffHint
+import dev.anyleap.companion.data.latencyBand
+import dev.anyleap.companion.data.pendingRemovalText
+import dev.anyleap.companion.platform.AccessGrants
+import dev.anyleap.companion.platform.DebugView
+import dev.anyleap.companion.platform.Link
+import dev.anyleap.companion.ui.Chip
+import dev.anyleap.companion.ui.InkCard
+import dev.anyleap.companion.ui.LineIcon
+import dev.anyleap.companion.ui.Muted
+import dev.anyleap.companion.ui.theme.InkGold
+import dev.anyleap.companion.ui.theme.rgb
+import kotlinx.coroutines.flow.StateFlow
+import uniffi.anyleap_proto.AdbTransport
+import uniffi.anyleap_proto.LinkState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    store: PairedPcStore,
+    removals: PairedPcStore,
+    link: Link,
+    debugState: StateFlow<DebugView>,
+    onOpenPc: (PairedPc) -> Unit,
+    onPairAnother: () -> Unit,
+) {
+    val pcs by store.changes.collectAsStateWithLifecycle()
+    val pending by removals.changes.collectAsStateWithLifecycle()
+    val states by link.states.collectAsStateWithLifecycle()
+    val signals by link.signals.collectAsStateWithLifecycle()
+    val debug by debugState.collectAsStateWithLifecycle()
+    // Hides this occurrence only: the next unknown connection shows again.
+    var dismissed by rememberSaveable { mutableStateOf<Long?>(null) }
+    val context = LocalContext.current
+
+    Scaffold(
+        topBar = { TopAppBar(title = { Text("Your PCs") }) },
+        bottomBar = {
+            Button(onPairAnother, Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text("Pair another PC")
+            }
+        },
+    ) { padding ->
+        LazyColumn(
+            contentPadding = padding,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            if (debug.verdict == DebugVerdict.Foreign && debug.occurrence != dismissed) {
+                item(key = "foreign") {
+                    ForeignBanner(
+                        onDismiss = { dismissed = debug.occurrence },
+                        onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
+                    )
+                }
+            }
+            if (debug.verdict == DebugVerdict.Info) {
+                item(key = "debugging") { Muted("Debugging is connected") }
+            }
+            items(pcs, key = { it.pcId }) { pc ->
+                val presence = signals.presence[pc.pcId]
+                InkCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role = Role.Button) { onOpenPc(pc) }) {
+                    PcStatus(
+                        pc,
+                        online = states[pc.pcId] is LinkState.Online,
+                        rttMs = signals.rttMs[pc.pcId],
+                        presence = presence,
+                        debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence),
+                        onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
+                    )
+                    if (!pc.chosen) {
+                        Text("Choose what this PC receives", color = rgb(InkGold.WARNING), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+            items(pending, key = { "removing-${it.pcId}" }) { pc ->
+                InkCard { Muted(pendingRemovalText(pc.name)) }
+            }
+        }
+    }
+}
+
+/** How one PC is linked right now: the top of its card and of its page. */
+@Composable
+internal fun PcStatus(
+    pc: PairedPc,
+    online: Boolean,
+    rttMs: Int?,
+    presence: AdbTransport?,
+    debuggingOff: Boolean,
+    onOpenSettings: () -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        LineIcon(R.drawable.ic_pc)
+        Column(Modifier.weight(1f)) {
+            Text(pc.name, style = MaterialTheme.typography.titleSmall)
+            if (online) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Chip("● Online", InkGold.SUCCESS, InkGold.SUCCESS_BG)
+                    rttMs?.let { LatencyChip(it) }
+                }
+            } else {
+                Muted("● Offline" + seen(pc))
+            }
+        }
+    }
+    if (presence != null) {
+        Text(
+            "Also connected over ${presence.debuggingName} debugging",
+            color = rgb(InkGold.MIST_300),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    if (debuggingOff) {
+        Surface(
+            color = rgb(InkGold.WARNING_BG),
+            contentColor = rgb(InkGold.WARNING),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, rgb(InkGold.WARNING)),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                Arrangement.spacedBy(8.dp),
+                Alignment.CenterVertically,
+            ) {
+                LineIcon(R.drawable.ic_alert, Modifier.size(16.dp))
+                Text(
+                    "Wireless debugging is off. ${pc.name} needs it for screen mirroring.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        TextButton(onOpenSettings) { Text("Open Developer options") }
+    }
+}
+
+@Composable
+private fun LatencyChip(ms: Int) {
+    val (word, ink, fill) = when (latencyBand(ms)) {
+        Latency.Good -> Triple("Good", InkGold.SUCCESS, InkGold.SUCCESS_BG)
+        Latency.Fair -> Triple("Fair", InkGold.WARNING, InkGold.WARNING_BG)
+        Latency.Poor -> Triple("Poor", InkGold.DANGER, InkGold.DANGER_BG)
+    }
+    Chip("$ms ms · $word", ink, fill)
+}
+
+@Composable
+private fun ForeignBanner(onDismiss: () -> Unit, onOpenSettings: () -> Unit) {
+    Surface(
+        color = rgb(InkGold.DANGER_BG),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, rgb(InkGold.DANGER)),
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Assertive },
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                LineIcon(R.drawable.ic_alert)
+                Text(
+                    "Another device is connected over debugging — not one of your PCs",
+                    Modifier.weight(1f),
+                    rgb(InkGold.DANGER),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                IconButton(onDismiss, Modifier.semantics { contentDescription = "Dismiss warning" }) {
+                    LineIcon(R.drawable.ic_close)
+                }
+            }
+            Text("If you don't recognise it, turn debugging off.", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onOpenSettings) { Text("Open Developer options") }
+        }
+    }
+}
+
+private fun seen(pc: PairedPc): String {
+    val at = pc.lastSeenMs ?: return ""
+    val ago = DateUtils.getRelativeTimeSpanString(at, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+    return " · seen " + ago.toString().replaceFirstChar { it.lowercase() }
+}
+

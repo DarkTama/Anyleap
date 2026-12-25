@@ -1,0 +1,662 @@
+//! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
+//! or a valid pairing proof) or gets exactly one `Refused` and is closed.
+use super::install;
+use super::pairing::PairingWindow;
+use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
+use super::streams::{accept_streams, StreamHook};
+use anyleap_proto::dnd::DndWire;
+use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
+use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
+use anyleap_proto::notif::{cap_snapshot, ActionResult, NotifWire};
+use anyleap_proto::phone::{
+    DataRulesWire, DebugStateWire, PhoneMsg, PhoneOverviewWire, RefuseReason, PHONE_PROTO_MIN,
+    PHONE_PROTO_VERSION,
+};
+use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
+use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
+use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HELLO: usize = 16 * 1024;
+const MAX_NAME_CHARS: usize = 64;
+/// Unpaired connections that may be waiting in the handshake at once.
+const MAX_PENDING: usize = 8;
+const RTT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A phone connected or disconnected.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStatus {
+    pub device_id: String,
+    pub name: String,
+    pub connected: bool,
+    /// Only on the periodic latency samples.
+    pub rtt_ms: Option<u32>,
+}
+
+/// What the server reports, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerEvent {
+    Status(LinkStatus),
+    /// A latency sample of a connected phone; sends no traffic of its own.
+    Rtt(LinkStatus),
+    Overview {
+        device_id: String,
+        ov: Box<PhoneOverviewWire>,
+    },
+    Debug {
+        device_id: String,
+        state: DebugStateWire,
+    },
+    /// The full active set, replacing the previous one.
+    Notifications {
+        device_id: String,
+        items: Vec<NotifWire>,
+    },
+    ActionResult {
+        device_id: String,
+        id: u32,
+        result: ActionResult,
+    },
+    /// The phone's full app list, capped again on receipt.
+    ForwardingApps {
+        device_id: String,
+        apps: Vec<ForwardingAppWire>,
+    },
+    /// Whether the phone is in Do Not Disturb.
+    Dnd {
+        device_id: String,
+        state: DndWire,
+    },
+    /// Whether this PC may change the phone's settings.
+    Access {
+        device_id: String,
+        can_manage: bool,
+    },
+    /// A phone that had sent its notifications is gone (reported by `PhoneLink`).
+    NotificationsLost {
+        device_id: String,
+    },
+    /// A phone's adb identity became known (reported by `PhoneLink`).
+    Linked {
+        device_id: String,
+        hw_serial: String,
+    },
+    /// A removed phone has now been told, so nothing waits for it any more.
+    Forgotten,
+    /// A batch of the phone's Money, capped again on receipt.
+    MoneyBatch {
+        device_id: String,
+        batch: Box<MoneyBatch>,
+    },
+    /// The phone's Money settings, capped again on receipt.
+    MoneyConfig {
+        device_id: String,
+        cfg: Box<MoneyConfigWire>,
+    },
+    /// The phone's Money in this PC's vault changed (reported by `PhoneLink`).
+    MoneyStored {
+        device_id: String,
+    },
+    /// What the phone lets this PC see of its photos. The same mode again means the allowed
+    /// set changed.
+    MediaAccess {
+        device_id: String,
+        mode: MediaMode,
+    },
+    /// What the phone lets this PC have, the whole set each time.
+    DataRules {
+        device_id: String,
+        rules: DataRulesWire,
+    },
+}
+
+/// How long a request waits for a free transfer slot, for the stream to open, for the answer.
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+const OPEN_WAIT: Duration = Duration::from_secs(10);
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
+/// Device id, name, protocol and Companion version of an admitted phone.
+type Admitted = (String, String, u32, Option<(u32, String)>);
+
+struct Peer {
+    conn: quinn::Connection,
+    name: String,
+    /// The protocol version the phone said it speaks.
+    proto: u32,
+    /// The Companion's version as this connection told it, already cleaned.
+    app: Option<(u32, String)>,
+    /// The control stream; held while `Welcome` is written so nothing overtakes it.
+    send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
+    /// The transfer streams open on this connection, both directions together.
+    slots: Slots,
+}
+
+pub struct LinkServer {
+    endpoint: quinn::Endpoint,
+    port: u16,
+    identity: Arc<LinkIdentity>,
+    store: Arc<PhoneTrustStore>,
+    window: Arc<PairingWindow>,
+    connected: Mutex<HashMap<String, Peer>>,
+    events: broadcast::Sender<ServerEvent>,
+    pending: Semaphore,
+    /// Who takes the streams a phone opens; set by `PhoneLink`.
+    streams: Mutex<StreamHook>,
+}
+
+impl LinkServer {
+    /// Must be called inside a tokio runtime.
+    pub async fn start(
+        bind: SocketAddr,
+        identity: Arc<LinkIdentity>,
+        store: Arc<PhoneTrustStore>,
+        window: Arc<PairingWindow>,
+    ) -> Result<Arc<Self>, String> {
+        let endpoint = server_endpoint(&identity.id, bind).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!("Port {} is in use", bind.port())
+            } else {
+                format!("Could not listen on UDP port {}: {e}", bind.port())
+            }
+        })?;
+        let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
+        let server = Arc::new(Self {
+            endpoint: endpoint.clone(),
+            port,
+            identity,
+            store,
+            window,
+            connected: Mutex::default(),
+            events: broadcast::channel(32).0,
+            pending: Semaphore::new(MAX_PENDING),
+            streams: Mutex::default(),
+        });
+        let accepting = Arc::clone(&server);
+        tokio::spawn(async move {
+            // Ends when the endpoint is closed by `stop`.
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(Arc::clone(&accepting).handle(incoming));
+            }
+        });
+        Ok(server)
+    }
+
+    /// Hands the phones' transfer streams to this hook's handler (refused while none is set).
+    pub fn use_stream_hook(&self, hook: StreamHook) {
+        *self.streams.lock().unwrap() = hook;
+    }
+
+    /// The slots of a connected phone's transfer streams, for streams this PC opens.
+    pub fn slots(&self, device_id: &str) -> Option<Slots> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.slots.clone())
+    }
+
+    /// Opens a stream towards a connected phone that speaks transfer streams. It takes one of
+    /// the connection's eight slots first (waiting for one, but not for ever) and the permit
+    /// must be kept until the stream is over. Nothing is written to the stream.
+    pub async fn open_stream(
+        &self,
+        device_id: &str,
+    ) -> Result<(OwnedSemaphorePermit, quinn::SendStream, quinn::RecvStream), String> {
+        let (conn, proto, slots) = {
+            let connected = self.connected.lock().unwrap();
+            let peer = connected
+                .get(device_id)
+                .ok_or("The phone is not connected")?;
+            (peer.conn.clone(), peer.proto, peer.slots.clone())
+        };
+        if !may_open(proto) {
+            return Err("The phone needs a newer AnyLeap".to_string());
+        }
+        let permit = timeout(SLOT_WAIT, slots.take())
+            .await
+            .map_err(|_| "The phone is busy with other transfers".to_string())?;
+        let (send, recv) = timeout(OPEN_WAIT, conn.open_bi())
+            .await
+            .map_err(|_| "The phone did not answer".to_string())?
+            .map_err(|_| "The phone is not connected".to_string())?;
+        Ok((permit, send, recv))
+    }
+
+    /// A request to the phone: its head, then its answer frame. For answers that announce bytes
+    /// the bytes follow on the returned stream; the permit is kept until it is dropped.
+    pub async fn request(
+        &self,
+        device_id: &str,
+        head: FromPc,
+    ) -> Result<(TransferAnswer, quinn::RecvStream, OwnedSemaphorePermit), String> {
+        self.request_within(device_id, head, REQUEST_WAIT).await
+    }
+
+    /// `request` with its own limit for the answer, for what takes the phone longer to make
+    /// (the first list of a big gallery).
+    pub async fn request_within(
+        &self,
+        device_id: &str,
+        head: FromPc,
+        wait: Duration,
+    ) -> Result<(TransferAnswer, quinn::RecvStream, OwnedSemaphorePermit), String> {
+        let (permit, mut send, mut recv) = self.open_stream(device_id).await?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| "The phone is not connected".to_string())?;
+        let _ = send.set_priority(-1);
+        let _ = send.finish();
+        match timeout(wait, transfer::read_answer(&mut recv)).await {
+            Ok(Some(answer)) => Ok((answer, recv, permit)),
+            _ => Err("The phone did not answer".to_string()),
+        }
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn connected_device_ids(&self) -> Vec<String> {
+        self.connected.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// The protocol version a connected phone speaks.
+    pub fn peer_proto(&self, device_id: &str) -> Option<u32> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.proto)
+    }
+
+    /// What a connected phone said its Companion is, `None` if it said nothing.
+    pub fn app_version(&self, device_id: &str) -> Option<(u32, String)> {
+        self.connected.lock().unwrap().get(device_id)?.app.clone()
+    }
+
+    pub fn remote_ip(&self, device_id: &str) -> Option<String> {
+        let connected = self.connected.lock().unwrap();
+        Some(
+            connected
+                .get(device_id)?
+                .conn
+                .remote_address()
+                .ip()
+                .to_string(),
+        )
+    }
+
+    /// Best effort: a phone that is gone gets nothing, and its handler notices that.
+    pub async fn send(&self, device_id: &str, msg: &PhoneMsg) {
+        let send = self
+            .connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.send.clone());
+        if let Some(send) = send {
+            let _ = timeout(CLOSE_TIMEOUT, async {
+                write_frame(&mut *send.lock().await, msg).await
+            })
+            .await;
+        }
+    }
+
+    fn sample_rtt(self: Arc<Self>, conn: quinn::Connection, device_id: String, name: String) {
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(RTT_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = conn.closed() => return,
+                    _ = ticks.tick() => {}
+                }
+                let rtt_ms = conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                let _ = self.events.send(ServerEvent::Rtt(LinkStatus {
+                    device_id: device_id.clone(),
+                    name: name.clone(),
+                    connected: true,
+                    rtt_ms: Some(rtt_ms),
+                }));
+            }
+        });
+    }
+
+    pub fn disconnect(&self, device_id: &str) {
+        let mut connected = self.connected.lock().unwrap();
+        if let Some(peer) = connected.remove(device_id) {
+            peer.conn.close(0u32.into(), b"disconnected");
+            self.emit(device_id, peer.name, false);
+        }
+    }
+
+    /// Tell a connected phone it has been removed, then close. `true` when it read that.
+    pub async fn unpair(&self, device_id: &str) -> bool {
+        let removed = self.connected.lock().unwrap().remove(device_id);
+        let Some(peer) = removed else { return false };
+        // Delivered before returning, because the caller may stop the server next. The phone
+        // closes once it has read it: closing from here first would discard the frame.
+        let told = timeout(CLOSE_TIMEOUT, async {
+            let mut send = peer.send.lock().await;
+            write_frame(&mut *send, &PhoneMsg::Unpair {}).await?;
+            let _ = send.finish();
+            std::io::Result::Ok(peer.conn.closed().await)
+        })
+        .await;
+        let delivered = matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))));
+        peer.conn.close(0u32.into(), b"unpaired");
+        // Emitted last: the listener stops an idle server, which would cut the delivery.
+        self.emit(device_id, peer.name, false);
+        delivered
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.identity.fingerprint()
+    }
+
+    pub fn stop(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+
+    /// Resolves once every connection has drained after `stop`.
+    pub async fn closed(&self) {
+        self.endpoint.wait_idle().await;
+    }
+
+    fn emit(&self, device_id: &str, name: String, connected: bool) {
+        // No subscriber is fine.
+        let _ = self.events.send(ServerEvent::Status(LinkStatus {
+            device_id: device_id.to_string(),
+            name,
+            connected,
+            rtt_ms: None,
+        }));
+    }
+
+    /// Decide whether the `Hello` sender is let in; pairs it when its proof is valid.
+    fn admit(
+        &self,
+        first: Option<PhoneMsg>,
+        fp: &str,
+        remote_ip: String,
+    ) -> Result<Admitted, RefuseReason> {
+        let Some(PhoneMsg::Hello {
+            proto,
+            device_id,
+            name,
+            proof,
+            app,
+        }) = first
+        else {
+            return Err(RefuseReason::NotPaired);
+        };
+        if proto < PHONE_PROTO_MIN {
+            return Err(RefuseReason::ProtocolTooOld);
+        }
+        // Before any proof check, so a mismatched id cannot burn the token.
+        if fp.get(..16) != Some(device_id.as_str()) {
+            return Err(RefuseReason::NotPaired);
+        }
+        let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+        let known = self.store.by_fingerprint(fp);
+        // Where the next beacons for this phone go. Written only when it changed.
+        if let Some(phone) = known
+            .as_ref()
+            .filter(|p| p.last_address.as_ref() != Some(&remote_ip))
+        {
+            self.store.update(&phone.device_id, |p| {
+                p.last_address = Some(remote_ip.clone())
+            });
+        }
+        if known.is_none() {
+            let proof = proof.ok_or(RefuseReason::NotPaired)?;
+            self.window.check(&proof)?;
+            let paired_at_ms = now_ms();
+            self.store.upsert(PairedPhone {
+                device_id: device_id.clone(),
+                name: name.clone(),
+                fingerprint: fp.to_string(),
+                last_address: Some(remote_ip),
+                paired_at_ms,
+                hw_serial: None,
+                not_same: Vec::new(),
+            });
+            eprintln!("[phone-link] paired {device_id}");
+        }
+        let app = app.map(|a| install::told_version(a.code, &a.name));
+        Ok((device_id, name, proto, app))
+    }
+
+    async fn handle(self: Arc<Self>, incoming: quinn::Incoming) {
+        let Ok(conn) = incoming.await else { return };
+        let Some(fp) = peer_fingerprint(&conn) else {
+            conn.close(1u32.into(), b"no certificate");
+            return;
+        };
+        // Paired certificates skip the cap, so strangers cannot lock out a known phone.
+        let slot = if self.store.by_fingerprint(&fp).is_some() {
+            None
+        } else {
+            let Ok(slot) = self.pending.try_acquire() else {
+                conn.close(1u32.into(), b"busy");
+                return;
+            };
+            Some(slot)
+        };
+        let Ok(Ok((mut send, mut recv))) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
+        else {
+            conn.close(1u32.into(), b"no control stream");
+            return;
+        };
+        let first = match timeout(
+            HANDSHAKE_TIMEOUT,
+            read_frame_capped::<_, PhoneMsg>(&mut recv, MAX_HELLO),
+        )
+        .await
+        {
+            Ok(first) => first.ok().flatten(),
+            Err(_) => {
+                conn.close(1u32.into(), b"no hello");
+                return;
+            }
+        };
+
+        let remote_ip = conn.remote_address().ip().to_string();
+        // Pairing writes the trust store: not on a runtime thread, the phone is waiting.
+        let admitted = {
+            let (server, fp) = (self.clone(), fp.clone());
+            tokio::task::spawn_blocking(move || server.admit(first, &fp, remote_ip)).await
+        };
+        // An admission that did not finish (panic, shutdown) is no answer: a phone told
+        // `NotPaired` forgets this PC. The connection closes and the phone tries again.
+        let Some(admitted) = finished(admitted) else {
+            conn.close(1u32.into(), b"admission failed");
+            return;
+        };
+        let (device_id, name, proto, app) = match admitted {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                let _ = write_frame(&mut send, &PhoneMsg::Refused { reason }).await;
+                let _ = send.finish();
+                // The phone closes once it has read the reply; closing first would discard it.
+                let read = timeout(CLOSE_TIMEOUT, conn.closed()).await;
+                conn.close(2u32.into(), b"refused");
+                if reason == RefuseReason::NotPaired
+                    && matches!(read, Ok(quinn::ConnectionError::ApplicationClosed(_)))
+                    && self.store.is_buried(&fp, now_ms())
+                {
+                    self.store.unbury(&fp);
+                    let _ = self.events.send(ServerEvent::Forgotten);
+                }
+                return;
+            }
+        };
+
+        drop(slot);
+
+        let send = Arc::new(tokio::sync::Mutex::new(send));
+        let slots = Slots::new();
+        let mut writer = send.lock().await;
+        // Registered before `Welcome`, so a welcomed phone is always listed.
+        {
+            let mut connected = self.connected.lock().unwrap();
+            let peer = Peer {
+                conn: conn.clone(),
+                name: name.clone(),
+                proto,
+                app,
+                send: send.clone(),
+                slots: slots.clone(),
+            };
+            if let Some(older) = connected.insert(device_id.clone(), peer) {
+                older.conn.close(0u32.into(), b"replaced");
+            }
+            self.emit(&device_id, name.clone(), true);
+        }
+        // An unpair that ran during this handshake may have missed the entry above.
+        if self.store.by_fingerprint(&fp).is_none() {
+            self.disconnect(&device_id);
+            return;
+        }
+
+        let welcome = PhoneMsg::Welcome {
+            proto: PHONE_PROTO_VERSION,
+            pc_id: self.identity.pc_id(),
+            pc_name: pc_name(),
+        };
+        let welcomed = write_frame(&mut *writer, &welcome).await.is_ok();
+        drop(writer);
+        if welcomed {
+            Arc::clone(&self).sample_rtt(conn.clone(), device_id.clone(), name);
+            let hook = self.streams.lock().unwrap().clone();
+            accept_streams(hook, device_id.clone(), proto, conn.clone(), slots);
+            while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
+                let event = match msg {
+                    PhoneMsg::Unpair {} => {
+                        eprintln!("[phone-link] {device_id} unpaired itself");
+                        self.store.remove(&device_id);
+                        self.disconnect(&device_id);
+                        return;
+                    }
+                    PhoneMsg::Overview { ov } => ServerEvent::Overview {
+                        device_id: device_id.clone(),
+                        ov: Box::new(ov),
+                    },
+                    PhoneMsg::DebugState(state) => ServerEvent::Debug {
+                        device_id: device_id.clone(),
+                        state,
+                    },
+                    // Capped again: the sender is not trusted to have done it.
+                    PhoneMsg::Notifications { items } => ServerEvent::Notifications {
+                        device_id: device_id.clone(),
+                        items: cap_snapshot(items),
+                    },
+                    PhoneMsg::ForwardingApps { apps } => ServerEvent::ForwardingApps {
+                        device_id: device_id.clone(),
+                        apps: cap_apps(apps),
+                    },
+                    PhoneMsg::Dnd(state) => ServerEvent::Dnd {
+                        device_id: device_id.clone(),
+                        state,
+                    },
+                    PhoneMsg::Access { can_manage } => ServerEvent::Access {
+                        device_id: device_id.clone(),
+                        can_manage,
+                    },
+                    PhoneMsg::ActionResult { id, result } => ServerEvent::ActionResult {
+                        device_id: device_id.clone(),
+                        id,
+                        result,
+                    },
+                    PhoneMsg::MoneyBatch {
+                        epoch,
+                        from,
+                        items,
+                        up_to,
+                        more,
+                    } => ServerEvent::MoneyBatch {
+                        device_id: device_id.clone(),
+                        batch: Box::new(cap_batch(MoneyBatch {
+                            epoch,
+                            from,
+                            items,
+                            up_to,
+                            more,
+                        })),
+                    },
+                    PhoneMsg::DataRules(mut rules) => {
+                        // Only the choices the phone offers; anything else: this PC decides.
+                        rules.history_days =
+                            rules.history_days.filter(|d| matches!(d, 0 | 7 | 30 | 90));
+                        ServerEvent::DataRules {
+                            device_id: device_id.clone(),
+                            rules,
+                        }
+                    }
+                    PhoneMsg::MediaAccess { mode } => ServerEvent::MediaAccess {
+                        device_id: device_id.clone(),
+                        mode,
+                    },
+                    PhoneMsg::MoneyConfig(cfg) => ServerEvent::MoneyConfig {
+                        device_id: device_id.clone(),
+                        cfg: Box::new(cap_money_config(cfg)),
+                    },
+                    _ => continue,
+                };
+                let _ = self.events.send(event);
+            }
+        }
+        // Closing a closed connection would hide that the phone closed it, which is how
+        // `unpair` knows it was read.
+        if conn.close_reason().is_none() {
+            conn.close(0u32.into(), b"bye");
+        }
+
+        let mut connected = self.connected.lock().unwrap();
+        // A newer connection for this phone owns the entry now.
+        if connected
+            .get(&device_id)
+            .is_some_and(|p| p.conn.stable_id() == conn.stable_id())
+        {
+            if let Some(peer) = connected.remove(&device_id) {
+                self.emit(&device_id, peer.name, false);
+            }
+        }
+    }
+}
+
+/// The result of a blocking task, `None` when the task itself failed.
+fn finished<T>(joined: Result<T, tokio::task::JoinError>) -> Option<T> {
+    joined.ok()
+}
+
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "AnyLeap-PC".to_string())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::finished;
+
+    #[tokio::test]
+    async fn an_admission_that_panics_is_no_answer() {
+        let panicked = tokio::task::spawn_blocking(|| -> u8 { panic!("admit") }).await;
+        assert_eq!(finished(panicked), None);
+        let done = tokio::task::spawn_blocking(|| 7u8).await;
+        assert_eq!(finished(done), Some(7));
+    }
+}

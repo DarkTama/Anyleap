@@ -14,8 +14,6 @@ export type ButtonId =
   | "orientToggle"
   | "scroll"
   | "record"
-  | "wifi"
-  | "bluetooth"
   | "dnd"
   | "endCall";
 
@@ -40,8 +38,6 @@ export const BUTTON_IDS: ButtonId[] = [
   "orientToggle",
   "scroll",
   "record",
-  "wifi",
-  "bluetooth",
   "dnd",
   "endCall",
 ];
@@ -59,8 +55,6 @@ export const BUTTON_LABELS: Record<ButtonId, string> = {
   orientToggle: "Rotate",
   scroll: "Scroll",
   record: "Record screen",
-  wifi: "Wi-Fi",
-  bluetooth: "Bluetooth",
   dnd: "Do Not Disturb",
   endCall: "End call",
 };
@@ -85,8 +79,6 @@ export const DEFAULT_CONTROL_CONFIG: ControlConfig = {
     orientToggle: true,
     scroll: true,
     record: true,
-    wifi: true,
-    bluetooth: true,
     dnd: true,
     endCall: true,
   },

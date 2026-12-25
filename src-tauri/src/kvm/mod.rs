@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod identity;
 pub mod injector;
 pub mod input_logic;
+pub mod link_watch;
 pub mod monitors;
 pub mod protocol;
 pub mod server;

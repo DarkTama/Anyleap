@@ -1,6 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useAppUpdateStore } from "../appUpdateStore";
 
+const calls: string[] = [];
+vi.mock("@tauri-apps/plugin-updater", () => ({
+  check: async () => ({
+    download: async () => void calls.push("download"),
+    install: async () => void calls.push("install"),
+  }),
+}));
+vi.mock("@/lib/tauri", () => ({
+  showOnNextStart: async () => void calls.push("show-next-start"),
+}));
+
 describe("appUpdateStore", () => {
   beforeEach(() => {
     useAppUpdateStore.getState().reset();
@@ -22,6 +33,12 @@ describe("appUpdateStore", () => {
     expect(state.phase).toBe("idle");
     expect(state.error).toBeNull();
     expect(state.hasUpdate).toBe(false);
+  });
+
+  it("asks for a visible window just before the installer restarts the app", async () => {
+    await useAppUpdateStore.getState().installUpdate();
+    expect(calls).toEqual(["download", "show-next-start", "install"]);
+    expect(useAppUpdateStore.getState().phase).toBe("ready");
   });
 
   it("updates state on manual dismiss", () => {
