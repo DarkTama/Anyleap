@@ -14,7 +14,8 @@ Every paired PC received everything the phone shared, and each PC decided alone 
 2. **The phone enforces it, in the shared Rust core, at the moment of sending.** Until the app has said what a PC may have, that PC gets none of the three.
 3. **A new pairing asks,** with Notifications and Money pre-set on, Photos and "may manage settings" off. Nothing of the three is sent before the answer. PCs paired before this change keep all three.
 4. **Notification history on PCs is one setting on the phone:** each PC decides (default), off, 7, 30 or 90 days. It governs only what is saved because of it; what a PC saved under its own settings is not pruned, pushed out or hidden by it.
-5. **The PC is told** with `DataRules` (protocol 8), so an empty page can say why it is empty.
+   "Off" also stops what the PC would save under its own settings for that phone. "Delete all" on the PC removes the entries, not the phone's setting.
+5. **The PC is told** with `DataRules` (protocol 8), so an empty page can say why it is empty. It asks a protocol 8 phone for Money only once the rules allow it.
 
 Turning a switch off stops new data. It does not delete what a PC already stored.
 

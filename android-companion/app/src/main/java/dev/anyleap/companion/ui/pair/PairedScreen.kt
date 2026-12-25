@@ -26,7 +26,7 @@ import dev.anyleap.companion.ui.Muted
 import dev.anyleap.companion.ui.SharingSwitches
 
 /**
- * The question after pairing. Nothing is sent until "Save"; leaving keeps everything off.
+ * The question after pairing. None of the three is sent until "Save"; leaving keeps everything off.
  * The switches survive rotation and a killed process, for this [pcId] only.
  */
 @Composable
@@ -42,7 +42,7 @@ fun PairedScreen(pcId: String, name: String, preset: Choices, onSave: (Choices, 
             Arrangement.spacedBy(12.dp),
         ) {
             Text("What may $name receive?", style = MaterialTheme.typography.titleLarge)
-            Muted("Nothing is sent until you save. You can change this later on the PC's page.")
+            Muted("None of these is sent until you save. You can change this later on the PC's page.")
             InkCard {
                 SharingSwitches(
                     name,
