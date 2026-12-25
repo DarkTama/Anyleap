@@ -308,7 +308,12 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
   - [ ] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measure before and after
-  - [ ] Step 2, if step 1 is not enough: destroy the main window in the tray and build it again on open. Needs its own spec. These run in the main window's scripts today and must move to Rust first: automatic link and saved layout (state in `localStorage`), Companion notification and received-file toasts, the "administrator window" notice, session clean-up and activity log. `WindowEvent::Destroyed` for `main` also ends every session and stops the phone hub today
+  - [ ] Step 2, whatever step 1 saves (approved 2026-12-25): move the background work out of the main window's scripts into Rust. The window then only shows and configures. Needs its own spec
+    - [ ] Automatic link and saved layout first: choosing the PC, retries, tie-break, applying the layout. The settings live in the WebView's `localStorage` today; carry them over once, so nobody sets them again
+    - [ ] Companion notification toasts (muted and sensitive apps, no repeats) and received-file notices
+    - [ ] The "administrator window" notice: a small window made only when needed, or a Windows notification
+    - [ ] Session clean-up and the activity log
+  - [ ] Step 3, if memory still matters after steps 1 and 2: destroy the main window in the tray and build it again on open. `WindowEvent::Destroyed` for `main` ends every session and stops the phone hub today, so that must change first
 
 ## Later (not scheduled)
 
