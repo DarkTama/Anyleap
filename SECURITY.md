@@ -6,8 +6,8 @@ Security updates are provided for the **latest minor release** of AnyLeap:
 
 | Version | Supported |
 |---|---|
-| `1.1.x` (latest) | Yes |
-| `< 1.1` | No |
+| `1.4.x` (latest) | Yes |
+| `< 1.4` | No |
 
 ## Reporting a Vulnerability
 
@@ -25,6 +25,7 @@ Please include:
 
 Reports affecting the following security boundaries are especially relevant:
 - **Pairing & authentication:** 6-digit pairing code validation/rate-limiting, SHA-256 certificate fingerprint pinning (`kvm_trusted_peers.json`), and mutual TLS 1.3 / QUIC (`anyleap-kvm/1`) peer verification.
+- **Android Companion link:** QR/PIN pairing, certificate pinning and mutual TLS 1.3 / QUIC (`anyleap-phone/1`), the per-PC switches for Notifications, Money and Photos, and what a paired PC may read or change on the phone (`crates/anyleap-proto`, `src-tauri/src/phone_link/`, `android-companion/`).
 - **Input injection:** Unauthorized input injection or cursor-trap bypass in Shared Mouse & Keyboard (`kvm/injector.rs`, `kvm/server.rs`).
 - **File transfer path handling:** Path traversal, symlink escapes, or size-validation bypasses in incoming file staging (`kvm/staging.rs`, `kvm/files.rs`) or phone file operations.
 - **Open on Linked PC:** URI scheme filtering, executable safety guards, or argument-injection issues (`kvm/open_on_linked.rs`).
