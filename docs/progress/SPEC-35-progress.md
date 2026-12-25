@@ -13,9 +13,8 @@
 - Commits go directly to `feat/spec35-companion`: no phase PRs and no phase branches on origin.
 - One squashed commit per phase or task, pushed after the coordinator verifies the diff and gates.
 - When the branch falls behind, merge `origin/main` into it and push the merge commit directly.
-- CI runs on every push to the branch.
+- CI runs on the final PR and on `main`, not on pushes to the branch (since `ff45a2f`).
 - The only PR is the final one, `feat/spec35-companion` → `main`, squash merged after the maintainer approves.
-- Before the final PR: remove `feat/spec35-companion` from the push triggers in `.github/workflows/ci.yml` and `.github/workflows/android-ci.yml`.
 - Update this file in the same commit as each phase or task.
 
 ## Phases
@@ -280,6 +279,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] (2026-12-25) Remove the integration-branch CI push triggers (`ci`, `android-ci`, `companion-emulator`)
 - [x] (2026-12-25) Two-PC check by the maintainer on build `6c7be38`: automatic link, kept layout, return height after a Main PC restart, cursor back when AnyLeap on the Linked PC is closed or ended, a copied file pastes after Unlink, Start with Windows
 - [x] (2026-12-24) Docs sync (README, CONTEXT, PLAN/BACKLOG, privacy audit, manual checklist)
+- [x] (2026-12-25) Security review of the whole branch, desktop and Android: nothing high. Two medium (a QR code paired without asking, a 48-bit code) and three low findings (declared ids on the phone link and between PCs, any file type through Gallery Save) are fixed in `2531f4d`, `4cdefb8`, `ac2e9ee`. Not reviewed: the Money modules, `phone_hub/messages.rs`, most of `vault.rs`, `secure_watch.rs`, KVM hooks, input, monitors and clipboard, parts of the link client and file transfer, several Android platform files, third-party dependencies
 - [ ] Final PR to `main`
 
 ### Phase 5 — Manual checklist (maintainer; no real phone was used for the cutover)
