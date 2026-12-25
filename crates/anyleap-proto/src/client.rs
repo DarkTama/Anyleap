@@ -9,8 +9,9 @@ use crate::money::wire::{
 };
 use crate::notif::{cap_snapshot, truncate_chars, ActionResult, NotifWire, MAX_REPLY_CHARS};
 use crate::phone::{
-    AdbTransport, AppVersion, DebugStateWire, PairingProof, PhoneMsg, PhoneOverviewWire, QrPayload,
-    RefuseReason, PHONE_PROTO_MIN, PHONE_PROTO_VERSION,
+    AdbTransport, AppVersion, DataRulesWire, DebugStateWire, PairingProof, PhoneMsg,
+    PhoneOverviewWire, QrPayload, RefuseReason, DATA_RULES_PROTO, PHONE_PROTO_MIN,
+    PHONE_PROTO_VERSION,
 };
 use crate::settings::{cap_apps, ForwardingAppWire, MAX_PACKAGE_BYTES};
 use crate::tls::{client_config, fingerprint, peer_fingerprint, Identity};
@@ -109,6 +110,16 @@ pub struct PcBeaconInfo {
 pub struct QrPairing {
     pub target: PcTarget,
     pub token: String,
+}
+
+/// What one PC is sent. A PC the app does not name gets none of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct PcSharing {
+    pub pc_id: String,
+    pub notifications: bool,
+    pub money: bool,
+    pub photos: bool,
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export(callback_interface))]
@@ -220,6 +231,44 @@ struct Outbox {
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
+    rules: watch::Sender<Rules>,
+}
+
+/// What the app chose to send to whom. Read at the moment of sending, never kept by a
+/// session, so a switch turned off stops the very next frame.
+#[derive(Default)]
+struct Rules {
+    /// Per PC id; `None` until the app says. Everything off until then.
+    sharing: Option<HashMap<String, PcSharing>>,
+    history_days: Option<u16>,
+}
+
+impl Rules {
+    /// `None` while the app has said nothing. A PC it does not name gets all off.
+    fn for_pc(&self, pc_id: &str) -> Option<DataRulesWire> {
+        let sharing = self.sharing.as_ref()?;
+        let pc = sharing.get(pc_id);
+        Some(DataRulesWire {
+            notifications: pc.is_some_and(|p| p.notifications),
+            money: pc.is_some_and(|p| p.money),
+            photos: pc.is_some_and(|p| p.photos),
+            history_days: self.history_days,
+        })
+    }
+}
+
+impl Outbox {
+    fn allows(&self, pc_id: &str, what: fn(&DataRulesWire) -> bool) -> bool {
+        self.rules.borrow().for_pc(pc_id).is_some_and(|r| what(&r))
+    }
+
+    /// Returns once `pc_id` may no longer see photos.
+    async fn photos_off(&self, pc_id: &str) {
+        let mut rules = self.rules.subscribe();
+        let _ = rules
+            .wait_for(|r| !r.for_pc(pc_id).is_some_and(|r| r.photos))
+            .await;
+    }
 }
 
 /// Aborts the task when dropped, so it cannot keep a connection open.
@@ -548,6 +597,9 @@ impl Dialer {
         let mut managers = self.outbox.managers.subscribe();
         let mut media = self.outbox.media.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
+        let mut rules = self.outbox.rules.subscribe();
+        // The rules this session acts on; a PC that speaks v8 has been told them.
+        let mut told: Option<DataRulesWire> = None;
         // What this session was last told, so an unchanged right is not repeated.
         let mut told_access = None;
         forwarding.mark_changed();
@@ -559,9 +611,51 @@ impl Dialer {
         dnd.mark_changed();
         notifications.mark_changed();
         reporting.mark_changed();
+        rules.mark_changed();
         let mut ticks = tokio::time::interval(RTT_INTERVAL);
         loop {
             let msg = tokio::select! {
+                // In this order: the rules are told before the data they allow.
+                biased;
+                Ok(()) = rules.changed() => {
+                    let new = rules.borrow_and_update().for_pc(&pc_id);
+                    let Some(new) = new.filter(|new| told != Some(*new)) else {
+                        continue;
+                    };
+                    let old = told.replace(new);
+                    let turned = |what: fn(&DataRulesWire) -> bool| {
+                        old.map(|old| what(&old)) != Some(what(&new))
+                    };
+                    let mut frames = Vec::new();
+                    if session.proto >= DATA_RULES_PROTO {
+                        frames.push(PhoneMsg::DataRules(new));
+                    }
+                    // Turned on: the data is sent again. Off: the PC is told it has none.
+                    if turned(|r| r.notifications) {
+                        if new.notifications {
+                            notifications.mark_changed();
+                        } else {
+                            frames.push(PhoneMsg::Notifications { items: Vec::new() });
+                        }
+                    }
+                    if turned(|r| r.money) && new.money {
+                        money_config.mark_changed();
+                    }
+                    if turned(|r| r.photos) {
+                        if new.photos {
+                            media.mark_changed();
+                        } else if may_open(session.proto) {
+                            frames.push(PhoneMsg::MediaAccess { mode: MediaMode::Off });
+                        }
+                    }
+                    let mut send = session.send.lock().await;
+                    for frame in frames {
+                        if write_frame(&mut *send, &frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    None
+                }
                 Ok(()) = overview.changed() => overview
                     .borrow_and_update()
                     .clone()
@@ -611,10 +705,18 @@ impl Dialer {
                 else => return,
             };
             if let Some(msg) = msg {
-                if write_frame(&mut *session.send.lock().await, &msg)
-                    .await
-                    .is_err()
-                {
+                let mut send = session.send.lock().await;
+                // Both what the PC was told and what holds now must allow it.
+                let allowed = |what: fn(&DataRulesWire) -> bool| {
+                    told.is_some_and(|r| what(&r)) && self.outbox.allows(&pc_id, what)
+                };
+                let pass = match msg {
+                    PhoneMsg::Notifications { .. } => allowed(|r| r.notifications),
+                    PhoneMsg::MoneyConfig(_) => allowed(|r| r.money),
+                    PhoneMsg::MediaAccess { .. } => allowed(|r| r.photos),
+                    _ => true,
+                };
+                if pass && write_frame(&mut *send, &msg).await.is_err() {
                     return;
                 }
             }
@@ -720,6 +822,9 @@ impl Dialer {
                             Arc::clone(&self).accept_pc_streams(pc_id.clone(), session.clone()),
                         ))
                     });
+                    let allows = |what| self.outbox.allows(&pc_id, what);
+                    let notifications: fn(&DataRulesWire) -> bool = |r| r.notifications;
+                    let money: fn(&DataRulesWire) -> bool = |r| r.money;
                     loop {
                         match read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
                             Ok(Some(PhoneMsg::Unpair {})) => {
@@ -733,6 +838,17 @@ impl Dialer {
                             }
                             Ok(Some(PhoneMsg::Watch { overview })) => {
                                 self.listener.on_watch(pc_id.clone(), overview)
+                            }
+                            Ok(Some(PhoneMsg::Dismiss { id, .. } | PhoneMsg::Reply { id, .. }))
+                                if !allows(notifications) =>
+                            {
+                                send_result(&session, id, ActionResult::NotAllowed).await
+                            }
+                            Ok(Some(
+                                PhoneMsg::SetMoneySources { id, .. }
+                                | PhoneMsg::CorrectMoney { id, .. },
+                            )) if !allows(money) => {
+                                send_result(&session, id, ActionResult::NotAllowed).await
                             }
                             Ok(Some(PhoneMsg::Dismiss { id, key })) => {
                                 self.listener.on_dismiss(pc_id.clone(), id, key)
@@ -760,7 +876,7 @@ impl Dialer {
                             Ok(Some(PhoneMsg::SetDnd { id, on, ask_user })) => {
                                 self.listener.on_set_dnd(pc_id.clone(), id, on, ask_user)
                             }
-                            Ok(Some(PhoneMsg::MoneySince { mut epoch, seq })) => {
+                            Ok(Some(PhoneMsg::MoneySince { mut epoch, seq })) if allows(money) => {
                                 if let Some(e) = &mut epoch {
                                     truncate_chars(e, MAX_EPOCH_CHARS);
                                 }
@@ -939,6 +1055,14 @@ struct Transfers {
     next_request: AtomicU64,
 }
 
+/// The requests that show the phone's photos and videos.
+fn is_media(head: &FromPc) -> bool {
+    matches!(
+        head,
+        FromPc::MediaList { .. } | FromPc::MediaThumb { .. } | FromPc::MediaOriginal { .. }
+    )
+}
+
 /// How long a PC may take to send the head of a stream it opened.
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 /// How long a request of a PC waits for the app before it is let go.
@@ -1074,6 +1198,10 @@ impl Dialer {
             transfer::reject_head(&mut send, &mut recv);
             return;
         };
+        if is_media(&head) && !self.outbox.allows(&pc_id, |r| r.photos) {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::NotAllowed).await;
+            return;
+        }
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         self.transfers.requests.lock().unwrap().insert(request, tx);
@@ -1095,20 +1223,37 @@ impl Dialer {
             FromPc::File { size, .. } => *size,
             _ => None,
         };
-        self.listener.on_pc_request(pc_id, request, head);
+        let media = is_media(&head);
+        self.listener.on_pc_request(pc_id.clone(), request, head);
+        let mut switched_off = false;
         let first = tokio::select! {
             r = replies.recv() => r,
             // The PC gave up: it stopped reading our side.
             _ = send.stopped() => None,
             _ = tokio::time::sleep(REQUEST_WAIT) => None,
+            _ = self.outbox.photos_off(&pc_id), if media => {
+                switched_off = true;
+                None
+            }
         };
         let cancel = Cancel::new();
+        // The switch may have turned while the app was answering.
+        let first = match first {
+            Some(_) if media && !self.outbox.allows(&pc_id, |r| r.photos) => {
+                Some(Reply::Not(TransferAnswer::NotAllowed))
+            }
+            first => first,
+        };
         match first {
             None => {
                 self.transfers.requests.lock().unwrap().remove(&request);
                 self.listener.on_request_gone(request);
-                let _ = send.reset(quinn::VarInt::from_u32(1));
-                let _ = recv.stop(quinn::VarInt::from_u32(1));
+                if switched_off {
+                    transfer::refuse(&mut send, &mut recv, TransferAnswer::NotAllowed).await;
+                } else {
+                    let _ = send.reset(quinn::VarInt::from_u32(1));
+                    let _ = recv.stop(quinn::VarInt::from_u32(1));
+                }
             }
             Some(Reply::Not(why)) => {
                 transfer::refuse(&mut send, &mut recv, why).await;
@@ -1118,21 +1263,18 @@ impl Dialer {
                     size: Some(bytes.len() as u64),
                     mime,
                 };
-                transfer::serve(
-                    send,
-                    &answer,
-                    Some(std::io::Cursor::new(bytes)),
-                    |_| {},
-                    &cancel,
-                )
-                .await;
+                let body = Some(std::io::Cursor::new(bytes));
+                let serving = transfer::serve(send, &answer, body, |_| {}, &cancel);
+                self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
-                transfer::serve(send, &answer, Some(file), |_| {}, &cancel).await;
+                let serving = transfer::serve(send, &answer, Some(file), |_| {}, &cancel);
+                self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::List { version, items }) => {
-                let _ = transfer::serve_list(send, version, items).await;
+                let serving = transfer::serve_list(send, version, items);
+                self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::Accept { file }) => {
                 let space = space_of(&file);
@@ -1168,6 +1310,26 @@ impl Dialer {
             Some(Reply::Confirm { .. }) => {}
         }
         self.transfers.requests.lock().unwrap().remove(&request);
+    }
+
+    /// Runs `serving`; for media, cancels it as soon as photos go off for this PC. A list
+    /// takes no cancel, so it is dropped instead: the PC refuses a short one.
+    async fn while_allowed<T>(
+        &self,
+        pc_id: &str,
+        media: bool,
+        cancel: &Cancel,
+        serving: impl std::future::Future<Output = T>,
+    ) {
+        tokio::pin!(serving);
+        tokio::select! {
+            biased;
+            _ = self.outbox.photos_off(pc_id), if media => {
+                cancel.cancel();
+                let _ = timeout(CLOSE_TIMEOUT, serving).await;
+            }
+            _ = &mut serving => {}
+        }
     }
 
     fn reply(&self, request: u64, reply: Reply) {
@@ -1503,6 +1665,7 @@ impl PhoneLink {
         let (Some(handle), Some(session)) = (self.handle(), session) else {
             return;
         };
+        let dialer = Arc::clone(&self.dialer);
         let msg = PhoneMsg::MoneyBatch {
             epoch: batch.epoch,
             from: batch.from,
@@ -1511,7 +1674,37 @@ impl PhoneLink {
             more: batch.more,
         };
         handle.spawn(async move {
-            let _ = write_frame(&mut *session.send.lock().await, &msg).await;
+            let mut send = session.send.lock().await;
+            if dialer.outbox.allows(&pc_id, |r| r.money) {
+                let _ = write_frame(&mut *send, &msg).await;
+            }
+        });
+    }
+
+    /// What each PC is sent; replaces what was said before. A PC that is not named, and
+    /// every PC before the first call, is sent no notifications, Money or photos.
+    pub fn set_sharing(&self, sharing: Vec<PcSharing>) {
+        let sharing = Some(
+            sharing
+                .into_iter()
+                .map(|p| (p.pc_id.clone(), p))
+                .collect::<HashMap<_, _>>(),
+        );
+        self.dialer.outbox.rules.send_if_modified(|current| {
+            let changed = current.sharing != sharing;
+            if changed {
+                current.sharing = sharing;
+            }
+            changed
+        });
+    }
+
+    /// The notification history the phone asks of its PCs (`DataRulesWire::history_days`).
+    pub fn set_history_days(&self, days: Option<u16>) {
+        self.dialer.outbox.rules.send_if_modified(|current| {
+            let changed = current.history_days != days;
+            current.history_days = days;
+            changed
         });
     }
 
@@ -1745,7 +1938,7 @@ mod throttle_tests {
 mod tests {
     use super::*;
     use crate::dnd::DndWire;
-    use crate::phone::{QrPayload, PHONE_LINK_PORT};
+    use crate::phone::{DataRulesWire, QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
 
     #[derive(Debug, PartialEq)]
@@ -2103,8 +2296,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_c, mut send, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         rt.block_on(async {
             for msg in [
                 PhoneMsg::MoneySince {
@@ -2181,8 +2376,10 @@ mod tests {
             ..Default::default()
         };
         link.set_money_config(cfg(1));
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_conn, _send, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         assert_eq!(rt.block_on(next(&mut recv)), PhoneMsg::MoneyConfig(cfg(1)));
         link.set_money_config(cfg(1));
         assert!(rt.block_on(silent(&mut recv)));
@@ -2196,9 +2393,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
         let (link, _asked) = new_link();
+        allow(&link, &["a", "b"]);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut ra)), rules(true, true, true));
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        assert_eq!(rt.block_on(next(&mut rb)), rules(true, true, true));
         let batch = MoneyBatch {
             epoch: "e".into(),
             from: 3,
@@ -2251,6 +2451,416 @@ mod tests {
             .expect("a frame in time")
             .unwrap()
             .expect("an open stream")
+    }
+
+    fn sharing(pc_id: &str, notifications: bool, money: bool, photos: bool) -> PcSharing {
+        PcSharing {
+            pc_id: pc_id.into(),
+            notifications,
+            money,
+            photos,
+        }
+    }
+
+    /// Everything on for these PCs.
+    fn allow(link: &PhoneLink, pc_ids: &[&str]) {
+        link.set_sharing(
+            pc_ids
+                .iter()
+                .map(|id| sharing(id, true, true, true))
+                .collect(),
+        );
+    }
+
+    fn rules(notifications: bool, money: bool, photos: bool) -> PhoneMsg {
+        PhoneMsg::DataRules(DataRulesWire {
+            notifications,
+            money,
+            photos,
+            history_days: None,
+        })
+    }
+
+    fn no_notifications() -> PhoneMsg {
+        PhoneMsg::Notifications { items: Vec::new() }
+    }
+
+    fn media(mode: MediaMode) -> PhoneMsg {
+        PhoneMsg::MediaAccess { mode }
+    }
+
+    fn note(key: &str) -> NotifWire {
+        NotifWire {
+            key: key.into(),
+            package: "com.example.chat".into(),
+            app_label: None,
+            title: "T".into(),
+            text: "B".into(),
+            posted_ms: 1,
+            when_ms: 0,
+            shortcut: None,
+            conversation_title: None,
+            is_group: false,
+            is_messaging: false,
+            messages: Vec::new(),
+            can_reply: true,
+            clearable: true,
+        }
+    }
+
+    fn money_cfg(revision: u64) -> MoneyConfigWire {
+        MoneyConfigWire {
+            revision,
+            ..Default::default()
+        }
+    }
+
+    fn a_batch() -> MoneyBatch {
+        MoneyBatch {
+            epoch: "e".into(),
+            from: 0,
+            items: vec![],
+            up_to: 1,
+            more: false,
+        }
+    }
+
+    /// Everything that arrives until the link is quiet, in order.
+    async fn drain(recv: &mut quinn::RecvStream) -> Vec<PhoneMsg> {
+        let mut got = Vec::new();
+        while let Ok(msg) = timeout(
+            Duration::from_millis(600),
+            read_frame_skip_unknown::<_, PhoneMsg>(recv),
+        )
+        .await
+        {
+            got.push(msg.unwrap().expect("an open stream"));
+        }
+        got
+    }
+
+    async fn say(send: &mut quinn::SendStream, msg: PhoneMsg) {
+        write_frame(send, &msg).await.unwrap();
+    }
+
+    fn not_allowed(id: u32) -> PhoneMsg {
+        PhoneMsg::ActionResult {
+            id,
+            result: ActionResult::NotAllowed,
+        }
+    }
+
+    fn dismiss(id: u32) -> PhoneMsg {
+        PhoneMsg::Dismiss {
+            id,
+            key: "k".into(),
+        }
+    }
+
+    fn reply_to(id: u32) -> PhoneMsg {
+        PhoneMsg::Reply {
+            id,
+            key: "k".into(),
+            text: "t".into(),
+        }
+    }
+
+    fn since() -> PhoneMsg {
+        PhoneMsg::MoneySince {
+            epoch: None,
+            seq: 0,
+        }
+    }
+
+    fn set_sources(id: u32) -> PhoneMsg {
+        PhoneMsg::SetMoneySources {
+            id,
+            package: "p.one".into(),
+            sources: vec![],
+        }
+    }
+
+    fn correct(id: u32) -> PhoneMsg {
+        PhoneMsg::CorrectMoney {
+            id,
+            op: MoneyOp::Nickname {
+                sub_account: "sa_1".into(),
+                name: None,
+            },
+        }
+    }
+
+    fn refused(rt: &tokio::runtime::Runtime, recv: &mut quinn::RecvStream) {
+        assert_eq!(
+            rt.block_on(transfer::read_answer(recv)),
+            Some(TransferAnswer::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn without_sharing_everything_is_off() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_notifications(vec![note("k")]);
+        link.set_money_config(money_cfg(1));
+        link.set_media_access(MediaMode::Limited);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, mut send, mut recv) = rt.block_on(welcome(&ea));
+        // The app has not said anything yet: nothing leaves, requests are refused.
+        assert!(rt.block_on(silent(&mut recv)));
+        rt.block_on(say(&mut send, dismiss(1)));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(1));
+        let (_s, mut answer) = rt.block_on(ask(&conn, &thumb()));
+        refused(&rt, &mut answer);
+        // A PC the app does not name is told so, and gets nothing.
+        allow(&link, &["other"]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [
+                rules(false, false, false),
+                no_notifications(),
+                media(MediaMode::Off)
+            ]
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    #[test]
+    fn notifications_off_empties_the_pc_and_refuses_actions() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        allow(&link, &["a"]);
+        link.set_notifications(vec![note("k")]);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, mut send, mut recv) = rt.block_on(welcome(&ea));
+        let set = |key: &str| PhoneMsg::Notifications {
+            items: vec![note(key)],
+        };
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, true), set("k")]
+        );
+        link.set_sharing(vec![sharing("a", false, true, true)]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(false, true, true), no_notifications()]
+        );
+        link.set_notifications(vec![note("later")]);
+        assert!(rt.block_on(silent(&mut recv)));
+        rt.block_on(say(&mut send, dismiss(1)));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(1));
+        rt.block_on(say(&mut send, reply_to(2)));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(2));
+        assert!(asked.try_recv().is_err());
+        allow(&link, &["a"]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, true), set("later")]
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn money_off_sends_and_accepts_nothing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_sharing(vec![sharing("a", true, false, true)]);
+        link.set_money_config(money_cfg(1));
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_c, mut send, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(drain(&mut recv)), [rules(true, false, true)]);
+        link.set_money_config(money_cfg(2));
+        link.send_money_batch("a".into(), a_batch());
+        assert!(rt.block_on(silent(&mut recv)));
+        rt.block_on(say(&mut send, since()));
+        rt.block_on(say(&mut send, set_sources(3)));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(3));
+        rt.block_on(say(&mut send, correct(4)));
+        assert_eq!(rt.block_on(next(&mut recv)), not_allowed(4));
+        assert!(asked.try_recv().is_err());
+        allow(&link, &["a"]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, true), PhoneMsg::MoneyConfig(money_cfg(2))]
+        );
+        rt.block_on(say(&mut send, since()));
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Asked::MoneySince("a".into(), None, 0)
+        );
+        // Off again with an unchanged config, then on: the config is sent again.
+        link.set_sharing(vec![sharing("a", true, false, true)]);
+        assert_eq!(rt.block_on(drain(&mut recv)), [rules(true, false, true)]);
+        allow(&link, &["a"]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, true), PhoneMsg::MoneyConfig(money_cfg(2))]
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn photos_off_says_off_and_refuses_media_requests() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_sharing(vec![sharing("a", true, true, false)]);
+        link.set_media_access(MediaMode::Limited);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, false), media(MediaMode::Off)]
+        );
+        link.set_media_access(MediaMode::Chosen);
+        assert!(rt.block_on(silent(&mut recv)));
+        for head in [
+            FromPc::MediaList { known: None },
+            thumb(),
+            FromPc::MediaOriginal { id: "m".into() },
+        ] {
+            let (_s, mut answer) = rt.block_on(ask(&conn, &head));
+            refused(&rt, &mut answer);
+        }
+        assert!(asked.try_recv().is_err());
+        // App icons are not photos.
+        let icon = FromPc::AppIcon {
+            package: "p.one".into(),
+            max_px: 64,
+        };
+        let _open = rt.block_on(ask(&conn, &icon));
+        assert_eq!(pc_request(&asked).1, icon);
+        allow(&link, &["a"]);
+        assert_eq!(
+            rt.block_on(drain(&mut recv)),
+            [rules(true, true, true), media(MediaMode::Chosen)]
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn photos_off_ends_a_request_that_is_under_way() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        let off = || link.set_sharing(vec![sharing("a", true, true, false)]);
+        allow(&link, &["a"]);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        // Not answered yet: refused at once, and the app is told to drop it.
+        let (_send, mut recv) = rt.block_on(ask(&conn, &thumb()));
+        let (request, _) = pc_request(&asked);
+        off();
+        refused(&rt, &mut recv);
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Asked::Gone(request)
+        );
+        // Under way: the rest of the bytes never comes.
+        allow(&link, &["a"]);
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaOriginal { id: "m".into() }));
+        let (request, _) = pc_request(&asked);
+        let from = scratch("orig.bin");
+        std::fs::write(&from, vec![6u8; 20_000_000]).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), Some(20_000_000), "video/mp4".into());
+        rt.block_on(async { transfer::read_answer(&mut recv).await.unwrap() });
+        off();
+        let rest = rt.block_on(async { recv.read_to_end(usize::MAX).await });
+        assert!(rest.is_err(), "the whole file was sent");
+        link.shutdown();
+    }
+
+    #[test]
+    fn one_pcs_choice_sends_nothing_to_another() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        allow(&link, &["a", "b"]);
+        link.set_notifications(vec![note("k")]);
+        link.set_money_config(money_cfg(1));
+        link.set_media_access(MediaMode::Limited);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        rt.block_on(drain(&mut ra));
+        rt.block_on(drain(&mut rb));
+        link.set_sharing(vec![
+            sharing("a", true, true, true),
+            sharing("b", false, false, false),
+        ]);
+        assert_eq!(
+            rt.block_on(drain(&mut rb)),
+            [
+                rules(false, false, false),
+                no_notifications(),
+                media(MediaMode::Off)
+            ]
+        );
+        assert!(rt.block_on(silent(&mut ra)));
+        link.shutdown();
+    }
+
+    #[test]
+    fn data_rules_come_first_and_never_to_an_older_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, asked) = new_link();
+        allow(&link, &["a", "b"]);
+        link.set_history_days(Some(30));
+        link.set_notifications(vec![note("k")]);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, mut sb, mut rb) = rt.block_on(welcome_as(&eb, 7));
+        let with_days = |history_days| {
+            PhoneMsg::DataRules(DataRulesWire {
+                notifications: true,
+                money: true,
+                photos: true,
+                history_days,
+            })
+        };
+        let set = PhoneMsg::Notifications {
+            items: vec![note("k")],
+        };
+        assert_eq!(
+            rt.block_on(drain(&mut ra)),
+            [with_days(Some(30)), set.clone()]
+        );
+        assert_eq!(rt.block_on(drain(&mut rb)), std::slice::from_ref(&set));
+        link.set_history_days(Some(0));
+        assert_eq!(rt.block_on(drain(&mut ra)), [with_days(Some(0))]);
+        assert!(rt.block_on(silent(&mut rb)));
+        // An older PC still gets nothing of what is off.
+        link.set_sharing(vec![
+            sharing("a", true, true, true),
+            sharing("b", false, false, false),
+        ]);
+        assert_eq!(
+            rt.block_on(drain(&mut rb)),
+            [no_notifications(), media(MediaMode::Off)]
+        );
+        rt.block_on(say(&mut sb, dismiss(1)));
+        assert_eq!(rt.block_on(next(&mut rb)), not_allowed(1));
+        assert!(asked.try_recv().is_err());
+        // A new session hears the rules first again.
+        ca.close(0u32.into(), b"test");
+        link.nudge();
+        let (_c, _s, mut ra) = rt.block_on(async {
+            tokio::select! {
+                c = welcome(&ea) => c,
+                _ = async { loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    link.nudge();
+                } } => unreachable!(),
+            }
+        });
+        assert_eq!(rt.block_on(next(&mut ra)), with_days(Some(0)));
+        link.shutdown();
     }
 
     #[test]
@@ -2313,6 +2923,7 @@ mod tests {
         };
         // Handed over before any PC is connected.
         link.set_notifications(vec![item]);
+        allow(&link, &["pc"]);
         link.set_pcs(vec![PcTarget {
             pc_id: "pc".into(),
             name: "PC".into(),
@@ -2326,6 +2937,7 @@ mod tests {
         };
 
         let (conn, mut send, mut recv) = rt.block_on(welcome(&endpoint));
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         let items = items_of(rt.block_on(next(&mut recv)));
         assert_eq!(items[0].text.len(), 4096);
 
@@ -2372,6 +2984,7 @@ mod tests {
                 } } => unreachable!(),
             }
         });
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         assert!(items_of(rt.block_on(next(&mut recv))).is_empty());
         link.shutdown();
     }
@@ -2437,8 +3050,10 @@ mod tests {
         let (pb, eb) = pc_endpoint(&rt);
         let (link, _asked) = new_link();
         link.set_media_access(MediaMode::Limited);
+        allow(&link, &["a", "b"]);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_c, _s, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         assert_eq!(
             rt.block_on(next(&mut recv)),
             PhoneMsg::MediaAccess {
@@ -2490,8 +3105,10 @@ mod tests {
         let (pa, ea) = pc_endpoint(&rt);
         let (link, _asked) = new_link();
         link.set_media_access(MediaMode::Chosen);
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_c, _s, mut recv) = rt.block_on(welcome(&ea));
+        assert_eq!(rt.block_on(next(&mut recv)), rules(true, true, true));
         let told = PhoneMsg::MediaAccess {
             mode: MediaMode::Chosen,
         };
@@ -2615,6 +3232,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &thumb()));
@@ -2642,6 +3260,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &thumb()));
@@ -2659,6 +3278,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &thumb()));
@@ -2676,6 +3296,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         rt.block_on(async {
@@ -2998,6 +3619,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaOriginal { id: "m".into() }));
@@ -3015,6 +3637,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaOriginal { id: "m".into() }));
@@ -3043,6 +3666,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
         let (link, asked) = new_link();
+        allow(&link, &["a"]);
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::MediaList { known: None }));

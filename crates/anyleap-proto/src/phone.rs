@@ -8,7 +8,9 @@ use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 7;
+pub const PHONE_PROTO_VERSION: u32 = 8;
+/// The first version that is told what the phone sends (`DataRules`).
+pub const DATA_RULES_PROTO: u32 = 8;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -152,6 +154,19 @@ pub enum PhoneMsg {
     MediaAccess {
         mode: MediaMode,
     },
+    /// Phone -> PC (v8): what this PC is sent. After `Welcome` and after each change, before
+    /// the data it allows.
+    DataRules(DataRulesWire),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataRulesWire {
+    pub notifications: bool,
+    pub money: bool,
+    pub photos: bool,
+    /// Days of notification history the phone asks for: `None`, this PC decides; `Some(0)`,
+    /// off. The PC takes only 0, 7, 30 and 90.
+    pub history_days: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

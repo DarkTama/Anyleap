@@ -68,7 +68,7 @@ jobs:
               sendOverview sendDebugState setRttReporting setPendingUnpairs onRtt onAdbPresence onWatch \
               AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire \
               notifFromInput NotifInput NotifWire ChatLineWire ActionResult setNotifications sendActionResult \
-              DndWire setDndState onSetDnd NEEDS_USER ForwardingAppWire setForwardingApps setManagers onSetForwarding onDismiss onReply \
+              DndWire setDndState onSetDnd NEEDS_USER ForwardingAppWire setForwardingApps setManagers PcSharing setSharing setHistoryDays onSetForwarding onDismiss onReply \
               MoneyBook MoneyError MoneyBatch MoneyItem MoneyRecord MoneyOp MoneyNoticeWire MoneyConfigWire \
               MoneyAppSources LargeIncomeLimit SubAccountNickname MoneyPeriod MoneyFilter MoneyDirectionFilter \
               MoneyRow MoneyRowKind MoneySummary DayTotals CategoryShare StoredTransaction LiabilityEvent \
