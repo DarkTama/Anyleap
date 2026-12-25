@@ -17,9 +17,14 @@ import {
   findSessionForDevice,
   getNicknameKey,
   isWifiSerial,
+  isCompanionSerial,
+  disconnectArgs,
   MSG_NEEDS_REPAIR,
   resolveDeviceNickname,
   resolveDeviceTarget,
+  adbActionMessage,
+  isReconnected,
+  refusedWireless,
 } from "@/lib/deviceStatus";
 import {
   reconnectSavedDevice,
@@ -27,7 +32,7 @@ import {
   syncDevicesAndMigrate,
 } from "@/lib/deviceSync";
 import { saveNickname } from "@/lib/settingsStore";
-import type { SavedDevice } from "@/lib/types";
+import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -144,8 +149,18 @@ export function DeviceRack({
     setEditingName(currentVal);
   };
 
-  const handleSaveNickname = async (primaryKey: string, secondaryKey?: string) => {
+  const handleSaveNickname = async (
+    primaryKey: string,
+    secondaryKey?: string,
+    device?: DeviceInfo,
+  ) => {
     try {
+      // The name the phone had under its stand-in serial must not come back.
+      const standIn = device?.companion && `companion-${device.companion.deviceId}`;
+      if (standIn && standIn !== primaryKey && standIn !== secondaryKey && nicknames[standIn]) {
+        await saveNickname(standIn, "");
+        setNickname(standIn, "");
+      }
       await saveNickname(primaryKey, editingName);
       setNickname(primaryKey, editingName);
       if (secondaryKey && secondaryKey !== primaryKey) {
@@ -165,7 +180,7 @@ export function DeviceRack({
     setFailedSerial(null);
     try {
       const res = await reconnectSavedDevice(saved, { silent: false });
-      if (res.status === "needs_repair") {
+      if (!isReconnected(res)) {
         setFailedSerial(saved.id);
         return;
       }
@@ -187,12 +202,12 @@ export function DeviceRack({
   };
 
   const handleDisconnect = async (serial: string) => {
-    const [host, port] = serial.split(":");
-    if (!host || !port) return;
+    const args = disconnectArgs(serial);
+    if (!args) return;
     setBusySerial(serial);
     setError(null);
     try {
-      await disconnectDevice(host, Number(port));
+      await disconnectDevice(...args);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       logActivity({
         kind: "device",
@@ -229,10 +244,7 @@ export function DeviceRack({
     } catch (e) {
       if (saved && isWifiSerial(serial)) {
         const res = await reconnectSavedDevice(saved, { silent: false });
-        if (
-          (res.status === "reconnected" || res.status === "already_connected") &&
-          res.serial
-        ) {
+        if (isReconnected(res) && res.serial) {
           try {
             await startMirror(res.serial, resolveSelectedLaunchSettings());
             return;
@@ -243,12 +255,12 @@ export function DeviceRack({
             return;
           }
         }
-        if (res.status === "needs_repair") {
+        if (!isReconnected(res)) {
           setFailedSerial(saved.id);
           return;
         }
       }
-      const msg = String(e);
+      const msg = adbActionMessage(e, serial);
       setFailedSerial(serial);
       setError(msg);
       logActivity({
@@ -289,7 +301,7 @@ export function DeviceRack({
               (dev.transports?.wifi && selectedSerial === dev.transports.wifi),
           );
           const isBusy = busySerial === dev.serial;
-          const wireless = dev.serial.includes(":");
+          const wireless = isWifiSerial(dev.serial);
           const status = deviceStatusOf(dev, sessions);
           const session = findSessionForDevice({ device: dev }, sessions);
           const nickname = resolveDeviceNickname(nicknames, {
@@ -298,13 +310,17 @@ export function DeviceRack({
           });
           const nicknameKey = getNicknameKey({ serial: dev.serial, device: dev });
           const transport: TransportKind = wireless ? "wifi" : "usb";
+          const companion = dev.companion;
+          // A stand-in serial is not something to show.
+          const shownSerial = isCompanionSerial(dev.serial) ? (dev.model ?? "") : dev.serial;
 
           return (
             <DeviceListItem
-              key={dev.hw_serial || dev.serial}
-              title={dev.model || dev.product || dev.serial}
-              subtitle={nickname ? `"${nickname}"` : dev.serial}
-              telemetryLabel={dev.serial}
+              key={isCompanionSerial(dev.serial) ? dev.serial : dev.hw_serial || dev.serial}
+              companionDevice={companion ? dev : undefined}
+              title={companion?.name || dev.model || dev.product || dev.serial}
+              subtitle={nickname ? `"${nickname}"` : shownSerial}
+              telemetryLabel={shownSerial}
               status={status}
               offlineTone="danger"
               isSelected={isSelected}
@@ -317,7 +333,7 @@ export function DeviceRack({
               isBusy={isBusy}
               showDoctor={dev.state !== "device" || failedSerial === dev.serial}
               showDisconnect={wireless}
-              canQuickAction={true}
+              canQuickAction={!isCompanionSerial(dev.serial)}
               canForget={false}
               quickAction={quickAction}
               quickInput={quickInput}
@@ -325,7 +341,7 @@ export function DeviceRack({
               onSelect={() => onSelectDevice(dev.serial)}
               onStartEdit={() => handleStartNicknameEdit(dev.serial, nickname || "")}
               onEditingNameChange={setEditingName}
-              onSaveEdit={() => void handleSaveNickname(nicknameKey, dev.serial)}
+              onSaveEdit={() => void handleSaveNickname(nicknameKey, dev.serial, dev)}
               onCancelEdit={() => setEditingSerial(null)}
               onStop={() => session && void handleStop(session.id, dev.serial)}
               onLaunch={() => void handleMirror(dev.serial)}
@@ -342,7 +358,7 @@ export function DeviceRack({
         {/* Saved devices */}
         {savedRows.map((r) => {
           const { saved, device, status } = r;
-          const serial = device?.serial;
+          const serial = device && !isCompanionSerial(device.serial) ? device.serial : undefined;
           const targetSerial = serial ?? (saved.lastSerial || `${saved.host}:${saved.port}`);
           const isSelected = Boolean(
             selectedSerial === targetSerial ||
@@ -367,7 +383,7 @@ export function DeviceRack({
             status === "offline" || (device && device.state !== "device")
               ? repairNeeded[rKey] ??
                 repairNeeded[saved.id] ??
-                (device?.state === "unauthorized" ? MSG_NEEDS_REPAIR : null)
+                (refusedWireless(device) ? MSG_NEEDS_REPAIR : null)
               : null;
           const dualTransport = Boolean(device?.transports?.usb && device?.transports?.wifi);
           const usbOnly = Boolean(
@@ -388,6 +404,7 @@ export function DeviceRack({
           return (
             <DeviceListItem
               key={saved.id}
+              companionDevice={device?.companion ? device : undefined}
               title={saved.label || targetSerial}
               subtitle={nickname ? `"${nickname}"` : targetSerial}
               telemetryLabel={telemetryLabel}
@@ -400,8 +417,11 @@ export function DeviceRack({
               isOfflineDimmed={true}
               transport={transport}
               battery={
-                serial
-                  ? resolveBatteryChipData(overviewBySerial[serial], batteryMap[serial])
+                device
+                  ? resolveBatteryChipData(
+                      overviewBySerial[device.serial],
+                      batteryMap[device.serial],
+                    )
                   : null
               }
               repairMsg={rowRepairMsg}
@@ -424,7 +444,7 @@ export function DeviceRack({
               onSelect={() => onSelectDevice(targetSerial)}
               onStartEdit={() => handleStartNicknameEdit(targetSerial, nickname || "")}
               onEditingNameChange={setEditingName}
-              onSaveEdit={() => void handleSaveNickname(nicknameKey, serial)}
+              onSaveEdit={() => void handleSaveNickname(nicknameKey, serial, device)}
               onCancelEdit={() => setEditingSerial(null)}
               onOpenPair={onOpenPair}
               onConnect={() => void handleConnect(saved)}

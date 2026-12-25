@@ -11,7 +11,6 @@ import { TimelineDrawer } from "@/components/deck/TimelinePanel";
 import { PairDialog } from "@/components/PairDialog";
 import { useAppStore } from "@/store/useAppStore";
 import {
-  getDeviceNotifications,
   getDefaultTransferFolders,
   listSessions,
   onMirrorNotice,
@@ -27,14 +26,20 @@ import {
   startRecording,
   stopRecording,
   openUrlOnDevice,
-  getPhoneToggles,
-  setPhoneToggle,
+  phoneLinkDnd,
+  phoneLinkSetDnd,
   setScrollFeel,
+  onPhoneLinkReceived,
+  onPhoneLinkTransfer,
 } from "@/lib/tauri";
-import { MSG_NEEDS_REPAIR, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { announceReceived } from "@/lib/companionSend";
+import { useCompanionSendStore } from "@/stores/companionSendStore";
+import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
 import { refreshAndReconnectDevices } from "@/lib/deviceSync";
-import { deviceHealth, reportDeviceError } from "@/lib/deviceHealth";
+import { useCompanionEvents } from "@/lib/companionEvents";
+import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
+import { deviceHealth } from "@/lib/deviceHealth";
 import {
   isPermissionGranted,
   requestPermission,
@@ -67,12 +72,11 @@ import {
 import {
   onPhoneNotifications,
   phoneGetSavedNotificationPackages,
-  phoneHubSetSettings,
-  phoneHubUnwatch,
-  phoneHubWatch,
+  phoneRepublishNotifications,
   phoneSetNotificationStorageConfig,
 } from "@/services/phoneHubService";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { DND_ACCESS_LINE, DND_ASKED_LINE } from "@/components/phone/useCompanionDnd";
 import type { PhoneHubNotification } from "@/types/phone";
 import { UpdateModal } from "@/components/shell/UpdateModal";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
@@ -84,7 +88,7 @@ import {
 import { loadAllowControl, useKvmStore } from "@/stores/kvmStore";
 import { kvmDebugNote, kvmOpenUrlOnLinked, kvmSetDebugLog } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
-import { buildCommands, normalizeOpenableUrl } from "@/lib/commandPalette";
+import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
 import type { StudioMode } from "@/components/deck/LaunchMatrix";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -124,8 +128,6 @@ function App() {
   const [phoneSubTab, setPhoneSubTab] = useState<PhoneSubTab>("overview");
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<SettingsFocusTarget | null>(null);
   const [selectedPhoneSerial, setSelectedPhoneSerial] = useState<string | null>(null);
-  const [notificationsLoading, setNotificationsLoading] = useState(false);
-  const [notificationsError, setNotificationsError] = useState<string | null>(null);
   const seenNotifKeysBySerialRef = useRef<Map<string, Set<string>>>(new Map());
   const prevOnlineSerialsRef = useRef<Set<string>>(new Set());
   const [pairOpen, setPairOpen] = useState(false);
@@ -142,6 +144,7 @@ function App() {
   const restartingModesRef = useRef<Map<string, MirrorMode>>(new Map());
 
   const devices = useAppStore((s) => s.devices);
+  const savedDevices = useAppStore((s) => s.savedDevices);
   const selectedSerial = useAppStore((s) => s.selectedSerial);
   const openDoctor = useAppStore((s) => s.openDoctor);
   const setTimelineOpen = useAppStore((s) => s.setTimelineOpen);
@@ -149,13 +152,14 @@ function App() {
     (s) => s.status.allow_control ?? s.status.is_host_running
   );
 
-  const desktopNotifications = useAppStore((s) => s.appPrefs.desktopNotifications);
-  const notificationStorage = useAppStore((s) => s.notificationStorage);
   const onlineDevices = devices.filter((d) => d.state === "device");
+  // SPEC-35: a Companion-only phone has notifications too. The cleanup below stays on adb
+  // devices, so a link that reconnects does not announce its notifications again.
+  const phoneDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
   const activePhoneSerial =
-    selectedPhoneSerial && onlineDevices.some((d) => d.serial === selectedPhoneSerial)
+    selectedPhoneSerial && phoneDevices.some((d) => d.serial === selectedPhoneSerial)
       ? selectedPhoneSerial
-      : onlineDevices[0]?.serial ?? null;
+      : phoneDevices[0]?.serial ?? null;
 
   const phoneNotifications = usePhoneHubStore((s) =>
     activePhoneSerial
@@ -164,35 +168,6 @@ function App() {
   );
   const applyNotifications = usePhoneHubStore((s) => s.applyNotifications);
   const markSerialDisconnected = usePhoneHubStore((s) => s.markSerialDisconnected);
-  const notificationPollSecs = usePhoneHubStore((s) => s.notificationPollSecs);
-
-  const fetchPhoneNotifications = useCallback(async () => {
-    if (!activePhoneSerial) return;
-    setNotificationsLoading(true);
-    setNotificationsError(null);
-    try {
-      let list;
-      try {
-        list = await getDeviceNotifications(activePhoneSerial);
-      } catch (firstErr) {
-        if (!(await reportDeviceError(firstErr, activePhoneSerial))) throw firstErr;
-        list = await getDeviceNotifications(activePhoneSerial);
-      }
-      const normalized: PhoneHubNotification[] = list.map((n) => ({
-        key: n.key,
-        package: n.package,
-        appLabel: n.app_label || n.package,
-        title: n.title,
-        text: n.text,
-        postedUnix: n.posted_unix,
-      }));
-      applyNotifications(activePhoneSerial, normalized);
-    } catch (e) {
-      setNotificationsError(String(e));
-    } finally {
-      setNotificationsLoading(false);
-    }
-  }, [activePhoneSerial, applyNotifications]);
 
   // Clear per-serial memory-only state when a phone disconnects
   useEffect(() => {
@@ -206,16 +181,12 @@ function App() {
     prevOnlineSerialsRef.current = current;
   }, [onlineDevices, markSerialDisconnected]);
 
-  // Load persisted Phone Hub settings and push poll interval to backend
+  // Load persisted Phone Hub settings
   useEffect(() => {
     void usePhoneHubStore.getState().loadPersistedSettings();
   }, []);
 
-  useEffect(() => {
-    void phoneHubSetSettings(notificationPollSecs).catch(() => {});
-  }, [notificationPollSecs]);
-
-  // Subscribe to backend phone-notifications events (replaces frontend 10s polling)
+  // What the Companions push: the list, and a toast for what is new.
   useEffect(() => {
     const unlistenPromise = onPhoneNotifications(async ({ serial, items }) => {
       applyNotifications(serial, items);
@@ -269,24 +240,12 @@ function App() {
     };
   }, [applyNotifications]);
 
-  // Keep notification polling active in background when desktopNotifications OR (historyEnabled && backgroundCapture) is enabled and Phone tab is closed
-  useEffect(() => {
-    const backgroundCaptureActive =
-      notificationStorage.historyEnabled && notificationStorage.backgroundCapture;
-    if (!activePhoneSerial || (!desktopNotifications && !backgroundCaptureActive) || activeTab === "phone") {
-      return;
-    }
-    void phoneHubWatch(activePhoneSerial, ["notifications"]).catch(() => {});
-    return () => {
-      void phoneHubUnwatch(activePhoneSerial).catch(() => {});
-    };
-  }, [
-    activePhoneSerial,
-    desktopNotifications,
-    notificationStorage.historyEnabled,
-    notificationStorage.backgroundCapture,
-    activeTab,
-  ]);
+  usePhoneOverviewListener();
+
+  // SPEC-35: Companion phones repeat their Overview only while a view shows it.
+  useCompanionEvents(
+    activeTab === "devices" || (activeTab === "phone" && phoneSubTab === "overview"),
+  );
 
   // Event listeners + initial hydrate.
   useEffect(() => {
@@ -451,6 +410,36 @@ function App() {
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(null), 6000);
       }),
+      onPhoneLinkReceived((e) => {
+        void announceReceived(e, {
+          windowInSight: async () => {
+            const win = getCurrentWindow();
+            return (await win.isVisible()) && (await win.isFocused());
+          },
+          notify: async (title, body) => {
+            let granted = await isPermissionGranted().catch(() => false);
+            if (!granted) granted = (await requestPermission().catch(() => "denied")) === "granted";
+            if (granted) sendNotification({ title, body: body || undefined });
+          },
+          log: (kind, title) => logActivity({ kind, title, deviceId: e.deviceId }),
+          toast: (text, open) => {
+            setToast({
+              text,
+              ...(open
+                ? {
+                    actionLabel: "Open folder",
+                    onAction: () => {
+                      void revealItemInDir(open).catch((err) => setError(String(err)));
+                    },
+                  }
+                : {}),
+            });
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = setTimeout(() => setToast(null), 8000);
+          },
+        });
+      }),
+      onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
     ];
     const onWindowOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenSettingsPayload>).detail;
@@ -507,6 +496,13 @@ function App() {
   useEffect(() => {
     loadControlConfig().then(setControlConfig).catch(() => {});
   }, [setControlConfig]);
+
+  // SPEC-37: automatic link, in the main window only. The tick comes from the backend
+  // because WebView timers slow to once a minute while the window is hidden.
+  useEffect(() => {
+    const unlisten = listen("kvm-tick", () => void useKvmStore.getState().autoLinkTick());
+    return () => void unlisten.then((stop) => stop()).catch(() => {});
+  }, []);
 
   // Load persisted quality settings + app prefs on launch; run the update check.
   useEffect(() => {
@@ -987,12 +983,13 @@ function App() {
       selectedSerial && sessions.some((s) => s.serial === selectedSerial && !!s.recording_path),
     );
 
-    const togglePhone = (key: "wifi" | "bluetooth" | "dnd") => {
-      if (!selectedSerial) return;
-      void getPhoneToggles(selectedSerial)
-        .then((t) => setPhoneToggle(selectedSerial, key, !t[key]))
-        .catch((err) => setError(String(err)));
+    const toggleDnd = async (serial: string) => {
+      const dnd = await phoneLinkDnd(serial);
+      if (!dnd?.connected || !dnd.canSet) return setError(DND_ACCESS_LINE);
+      if ((await phoneLinkSetDnd(serial, !dnd.on)) === "asked_on_phone") setError(DND_ASKED_LINE);
     };
+
+    const dndTarget = dndSerial(selectedSerial, devices, savedDevices);
 
     return buildCommands({
       selectedSerial,
@@ -1041,9 +1038,10 @@ function App() {
           logActivity({ kind: "device", title: "Opened link on phone", detail: url });
         })().catch((err) => setError(String(err)));
       },
-      togglePhoneWifi: () => togglePhone("wifi"),
-      togglePhoneBluetooth: () => togglePhone("bluetooth"),
-      togglePhoneDnd: () => togglePhone("dnd"),
+      hasCompanion: dndTarget !== null,
+      togglePhoneDnd: () => {
+        if (dndTarget) void toggleDnd(dndTarget).catch((e) => setError(String(e)));
+      },
       takeScreenshot: () => {
         if (!selectedSerial) return;
         void (async () => {
@@ -1113,7 +1111,7 @@ function App() {
         toastTimerRef.current = setTimeout(() => setToast(null), 2500);
       },
     });
-  }, [selectedSerial, devices, sessions, kvmRunning, kvmHasPeers, openDoctor, setTimelineOpen, setError]);
+  }, [selectedSerial, devices, savedDevices, sessions, kvmRunning, kvmHasPeers, openDoctor, setTimelineOpen, setError]);
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text">
@@ -1140,7 +1138,7 @@ function App() {
                     setPairOpen(true);
                   }}
                 >
-                  Pair again
+                  {PAIR_WIRELESS_LABEL}
                 </button>
               )}
               <button
@@ -1188,12 +1186,13 @@ function App() {
           <PhoneView
             subTab={phoneSubTab}
             onSubTabChange={setPhoneSubTab}
-            selectedSerial={activePhoneSerial}
+            selectedSerial={selectedPhoneSerial ?? activePhoneSerial}
             onSelectSerial={setSelectedPhoneSerial}
             notifications={phoneNotifications}
-            notificationsLoading={notificationsLoading}
-            notificationsError={notificationsError}
-            onRefreshNotifications={() => void fetchPhoneNotifications()}
+            onRefreshNotifications={() => {
+              if (activePhoneSerial) void phoneRepublishNotifications(activePhoneSerial).catch(() => {});
+            }}
+            onOpenPair={() => setPairOpen(true)}
             onOpenSettings={() => {
               setSettingsFocusTarget({
                 section: "general",

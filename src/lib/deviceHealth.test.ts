@@ -202,6 +202,15 @@ describe("deviceHealth", () => {
       expect(await t.mon.reportDeviceError("device offline", "192.168.0.175:37317")).toBe(true);
     });
 
+    it("reconnects the saved phone when its service-named transport is gone", async () => {
+      const t = setup();
+      t.reconnect.mockResolvedValue(ok);
+      const gone = (hw: string) => `device 'adb-${hw}-abc123._adb-tls-connect._tcp' not found`;
+      expect(await t.mon.reportDeviceError(gone("OTHER"))).toBe(false);
+      expect(await t.mon.reportDeviceError(gone("HW1"))).toBe(true);
+      expect(t.reconnect).toHaveBeenCalledWith(saved);
+    });
+
     it("ignores unknown or USB serials", async () => {
       const t = setup();
       expect(await t.mon.reportDeviceError("device 'ABC123' not found")).toBe(false);

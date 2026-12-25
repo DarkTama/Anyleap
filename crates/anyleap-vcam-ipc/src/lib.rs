@@ -284,6 +284,8 @@ mod tests {
     fn seqlock_ring_roundtrip_has_no_torn_frames() {
         let frame_bytes = nv12_frame_size(64, 64);
         let header = Arc::new(valid_header(64, 64));
+        // The writer publishes from seq 1; until then the reader must see "no frame yet".
+        header.frame_seq.store(0, Ordering::SeqCst);
         let slots = Arc::new(vec![
             std::sync::Mutex::new(vec![0u8; frame_bytes]),
             std::sync::Mutex::new(vec![0u8; frame_bytes]),

@@ -131,6 +131,56 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri/binaries/vcam | Out-Null
           Copy-Item target/release/anyleap_vcam.dll src-tauri/binaries/vcam/anyleap_vcam.dll -Force
 
+      # The Companion APK travels in the installer only when all four signing secrets exist.
+      # Without them the release works as before and a warning says the Companion is missing.
+      # The secrets reach the steps through `env`, never through a command line.
+      - name: Check the Companion signing secrets
+        id: companion
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          $all = $env:KEYSTORE_BASE64 -and $env:KEYSTORE_PASSWORD -and $env:KEY_ALIAS -and $env:KEY_PASSWORD
+          if ($all) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "::warning::The four Android signing secrets are not all set: this release does not include the Companion."
+          }
+
+      - name: Setup JDK 21 (Companion)
+        if: steps.companion.outputs.enabled == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build and sign the Companion release APK
+        if: steps.companion.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANYLEAP_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANYLEAP_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANYLEAP_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ks = Join-Path $env:RUNNER_TEMP 'companion-release.jks'
+          [IO.File]::WriteAllBytes($ks, [Convert]::FromBase64String($env:KEYSTORE_BASE64))
+          $env:ANYLEAP_ANDROID_KEYSTORE = $ks
+          $env:ANDROID_NDK_HOME = $env:ANDROID_NDK_LATEST_HOME
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+          Push-Location android-companion
+          try { ./gradlew.bat assembleRelease --no-daemon } finally { Pop-Location }
+          if ($LASTEXITCODE -ne 0) { throw 'Companion release build failed' }
+          Remove-Item $ks -Force
+          node scripts/stage-companion.mjs android-companion/app/build/outputs/apk/release/app-release.apk
+          if ($LASTEXITCODE -ne 0) { throw 'Staging the Companion failed' }
+
       # Builds the frontend + Rust, produces the NSIS installer, creates the
       # GitHub Release and uploads the installer with updater artifacts.
       - name: Build app + create Release (NSIS)
@@ -150,6 +200,8 @@ jobs:
           releaseBody: ${{ steps.changelog.outputs.body }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+          # The overlay adds the staged Companion folder; the base config stays as it is.
+          args: ${{ steps.companion.outputs.enabled == 'true' && '--config src-tauri/companion.conf.json' || '' }}
 
       # Assemble a portable ZIP that mirrors the bundler's resource layout, so
       # the same runtime path resolution in src-tauri/src/commands.rs succeeds.
@@ -172,6 +224,9 @@ jobs:
           Copy-Item "$bin/vcam/anyleap_vcam.dll" (Join-Path $stage 'vcam/anyleap_vcam.dll') -Force
           Copy-Item "$bin/*.png"     $stage -Force
           Copy-Item "$bin/scrcpy-server" (Join-Path $stage 'scrcpy-res/scrcpy-server') -Force
+          if (Test-Path "$bin/companion/companion.apk") {
+            Copy-Item "$bin/companion" (Join-Path $stage 'companion') -Recurse -Force
+          }
           if (Test-Path "$rel/WebView2Loader.dll") { Copy-Item "$rel/WebView2Loader.dll" $stage -Force }
 
           $zip = "AnyLeap-$ver-portable-win64.zip"
@@ -184,6 +239,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload ${{ steps.tag.outputs.tag }} "$env:PORTABLE_ZIP" --clobber
+
+      - name: Upload the Companion APK to the release
+        if: github.ref_type == 'tag' && steps.companion.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = '${{ steps.tag.outputs.tag }}'.TrimStart('v')
+          $apk = "AnyLeap-Companion-$ver.apk"
+          Copy-Item src-tauri/binaries/companion/companion.apk $apk -Force
+          gh release upload ${{ steps.tag.outputs.tag }} $apk --clobber
 
       - name: Upload test build artifact (manual dispatch)
         if: github.ref_type != 'tag'

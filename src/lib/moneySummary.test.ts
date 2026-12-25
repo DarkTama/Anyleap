@@ -12,10 +12,14 @@ import {
   formatDailyChartAriaSummary,
   formatMinorAmount,
   getSubAccountDisplayLabel,
+  moneyPendingLine,
+  moneyStatusLine,
+  needsMoneySetup,
   pickPrimaryCurrency,
 } from "./moneySummary";
 import { DEFAULT_NOTIFICATION_STORAGE, type NotificationStorageSettings } from "./notificationStorage";
 import type { LiabilityEvent, MoneyVaultSnapshot, StoredTransaction } from "@/types/phone";
+import sharedCases from "./testdata/money_summary_cases.json";
 
 function makeTx(overrides: Partial<StoredTransaction> = {}): StoredTransaction {
   return {
@@ -156,6 +160,43 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
     expect(formatMinorAmount(120_000_00, "IDR", 2, "in")).toBe("+IDR 120,000");
   });
 
+  it("compares the large income limit in whole currency, with the transaction's own scale", () => {
+    const txs = [
+      makeTx({ id: "just_under", direction: "in", amountMinor: 4_999_999_99, scale: 2 }),
+      makeTx({ id: "small", direction: "in", amountMinor: 60_000_00, scale: 2 }),
+      makeTx({ id: "at_limit", direction: "in", amountMinor: 5_000_000_00, scale: 2 }),
+      makeTx({ id: "whole", direction: "in", amountMinor: 5_000_000, scale: 0 }),
+    ];
+    const ids = findLargeIncomes(txs, "IDR", "month", { IDR: 5_000_000 }, nowMs).map((t) => t.id);
+    expect(ids).toEqual(expect.arrayContaining(["at_limit", "whole"]));
+    expect(ids).toHaveLength(2);
+  });
+
+  it("marks a phone's rows by the phone's limit and the PC's rows by the PC's", () => {
+    const txs = [
+      // 6,000.00: over the phone's 5,000.00, under the PC's 10,000.
+      makeTx({ id: "phone_over", direction: "in", amountMinor: 600_000, scale: 2 }),
+      makeTx({ id: "phone_under", direction: "in", amountMinor: 400_000, scale: 2 }),
+      makeTx({ id: "phone_whole", direction: "in", amountMinor: 5_000, scale: 0 }),
+      makeTx({ id: "phone_no_limit", direction: "in", amountMinor: 90_000_000, scale: 2 }),
+      makeTx({ id: "pc_over", direction: "in", amountMinor: 1_000_000, scale: 2 }),
+      makeTx({ id: "pc_under", direction: "in", amountMinor: 600_000, scale: 2 }),
+    ];
+    const phone = {
+      phone_over: 500_000,
+      phone_under: 500_000,
+      phone_whole: 500_000,
+      phone_no_limit: 0,
+    };
+    const marked = (pc: Record<string, number>) =>
+      findLargeIncomes(txs, "IDR", "month", pc, nowMs, phone)
+        .map((t) => t.id)
+        .sort();
+    // The phone compares its limit with the amount as it is, whatever the row's scale.
+    expect(marked({ IDR: 10_000 })).toEqual(["pc_over", "phone_over"]);
+    expect(marked({})).toEqual(["phone_over"]);
+  });
+
   it("finds large incomes at or above currency threshold and computes chart + category summaries", () => {
     const dayAgo = nowMs - 86_400_000;
     const txs = [
@@ -166,7 +207,7 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
       makeTx({ id: "o_tr", direction: "out", amountMinor: 900_000_00, classification: "transfer", category: "Transfer" }),
     ];
 
-    const large = findLargeIncomes(txs, "IDR", "month", { IDR: 2_000_000_00 }, nowMs);
+    const large = findLargeIncomes(txs, "IDR", "month", { IDR: 2_000_000 }, nowMs);
     expect(large.map((t) => t.id)).toEqual(["in_big"]);
 
     const series = computeDailyInOutSeries(txs, "IDR", nowMs, 7);
@@ -231,5 +272,139 @@ describe("moneySummary (SPEC-33 Phase 3)", () => {
 
     expect(getSubAccountDisplayLabel("sa_1", snap.subAccountNicknames, ["sa_1", "sa_2"])).toBe("Everyday Card");
     expect(getSubAccountDisplayLabel("sa_2", snap.subAccountNicknames, ["sa_1", "sa_2"])).toBe("Card #2");
+  });
+});
+
+// The phone's Money book (crates/anyleap-proto) computes the same figures from the same cases.
+describe("shared summary cases", () => {
+  type Dir = "all" | "in" | "out" | "transfers" | "debt_payment" | "needs_review";
+  const local = (wall: string): number => {
+    const [d, t] = wall.split(" ");
+    const [y, m, day] = d.split("-").map(Number);
+    const [h, mi] = t.split(":").map(Number);
+    return new Date(y, m - 1, day, h, mi).getTime();
+  };
+
+  for (const c of sharedCases.cases) {
+    it(c.name, () => {
+      const nowMs = local(c.now);
+      const transactions = c.transactions.map((t) =>
+        makeTx({
+          id: t.id,
+          direction: t.dir as "in" | "out",
+          amountMinor: t.amount,
+          currency: t.currency,
+          classification: t.class as StoredTransaction["classification"],
+          category: t.category,
+          manualCategory: t.manualCategory,
+          timestampMs: local(t.at),
+        }),
+      );
+      const liabilityEvents = c.events
+        .map((e) =>
+          makeBillPaid({
+            subAccount: null,
+            id: e.id,
+            status: e.status as LiabilityEvent["status"],
+            duplicateOf: e.duplicateOf,
+            timestampMs: local(e.at),
+          }),
+        )
+        .filter((e) => !e.duplicateOf);
+      const currencies = [
+        ...new Set(
+          transactions.filter((t) => t.classification !== "ignored").map((t) => t.currency),
+        ),
+      ].sort();
+      // The shared cases give the limit in minor units (the phone's engine); the PC setting is
+      // whole currency.
+      const wholeLimits = Object.fromEntries(
+        Object.entries(c.largeIncome as Record<string, number>).map(([k, v]) => [k, v / 100]),
+      );
+      const snapshot: MoneyVaultSnapshot = {
+        transactions,
+        liabilityEvents,
+        subAccountNicknames: {},
+        currencies,
+        ruleWarnings: [],
+      };
+      const period = c.period as "today" | "week" | "month";
+      const currency = pickPrimaryCurrency(snapshot, c.currency);
+      const totals = computePeriodTotals(transactions, currency, period, nowMs);
+      const daily = computeDailyInOutSeries(transactions, currency, nowMs, 7);
+      const rows = (dir: Dir) =>
+        buildUnifiedFeedRows(snapshot, currency, period, dir, "all", nowMs).map((r) => r.id);
+      const expected = c.expect;
+
+      expect(currency).toBe(expected.currency);
+      expect([totals.inMinor, totals.inCount]).toEqual(expected.totals.in);
+      expect([totals.outMinor, totals.outCount]).toEqual(expected.totals.out);
+      expect([totals.netMinor, totals.netCount]).toEqual(expected.totals.net);
+      expect(countReviewItems(transactions, liabilityEvents, currency)).toBe(expected.review);
+      expect(
+        findLargeIncomes(transactions, currency, period, wholeLimits, nowMs).map((t) => t.id),
+      ).toEqual(expected.largeIncomeIds);
+      // The same as rows a phone sent: its minor-unit limit, and nothing set on this PC.
+      const phoneLimits = Object.fromEntries(
+        transactions.map((t) => [
+          t.id,
+          (c.largeIncome as Record<string, number>)[t.currency] ?? 0,
+        ]),
+      );
+      expect(
+        findLargeIncomes(transactions, currency, period, {}, nowMs, phoneLimits).map((t) => t.id),
+      ).toEqual(expected.largeIncomeIds);
+      expect(daily.map((d) => [d.dateKey, d.inMinor, d.outMinor])).toEqual(
+        expected.daily.map(([k, i, o]) => [k, i, o]),
+      );
+      expect(
+        computeCategoryBreakdown(transactions, currency, period, nowMs).map((x) => [
+          x.category,
+          x.totalMinor,
+          x.count,
+          x.sharePct,
+        ]),
+      ).toEqual(expected.categories);
+      for (const [dir, ids] of Object.entries(expected.rows)) {
+        expect(rows(dir as Dir), dir).toEqual(ids);
+      }
+    });
+  }
+});
+
+describe("the phone's Money status lines", () => {
+  const now = new Date(2026, 5, 15, 12, 0).getTime();
+  it("names a synced and an offline phone with the time of the last batch", () => {
+    const at = new Date(2026, 5, 15, 11, 30).getTime();
+    expect(moneyStatusLine({ state: "synced", lastBatchMs: at }, now)).toMatch(
+      /^Synced from the phone · Today · /,
+    );
+    expect(moneyStatusLine({ state: "offline", lastBatchMs: at }, now)).toMatch(
+      /^Phone is offline, last synced Today · /,
+    );
+  });
+
+  it("says what is wrong with a phone that cannot sync, and nothing for none", () => {
+    expect(moneyStatusLine({ state: "tooOld", lastBatchMs: null }, now)).toContain("too old");
+    expect(moneyStatusLine({ state: "noSources", lastBatchMs: null }, now)).toContain(
+      "no Money sources",
+    );
+    expect(moneyStatusLine({ state: "waiting", lastBatchMs: null }, now)).toContain("Waiting");
+    expect(moneyStatusLine({ state: "none", lastBatchMs: null }, now)).toBeNull();
+  });
+
+  it("counts the changes that wait for the phone, with the right plural", () => {
+    expect(moneyPendingLine(0)).toBeNull();
+    expect(moneyPendingLine(undefined)).toBeNull();
+    expect(moneyPendingLine(1)).toBe("1 change waits for the phone");
+    expect(moneyPendingLine(2)).toBe("2 changes wait for the phone");
+    expect(moneyPendingLine(12)).toBe("12 changes wait for the phone");
+  });
+
+  it("asks for setup only when neither this PC nor the phone has a source and nothing is stored", () => {
+    const on = { ...DEFAULT_NOTIFICATION_STORAGE, historyEnabled: true };
+    expect(needsMoneySetup(on, 0, false)).toBe(true);
+    expect(needsMoneySetup(on, 3, false)).toBe(false);
+    expect(needsMoneySetup(on, 0, true)).toBe(false);
   });
 });

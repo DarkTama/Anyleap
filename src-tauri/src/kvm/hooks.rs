@@ -31,8 +31,7 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-    VK_XBUTTON1, VK_XBUTTON2,
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -51,6 +50,10 @@ const WATCHDOG_INTERVAL_MS: u32 = 250;
 const RETURN_VERIFY_DELAY_MS: u32 = 50;
 #[cfg(any(windows, test))]
 const WATCHDOG_BLIND_THRESHOLD_MS: u32 = 1000;
+#[cfg(any(windows, test))]
+const WATCHDOG_CURSOR_DRIFT_PX: u32 = 8;
+#[cfg(any(windows, test))]
+const WATCHDOG_CURSOR_DRIFT_STALE_MS: u32 = 500;
 const BLOCKED_NOTICE_COOLDOWN_MS: u64 = 1000;
 #[cfg(any(windows, test))]
 const TIMER_BLOCKED_NOTICE_COOLDOWN_MS: u64 = 5000;
@@ -318,6 +321,9 @@ impl TrapState {
 }
 
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The peer stopped answering (`link_watch`): no leap until it answers again.
+static PEER_SILENT: AtomicBool = AtomicBool::new(false);
+
 static TRAP_STATE_WORD: AtomicU64 = AtomicU64::new(TrapState::new().encode());
 static PENDING_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static RETURN_MAIN_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
@@ -326,6 +332,21 @@ static LAST_RETURN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_POS: AtomicU64 = AtomicU64::new(0);
 static LAST_RETURN_LEAP_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// Counts hook threads: only the newest may keep running.
+static HOOK_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the hook thread of `mine` should keep going. Checked after it publishes its id and
+/// on every message (the watchdog timer brings one regularly), so a stop whose `WM_QUIT` was
+/// lost still ends it.
+fn hook_thread_current(active: &AtomicBool, generation: &AtomicU32, mine: u32) -> bool {
+    active.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == mine
+}
+
+/// Clears the published thread id only if it is still this thread's.
+fn retire_hook_thread(slot: &AtomicU32, tid: u32) -> bool {
+    slot.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
 
 fn pack_pos(x: i32, y: i32) -> u64 {
     ((x as u32 as u64) << 32) | (y as u32 as u64)
@@ -1207,6 +1228,7 @@ impl HookController {
             LAST_KBD_HOOK_US.store(0, Ordering::Relaxed);
         }
 
+        let my_generation = HOOK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(windows)]
         std::thread::spawn(move || unsafe {
             struct ReturnVerifyPending {
@@ -1223,7 +1245,7 @@ impl HookController {
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
 
             let tid = GetCurrentThreadId();
-            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
             let our_pid = GetCurrentProcessId();
 
             let h_mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0);
@@ -1232,7 +1254,7 @@ impl HookController {
             refresh_e2e_accept_injected();
             let mut return_verify: Option<ReturnVerifyPending> = None;
 
-            while HOOK_ACTIVE.load(Ordering::Relaxed) {
+            while hook_thread_current(&HOOK_ACTIVE, &HOOK_GENERATION, my_generation) {
                 let res = GetMessageW(&mut msg, None, 0, 0);
                 if res.0 <= 0 {
                     break;
@@ -1309,19 +1331,7 @@ impl HookController {
                     if watchdog_timer_id != 0 && msg.wParam.0 == watchdog_timer_id {
                         refresh_e2e_accept_injected();
                         if load_trap_state().phase == TrapPhase::Trapped {
-                            if let Some(last_input_tick) = query_last_input_tick() {
-                                let hook_tick = HAS_LAST_HOOK_TICK
-                                    .load(Ordering::Acquire)
-                                    .then(|| LAST_HOOK_TICK_MS.load(Ordering::Acquire));
-                                if let Some(gap_ms) = evaluate_capture_watchdog(
-                                    true,
-                                    hook_tick,
-                                    last_input_tick,
-                                    WATCHDOG_BLIND_THRESHOLD_MS,
-                                ) {
-                                    perform_watchdog_release(gap_ms);
-                                }
-                            }
+                            run_capture_watchdog(our_pid);
                         } else if HAS_ACTIVE_LINK.load(Ordering::Acquire) {
                             refresh_cached_overlay_suppression(our_pid);
                             if MOUSE_BUTTONS_DOWN.load(Ordering::Acquire) != 0
@@ -1355,8 +1365,10 @@ impl HookController {
             if let Ok(hook) = h_kbd {
                 let _ = UnhookWindowsHookEx(hook);
             }
-            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
-            restore_cursor_visibility();
+            // A newer thread owns the id and the cursor by now.
+            if retire_hook_thread(&HOOK_THREAD_ID, tid) {
+                restore_cursor_visibility();
+            }
         });
     }
 
@@ -1366,6 +1378,7 @@ impl HookController {
             self.emergency_release();
         }
         HAS_ACTIVE_LINK.store(false, Ordering::Release);
+        set_peer_silent(false);
         reset_trapped_runtime_state();
         clear_post_return_hysteresis();
         LAST_HANDOFF_MS.store(0, Ordering::Relaxed);
@@ -1854,6 +1867,22 @@ fn check_dwell_resistance(resistance_ms: u64) -> bool {
     }
 }
 
+/// True while the pointer is on the other PC, or about to be.
+pub fn is_remote_active() -> bool {
+    load_trap_state().phase.is_trapped_like()
+}
+
+pub fn set_peer_silent(silent: bool) {
+    PEER_SILENT.store(silent, Ordering::Release);
+}
+
+/// The same release as the emergency keys, for a peer that stopped answering.
+pub fn release_for_silent_peer() {
+    set_peer_silent(true);
+    HookController::default().emergency_release();
+    super::dragdrop::hide_edge_catcher();
+}
+
 /// Callback-safe leap transition: updates atomics and posts `WM_KVM_ENGAGE` to
 /// the hook thread so Win32 cursor/SendInput work runs outside hook callbacks.
 #[cfg(windows)]
@@ -1868,6 +1897,9 @@ fn request_engage_leap(
     relative_y: f32,
     seam_target: Option<(String, i32)>,
 ) -> bool {
+    if PEER_SILENT.load(Ordering::Acquire) {
+        return false;
+    }
     let (_, effect) = apply_trap_event(TrapEvent::RequestEngage);
     let TrapEffect::Accepted { new_gen, .. } = effect else {
         return false;
@@ -2137,23 +2169,50 @@ fn should_block_leap_for_foreground(
     }
 }
 
+/// Returns how long the hooks have been silent when that exceeds `threshold_ms`.
 #[cfg(any(windows, test))]
 fn evaluate_capture_watchdog(
     is_trapped: bool,
     last_hook_tick: Option<u32>,
-    last_input_tick: u32,
+    now_tick: u32,
     threshold_ms: u32,
 ) -> Option<u32> {
     if !is_trapped {
         return None;
     }
     let hook_tick = last_hook_tick?;
-    let delta = last_input_tick.wrapping_sub(hook_tick) as i32;
+    let delta = now_tick.wrapping_sub(hook_tick) as i32;
     if delta > threshold_ms as i32 {
         Some(delta as u32)
     } else {
         None
     }
+}
+
+#[cfg(any(windows, test))]
+fn cursor_drift_px(cursor: (i32, i32), center: (i32, i32)) -> u32 {
+    cursor.0.abs_diff(center.0).max(cursor.1.abs_diff(center.1))
+}
+
+/// Live hooks swallow every trapped mouse move, so a cursor off the trap center
+/// with silent hooks means input is bypassing them.
+#[cfg(any(windows, test))]
+fn evaluate_cursor_drift_watchdog(
+    can_check: bool,
+    last_hook_tick: Option<u32>,
+    now_tick: u32,
+    cursor: (i32, i32),
+    center: (i32, i32),
+) -> Option<u32> {
+    if cursor_drift_px(cursor, center) <= WATCHDOG_CURSOR_DRIFT_PX {
+        return None;
+    }
+    evaluate_capture_watchdog(
+        can_check,
+        last_hook_tick,
+        now_tick,
+        WATCHDOG_CURSOR_DRIFT_STALE_MS,
+    )
 }
 
 #[cfg(windows)]
@@ -2528,19 +2587,6 @@ unsafe fn check_foreground_overlay_suppresses_leap(
 }
 
 #[cfg(windows)]
-unsafe fn query_last_input_tick() -> Option<u32> {
-    let mut info = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    if GetLastInputInfo(&mut info).as_bool() {
-        Some(info.dwTime)
-    } else {
-        None
-    }
-}
-
-#[cfg(windows)]
 fn emit_leap_blocked_notice(proc_name: &str) {
     let now = now_millis();
     let prev = LAST_BLOCKED_NOTICE_MS.load(Ordering::Relaxed);
@@ -2688,12 +2734,48 @@ unsafe fn check_timer_elevated_leap_block(our_pid: u32) {
 }
 
 #[cfg(windows)]
-unsafe fn perform_watchdog_release(gap_ms: u32) {
+unsafe fn run_capture_watchdog(our_pid: u32) {
+    let snap = load_trap_state();
+    let hook_tick = HAS_LAST_HOOK_TICK
+        .load(Ordering::Acquire)
+        .then(|| LAST_HOOK_TICK_MS.load(Ordering::Acquire));
+    let now = GetTickCount();
+
+    // GetCursorPos fails on the secure desktop; skip rather than read (0,0) as drift.
+    let mut pt = POINT::default();
+    if snap.cursor_centered && GetCursorPos(&mut pt).is_ok() {
+        let center = (
+            CLAMP_CENTER_X.load(Ordering::Relaxed),
+            CLAMP_CENTER_Y.load(Ordering::Relaxed),
+        );
+        let cursor = (pt.x, pt.y);
+        if let Some(gap_ms) = evaluate_cursor_drift_watchdog(true, hook_tick, now, cursor, center) {
+            let drift = cursor_drift_px(cursor, center);
+            perform_watchdog_release(gap_ms, &format!("source=cursor_drift drift_px={drift}"));
+            return;
+        }
+    }
+
+    // Staleness first: the foreground check opens a process handle.
+    let Some(gap_ms) = evaluate_capture_watchdog(true, hook_tick, now, WATCHDOG_BLIND_THRESHOLD_MS)
+    else {
+        return;
+    };
+    if let Some((_, proc_name)) = check_foreground_blocks_leap(our_pid) {
+        perform_watchdog_release(
+            gap_ms,
+            &format!("source=elevated_foreground proc={proc_name}"),
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe fn perform_watchdog_release(gap_ms: u32, source: &str) {
     if debug_log::is_enabled() {
         debug_log::record_event(DebugEvent::Note {
             ts_us: debug_log::now_us(),
             hwnd: debug_log::foreground_hwnd_raw(),
-            text: format!("WATCHDOG_RELEASE gap_ms={gap_ms}"),
+            text: format!("WATCHDOG_RELEASE gap_ms={gap_ms} {source}"),
         });
         debug_log::record_event(DebugEvent::Release {
             ts_us: debug_log::now_us(),
@@ -3313,6 +3395,44 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn no_leap_toward_a_peer_that_stopped_answering() {
+        set_peer_silent(true);
+        let before = load_trap_state().generation;
+        assert!(!request_engage_leap(
+            0,
+            0,
+            1920,
+            1080,
+            Edge::Right,
+            Edge::Left,
+            0.5,
+            None
+        ));
+        assert_eq!(load_trap_state().generation, before, "never even requested");
+        assert!(!is_remote_active());
+        set_peer_silent(false);
+    }
+
+    #[test]
+    fn an_old_hook_thread_neither_keeps_running_nor_takes_the_new_id_with_it() {
+        let active = AtomicBool::new(true);
+        let generation = AtomicU32::new(2);
+        assert!(hook_thread_current(&active, &generation, 2));
+        assert!(
+            !hook_thread_current(&active, &generation, 1),
+            "a lost WM_QUIT must not leave two hook threads"
+        );
+        let slot = AtomicU32::new(200);
+        assert!(!retire_hook_thread(&slot, 100));
+        assert_eq!(slot.load(Ordering::SeqCst), 200);
+        assert!(retire_hook_thread(&slot, 200));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+        active.store(false, Ordering::SeqCst);
+        assert!(!hook_thread_current(&active, &generation, 2));
+    }
+
     #[test]
     fn compute_trap_center_handles_origin_and_offset_monitors() {
         assert_eq!(compute_trap_center(0, 0, 1920, 1080), (960, 540));
@@ -3832,17 +3952,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_watchdog_ignores_idle_and_detects_blinded_input() {
+    fn capture_watchdog_reports_hook_staleness() {
         let th = WATCHDOG_BLIND_THRESHOLD_MS;
         assert_eq!(evaluate_capture_watchdog(false, Some(1000), 5000, th), None);
         assert_eq!(evaluate_capture_watchdog(true, None, 5000, th), None);
 
-        // Normal idle: GetLastInputInfo().dwTime remains at last hook timestamp.
-        assert_eq!(
-            evaluate_capture_watchdog(true, Some(10_000), 10_000, th),
-            None
-        );
-        // Hook tick recorded right after GetLastInputInfo() updated.
+        // Hook tick recorded just after `now` was sampled is not stale.
         assert_eq!(
             evaluate_capture_watchdog(true, Some(10_005), 10_000, th),
             None
@@ -3852,15 +3967,9 @@ mod tests {
             evaluate_capture_watchdog(true, Some(10_000), 11_000, th),
             None
         );
-
-        // System saw input > 1000 ms after last hook callback -> trigger release.
         assert_eq!(
             evaluate_capture_watchdog(true, Some(10_000), 11_001, th),
             Some(1001)
-        );
-        assert_eq!(
-            evaluate_capture_watchdog(true, Some(10_000), 12_350, th),
-            Some(2350)
         );
 
         // 32-bit GetTickCount wraparound safety.
@@ -3872,6 +3981,28 @@ mod tests {
             evaluate_capture_watchdog(true, Some(10), u32::MAX - 5, th),
             None
         );
+    }
+
+    #[test]
+    fn cursor_drift_watchdog_needs_drift_and_stale_hook() {
+        let c = (960, 540);
+        let eval = |can_check, hook, now, cursor| {
+            evaluate_cursor_drift_watchdog(can_check, hook, now, cursor, c)
+        };
+        let far = (969, 540);
+
+        assert_eq!(eval(false, Some(1000), 5000, far), None);
+        assert_eq!(eval(true, None, 5000, far), None);
+        // Drift of exactly 8 px on either axis is tolerated.
+        assert_eq!(eval(true, Some(1000), 5000, (968, 532)), None);
+        // Fresh hook (<= 500 ms) means the callbacks are alive.
+        assert_eq!(eval(true, Some(1000), 1500, far), None);
+        assert_eq!(eval(true, Some(1000), 1501, far), Some(501));
+        assert_eq!(eval(true, Some(1000), 1501, (960, 531)), Some(501));
+        // 32-bit GetTickCount wraparound safety.
+        assert_eq!(eval(true, Some(u32::MAX - 400), 200, far), Some(601));
+        // Regression #141: idle with a streaming HID controller never releases.
+        assert_eq!(eval(true, Some(1000), 31_000, c), None);
     }
 
     #[test]

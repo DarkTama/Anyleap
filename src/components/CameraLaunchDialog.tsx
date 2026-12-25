@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { selectClass } from "@/lib/styles";
 import { listDeviceCameras, getVcamStatus, registerVcam, startCameraMirror } from "@/lib/tauri";
+import { adbActionMessage } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, CameraSettings, VcamStatus } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
 import { CAMERA_BITRATE_BPS, toCameraSettings } from "@/lib/modeSettings";
@@ -118,7 +119,7 @@ export function CameraLaunchDialog({
       onClose();
       onStarted?.();
     } catch (e) {
-      const msg = String(e);
+      const msg = adbActionMessage(e, serial);
       setError(msg);
       logActivity({
         kind: "camera",

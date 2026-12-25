@@ -1,9 +1,7 @@
-import { reportDeviceError } from "@/lib/deviceHealth";
 import { useEffect, useRef, useState } from "react";
 import {
   AppWindow,
   Bell,
-  FolderOpen,
   Images,
   LayoutDashboard,
   MessageSquare,
@@ -13,37 +11,38 @@ import {
   Wallet,
   Wifi,
   WifiOff,
-  X,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { pushToDevice } from "@/lib/tauri";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "@/store/useAppStore";
-import { isWifiSerial } from "@/lib/deviceStatus";
+import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   onPhoneAudioState,
+  onPhoneLinkMoney,
   onPhoneMessagesUpdated,
-  onPhoneOverview,
+  phoneLinkMoneyStatus,
   phoneGetConversations,
   phoneGetOverview,
+  phoneGetSavedHistoryDevices,
   phoneGetSavedNotificationDevices,
-  phoneHubUnwatch,
-  phoneHubWatch,
+  phoneRepublishNotifications,
 } from "@/services/phoneHubService";
 import {
   getTotalUnreadMessages,
   usePhoneHubStore,
 } from "@/stores/phoneHubStore";
-import { logActivity } from "@/stores/activityStore";
+import { CompanionTransfers, useCompanionSend } from "./CompanionTransfers";
 import type { PhoneHubNotification } from "@/types/phone";
+import { CompanionNeeded, companionNeededLine } from "./CompanionNeeded";
 import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
+import { IconSerial } from "./useAppIcon";
 import { NotificationsView } from "./NotificationsView";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
-import { FilesView } from "./FilesView";
 import { AppsView } from "./AppsView";
-import { countActiveMoneyApps } from "@/lib/moneySummary";
+import { countActiveMoneyApps, isMoneySetupActive } from "@/lib/moneySummary";
 
 export type PhoneSubTab =
   | "overview"
@@ -51,7 +50,6 @@ export type PhoneSubTab =
   | "notifications"
   | "money"
   | "gallery"
-  | "files"
   | "apps";
 
 interface PhoneViewProps {
@@ -60,10 +58,9 @@ interface PhoneViewProps {
   selectedSerial: string | null;
   onSelectSerial: (serial: string) => void;
   notifications: PhoneHubNotification[];
-  notificationsLoading: boolean;
-  notificationsError: string | null;
   onRefreshNotifications: () => void;
   onOpenSettings?: () => void;
+  onOpenPair?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -76,7 +73,6 @@ const NAV_ITEMS: Array<{
   { id: "notifications", label: "Notifications", Icon: Bell },
   { id: "money", label: "Money", Icon: Wallet },
   { id: "gallery", label: "Gallery", Icon: Images },
-  { id: "files", label: "Files", Icon: FolderOpen },
   { id: "apps", label: "Apps", Icon: AppWindow },
 ];
 
@@ -86,7 +82,6 @@ const SECTION_TITLES: Record<PhoneSubTab, string> = {
   notifications: "Notifications",
   money: "Money",
   gallery: "Gallery",
-  files: "Files",
   apps: "Apps",
 };
 
@@ -100,26 +95,39 @@ function formatUpdatedAgo(updatedAtMs: number | undefined, nowMs: number): strin
 }
 
 export function PhoneView({
-  subTab,
+  subTab: requestedTab,
   onSubTabChange,
   selectedSerial,
   onSelectSerial,
   notifications,
-  notificationsLoading,
-  notificationsError,
   onRefreshNotifications,
   onOpenSettings,
+  onOpenPair,
 }: PhoneViewProps) {
   const devices = useAppStore((s) => s.devices);
   const savedDevices = useAppStore((s) => s.savedDevices);
   const nicknames = useAppStore((s) => s.nicknames);
   const notificationStorage = useAppStore((s) => s.notificationStorage);
-  const onlineDevices = devices.filter((d) => d.state === "device");
+  // "companion": reached over the phone link while adb is not (SPEC-35).
+  const onlineDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
+  // Of those, the ones with notifications, readable even with saving off here.
+  const [historySerials, setHistorySerials] = useState<string[]>([]);
+
+  const activeDevice =
+    (selectedSerial && onlineDevices.find((d) => d.serial === selectedSerial)) ||
+    onlineDevices[0] ||
+    null;
+
+  // On adb, but no Companion is connected: only what this PC already has can be shown.
+  const unlinked = Boolean(
+    activeDevice && !isCompanionSerial(activeDevice.serial) && !activeDevice.companion?.connected,
+  );
 
   useEffect(() => {
-    if (!notificationStorage.historyEnabled || onlineDevices.length > 0) return;
+    // With saving off the list holds only phones whose Money is kept here.
+    if (onlineDevices.length > 0 && !unlinked) return;
     let cancelled = false;
     void phoneGetSavedNotificationDevices()
       .then((serials) => {
@@ -128,21 +136,24 @@ export function PhoneView({
         }
       })
       .catch(() => {});
+    void phoneGetSavedHistoryDevices()
+      .then((serials) => {
+        if (!cancelled && Array.isArray(serials)) {
+          setHistorySerials(serials);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [notificationStorage.historyEnabled, onlineDevices.length]);
-
-  const activeDevice =
-    (selectedSerial && onlineDevices.find((d) => d.serial === selectedSerial)) ||
-    onlineDevices[0] ||
-    null;
+  }, [notificationStorage.historyEnabled, onlineDevices.length, unlinked]);
 
   const offlineDevices = (() => {
-    if (onlineDevices.length > 0 || !notificationStorage.historyEnabled) return [];
+    if (onlineDevices.length > 0) return [];
     const seen = new Set<string>();
     const list: Array<{ id: string; label: string }> = [];
-    for (const d of savedDevices) {
+    // With saving off a saved adb device has nothing to show offline.
+    for (const d of notificationStorage.historyEnabled ? savedDevices : []) {
       const hw = d.hw_serial || d.id;
       if (!hw || seen.has(hw)) continue;
       seen.add(hw);
@@ -154,9 +165,13 @@ export function PhoneView({
     for (const hw of savedHistorySerials) {
       if (!hw || seen.has(hw)) continue;
       seen.add(hw);
+      // A phone without a hardware serial files its history under its stand-in serial.
+      const device = devices.find((d) => d.serial === hw || d.hw_serial === hw);
       list.push({
         id: hw,
-        label: nicknames[hw] || hw,
+        label:
+          resolveDeviceNickname(nicknames, { serial: hw, device }) ||
+          (isCompanionSerial(hw) ? device?.companion?.name || device?.model || "Phone" : hw),
       });
     }
     return list;
@@ -183,6 +198,9 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
+  const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
+  const subTab = NAV_ITEMS.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
+
   const overview = usePhoneHubStore((s) =>
     activeSerial ? s.overviewsBySerial[activeSerial] : undefined,
   );
@@ -198,58 +216,87 @@ export function PhoneView({
   const applyConversations = usePhoneHubStore((s) => s.applyConversations);
 
   const unreadMessages = getTotalUnreadMessages(conversations);
+  // A link lost while this view is open is not "never linked": Gallery and Apps stay as they are.
+  const linked = useRef(new Set<string>());
+  if (activeDevice?.companion?.connected) linked.current.add(activeDevice.serial);
+  // What a lost link leaves in memory is still shown; with nothing there, say what to do.
+  const savedOnly = unlinked && notifications.length === 0;
+  const needsCompanion =
+    unlinked &&
+    (((subTab === "gallery" || subTab === "apps") && !linked.current.has(activeSerial ?? "")) ||
+      (subTab === "messages" && !conversations?.length) ||
+      (subTab === "notifications" &&
+        savedOnly &&
+        !(notificationStorage.historyEnabled ? savedHistorySerials : historySerials).includes(
+          activeHwSerial ?? "",
+        )));
+  const historyReadable =
+    notificationStorage.historyEnabled || historySerials.includes(activeHwSerial ?? "");
+
+  // What a connected phone keeps back from this PC; said only when it says so.
+  const rules = activeDevice?.companion?.connected ? activeDevice.companion.rules : null;
+  const notSent = !rules
+    ? null
+    : subTab === "money" && !rules.money
+      ? "Money"
+      : (subTab === "notifications" || subTab === "messages") && !rules.notifications
+        ? subTab
+        : subTab === "gallery" && !rules.photos
+          ? "photos"
+          : null;
+
+  // Apps the phone itself reads for Money, for the header.
+  const [phoneApps, setPhoneApps] = useState<{ serial: string; count: number } | null>(null);
+  const moneySerial = subTab === "money" ? (activeHwSerial ?? activeSerial) : null;
+  useEffect(() => {
+    if (!moneySerial) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const load = () =>
+      void phoneLinkMoneyStatus(moneySerial)
+        .then((status) => {
+          if (!cancelled) {
+            setPhoneApps({ serial: moneySerial, count: status?.sourceApps ?? 0 });
+          }
+        })
+        .catch(() => {});
+    load();
+    void onPhoneLinkMoney(load)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [moneySerial]);
 
   const [galleryAlbumLabel, setGalleryAlbumLabel] = useState("All albums");
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const phoneUploadDir = useAppStore((s) => s.transferFolders.phoneUploadDir);
-  const [filesCurrentPath, setFilesCurrentPath] = useState("/storage/emulated/0");
-  const [filesReloadKey, setFilesReloadKey] = useState(0);
   const [dragOver, setDragOver] = useState(false);
-  const [dropUploading, setDropUploading] = useState<string | null>(null);
-  const [dropToast, setDropToast] = useState<{
-    text: string;
-    tone: "success" | "error";
-  } | null>(null);
-  const dropToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const dropDestination = subTab === "files" ? filesCurrentPath : phoneUploadDir;
-  const dropTargetRef = useRef<{
-    serial: string | null;
-    destDir: string;
-    isFilesTab: boolean;
-  }>({
-    serial: activeSerial,
-    destDir: dropDestination,
-    isFilesTab: subTab === "files",
-  });
-  dropTargetRef.current = {
-    serial: activeSerial,
-    destDir: dropDestination,
-    isFilesTab: subTab === "files",
-  };
+  // Files to the phone over the Companion, when it is connected and new enough.
+  const companionSend = useCompanionSend(
+    isOffline ? null : activeSerial,
+    activeDevice?.companion?.deviceId ?? null,
+  );
+  const sendRef = useRef(companionSend.send);
+  sendRef.current = companionSend.send;
+  const canSendRef = useRef(companionSend.canSend);
+  canSendRef.current = companionSend.canSend;
 
-  useEffect(() => {
-    setFilesCurrentPath("/storage/emulated/0");
-  }, [activeSerial]);
-
-  // Single OS drag-and-drop listener for the entire Phone tab so drops work on
-  // Overview, Gallery, etc. (phoneUploadDir) and Files (currentPath) without double uploads.
+  // Single OS drag-and-drop listener for the entire Phone tab.
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-
-    const showToast = (text: string, tone: "success" | "error") => {
-      setDropToast({ text, tone });
-      if (dropToastTimerRef.current) clearTimeout(dropToastTimerRef.current);
-      dropToastTimerRef.current = setTimeout(() => setDropToast(null), 4500);
-    };
 
     try {
       void getCurrentWebview()
         .onDragDropEvent((event) => {
           if (cancelled) return;
-          const target = dropTargetRef.current;
-          if (!target.serial) {
+          if (!canSendRef.current) {
             setDragOver(false);
             return;
           }
@@ -260,29 +307,7 @@ export function PhoneView({
           } else if (event.payload.type === "drop") {
             setDragOver(false);
             const paths = event.payload.paths;
-            if (!paths || paths.length === 0) return;
-            const { serial, destDir, isFilesTab } = target;
-            setDropUploading(`Uploading ${paths.length} item(s) to ${destDir}…`);
-            void pushToDevice(serial, paths, destDir)
-              .then(() => {
-                if (cancelled) return;
-                logActivity({
-                  kind: "files",
-                  title: `Sent ${paths.length} file(s) to phone`,
-                  detail: `${serial} → ${destDir}`,
-                });
-                showToast(`Uploaded ${paths.length} item(s) to ${destDir}`, "success");
-                if (isFilesTab) {
-                  setFilesReloadKey((k) => k + 1);
-                }
-              })
-              .catch((e) => {
-                if (cancelled) return;
-                showToast(`Upload failed: ${String(e)}`, "error");
-              })
-              .finally(() => {
-                if (!cancelled) setDropUploading(null);
-              });
+            if (paths && paths.length > 0) void sendRef.current(paths);
           }
         })
         .then((fn) => {
@@ -299,7 +324,6 @@ export function PhoneView({
 
     return () => {
       cancelled = true;
-      if (dropToastTimerRef.current) clearTimeout(dropToastTimerRef.current);
       if (unlisten) unlisten();
     };
   }, []);
@@ -312,18 +336,24 @@ export function PhoneView({
     return () => clearInterval(id);
   }, [subTab]);
 
-  // Watch/unwatch backend phone hub + hydrate initial overview & conversations
+  // Hydrate from what the phone's Companion last sent.
   useEffect(() => {
     if (!activeSerial || isOffline) return;
     let cancelled = false;
+    // Without a Companion there is no one to ask; the store keeps what was sent before.
+    if (unlinked) {
+      phoneGetConversations(activeSerial)
+        .then((convs) => {
+          if (!cancelled) applyConversations(activeSerial, convs);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
 
-    void phoneHubWatch(activeSerial, ["overview", "notifications"]).catch(() => {});
-    phoneGetOverview(activeSerial, true)
-      .catch(async (firstErr) => {
-        // Dropped wireless transport: reconnect via mDNS, then retry once.
-        if (!(await reportDeviceError(firstErr, activeSerial))) throw firstErr;
-        return phoneGetOverview(activeSerial, true);
-      })
+    void phoneRepublishNotifications(activeSerial).catch(() => {});
+    phoneGetOverview(activeSerial)
       .then((ov) => {
         if (!cancelled) applyOverview(activeSerial, ov);
       })
@@ -336,16 +366,12 @@ export function PhoneView({
 
     return () => {
       cancelled = true;
-      void phoneHubUnwatch(activeSerial).catch(() => {});
     };
-  }, [activeSerial, isOffline, applyOverview, applyConversations]);
+  }, [activeSerial, isOffline, unlinked, applyOverview, applyConversations]);
 
   // Subscribe to phone hub events while PhoneView is mounted
   useEffect(() => {
     const unlisteners = [
-      onPhoneOverview((payload) => {
-        applyOverview(payload.serial, payload.overview);
-      }),
       onPhoneAudioState((payload) => {
         applyAudioState(payload.serial, payload.playing);
       }),
@@ -358,7 +384,7 @@ export function PhoneView({
     return () => {
       unlisteners.forEach((p) => p.then((un) => un()).catch(() => {}));
     };
-  }, [applyOverview, applyAudioState, applyConversations]);
+  }, [applyAudioState, applyConversations]);
 
   if (!activeSerial || (!activeDevice && !activeOfflineDevice)) {
     return (
@@ -366,19 +392,23 @@ export function PhoneView({
         <Smartphone className="mb-3 h-10 w-10 text-ink-700" />
         <p className="text-sm font-medium text-text-strong">No phone connected</p>
         <p className="mt-1 text-xs text-text-muted">
-          Connect an Android device via USB or wireless ADB to view overview, messages, notifications, gallery, files, and apps.
+          Open AnyLeap on the phone, or pair it with this PC, to view overview, messages, notifications, gallery, and apps.
         </p>
       </div>
     );
   }
 
   let subtitle = "";
-  if (isOffline && subTab === "notifications") {
+  if (isOffline && subTab === "notifications" && historyReadable) {
     subtitle = "Offline — showing saved history";
   } else if (isOffline && subTab === "money") {
     subtitle = "Offline — showing saved history";
   } else if (isOffline) {
     subtitle = "Offline — connect phone for live data";
+  } else if (needsCompanion || (subTab === "overview" && unlinked && !overview)) {
+    subtitle = "Companion not connected";
+  } else if (subTab === "notifications" && savedOnly) {
+    subtitle = "Showing saved history";
   } else if (subTab === "overview") {
     subtitle = isStale
       ? "Stale — phone disconnected"
@@ -390,14 +420,16 @@ export function PhoneView({
     const mutedCount = mutedPackages.length;
     subtitle = `${notifCount} ${notifCount === 1 ? "notification" : "notifications"} · ${mutedCount} ${mutedCount === 1 ? "app" : "apps"} muted`;
   } else if (subTab === "money") {
-    const activeApps = countActiveMoneyApps(notificationStorage);
-    subtitle = `Estimate from banking and wallet notifications · ${activeApps} ${activeApps === 1 ? "app" : "apps"}`;
+    // The phone's own sources when it sends Money, else this PC's; no count when unknown.
+    const activeApps =
+      (phoneApps?.serial === moneySerial && phoneApps?.count) ||
+      (isMoneySetupActive(notificationStorage) ? countActiveMoneyApps(notificationStorage) : 0);
+    subtitle = "Estimate from banking and wallet notifications";
+    if (activeApps) subtitle += ` · ${activeApps} ${activeApps === 1 ? "app" : "apps"}`;
   } else if (subTab === "gallery") {
     subtitle = galleryAlbumLabel;
-  } else if (subTab === "files") {
-    subtitle = "Internal storage";
   } else if (subTab === "apps") {
-    subtitle = "Cached per device";
+    subtitle = "From the Companion";
   }
 
   return (
@@ -467,15 +499,39 @@ export function PhoneView({
                   ))
                 : onlineDevices.map((d) => (
                     <option key={d.serial} value={d.serial} className={optionClass}>
-                      {nicknames[d.serial] || d.model || d.serial}
+                      {resolveDeviceNickname(nicknames, { serial: d.serial, device: d }) ||
+                        d.companion?.name ||
+                        d.model ||
+                        d.serial}
                     </option>
                   ))}
             </select>
+            {companionSend.canSend && (
+              <button
+                type="button"
+                onClick={() =>
+                  void openDialog({ multiple: true, directory: false })
+                    .then((picked) => {
+                      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+                      return companionSend.send(paths);
+                    })
+                    .catch(() => {})
+                }
+                className="btn-tactile rounded-md border border-gold-400 px-2.5 py-1 text-[11px] font-medium text-gold-400 hover:bg-ink-800 cursor-pointer"
+              >
+                Send files
+              </button>
+            )}
             <span className="inline-flex items-center gap-1.5 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 font-mono text-[11px] leading-[14px] text-text">
               {isOffline ? (
                 <>
                   <WifiOff className="h-3.5 w-3.5 text-text-muted" />
                   Offline
+                </>
+              ) : noAdb ? (
+                <>
+                  <Smartphone className="h-3.5 w-3.5 text-mist-300" />
+                  Companion
                 </>
               ) : isWireless ? (
                 <>
@@ -492,64 +548,99 @@ export function PhoneView({
           </div>
         </header>
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-          {subTab === "notifications" ? (
-            <NotificationsView
-              serial={activeSerial}
-              hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline}
-              notifications={notifications}
-              loading={notificationsLoading}
-              error={notificationsError}
-              onRefresh={onRefreshNotifications}
-              onOpenSettings={onOpenSettings}
-            />
-          ) : subTab === "money" ? (
-            <MoneyView
-              hwSerial={activeHwSerial ?? activeSerial}
-              isOffline={isOffline}
-              onOpenSettings={onOpenSettings}
-            />
-          ) : isOffline ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-              <WifiOff className="mb-3 h-10 w-10 text-ink-700" />
-              <p className="text-sm font-medium text-text-strong">
-                {SECTION_TITLES[subTab]} requires a live phone connection
-              </p>
-              <p className="mt-1 max-w-md text-xs text-text-muted">
-                Connect your phone via USB or wireless ADB, or view your saved notification history.
-              </p>
-              <button
-                type="button"
-                onClick={() => onSubTabChange("notifications")}
-                className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
+        <CompanionTransfers
+          rows={companionSend.rows}
+          error={companionSend.error}
+          phoneName={activeDevice?.companion?.name ?? activeDevice?.model ?? "the phone"}
+          onCancel={companionSend.cancelAll}
+          onDismiss={companionSend.dismiss}
+        />
+
+        {/* An offline view shows what is saved and asks the phone for nothing. */}
+        <IconSerial.Provider value={isOffline ? undefined : activeSerial}>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            {notSent && (
+              <p
+                role="status"
+                className="border-b border-ink-700 bg-ink-900 px-4 py-2 text-xs text-text"
               >
-                View saved notifications
-              </button>
-            </div>
-          ) : (
-            <>
-              {subTab === "overview" && (
-                <OverviewView serial={activeSerial} isWireless={isWireless} />
-              )}
-              {subTab === "messages" && <MessagesView serial={activeSerial} />}
-              {subTab === "gallery" && (
-                <GalleryView
-                  serial={activeSerial}
-                  onAlbumChange={setGalleryAlbumLabel}
-                />
-              )}
-              {subTab === "files" && (
-                <FilesView
-                  serial={activeSerial}
-                  onCurrentPathChange={setFilesCurrentPath}
-                  reloadKey={filesReloadKey}
-                />
-              )}
-              {subTab === "apps" && <AppsView serial={activeSerial} />}
-            </>
-          )}
-        </div>
+                {activeDevice?.companion?.name} does not send {notSent} to this PC. Turn it on in
+                the Companion: PCs, then this PC.
+              </p>
+            )}
+            {needsCompanion ? (
+              <CompanionNeeded
+                paired={Boolean(activeDevice?.companion)}
+                onOverview={() => onSubTabChange("overview")}
+              />
+            ) : subTab === "notifications" ? (
+              <NotificationsView
+                serial={activeSerial}
+                hwSerial={activeHwSerial ?? activeSerial}
+                isOffline={isOffline || savedOnly}
+                offlineNote={
+                  savedOnly ? companionNeededLine(Boolean(activeDevice?.companion)) : undefined
+                }
+                noAdb={noAdb}
+                notifications={notifications}
+                onRefresh={onRefreshNotifications}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : subTab === "money" ? (
+              <MoneyView
+                hwSerial={activeHwSerial ?? activeSerial}
+                isOffline={isOffline || unlinked}
+                companion={Boolean(activeDevice?.companion?.connected)}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : isOffline ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                <WifiOff className="mb-3 h-10 w-10 text-ink-700" />
+                <p className="text-sm font-medium text-text-strong">
+                  {SECTION_TITLES[subTab]} requires a live phone connection
+                </p>
+                <p className="mt-1 max-w-md text-xs text-text-muted">
+                  Open AnyLeap on the phone, or pair it with this PC.{" "}
+                  {historyReadable
+                    ? "Saved notification history stays readable."
+                    : "Saved Money stays readable."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSubTabChange(historyReadable ? "notifications" : "money")
+                  }
+                  className="btn-tactile mt-3 rounded-lg border border-ink-700 bg-ink-800 px-3 py-1.5 text-xs font-medium text-gold-400 hover:border-gold-400 cursor-pointer"
+                >
+                  {historyReadable
+                    ? "View saved notifications"
+                    : "View saved Money"}
+                </button>
+              </div>
+            ) : (
+              <>
+                {subTab === "overview" && (
+                  <OverviewView serial={activeSerial} onOpenPair={onOpenPair} />
+                )}
+                {subTab === "messages" && (
+                  <MessagesView
+                    serial={activeSerial}
+                    phoneId={activeDevice?.companion?.deviceId}
+                    companion={Boolean(activeDevice?.companion) || noAdb}
+                  />
+                )}
+                {subTab === "gallery" && (
+                  <GalleryView
+                    serial={activeSerial}
+                    notSent={notSent !== null}
+                    onAlbumChange={setGalleryAlbumLabel}
+                  />
+                )}
+                {subTab === "apps" && <AppsView serial={activeSerial} />}
+              </>
+            )}
+          </div>
+        </IconSerial.Provider>
       </div>
 
       {dragOver && (
@@ -558,37 +649,10 @@ export function PhoneView({
           className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-gold-400 bg-ink-950/90 p-6 text-center"
         >
           <UploadCloud className="h-10 w-10 text-gold-400" />
-          <p className="text-sm font-semibold text-text-strong">
-            Drop files to upload to phone
-          </p>
+          <p className="text-sm font-semibold text-text-strong">Drop files to send to the phone</p>
           <p className="rounded-md border border-ink-700 bg-ink-900 px-2.5 py-1 font-mono text-xs text-gold-400">
-            Destination: {dropDestination}
+            They land in the phone's Download folder
           </p>
-        </div>
-      )}
-
-      {(dropUploading || dropToast) && (
-        <div
-          role={dropToast?.tone === "error" ? "alert" : "status"}
-          className={`popover-panel absolute bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs shadow-elevated ${
-            dropToast?.tone === "error"
-              ? "border-status-danger/40 bg-status-danger-bg text-status-danger"
-              : "border-gold-400/50 bg-ink-800 text-gold-400"
-          }`}
-        >
-          <span className="max-w-md truncate">
-            {dropUploading ?? dropToast?.text}
-          </span>
-          {!dropUploading && dropToast && (
-            <button
-              type="button"
-              aria-label="Dismiss upload notification"
-              onClick={() => setDropToast(null)}
-              className="text-text-muted hover:text-text-strong cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
       )}
     </div>

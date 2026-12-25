@@ -5,6 +5,7 @@ import {
   CONTROL_SIZES,
   DEFAULT_CONTROL_CONFIG,
   DOCK_SIDES,
+  normalizeControlConfig,
 } from "./controlConfig";
 
 describe("controlConfig", () => {
@@ -31,4 +32,10 @@ describe("controlConfig", () => {
     expect(CONTROL_SIZES).toContain(DEFAULT_CONTROL_CONFIG.size);
     expect(DEFAULT_CONTROL_CONFIG.collapsed).toBe(false);
   });
+});
+
+it("loads a saved control bar that still names the removed radio buttons", () => {
+  const config = normalizeControlConfig({ buttons: { wifi: true, bluetooth: false, dnd: false } });
+  expect(config.buttons.dnd).toBe(false);
+  expect(Object.keys(config.buttons)).not.toContain("wifi");
 });
