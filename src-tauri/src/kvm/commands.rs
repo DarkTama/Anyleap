@@ -4344,6 +4344,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_automatic_dial_refuses_a_trusted_pc_that_declares_the_expected_id() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-claimed-id");
+        let dir = tmp.path().to_path_buf();
+        let me = Identity::load_or_create(&dir.join("me")).unwrap();
+        let wanted = Identity::load_or_create(&dir.join("wanted")).unwrap();
+        let other = Identity::load_or_create(&dir.join("other")).unwrap();
+        let entry = |pc: &Identity| crate::kvm::identity::TrustedPeer {
+            computer_id: pc.computer_id(),
+            name: "PC".into(),
+            fingerprint: crate::kvm::identity::fingerprint(&pc.cert),
+            address: "127.0.0.1".into(),
+        };
+        let trust = TrustStore::load(None);
+        trust.add(entry(&wanted));
+        trust.add(entry(&other));
+        let srv_trust = Arc::new(TrustStore::load(None));
+        srv_trust.add(entry(&me));
+        // The other PC answers the dial, saying it is the wanted one.
+        let srv = start_kvm_server(
+            0,
+            &other,
+            srv_trust,
+            wanted.computer_id(),
+            "Other".into(),
+            Arc::new(test_mons),
+            Some(dir.join("dl")),
+        )
+        .await
+        .unwrap();
+        let client = KvmClientHandle::connect(
+            "127.0.0.1",
+            srv.port,
+            me.computer_id(),
+            "Me".into(),
+            test_mons(),
+            None,
+            &me,
+            &trust,
+            Some(dir.join("me-dl")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.peer_id, other.computer_id());
+        let refusal = auto_link_refusal(&wanted.computer_id(), &client.peer_id, false, false);
+        assert!(refusal.is_some());
+        let fp = crate::kvm::identity::fingerprint(&wanted.cert);
+        assert_eq!(
+            trust.by_fingerprint(&fp).map(|p| p.computer_id),
+            Some(wanted.computer_id())
+        );
+    }
+
+    #[tokio::test]
     async fn exit_ends_both_links_at_once_without_reading_as_unlink() {
         let tmp = crate::test_dir::TempDir::new("anyleap-cmd-exit");
         let dir = tmp.path().to_path_buf();
@@ -4410,7 +4463,10 @@ mod tests {
         })
         .await
         .expect("the controlled PC heard the goodbye");
-        assert!(!remote_srv.take_unlinked("local"), "not an Unlink");
+        assert!(
+            !remote_srv.take_unlinked(&local_id.computer_id()),
+            "not an Unlink"
+        );
         // The PC that controlled this one.
         tokio::time::timeout(wait, async {
             while !matches!(incoming_in.recv().await, Ok(KvmPacket::SessionDisconnect)) {}
@@ -4455,9 +4511,9 @@ mod tests {
         (srv, client)
     }
 
-    fn remote_node() -> ComputerNode {
+    fn remote_node(id: &str) -> ComputerNode {
         ComputerNode {
-            id: "remote".into(),
+            id: id.into(),
             name: "Remote".into(),
             is_local: false,
             address: None,
@@ -4484,14 +4540,12 @@ mod tests {
         let tmp = crate::test_dir::TempDir::new("anyleap-cmd-incoming");
         let (_srv, client) = outgoing_link(tmp.path()).await;
         let mut kvm = KvmState::default();
-        kvm.topology.computers.push(remote_node());
+        let remote = client.peer_id.clone();
+        kvm.topology.computers.push(remote_node(&remote));
         kvm.connected_peers.push("Remote".into());
         kvm.client = Some(client);
 
-        assert!(
-            drop_incoming_session(&mut kvm, "remote"),
-            "still linked out"
-        );
+        assert!(drop_incoming_session(&mut kvm, &remote), "still linked out");
         assert_eq!(kvm.topology.computers.len(), 1, "the node stays");
         assert!(
             kvm.connected_peers.is_empty(),
@@ -4500,7 +4554,7 @@ mod tests {
 
         kvm.client = None;
         kvm.connected_peers.push("Remote".into());
-        assert!(!drop_incoming_session(&mut kvm, "remote"));
+        assert!(!drop_incoming_session(&mut kvm, &remote));
         assert!(kvm.topology.computers.is_empty());
         assert!(kvm.connected_peers.is_empty());
     }
@@ -4647,7 +4701,7 @@ mod tests {
             ..Default::default()
         };
         kvm.topology.computers.push(ComputerNode {
-            id: "remote".into(),
+            id: remote_id.computer_id(),
             name: "Remote".into(),
             is_local: false,
             address: Some("127.0.0.1".into()),
@@ -4678,7 +4732,7 @@ mod tests {
         assert_eq!(
             st.linked_peer,
             Some(LinkedPeerInfo {
-                computer_id: "remote".into(),
+                computer_id: remote_id.computer_id(),
                 name: "Remote".into(),
                 role: "main".into(),
             })
@@ -4726,7 +4780,7 @@ mod tests {
         let c1 = KvmClientHandle::connect(
             "127.0.0.1",
             srv.port,
-            "cli".into(),
+            cli_id.computer_id(),
             "Client".into(),
             test_mons(),
             Some(srv.pin()),
@@ -4743,7 +4797,7 @@ mod tests {
         };
         kvm.connected_peers.push("Client".into());
         kvm.topology.computers.push(ComputerNode {
-            id: "cli".into(),
+            id: cli_id.computer_id(),
             name: "Client".into(),
             is_local: false,
             address: None,
@@ -4755,13 +4809,13 @@ mod tests {
         assert_eq!(
             st_linked.linked_peer,
             Some(LinkedPeerInfo {
-                computer_id: "cli".into(),
+                computer_id: cli_id.computer_id(),
                 name: "Client".into(),
                 role: "linked".into(),
             })
         );
 
-        forget_peer_in_state(&mut kvm, &srv_trust, "cli", None);
+        forget_peer_in_state(&mut kvm, &srv_trust, &cli_id.computer_id(), None);
         assert!(srv_trust.list().is_empty());
         assert!(kvm.connected_peers.is_empty());
         assert!(kvm.topology.computers.iter().all(|c| c.is_local));
@@ -4778,7 +4832,7 @@ mod tests {
         let c2 = KvmClientHandle::connect(
             "127.0.0.1",
             srv_port,
-            "cli".into(),
+            cli_id.computer_id(),
             "Client".into(),
             test_mons(),
             Some(srv_pin),
@@ -4790,7 +4844,7 @@ mod tests {
         .unwrap();
         kvm.connected_peers.push("Client".into());
         kvm.topology.computers.push(ComputerNode {
-            id: "cli".into(),
+            id: cli_id.computer_id(),
             name: "Client".into(),
             is_local: false,
             address: None,
@@ -4817,7 +4871,7 @@ mod tests {
         let c3 = KvmClientHandle::connect(
             "127.0.0.1",
             srv_port,
-            "cli".into(),
+            cli_id.computer_id(),
             "Client".into(),
             test_mons(),
             Some(srv_pin2),
@@ -4829,7 +4883,7 @@ mod tests {
         .unwrap();
         let mut main_kvm = KvmState::default();
         main_kvm.topology.computers.push(ComputerNode {
-            id: "srv".into(),
+            id: srv_id.computer_id(),
             name: "Server".into(),
             is_local: false,
             address: Some("127.0.0.1".into()),
@@ -4838,12 +4892,14 @@ mod tests {
         });
         main_kvm.client = Some(c3);
 
-        forget_peer_in_state(&mut main_kvm, &cli_trust, "srv", None);
+        forget_peer_in_state(&mut main_kvm, &cli_trust, &srv_id.computer_id(), None);
         assert!(cli_trust.list().is_empty());
         assert!(main_kvm.client.is_none());
         let saw_disc = loop {
             match tokio::time::timeout(Duration::from_secs(3), srv_rx.recv()).await {
-                Ok(Ok(KvmPacket::PeerDisconnected { computer_id })) if computer_id == "cli" => {
+                Ok(Ok(KvmPacket::PeerDisconnected { computer_id }))
+                    if computer_id == cli_id.computer_id() =>
+                {
                     break true;
                 }
                 Ok(Ok(_)) => continue,

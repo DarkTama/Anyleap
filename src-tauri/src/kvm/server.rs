@@ -1,6 +1,6 @@
 use super::files::send_image;
 use super::identity::{
-    ct_eq, peer_fingerprint, server_endpoint, Identity, TrustStore, TrustedPeer,
+    computer_id_of, ct_eq, peer_fingerprint, server_endpoint, Identity, TrustStore, TrustedPeer,
 };
 use super::monitors::MonitorDisplay;
 use super::protocol::{
@@ -283,11 +283,12 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
 
     match first {
         KvmPacket::Pair {
-            computer_id,
             name,
             pin,
             monitors,
+            ..
         } => {
+            let computer_id = computer_id_of(&fp);
             let accepted = trusted || ctx.check_pin(&pin);
             let ack = KvmPacket::PairAck {
                 accepted,
@@ -329,7 +330,7 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
             );
         }
         other if trusted => {
-            peer_computer_id = trusted_entry.as_ref().map(|p| p.computer_id.clone());
+            peer_computer_id = Some(computer_id_of(&fp));
             if let Some(id) = &peer_computer_id {
                 ctx.begin_session(id, conn.stable_id(), None);
             }
@@ -760,7 +761,7 @@ mod tests {
         KvmClientHandle::connect(
             "127.0.0.1",
             r.srv.port,
-            "cli".into(),
+            r.cli_id.computer_id(),
             "Client".into(),
             default_mons(),
             pin,
@@ -855,6 +856,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trusted_peer_that_declares_another_pcs_id_does_not_take_its_trust_entry() {
+        let r = rig("claimed-id").await;
+        let other_id = Identity::load_or_create(&r.dir.join("other")).unwrap();
+        let (a, b) = (r.cli_id.computer_id(), other_id.computer_id());
+        drop(connect(&r, Some(r.srv.pin())).await.unwrap());
+        let mut rx = r.srv.incoming_tx.subscribe();
+        // Pairs with its own certificate, then comes back without a PIN, both times as `a`.
+        for pin in [Some(r.srv.pin()), None] {
+            let c = KvmClientHandle::connect(
+                "127.0.0.1",
+                r.srv.port,
+                a.clone(),
+                "Other".into(),
+                default_mons(),
+                pin,
+                &other_id,
+                &r.cli_trust,
+                Some(r.dir.join("other-dl")),
+            )
+            .await
+            .unwrap();
+            let declared = loop {
+                match timeout(Duration::from_secs(3), rx.recv()).await {
+                    Ok(Ok(KvmPacket::Pair { computer_id, .. })) => break computer_id,
+                    Ok(Ok(_)) => continue,
+                    other => panic!("expected Pair, got {other:?}"),
+                }
+            };
+            assert_eq!(declared, b, "the session is named by its certificate");
+            drop(c);
+        }
+        let entry = |id: &Identity| {
+            let fp = crate::kvm::identity::fingerprint(&id.cert);
+            r.srv_trust.by_fingerprint(&fp).map(|p| p.computer_id)
+        };
+        assert_eq!(entry(&r.cli_id), Some(a));
+        assert_eq!(entry(&other_id), Some(b));
+    }
+
+    #[tokio::test]
     async fn correct_pin_pairs_and_delivers_input_then_reconnects_without_pin() {
         let r = rig("pair").await;
         let mut rx = r.srv.incoming_tx.subscribe();
@@ -864,7 +905,7 @@ mod tests {
         assert_eq!(next_key(&mut rx).await, Some(65));
         assert_eq!(
             r.srv_trust.by_address("127.0.0.1").unwrap().computer_id,
-            "cli"
+            r.cli_id.computer_id()
         );
         drop(c);
 
@@ -1198,8 +1239,8 @@ mod tests {
                 paired_ids.push(computer_id);
             }
         }
-        assert!(paired_ids.contains(&"cli-1".to_string()));
-        assert!(paired_ids.contains(&"cli-2".to_string()));
+        assert!(paired_ids.contains(&r.cli_id.computer_id()));
+        assert!(paired_ids.contains(&cli2_id.computer_id()));
 
         // Controller enters receiver from left edge
         c1.send_packet(KvmPacket::CursorEnter {
@@ -1294,7 +1335,7 @@ mod tests {
                 other => panic!("expected PeerDisconnected, got {other:?}"),
             }
         };
-        assert_eq!(disc, "cli-1");
+        assert_eq!(disc, r.cli_id.computer_id());
 
         // cli-2 still works
         c2.send_packet(key(77)).await.unwrap();

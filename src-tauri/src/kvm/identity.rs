@@ -59,8 +59,14 @@ impl Identity {
 
     /// Stable 16-hex-char identifier derived from the local certificate fingerprint.
     pub fn computer_id(&self) -> String {
-        fingerprint(&self.cert).chars().take(16).collect()
+        computer_id_of(&fingerprint(&self.cert))
     }
+}
+
+/// The id of the PC that holds the certificate with this fingerprint. A peer's id is taken
+/// from here, never from what it declares.
+pub fn computer_id_of(fingerprint: &str) -> String {
+    fingerprint.chars().take(16).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -1,4 +1,6 @@
-use super::identity::{client_config, peer_fingerprint, Identity, TrustStore, TrustedPeer};
+use super::identity::{
+    client_config, computer_id_of, peer_fingerprint, Identity, TrustStore, TrustedPeer,
+};
 use super::monitors::MonitorDisplay;
 use super::protocol::{
     encode_delta, read_frame, read_frame_skip_unknown, write_frame, KvmPacket, TransferEvent,
@@ -112,10 +114,11 @@ pub async fn handshake(
     match ack {
         Ok(Ok(Some(KvmPacket::PairAck {
             accepted: true,
-            computer_id,
             name,
             monitors,
+            ..
         }))) => {
+            let computer_id = computer_id_of(&fp);
             if pin.is_some() || known.is_some() {
                 trust.add(TrustedPeer {
                     computer_id: computer_id.clone(),
