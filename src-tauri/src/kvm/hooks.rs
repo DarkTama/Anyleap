@@ -3395,6 +3395,7 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn no_leap_toward_a_peer_that_stopped_answering() {
         set_peer_silent(true);
