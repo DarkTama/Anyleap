@@ -71,6 +71,17 @@ impl ReceiverSessionState {
             // --- end SPEC-25a ---
         }
     }
+
+    /// The controller's seams with this PC's monitors as they are now, also while the pointer
+    /// is here: after a monitor change it leaves over the new edge.
+    fn set_seams(&mut self, seams: Vec<LinkedSeam>, monitors: Vec<MonitorDisplay>) {
+        self.seams = seams;
+        self.has_seams = true;
+        self.dwell_seam = None;
+        self.dwell_start_ms = None;
+        self.union = union_rect(&monitors);
+        self.monitors = monitors;
+    }
 }
 
 fn release_tracked_inputs(keys: Vec<super::input_logic::TrackedKey>, buttons: Vec<u8>) {
@@ -1293,16 +1304,56 @@ pub(crate) fn on_pointer_scheme_setting_changed(
             });
         }
     }
+    drop(kvm);
     if !enabled {
         super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
     }
 }
 
-fn cleanup_spec25a_on_disconnect_with_app(app: Option<&AppHandle>) {
-    if cfg!(test) {
-        return;
+/// Disk and system-pointer work of an ended link: decided while `state.kvm` is held, run
+/// after it is released.
+#[must_use]
+#[derive(Default)]
+struct Leftovers {
+    staged: Vec<std::path::PathBuf>,
+    pointers: Option<super::cursor_scheme::PointerLeftovers>,
+}
+
+impl Leftovers {
+    /// What `staging_root` holds now goes; what a next link adds later stays.
+    fn of_link(staging_root: &std::path::Path, mut staged: Vec<std::path::PathBuf>) -> Self {
+        staged.extend(super::staging::disconnect_leftovers(staging_root));
+        Self {
+            staged,
+            pointers: Some(super::cursor_scheme::forget_remote_cursors(staging_root)),
+        }
     }
-    let staging_root = super::staging::default_staging_root();
+
+    /// Only our own pointers back; the link's files stay.
+    fn pointers_only() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
+        let root = super::staging::default_staging_root();
+        Self {
+            staged: Vec::new(),
+            pointers: Some(super::cursor_scheme::restore_later(&root)),
+        }
+    }
+
+    fn run(self) {
+        if let Some(pointers) = self.pointers {
+            pointers.run();
+        }
+        super::staging::remove_staged(&self.staged);
+    }
+}
+
+/// Clears what an ended link holds in memory; the caller runs the rest once unlocked.
+fn cleanup_spec25a_on_disconnect_with_app(app: Option<&AppHandle>) -> Leftovers {
+    if cfg!(test) {
+        return Leftovers::default();
+    }
     super::dragdrop::clear_edge_catcher();
     super::dragdrop::cancel_active_target_drag_with_reason("disconnect");
     super::dragdrop::set_drag_leap_in_progress(false);
@@ -1335,9 +1386,8 @@ fn cleanup_spec25a_on_disconnect_with_app(app: Option<&AppHandle>) {
     }
     super::staging::clear_pending_outbound_clips();
     let _ = super::staging::take_previous_clip_offer();
-    super::staging::cancel_all_transfers();
-    super::staging::cleanup_all_staging(&staging_root);
-    super::cursor_scheme::clear_remote_cursors(&staging_root);
+    let transfers = super::staging::take_all_transfers();
+    Leftovers::of_link(&super::staging::default_staging_root(), transfers)
 }
 
 fn spawn_client_bulk_transfer(
@@ -1689,6 +1739,22 @@ fn get_local_machine_info(
     Ok((id, name, sw, sh, monitors))
 }
 
+/// Tells the PC that controls this one that the monitors here changed.
+pub(crate) fn tell_controller_monitors(app: &AppHandle, monitors: &[MonitorDisplay]) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(kvm) = state.kvm.lock() else {
+        return;
+    };
+    if let Some(ref server) = kvm.server {
+        let monitors = monitors.to_vec();
+        let _ = server
+            .outgoing_tx
+            .send(Outbound::Packet(KvmPacket::MonitorsChanged { monitors }));
+    }
+}
+
 /// Who this PC is linked with, and in which role.
 fn linked_peer_of(kvm: &KvmState) -> Option<LinkedPeerInfo> {
     if let Some(ref client) = kvm.client {
@@ -1846,6 +1912,16 @@ fn drop_incoming_session(kvm: &mut KvmState, computer_id: &str) -> bool {
     outgoing.is_some()
 }
 
+/// Whether the server's clipboard loop offers this PC's copies. In a mutual link this PC's own
+/// link does: both loops talk to the same PC, and a second offer cancels the first.
+fn server_shares_clipboard(kvm: &KvmState) -> bool {
+    let own_link = kvm
+        .client
+        .as_ref()
+        .is_some_and(|c| c.is_connected.load(std::sync::atomic::Ordering::Relaxed));
+    !kvm.connected_peers.is_empty() && !own_link
+}
+
 /// Why a PIN pairing must wait. Its short session would end as the linked PC's own does and
 /// take that link's state with it.
 fn pairing_refusal(kvm: &KvmState) -> Option<&'static str> {
@@ -1863,7 +1939,7 @@ fn is_replaced(
 }
 
 /// Stops the receiver server without touching any active controller client or hooks.
-fn stop_server_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
+fn stop_server_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) -> Leftovers {
     if let Some(srv) = kvm.server.take() {
         srv.disconnect_sessions(None);
         srv.is_running
@@ -1885,14 +1961,15 @@ fn stop_server_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
             .is_some_and(|pid| l.from_id == pid || l.to_id == pid)
     });
     // --- SPEC-25a ---
-    super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
     if kvm.client.is_none() {
-        cleanup_spec25a_on_disconnect_with_app(app);
+        cleanup_spec25a_on_disconnect_with_app(app)
+    } else {
+        Leftovers::pointers_only()
     }
     // --- end SPEC-25a ---
 }
 
-fn disconnect_client_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
+fn disconnect_client_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) -> Leftovers {
     let mut removed_id = None;
     if let Some(client) = kvm.client.take() {
         removed_id = Some(client.peer_id.clone());
@@ -1914,21 +1991,22 @@ fn disconnect_client_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
     }
     super::hooks::restore_cursor_visibility();
     // --- SPEC-25a ---
-    cleanup_spec25a_on_disconnect_with_app(app);
+    cleanup_spec25a_on_disconnect_with_app(app)
     // --- end SPEC-25a ---
 }
 
 /// Role-aware unlink: if this PC has an outgoing client link, close it and stop
 /// hooks; otherwise close every incoming controller session on the server.
-fn disconnect_peer_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
+fn disconnect_peer_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) -> Leftovers {
     if let Some(client) = kvm.client.as_ref() {
         let (id, name) = (client.peer_id.clone(), client.peer_name.clone());
-        disconnect_client_in_state(kvm, app);
+        let leftovers = disconnect_client_in_state(kvm, app);
         // A mutual link ends in both directions.
         if let Some(ref srv) = kvm.server {
             srv.disconnect_sessions(Some(&id));
             kvm.connected_peers.retain(|p| p != &name);
         }
+        leftovers
     } else if let Some(ref srv) = kvm.server {
         srv.disconnect_sessions(None);
         // --- SPEC-25b ---
@@ -1939,9 +2017,10 @@ fn disconnect_peer_in_state(kvm: &mut KvmState, app: Option<&AppHandle>) {
         kvm.topology.links.clear();
         RECEIVER_ENTERED.store(false, std::sync::atomic::Ordering::Relaxed);
         // --- SPEC-25a ---
-        super::cursor_scheme::restore_system_cursors(&super::staging::default_staging_root());
-        cleanup_spec25a_on_disconnect_with_app(app);
+        cleanup_spec25a_on_disconnect_with_app(app)
         // --- end SPEC-25a ---
+    } else {
+        Leftovers::default()
     }
 }
 
@@ -1951,14 +2030,15 @@ fn forget_peer_in_state(
     trust: &TrustStore,
     computer_id: &str,
     app: Option<&AppHandle>,
-) {
+) -> Leftovers {
     trust.remove(computer_id);
+    let mut leftovers = Leftovers::default();
     if kvm
         .client
         .as_ref()
         .is_some_and(|c| c.peer_id == computer_id)
     {
-        disconnect_client_in_state(kvm, app);
+        leftovers = disconnect_client_in_state(kvm, app);
     }
     if let Some(ref srv) = kvm.server {
         srv.disconnect_sessions(Some(computer_id));
@@ -1985,6 +2065,7 @@ fn forget_peer_in_state(
             kvm.connected_peers.retain(|p| p != &name);
         }
     }
+    leftovers
 }
 
 #[tauri::command]
@@ -2047,6 +2128,16 @@ pub(crate) async fn start_server_inner(
         None,
     )
     .await?;
+    let controlled_app = app_handle.clone();
+    server_handle.set_controlled_provider(Arc::new(move || {
+        let state = controlled_app.try_state::<AppState>()?;
+        let kvm = state.kvm.lock().ok()?;
+        let client = kvm.client.as_ref()?;
+        client
+            .is_connected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| client.peer_id.clone())
+    }));
     let port = server_handle.port;
     let mut rx = server_handle.incoming_tx.subscribe();
     let mut transfer_rx = server_handle.transfer_tx.subscribe();
@@ -2066,7 +2157,7 @@ pub(crate) async fn start_server_inner(
         Arc::new(move || {
             peer_gate_app
                 .try_state::<AppState>()
-                .and_then(|s| s.kvm.lock().ok().map(|k| !k.connected_peers.is_empty()))
+                .and_then(|s| s.kvm.lock().ok().map(|k| server_shares_clipboard(&k)))
                 .unwrap_or(false)
         }),
     );
@@ -2196,18 +2287,12 @@ pub(crate) async fn start_server_inner(
                 }
                 KvmPacket::Seams { seams } => {
                     let fresh_monitors = get_local_monitors();
-                    let union = union_rect(&fresh_monitors);
                     // --- SPEC-25a ---
                     let strips =
                         super::dragdrop::compute_linked_seam_strips(&fresh_monitors, &seams);
                     // --- end SPEC-25a ---
                     if let Ok(mut st) = rx_state_pkt.lock() {
-                        st.seams = seams;
-                        st.has_seams = true;
-                        st.dwell_seam = None;
-                        st.dwell_start_ms = None;
-                        st.monitors = fresh_monitors;
-                        st.union = union;
+                        st.set_seams(seams, fresh_monitors);
                     }
                     // --- SPEC-25a ---
                     let rx_state_drag = Arc::clone(&rx_state_pkt);
@@ -2449,22 +2534,22 @@ pub(crate) async fn start_server_inner(
                     }
                     // In a mutual link the outgoing direction to the same PC lives on: its
                     // node, hooks, cursor and transfers are not this session's to drop.
-                    let outgoing_lives = app_h.try_state::<AppState>().is_some_and(|state| {
-                        state
-                            .kvm
-                            .lock()
-                            .is_ok_and(|mut kvm| drop_incoming_session(&mut kvm, &computer_id))
-                    });
+                    let (outgoing_lives, leftovers) = app_h
+                        .try_state::<AppState>()
+                        .and_then(|state| {
+                            let mut kvm = state.kvm.lock().ok()?;
+                            Some(if drop_incoming_session(&mut kvm, &computer_id) {
+                                (true, Leftovers::pointers_only())
+                            } else {
+                                (false, cleanup_spec25a_on_disconnect_with_app(Some(&app_h)))
+                            })
+                        })
+                        .unwrap_or_else(|| (false, Leftovers::pointers_only()));
                     if !super::hooks::is_remote_active() {
                         super::hooks::restore_cursor_visibility();
                     }
                     // --- SPEC-25a ---
-                    super::cursor_scheme::restore_system_cursors(
-                        &super::staging::default_staging_root(),
-                    );
-                    if !outgoing_lives {
-                        cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
-                    }
+                    leftovers.run();
                     // --- end SPEC-25a ---
                     let unlinked = app_h.try_state::<AppState>().is_some_and(|s| {
                         s.kvm.lock().is_ok_and(|kvm| {
@@ -2985,9 +3070,13 @@ pub async fn kvm_set_allow_control(
         start_server_inner(None, &state, &app_handle).await?
     } else {
         let (id, name, sw, sh, monitors) = get_local_machine_info(&app_handle, &state)?;
-        let mut kvm = state.kvm.lock().unwrap();
-        stop_server_in_state(&mut kvm, Some(&app_handle));
-        build_status(id, name, sw, sh, monitors, &kvm)
+        let (leftovers, status) = {
+            let mut kvm = state.kvm.lock().unwrap();
+            let leftovers = stop_server_in_state(&mut kvm, Some(&app_handle));
+            (leftovers, build_status(id, name, sw, sh, monitors, &kvm))
+        };
+        leftovers.run();
+        status
     };
     saved.map(|()| status)
 }
@@ -2997,11 +3086,15 @@ pub async fn kvm_stop_server(
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let mut kvm = state.kvm.lock().unwrap();
-    stop_server_in_state(&mut kvm, Some(&app_handle));
-    if kvm.client.is_none() {
-        kvm.hooks.stop_hooks();
-    }
+    let leftovers = {
+        let mut kvm = state.kvm.lock().unwrap();
+        let leftovers = stop_server_in_state(&mut kvm, Some(&app_handle));
+        if kvm.client.is_none() {
+            kvm.hooks.stop_hooks();
+        }
+        leftovers
+    };
+    leftovers.run();
     Ok(())
 }
 
@@ -3065,10 +3158,13 @@ pub async fn kvm_forget_peer(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let (_, trust) = get_security(&app_handle, &state)?;
-    {
-        let mut kvm = state.kvm.lock().unwrap();
-        forget_peer_in_state(&mut kvm, &trust, &computer_id, Some(&app_handle));
-    }
+    let leftovers = forget_peer_in_state(
+        &mut state.kvm.lock().unwrap(),
+        &trust,
+        &computer_id,
+        Some(&app_handle),
+    );
+    leftovers.run();
     // A failed save reaches the window's error line through the snapshot.
     let engine = app_handle.state::<Engine>();
     let _ = link_engine::forget(&engine, &AppHost(app_handle.clone()), &computer_id);
@@ -3158,21 +3254,28 @@ impl Host for AppHost {
 
     fn disconnect(&self) {
         let state = self.0.state::<AppState>();
-        {
+        let leftovers = {
             let mut kvm = state.kvm.lock().unwrap();
-            disconnect_peer_in_state(&mut kvm, Some(&self.0));
+            let leftovers = disconnect_peer_in_state(&mut kvm, Some(&self.0));
             kvm.topology.remote_origin = None;
-        }
+            leftovers
+        };
+        leftovers.run();
         cancel_outbound_clip_transfers(&self.0, "peer_disconnected");
     }
 
     fn drop_link(&self, peer_id: &str) {
         let state = self.0.state::<AppState>();
-        let mut kvm = state.kvm.lock().unwrap();
-        if kvm.client.as_ref().is_some_and(|c| c.peer_id == peer_id) {
-            disconnect_client_in_state(&mut kvm, Some(&self.0));
+        let leftovers = {
+            let mut kvm = state.kvm.lock().unwrap();
+            if kvm.client.as_ref().is_none_or(|c| c.peer_id != peer_id) {
+                return;
+            }
+            let leftovers = disconnect_client_in_state(&mut kvm, Some(&self.0));
             kvm.topology.remote_origin = None;
-        }
+            leftovers
+        };
+        leftovers.run();
     }
 
     fn prefs<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
@@ -3557,8 +3660,23 @@ async fn connect_peer(
                         serde_json::json!({ "norm_x": norm_x, "norm_y": norm_y }),
                     );
                 }
+                // Only stored: the engine's next tick compares and chooses the layout.
+                KvmPacket::MonitorsChanged { monitors } if !monitors.is_empty() => {
+                    if let Some(app_state) = app_h.try_state::<AppState>() {
+                        if let Ok(mut kvm) = app_state.kvm.lock() {
+                            if let Some(c) = kvm
+                                .client
+                                .as_mut()
+                                .filter(|c| Arc::ptr_eq(&c.is_connected, &client_connected_flag))
+                            {
+                                c.peer_monitors = monitors;
+                            }
+                        }
+                    }
+                }
                 KvmPacket::SessionDisconnect => {
                     let mut replaced = false;
+                    let mut leftovers = Leftovers::default();
                     if let Some(app_state) = app_h.try_state::<AppState>() {
                         if let Ok(mut kvm) = app_state.kvm.lock() {
                             replaced = is_replaced(
@@ -3581,11 +3699,12 @@ async fn connect_peer(
                                 super::audio::on_main_disconnected();
                                 // --- /SPEC-25b ---
                                 // --- SPEC-25a ---
-                                cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
+                                leftovers = cleanup_spec25a_on_disconnect_with_app(Some(&app_h));
                                 // --- end SPEC-25a ---
                             }
                         }
                     }
+                    leftovers.run();
                     if replaced {
                         continue;
                     }
@@ -3691,9 +3810,11 @@ async fn connect_peer(
     };
 
     let mut kvm = state.kvm.lock().unwrap();
-    if kvm.client.is_some() {
-        disconnect_client_in_state(&mut kvm, Some(app_handle));
-    }
+    let leftovers = if kvm.client.is_some() {
+        disconnect_client_in_state(&mut kvm, Some(app_handle))
+    } else {
+        Leftovers::default()
+    };
 
     let local_monitors = get_local_monitors();
     if let Some(prev_origin) = kvm.topology.remote_origin {
@@ -3756,6 +3877,8 @@ async fn connect_peer(
         }
         apply_controller_topology(&mut kvm, updated, app_handle);
     }
+    drop(kvm);
+    leftovers.run();
     Ok(linked)
 }
 
@@ -4638,6 +4761,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_copy_is_offered_once_in_a_mutual_link() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-offer-once");
+        let mut kvm = KvmState::default();
+        assert!(!server_shares_clipboard(&kvm), "nobody to share with");
+        kvm.connected_peers.push("Remote".into());
+        assert!(server_shares_clipboard(&kvm), "only incoming");
+        let (_srv, client) = outgoing_link(tmp.path()).await;
+        let live = Arc::clone(&client.is_connected);
+        kvm.client = Some(client);
+        assert!(!server_shares_clipboard(&kvm), "the own link offers it");
+        live.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(server_shares_clipboard(&kvm), "the own link has ended");
+    }
+
+    #[tokio::test]
     async fn the_end_of_an_incoming_session_leaves_the_outgoing_link_to_that_pc() {
         let tmp = crate::test_dir::TempDir::new("anyleap-cmd-incoming");
         let (_srv, client) = outgoing_link(tmp.path()).await;
@@ -4659,6 +4797,83 @@ mod tests {
         assert!(!drop_incoming_session(&mut kvm, &remote));
         assert!(kvm.topology.computers.is_empty());
         assert!(kvm.connected_peers.is_empty());
+    }
+
+    #[test]
+    fn unlink_leaves_the_disk_work_for_after_the_lock() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-leftovers");
+        let staged = tmp.path().join("drag-old");
+        std::fs::create_dir_all(&staged).unwrap();
+
+        let leftovers = Leftovers::of_link(tmp.path(), Vec::new());
+        assert!(staged.exists(), "deleted while the lock is still held");
+        leftovers.run();
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn late_clean_up_spares_the_next_link() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cmd-next-link");
+        let root = tmp.path();
+        let cursors = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(root.join("_cursors"))
+                .map(|dir| dir.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default()
+        };
+        let store = |data| {
+            super::super::cursor_scheme::store_remote_cursor_file(root, "Arrow", "a.cur", data)
+                .unwrap()
+        };
+        std::fs::create_dir_all(root.join("drag-old")).unwrap();
+        std::fs::create_dir_all(root.join("open-1")).unwrap();
+        store(b"OLD");
+        let old_cursor = cursors().remove(0);
+
+        let leftovers = Leftovers::of_link(root, Vec::new());
+        // What the next link stages before the old one's clean-up runs.
+        std::fs::create_dir_all(root.join("drag-new")).unwrap();
+        store(b"NEW");
+        leftovers.run();
+
+        assert!(!root.join("drag-old").exists());
+        assert!(root.join("drag-new").exists());
+        assert!(root.join("open-1").exists());
+        assert!(!old_cursor.exists());
+        assert_eq!(std::fs::read(cursors().remove(0)).unwrap(), b"NEW");
+        assert_eq!(cursors().len(), 1);
+    }
+
+    #[test]
+    fn new_seams_let_the_pointer_leave_after_a_monitor_went_away() {
+        let left = test_mons().remove(0);
+        let mut right = left.clone();
+        right.id = "mon-2".into();
+        right.x = 1920;
+        right.is_primary = false;
+        let both = vec![left.clone(), right];
+        let main = test_mons();
+        // Main on the right of both, then, with the right monitor gone, of the one left.
+        let origin = |x| super::super::protocol::Point { x, y: 0 };
+        let mut st = ReceiverSessionState::new(both.clone());
+        st.set_seams(compute_linked_seams(&main, &both, origin(-3840)), both);
+        st.is_entered = true;
+
+        let seams = compute_linked_seams(&main, std::slice::from_ref(&left), origin(-1920));
+        st.set_seams(seams, vec![left]);
+        let step = receiver_step_with_seams(
+            (1919, 500),
+            (10, 0),
+            &st.monitors,
+            &st.seams,
+            0,
+            0,
+            &mut st.dwell_seam,
+            &mut st.dwell_start_ms,
+            0,
+        );
+        assert!(matches!(step, ReceiverSeamStep::Return { .. }));
+        assert!(st.is_entered);
+        assert_eq!(st.union.width, 1920);
     }
 
     #[test]
@@ -4743,7 +4958,7 @@ mod tests {
         kvm.connected_peers
             .push(kvm.client.as_ref().unwrap().peer_name.clone());
 
-        disconnect_peer_in_state(&mut kvm, None);
+        disconnect_peer_in_state(&mut kvm, None).run();
 
         assert!(kvm.client.is_none());
         let closed =
@@ -4814,7 +5029,7 @@ mod tests {
         kvm.hooks.set_active_for_test(true, Edge::Right);
 
         // Turning allow-control OFF stops receiver server, but MUST keep client link & controller hooks.
-        stop_server_in_state(&mut kvm, None);
+        stop_server_in_state(&mut kvm, None).run();
         assert!(kvm.server.is_none());
         assert!(kvm.client.is_some());
         assert!(kvm.hooks.is_active());
@@ -4841,7 +5056,7 @@ mod tests {
         );
 
         // Role-aware unlink on Main PC closes client link and stops hooks.
-        disconnect_peer_in_state(&mut kvm, None);
+        disconnect_peer_in_state(&mut kvm, None).run();
         assert!(kvm.client.is_none());
         assert!(!kvm.hooks.is_active());
         let st_after = build_status(
@@ -4917,7 +5132,7 @@ mod tests {
             })
         );
 
-        forget_peer_in_state(&mut kvm, &srv_trust, &cli_id.computer_id(), None);
+        forget_peer_in_state(&mut kvm, &srv_trust, &cli_id.computer_id(), None).run();
         assert!(srv_trust.list().is_empty());
         assert!(kvm.connected_peers.is_empty());
         assert!(kvm.topology.computers.iter().all(|c| c.is_local));
@@ -4954,7 +5169,7 @@ mod tests {
             monitors: test_mons(),
         });
 
-        disconnect_peer_in_state(&mut kvm, None);
+        disconnect_peer_in_state(&mut kvm, None).run();
         assert!(kvm.server.is_some());
         assert!(
             tokio::time::timeout(Duration::from_secs(3), c2.conn.closed())
@@ -4994,7 +5209,7 @@ mod tests {
         });
         main_kvm.client = Some(c3);
 
-        forget_peer_in_state(&mut main_kvm, &cli_trust, &srv_id.computer_id(), None);
+        forget_peer_in_state(&mut main_kvm, &cli_trust, &srv_id.computer_id(), None).run();
         assert!(cli_trust.list().is_empty());
         assert!(main_kvm.client.is_none());
         let saw_disc = loop {
