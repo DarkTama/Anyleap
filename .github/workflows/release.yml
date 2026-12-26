@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -111,7 +111,7 @@ jobs:
           workspaces: .
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: lts/*
           cache: npm
@@ -153,7 +153,7 @@ jobs:
 
       - name: Setup JDK 21 (Companion)
         if: steps.companion.outputs.enabled == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -185,7 +185,7 @@ jobs:
       # GitHub Release and uploads the installer with updater artifacts.
       - name: Build app + create Release (NSIS)
         id: tauri
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -198,7 +198,7 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseBody: ${{ steps.changelog.outputs.body }}
-          includeUpdaterJson: true
+          uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           # The overlay adds the staged Companion folder; the base config stays as it is.
           args: ${{ steps.companion.outputs.enabled == 'true' && '--config src-tauri/companion.conf.json' || '' }}
@@ -253,7 +253,7 @@ jobs:
 
       - name: Upload test build artifact (manual dispatch)
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anyleap-test-${{ github.sha }}
           retention-days: 7
