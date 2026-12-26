@@ -1,8 +1,9 @@
 use super::debug_log;
+use super::jitter::{next_rate, JitterBuffer, Stats};
 use super::media_keys;
 use super::protocol::{encode_audio_datagram, AudioDatagram, KvmPacket, Outbound};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,9 +18,6 @@ pub const AUDIO_FRAME_MS: u16 = 5;
 pub const AUDIO_FRAMES_PER_PACKET: usize = 240;
 /// 240 frames * 2 channels * 2 bytes (i16 LE) = 960 bytes per datagram.
 pub const AUDIO_PACKET_BYTES: usize = 960;
-/// ~40 ms jitter buffer target = 8 * 5 ms frames.
-pub const JITTER_TARGET_FRAMES: usize = 8;
-pub const JITTER_MAX_FRAMES: usize = 64;
 /// Digital silence threshold for runtime silence guard (16-bit PCM normalized).
 pub const CAPTURE_SILENCE_THRESHOLD: f32 = 0.0005;
 /// Continuous mismatch window (~1 s) before muting falls back to endpoint loopback.
@@ -321,145 +319,92 @@ pub fn compute_pcm16_peak(pcm: &[u8]) -> f32 {
     (max_abs as f32 / 32768.0).clamp(0.0, 1.0)
 }
 
-/// Sequence-ordered jitter buffer for fixed 5 ms (960-byte) PCM frames.
-/// Target playout buffer is `target_frames` (~40 ms at 8 frames).
-/// On packet loss: repeats the previous played frame once, then outputs silence.
-#[derive(Debug)]
-pub struct JitterBuffer {
-    target_frames: usize,
-    max_frames: usize,
-    frames: BTreeMap<i64, Vec<u8>>,
-    anchor_seq: Option<u32>,
-    next_rel: i64,
-    primed: bool,
-    waited_pops: usize,
-    last_frame: Option<Vec<u8>>,
-    repeated_once: bool,
-    consecutive_misses: usize,
+/// Shorter than this is the normal wait between two packets.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(30);
+
+/// Makes `seq` stand for time: the capture sends nothing while nothing plays.
+#[derive(Debug, Default)]
+pub struct PauseClock {
+    last_sound: Option<Instant>,
+    was_empty: bool,
 }
 
-impl Default for JitterBuffer {
-    fn default() -> Self {
-        Self::new(JITTER_TARGET_FRAMES, JITTER_MAX_FRAMES)
-    }
-}
-
-impl JitterBuffer {
-    pub fn new(target_frames: usize, max_frames: usize) -> Self {
-        Self {
-            target_frames: target_frames.max(1),
-            max_frames: max_frames.max(target_frames.max(1) * 2),
-            frames: BTreeMap::new(),
-            anchor_seq: None,
-            next_rel: 0,
-            primed: false,
-            waited_pops: 0,
-            last_frame: None,
-            repeated_once: false,
-            consecutive_misses: 0,
+impl PauseClock {
+    /// Told of every poll round with the sound read in it (zero for nothing or
+    /// only silence). Returns how many frames to add to `seq` before sending.
+    pub fn round(&mut self, now: Instant, read: Duration) -> u32 {
+        if read.is_zero() {
+            self.was_empty = true;
+            return 0;
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.frames.clear();
-        self.anchor_seq = None;
-        self.next_rel = 0;
-        self.primed = false;
-        self.waited_pops = 0;
-        self.last_frame = None;
-        self.repeated_once = false;
-        self.consecutive_misses = 0;
-    }
-
-    pub fn push(&mut self, seq: u32, pcm: Vec<u8>) {
-        if pcm.is_empty() {
-            return;
-        }
-        let Some(anchor) = self.anchor_seq else {
-            self.anchor_seq = Some(seq);
-            self.frames.insert(0, pcm);
-            return;
+        let after_empty = std::mem::take(&mut self.was_empty);
+        let Some(last) = self.last_sound.replace(now) else {
+            return 0;
         };
-
-        if !self.primed {
-            let rel = seq.wrapping_sub(anchor) as i32 as i64;
-            if rel.unsigned_abs() as usize > self.max_frames {
-                self.clear();
-                self.anchor_seq = Some(seq);
-                self.frames.insert(0, pcm);
-                return;
-            }
-            self.frames.insert(rel, pcm);
-            while self.frames.len() > self.max_frames {
-                self.frames.pop_first();
-            }
-            return;
+        // Without the sound read now: a thread that slept is no pause.
+        let pause = now.saturating_duration_since(last).saturating_sub(read);
+        if !after_empty || pause < SHORTEST_PAUSE {
+            return 0;
         }
+        let frame = u128::from(AUDIO_FRAME_MS) * 1000;
+        ((pause.as_micros() + frame / 2) / frame) as u32
+    }
+}
 
-        let expected_seq = anchor.wrapping_add(self.next_rel as u32);
-        let offset = seq.wrapping_sub(expected_seq) as i32 as i64;
-        if offset < 0 {
-            // Arrived too late (already played or concealed).
-            return;
-        }
-        if offset >= self.max_frames as i64 {
-            // Discontinuity / sequence jump: reset and re-prime at the new sequence.
-            self.clear();
-            self.anchor_seq = Some(seq);
-            self.frames.insert(0, pcm);
-            return;
-        }
-        let rel = self.next_rel + offset;
-        self.frames.insert(rel, pcm);
-
-        while self.frames.len() > self.max_frames {
-            if let Some((&k, _)) = self.frames.first_key_value() {
-                self.frames.remove(&k);
-                if k >= self.next_rel {
-                    self.next_rel = k + 1;
-                }
-            }
+/// Opens the playback stream, with speed control where the device has it.
+/// `open` makes and initializes a new client; `true` asks for rate adjustment.
+pub fn open_with_rate<C, S>(
+    mut open: impl FnMut(bool) -> Option<C>,
+    service: impl FnOnce(&C) -> Option<S>,
+) -> Option<(C, Option<S>)> {
+    if let Some(client) = open(true) {
+        if let Some(service) = service(&client) {
+            return Some((client, Some(service)));
         }
     }
+    open(false).map(|client| (client, None))
+}
 
-    pub fn pop(&mut self) -> Vec<u8> {
-        if !self.primed {
-            if self.frames.is_empty() {
-                self.waited_pops = 0;
-                return vec![0u8; AUDIO_PACKET_BYTES];
-            }
-            if self.frames.len() >= self.target_frames || self.waited_pops >= self.target_frames {
-                self.primed = true;
-                self.next_rel = *self.frames.keys().next().unwrap_or(&0);
-            } else {
-                self.waited_pops += 1;
-                return vec![0u8; AUDIO_PACKET_BYTES];
-            }
-        }
-
-        if let Some(frame) = self.frames.remove(&self.next_rel) {
-            self.next_rel += 1;
-            self.consecutive_misses = 0;
-            self.repeated_once = false;
-            self.last_frame = Some(frame.clone());
-            return frame;
-        }
-
-        self.next_rel += 1;
-        self.consecutive_misses += 1;
-
-        if !self.repeated_once {
-            if let Some(ref last) = self.last_frame {
-                self.repeated_once = true;
-                return last.clone();
-            }
-        }
-
-        if self.consecutive_misses >= self.max_frames {
-            self.clear();
-        }
-        vec![0u8; AUDIO_PACKET_BYTES]
+/// The debug log line of the Main PC, if anything happened.
+pub fn main_stats_line(
+    stats: &Stats,
+    last_target_ms: u32,
+    recv_lagged: u32,
+    speed: Option<f32>,
+) -> Option<String> {
+    let Stats {
+        gaps,
+        gap_ms,
+        late,
+        lost,
+        skipped,
+        target_ms,
+        fill_ms,
+    } = *stats;
+    if gaps + late + lost + skipped + recv_lagged == 0 && target_ms == last_target_ms {
+        return None;
     }
+    let speed = speed.map_or_else(|| "step".to_string(), |speed| format!("{speed:.4}"));
+    Some(format!(
+        "AUDIO_STATS side=main gaps={gaps} gap_ms={gap_ms} late={late} lost={lost} \
+         skipped={skipped} lagged={recv_lagged} target_ms={target_ms} fill_ms={fill_ms} \
+         speed={speed}"
+    ))
+}
+
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+/// Dropped inside a PC since the last stats line: without these, such a loss
+/// looks like one on the network.
+pub static SEND_FAILED: AtomicU32 = AtomicU32::new(0);
+pub static SEND_LAGGED: AtomicU32 = AtomicU32::new(0);
+pub static RECV_LAGGED: AtomicU32 = AtomicU32::new(0);
+
+pub fn count_lagged(counter: &AtomicU32, dropped: u64) {
+    counter.fetch_add(
+        u32::try_from(dropped).unwrap_or(u32::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 type AudioStateEmitter = Arc<dyn Fn(AudioStatePayload) + Send + Sync>;
@@ -503,7 +448,7 @@ impl AudioController {
             client_packet_tx: Mutex::new(None),
             linked_outgoing_tx: Mutex::new(None),
             emitter: Mutex::new(None),
-            jitter_buffer: Arc::new(Mutex::new(JitterBuffer::default())),
+            jitter_buffer: Arc::new(Mutex::new(JitterBuffer::new())),
             playback_stop: Mutex::new(None),
             capture_stop: Mutex::new(None),
             capture_gen: Arc::new(AtomicU64::new(0)),
@@ -606,6 +551,10 @@ pub fn set_audio_settings(
             ensure_main_playback_started();
             let was_started = c.sent_audio_start.swap(true, Ordering::AcqRel);
             if !was_started || prev_mute != mute_linked_while_bridging {
+                // The capture over there starts again at `seq` 0.
+                if let Ok(mut jb) = c.jitter_buffer.lock() {
+                    jb.clear();
+                }
                 let _ = pkt_tx.try_send(KvmPacket::AudioStart {
                     sample_rate: AUDIO_SAMPLE_RATE,
                     channels: AUDIO_CHANNELS,
@@ -688,7 +637,7 @@ pub fn on_main_audio_datagram(dg: AudioDatagram) {
         return;
     }
     if let Ok(mut jb) = c.jitter_buffer.lock() {
-        jb.push(dg.seq, dg.pcm);
+        jb.push(dg.seq, dg.pcm, Instant::now());
     }
 }
 
@@ -933,7 +882,8 @@ mod wasapi {
     };
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+        GetCurrentProcessId, SetEvent, WaitForSingleObject,
     };
     use windows::Win32::System::Variant::VT_BLOB;
 
@@ -952,6 +902,98 @@ mod wasapi {
         fn drop(&mut self) {
             if self.0 {
                 unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// The calling thread's place with the multimedia scheduler.
+    struct MmcssGuard(HANDLE);
+    impl MmcssGuard {
+        unsafe fn pro_audio() -> Option<Self> {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            let mut task_index = 0u32;
+            match AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task_index) {
+                Ok(handle) => Some(Self(handle)),
+                Err(e) => {
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        debug_log::note(|| format!("AUDIO_THREAD_PRIORITY err={e}"));
+                    }
+                    None
+                }
+            }
+        }
+    }
+    impl Drop for MmcssGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.0);
+            }
+        }
+    }
+
+    struct ClockAdjust(IAudioClockAdjustment);
+    // SAFETY: both threads are in the multithreaded apartment.
+    unsafe impl Send for ClockAdjust {}
+    impl ClockAdjust {
+        unsafe fn set_rate(&self, hz: f32) -> windows::core::Result<()> {
+            self.0.SetSampleRate(hz)
+        }
+    }
+
+    /// Windows refuses `SetSampleRate` on a real-time thread, so this ordinary
+    /// one makes the call with what the playback thread leaves in `speed`.
+    struct RateThread {
+        speed: Arc<AtomicU32>,
+        refused: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RateThread {
+        fn start(adjust: ClockAdjust) -> Self {
+            let speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+            let refused = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (wanted, failed, end) = (speed.clone(), refused.clone(), stop.clone());
+            let handle = std::thread::spawn(move || unsafe {
+                let _com = ComGuard::init();
+                let mut applied = AUDIO_SAMPLE_RATE as f32;
+                let mut set_at = Instant::now();
+                while !end.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_secs(1));
+                    if end.load(Ordering::Acquire) || set_at.elapsed() < Duration::from_secs(1) {
+                        continue;
+                    }
+                    let speed = f32::from_bits(wanted.load(Ordering::Relaxed));
+                    let Some(hz) = next_rate(applied, speed) else {
+                        continue;
+                    };
+                    set_at = Instant::now();
+                    match adjust.set_rate(hz) {
+                        Ok(()) => applied = hz,
+                        Err(e) => {
+                            debug_log::note(|| format!("AUDIO_PLAYBACK_RATE err={e}"));
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            });
+            Self {
+                speed,
+                refused,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for RateThread {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.thread().unpark();
+                let _ = handle.join();
             }
         }
     }
@@ -1235,6 +1277,7 @@ mod wasapi {
     ) {
         unsafe {
             let _com = ComGuard::init();
+            let _priority = MmcssGuard::pro_audio();
             let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
@@ -1245,9 +1288,14 @@ mod wasapi {
 
             let our_pid = GetCurrentProcessId();
             let mut seq: u32 = 0;
+            let mut pause_clock = PauseClock::default();
+            // The frames of one poll round, sent once the round is read.
+            let mut round_pcm: Vec<u8> = Vec::with_capacity(AUDIO_PACKET_BYTES * 8);
             let mut resampler = ResamplerState::new();
             let mut pcm_accum: Vec<u8> = Vec::with_capacity(AUDIO_PACKET_BYTES * 4);
             let epoch = Instant::now();
+            let mut capture_gaps = 0u32;
+            let mut last_stats = Instant::now();
 
             while !stop.load(Ordering::Acquire) {
                 let want_process_loopback =
@@ -1467,6 +1515,7 @@ mod wasapi {
                     }
 
                     let mut invalidated = false;
+                    let mut read_frames = 0u64;
                     loop {
                         let pkt_size = match capture_client.GetNextPacketSize() {
                             Ok(n) => n,
@@ -1497,6 +1546,9 @@ mod wasapi {
                             break;
                         }
 
+                        if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
+                            capture_gaps += 1;
+                        }
                         if num_frames > 0 {
                             let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG) != 0
                                 || data_ptr.is_null();
@@ -1514,6 +1566,7 @@ mod wasapi {
                                 }
                             } else {
                                 trailing_silent_frames = 0;
+                                read_frames += u64::from(num_frames);
                                 let bytes_per_sample = (mix_desc.bits_per_sample / 8) as usize;
                                 let block_align =
                                     bytes_per_sample.saturating_mul(mix_desc.channels as usize);
@@ -1541,10 +1594,7 @@ mod wasapi {
                                 if pk > silence_guard_pcm_peak {
                                     silence_guard_pcm_peak = pk;
                                 }
-                                if let Some(dg) = encode_audio_datagram(seq, &frame) {
-                                    let _ = audio_out_tx.send(bytes::Bytes::from(dg));
-                                    seq = seq.wrapping_add(1);
-                                }
+                                round_pcm.extend_from_slice(&frame);
                             }
                         }
 
@@ -1553,6 +1603,33 @@ mod wasapi {
                                 invalidated = true;
                             }
                             break;
+                        }
+                    }
+
+                    let read = Duration::from_micros(
+                        read_frames * 1_000_000 / u64::from(mix_desc.sample_rate.max(1)),
+                    );
+                    seq = seq.wrapping_add(pause_clock.round(Instant::now(), read));
+                    for frame in round_pcm.as_chunks::<AUDIO_PACKET_BYTES>().0 {
+                        if let Some(dg) = encode_audio_datagram(seq, frame) {
+                            let _ = audio_out_tx.send(bytes::Bytes::from(dg));
+                            seq = seq.wrapping_add(1);
+                        }
+                    }
+                    round_pcm.clear();
+
+                    if last_stats.elapsed() >= STATS_EVERY {
+                        last_stats = Instant::now();
+                        let gaps = std::mem::take(&mut capture_gaps);
+                        let send_failed = SEND_FAILED.swap(0, Ordering::Relaxed);
+                        let lagged = SEND_LAGGED.swap(0, Ordering::Relaxed);
+                        if gaps > 0 || send_failed > 0 || lagged > 0 {
+                            debug_log::note_unflushed(|| {
+                                format!(
+                                    "AUDIO_STATS side=linked capture_gaps={gaps} \
+                                     send_failed={send_failed} lagged={lagged}"
+                                )
+                            });
                         }
                     }
 
@@ -1610,6 +1687,7 @@ mod wasapi {
     ) {
         unsafe {
             let _com = ComGuard::init();
+            let _priority = MmcssGuard::pro_audio();
             let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
@@ -1617,6 +1695,12 @@ mod wasapi {
                 emit_audio_state(false, 0.0);
                 return;
             };
+
+            let mut last_stats = Instant::now();
+            let mut logged_target = jitter_buf
+                .lock()
+                .map(|mut jb| jb.take_stats().target_ms)
+                .unwrap_or_default();
 
             let target_fmt = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -1633,27 +1717,33 @@ mod wasapi {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 };
-                let Ok(audio_client): windows::core::Result<IAudioClient> =
-                    device.Activate(CLSCTX_ALL, None)
-                else {
+                let opened = open_with_rate(
+                    |rate_adjust| {
+                        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+                        let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        if rate_adjust {
+                            flags |= AUDCLNT_STREAMFLAGS_RATEADJUST;
+                        }
+                        client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                flags,
+                                200_000, // 20 ms shared-mode buffer
+                                0,
+                                &target_fmt,
+                                None,
+                            )
+                            .ok()?;
+                        Some(client)
+                    },
+                    |client| client.GetService::<IAudioClockAdjustment>().ok(),
+                );
+                let Some((audio_client, adjust)) = opened else {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 };
-
-                let init_res = audio_client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    200_000, // 20 ms shared-mode buffer
-                    0,
-                    &target_fmt,
-                    None,
-                );
-                if init_res.is_err() {
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
 
                 let Ok(ev) = CreateEventW(None, false, false, None) else {
                     std::thread::sleep(Duration::from_millis(250));
@@ -1675,6 +1765,17 @@ mod wasapi {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 };
+
+                // Declared after the client, so it ends before the client does.
+                let rate = adjust.map(|adjust| RateThread::start(ClockAdjust(adjust)));
+                debug_log::note(|| {
+                    let way = if rate.is_some() { "rate" } else { "step" };
+                    format!("AUDIO_PLAYBACK_SPEED way={way}")
+                });
+                if let Ok(mut jb) = jitter_buf.lock() {
+                    jb.clear();
+                    jb.set_step_mode(rate.is_none());
+                }
 
                 if audio_client.Start().is_err() {
                     std::thread::sleep(Duration::from_millis(250));
@@ -1729,7 +1830,7 @@ mod wasapi {
                     let vol = controller().audio_volume.load(Ordering::Acquire);
                     while pending_pcm.len() < needed_bytes {
                         let mut frame = if let Ok(mut jb) = jitter_buf.lock() {
-                            jb.pop()
+                            jb.pop(Instant::now())
                         } else {
                             vec![0u8; AUDIO_PACKET_BYTES]
                         };
@@ -1739,6 +1840,34 @@ mod wasapi {
                             peak_window = pk;
                         }
                         pending_pcm.extend(frame);
+                    }
+
+                    let refused = rate
+                        .as_ref()
+                        .is_some_and(|r| r.refused.load(Ordering::Acquire));
+                    let stats_due = last_stats.elapsed() >= STATS_EVERY;
+                    let mut speed = 1.0;
+                    let mut stats = None;
+                    if let Ok(mut jb) = jitter_buf.lock() {
+                        if refused {
+                            jb.set_step_mode(true);
+                        }
+                        speed = jb.speed();
+                        if stats_due {
+                            stats = Some(jb.take_stats());
+                        }
+                    }
+                    if let Some(rate) = &rate {
+                        rate.speed.store(speed.to_bits(), Ordering::Relaxed);
+                    }
+                    if let Some(stats) = stats {
+                        last_stats = Instant::now();
+                        let lagged = RECV_LAGGED.swap(0, Ordering::Relaxed);
+                        let shown = (rate.is_some() && !refused).then_some(speed);
+                        if let Some(line) = main_stats_line(&stats, logged_target, lagged, shown) {
+                            logged_target = stats.target_ms;
+                            debug_log::note_unflushed(|| line);
+                        }
                     }
 
                     match render_client.GetBuffer(available) {
@@ -1880,71 +2009,94 @@ mod wasapi {
 mod tests {
     use super::*;
 
-    fn test_frame(tag: u8) -> Vec<u8> {
-        vec![tag; AUDIO_PACKET_BYTES]
+    /// Runs `(at_ms, read_ms)` rounds and returns the frames added in all.
+    fn added(rounds: impl IntoIterator<Item = (u64, u64)>) -> u32 {
+        let (mut clock, start) = (PauseClock::default(), Instant::now());
+        rounds
+            .into_iter()
+            .map(|(at, read)| {
+                clock.round(
+                    start + Duration::from_millis(at),
+                    Duration::from_millis(read),
+                )
+            })
+            .sum()
     }
 
     #[test]
-    fn jitter_buffer_primes_at_40ms_and_reorders_out_of_order_frames() {
-        let mut jb = JitterBuffer::new(JITTER_TARGET_FRAMES, JITTER_MAX_FRAMES);
-
-        // Push 8 frames (40 ms) out of order: 0, 2, 1, 5, 3, 4, 7, 6
-        for seq in [0u32, 2, 1, 5, 3, 4, 7, 6] {
-            jb.push(seq, test_frame((seq + 1) as u8));
-        }
-
-        for expected in 1u8..=8 {
-            let out = jb.pop();
-            assert_eq!(out.len(), AUDIO_PACKET_BYTES);
-            assert_eq!(out[0], expected);
-        }
+    fn a_pause_of_300_ms_moves_seq_on() {
+        let sound = (0..=10).map(|i| (i * 10, 10));
+        let nothing = (11..=40).map(|i| (i * 10, 0));
+        let frames = added(sound.chain(nothing).chain([(410, 10), (420, 10)]));
+        assert!((58..=60).contains(&frames), "{frames}");
     }
 
     #[test]
-    fn jitter_buffer_waits_for_target_delay_before_priming() {
-        let mut jb = JitterBuffer::new(4, 16);
-        jb.push(0, test_frame(11));
-        jb.push(1, test_frame(22));
-        // Fewer than 4 frames and fewer than 4 pop ticks -> outputs silence while priming
-        for _ in 0..4 {
-            assert!(jb.pop().iter().all(|&b| b == 0));
-        }
-        // After 4 pop ticks (~target delay), playout begins with seq 0 then seq 1
-        assert_eq!(jb.pop()[0], 11);
-        assert_eq!(jb.pop()[0], 22);
+    fn empty_polls_between_packets_are_no_pause() {
+        assert_eq!(
+            added((0..200).map(|i| (i * 5, if i % 2 == 0 { 10 } else { 0 }))),
+            0
+        );
     }
 
     #[test]
-    fn jitter_buffer_loss_repeats_last_frame_once_then_silence() {
-        let mut jb = JitterBuffer::new(2, 16);
-        jb.push(0, test_frame(77));
-        jb.push(1, test_frame(88));
-        // seq 2 and 3 are lost; seq 4 arrives
-        jb.push(4, test_frame(99));
-
-        assert_eq!(jb.pop()[0], 77); // seq 0
-        assert_eq!(jb.pop()[0], 88); // seq 1
-                                     // seq 2 missing -> repeat last frame (88) ONCE
-        assert_eq!(jb.pop()[0], 88);
-        // seq 3 missing -> silence
-        assert!(jb.pop().iter().all(|&b| b == 0));
-        // seq 4 arrives and plays normally
-        assert_eq!(jb.pop()[0], 99);
+    fn a_thread_that_slept_is_no_pause() {
+        assert_eq!(added([(0, 10), (60, 60)]), 0);
+        assert_eq!(added([(0, 10), (5, 0), (65, 60)]), 0);
     }
 
     #[test]
-    fn jitter_buffer_handles_u32_wraparound() {
-        let mut jb = JitterBuffer::new(4, 16);
-        let seqs = [u32::MAX - 1, u32::MAX, 0, 1];
-        // Deliver slightly out of order across wraparound boundary
-        jb.push(seqs[0], test_frame(1));
-        jb.push(seqs[2], test_frame(3));
-        jb.push(seqs[1], test_frame(2));
-        jb.push(seqs[3], test_frame(4));
+    fn a_stream_starts_without_a_jump() {
+        assert_eq!(added([(0, 0), (500, 0), (1000, 10), (1010, 10)]), 0);
+    }
 
-        for expected in 1u8..=4 {
-            assert_eq!(jb.pop()[0], expected);
-        }
+    /// The calls made, and which client and service came out.
+    fn opened(flag_ok: bool, service_ok: bool) -> (Vec<bool>, Option<(bool, bool)>) {
+        let mut calls = Vec::new();
+        let result = open_with_rate(
+            |rate| {
+                calls.push(rate);
+                (!rate || flag_ok).then_some(rate)
+            },
+            |_| service_ok.then_some(()),
+        );
+        (
+            calls,
+            result.map(|(client, service)| (client, service.is_some())),
+        )
+    }
+
+    #[test]
+    fn speed_control_is_used_only_when_flag_and_service_are_there() {
+        assert_eq!(opened(true, true), (vec![true], Some((true, true))));
+        assert_eq!(
+            opened(false, true),
+            (vec![true, false], Some((false, false)))
+        );
+        assert_eq!(
+            opened(true, false),
+            (vec![true, false], Some((false, false)))
+        );
+    }
+
+    #[test]
+    fn the_stats_line_is_written_only_when_something_happened() {
+        let calm = Stats {
+            target_ms: 40,
+            fill_ms: 38,
+            ..Stats::default()
+        };
+        assert_eq!(main_stats_line(&calm, 40, 0, Some(1.0)), None);
+        let line = main_stats_line(&calm, 45, 0, None).expect("the target changed");
+        assert!(line.starts_with("AUDIO_STATS side=main gaps=0 "), "{line}");
+        assert!(line.contains("speed=step"), "{line}");
+        let lost = Stats { lost: 2, ..calm };
+        let line = main_stats_line(&lost, 40, 0, Some(1.001)).expect("loss");
+        assert!(
+            line.contains("lost=2") && line.contains("speed=1.0010"),
+            "{line}"
+        );
+        assert!(main_stats_line(&calm, 40, 3, Some(1.0)).is_some());
     }
 
     #[test]

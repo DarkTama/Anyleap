@@ -646,9 +646,14 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
             loop {
                 match audio_out_rx.recv().await {
                     Ok(dg) => {
-                        let _ = audio_dg_conn.send_datagram(dg);
+                        if audio_dg_conn.send_datagram(dg).is_err() {
+                            super::audio::SEND_FAILED
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        super::audio::count_lagged(&super::audio::SEND_LAGGED, n);
+                    }
                     Err(_) => break,
                 }
             }
@@ -2248,9 +2253,8 @@ mod tests {
     // --- SPEC-25b ---
     #[tokio::test]
     async fn loopback_audio_start_and_audio_datagrams() {
-        use crate::kvm::audio::{
-            JitterBuffer, AUDIO_PACKET_BYTES, JITTER_MAX_FRAMES, JITTER_TARGET_FRAMES,
-        };
+        use crate::kvm::audio::AUDIO_PACKET_BYTES;
+        use crate::kvm::jitter::JitterBuffer;
         use crate::kvm::protocol::encode_audio_datagram;
 
         let r = rig("audio-25b").await;
@@ -2325,17 +2329,17 @@ mod tests {
             r.srv.audio_out_tx.send(bytes::Bytes::from(dg)).unwrap();
         }
 
-        let mut jb = JitterBuffer::new(JITTER_TARGET_FRAMES, JITTER_MAX_FRAMES);
+        let mut jb = JitterBuffer::new();
         for _ in 0..8 {
             let dg = timeout(Duration::from_secs(3), cli_audio_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(dg.pcm.len(), AUDIO_PACKET_BYTES);
-            jb.push(dg.seq, dg.pcm);
+            jb.push(dg.seq, dg.pcm, std::time::Instant::now());
         }
         for seq in 0u8..8 {
-            let out = jb.pop();
+            let out = jb.pop(std::time::Instant::now());
             assert_eq!(out[0], seq + 10);
         }
 

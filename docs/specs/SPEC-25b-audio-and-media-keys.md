@@ -19,9 +19,9 @@ Extend AnyLeap's Continuity experience (Windows-only, building on SPEC-19 QUIC a
 - Starts/stops on `AudioStart` / `AudioStop` packets, peer disconnect, or server stop, and automatically follows Windows default render device changes (via periodic default endpoint ID check and `AUDCLNT_E_DEVICE_INVALIDATED` recovery).
 
 ### Playback & Jitter Buffer (Main PC)
-- Receives audio datagrams on the QUIC client (`KvmClientHandle`) and feeds them into a sequence-ordered **~40 ms jitter buffer** (target depth: 8 × 5 ms frames).
+- Receives audio datagrams on the QUIC client (`KvmClientHandle`) and feeds them into a sequence-ordered jitter buffer whose target starts at 40 ms and adapts up to 150 ms. Pauses, clock differences, late and lost frames are handled as in [SPEC-39](SPEC-39-audio-bridge-without-dropouts.md) (`seq` stands for time, the playback speed follows the buffer's fill).
 - Handles out-of-order datagram arrival and `u32` sequence wraparound.
-- **Packet loss concealment:** On a missing frame, repeats the last played frame once, then outputs silence (`0` PCM) for subsequent consecutive losses until frames resume.
+- **Packet loss concealment:** On a missing frame, repeats the last played frame once, then outputs silence (`0` PCM). An empty buffer waits instead of counting on (SPEC-39).
 - Scales PCM samples in software by `audioVolume` (`0..=100%`) and writes to the Windows default render endpoint in shared mode (`AUDCLNT_SHAREMODE_SHARED | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`), letting the Windows Audio Engine blend bridged audio with local Main PC audio.
 - Auto-follows Windows default render device changes, starts/stops cleanly on settings toggle and link/unlink, and emits `kvm-audio-state { streaming, level }`.
 
