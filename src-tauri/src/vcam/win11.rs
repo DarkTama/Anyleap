@@ -171,7 +171,8 @@ pub fn probe_vcam_enumerable() -> bool {
                                     len as usize,
                                 ));
                                 CoTaskMemFree(Some(pwstr.0 as *const _));
-                                if name.trim_end_matches('\0') == VCAM_FRIENDLY_NAME {
+                                // Windows appends " (Windows Virtual Camera)" to the name.
+                                if name.starts_with(VCAM_FRIENDLY_NAME) {
                                     found = true;
                                 }
                             }
