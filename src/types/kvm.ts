@@ -150,6 +150,56 @@ export interface KvmSettingsConfig {
   continuityOpenOnLinkedMenu: boolean;
 }
 
+export interface AutoLinkPref {
+  enabled: boolean;
+  lastLinked: number;
+}
+
+export type AutoLinkPrefs = Record<string, AutoLinkPref>;
+
+export interface SavedLayout {
+  main: string;
+  peer: string;
+  x: number;
+  y: number;
+  side: EdgeSide;
+}
+
+export interface KvmPrefs {
+  version: number;
+  placement: EdgeSide;
+  autoLink: AutoLinkPrefs;
+  layouts: Record<string, SavedLayout[]>;
+  settings: KvmSettingsConfig;
+  allowControl: boolean;
+}
+
+export interface KvmRawPrefs {
+  settings: string | null;
+  allowControl: string | null;
+  placement: string | null;
+  autoLink: string | null;
+  layouts: string | null;
+}
+
+export interface KvmPrefsReply {
+  prefs: KvmPrefs | null;
+  restored: boolean;
+  startError: string | null;
+}
+
+/** SPEC-38: the link as Rust holds it. */
+export interface KvmSnapshot {
+  prefs: KvmPrefs | null;
+  topology: TopologyConfig;
+  /** The PC an automatic try is dialling. */
+  linking: string | null;
+  autoLinkBlocked: Record<string, string>;
+  layoutNotice: string | null;
+  /** A layout or automatic link that could not be saved. */
+  saveError: string | null;
+}
+
 export type TransferKind = "drag" | "clip" | "open" | "file";
 
 export type TransferProgressState =

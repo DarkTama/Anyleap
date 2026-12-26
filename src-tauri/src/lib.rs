@@ -24,7 +24,7 @@ mod wheel_swipe;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Listener, Manager};
 
 /// Asks the WebView to hold less memory while its window is hidden. Its scripts keep running,
 /// so the background work in the main window goes on. An older WebView2 runtime stays as it is.
@@ -104,6 +104,8 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
+        .manage(kvm::prefs::PrefsState::default())
+        .manage(kvm::link_engine::Engine::default())
         .manage(vcam::VcamState::default())
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
@@ -157,34 +159,36 @@ pub fn run() {
             kvm::commands::kvm_start_server,
             kvm::commands::kvm_stop_server,
             kvm::commands::kvm_set_allow_control,
+            kvm::prefs::kvm_prefs,
+            kvm::prefs::kvm_prefs_import,
+            kvm::prefs::kvm_update_settings,
             kvm::commands::kvm_get_discovered_peers,
             kvm::commands::kvm_pair_peer,
             kvm::commands::kvm_list_trusted,
             kvm::commands::kvm_forget_peer,
-            kvm::commands::kvm_connect_peer,
-            kvm::commands::kvm_disconnect_peer,
+            kvm::commands::kvm_link,
+            kvm::commands::kvm_unlink,
+            kvm::commands::kvm_set_auto_link,
+            kvm::commands::kvm_set_layout,
+            kvm::commands::kvm_state,
+            kvm::commands::kvm_set_pairing_open,
+            kvm::commands::kvm_dismiss_layout_notice,
             kvm::commands::kvm_send_file,
-            kvm::commands::kvm_update_topology,
             kvm::commands::kvm_emergency_release,
-            kvm::commands::kvm_set_debug_log,
             kvm::commands::kvm_get_debug_log_path,
             kvm::commands::kvm_open_debug_log_folder,
             kvm::commands::kvm_delete_debug_logs,
             kvm::commands::open_app_data_folder,
             kvm::commands::kvm_debug_note,
-            kvm::clipboard::kvm_set_sync_settings,
             // --- SPEC-25c ---
-            kvm::commands::kvm_set_session_settings,
             kvm::commands::kvm_open_url_on_linked,
             kvm::commands::kvm_open_file_on_linked,
             kvm::commands::kvm_cancel_transfer,
             // --- end SPEC-25c ---
             // --- SPEC-25b ---
-            kvm::commands::kvm_set_audio_settings,
             kvm::commands::kvm_get_audio_state,
             // --- /SPEC-25b ---
             // --- SPEC-25a ---
-            kvm::dragdrop::kvm_set_files_settings,
             kvm::commands::kvm_fetch_clip,
             // --- end SPEC-25a ---
             // --- SPEC-27a ---
@@ -317,18 +321,53 @@ pub fn run() {
             }
             // --- end SPEC-25c ---
 
-            // SPEC-37: paces the automatic link. WebView timers slow to once a minute
-            // while the window is hidden in the tray; events are not slowed.
+            // SPEC-38: the other PC's user ended the link, so no automatic try.
+            let unlinked_app = app.handle().clone();
+            app.listen_any("kvm-peer-unlinked", move |event| {
+                if let Ok(id) = serde_json::from_str::<String>(event.payload()) {
+                    unlinked_app
+                        .state::<kvm::link_engine::Engine>()
+                        .mark_unlinked(&id);
+                }
+            });
+            // SPEC-38: after a change of the link, the window gets the newest snapshot.
+            let state_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let host = kvm::commands::AppHost(state_app.clone());
+                let engine = state_app.state::<kvm::link_engine::Engine>();
+                loop {
+                    engine.changed.notified().await;
+                    let _ = state_app.emit("kvm-state", kvm::link_engine::snapshot(&engine, &host));
+                }
+            });
+
+            // SPEC-38: the automatic link and monitor changes, every 2 s, also while the
+            // window is hidden in the tray.
             let tick_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut monitors = kvm::monitors::get_local_monitors();
                 loop {
+                    // The link settings are in use before the window has loaded. On the
+                    // first start the window brings them over; after a read error this
+                    // tries again.
+                    if !kvm::prefs::applied(&tick_app) {
+                        kvm::prefs::apply_once(&tick_app).await;
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let now = kvm::monitors::get_local_monitors();
                     if kvm::monitors::layout_changed(&mut monitors, now) {
                         let _ = tick_app.emit("kvm-monitors-changed", ());
                     }
-                    let _ = tick_app.emit("kvm-tick", ());
+                    // Not awaited: a dial must not hold the loop. Ticks do not overlap.
+                    let app = tick_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if !kvm::prefs::applied(&app) {
+                            return;
+                        }
+                        let engine = app.state::<kvm::link_engine::Engine>();
+                        let host = kvm::commands::AppHost(app.clone());
+                        kvm::link_engine::tick(&engine, &host).await;
+                    });
                 }
             });
 
@@ -366,6 +405,12 @@ pub fn run() {
             // controls window (or hiding main to tray) must not touch sessions.
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label();
+                // SPEC-38: its PIN dialog went with it.
+                if label == "main" {
+                    window
+                        .state::<kvm::link_engine::Engine>()
+                        .set_pairing_open(false);
+                }
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app

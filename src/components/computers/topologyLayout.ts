@@ -225,14 +225,6 @@ export function normalizeMonitors(
   ];
 }
 
-export function monitorLayoutSignature(monitors: MonitorDisplay[] | undefined): string {
-  if (!monitors || monitors.length === 0) return "";
-  return monitors
-    .map((m) => `${m.device_name || m.id}:${m.x},${m.y},${m.width}x${m.height}`)
-    .sort()
-    .join("|");
-}
-
 function rectsStrictlyOverlap(a: ScreenRect, b: ScreenRect): boolean {
   if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) {
     return false;

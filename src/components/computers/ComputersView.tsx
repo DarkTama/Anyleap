@@ -20,7 +20,6 @@ import {
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { DiscoveredPeer } from "@/types/kvm";
 import { useKvmStore } from "@/stores/kvmStore";
-import { kvmSetSyncSettings } from "@/services/kvmService";
 import { TopologyCanvas } from "./TopologyCanvas";
 import { PairingPinModal } from "./PairingPinModal";
 import { getComputerRole, getVisibleSections } from "./topologyLayout";
@@ -62,9 +61,6 @@ export function ComputersView() {
   const [manualIp, setManualIp] = useState("");
 
   useEffect(() => {
-    const { syncClipboardText, syncClipboardImage } = useKvmStore.getState().settings;
-    // Retired file gate (SPEC-28 §9.3): always on.
-    void kvmSetSyncSettings(syncClipboardText, syncClipboardImage, true).catch(() => {});
     void init();
     void refreshDiscovered();
     void refreshTrusted();
