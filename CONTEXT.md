@@ -22,8 +22,8 @@ A software-defined keyboard, video, and mouse multiplexer that allows a single p
 | **Linked PC** | Receiver (`kvm.server`, `injector`, `role: "linked"`) | PC being controlled; runs QUIC server and injects received input. |
 | **Allow other PCs to control this PC** | `allow_control`, `kvm_set_allow_control`, `is_host_running` | Starts/stops the QUIC receiver server independently of any outgoing Main PC controller link. |
 | **Pairing code** | `security_pin`, `pin` | 6-digit one-time code required only on first link before the peer's certificate fingerprint is pinned. |
-| **Link** | `kvm_connect_peer`, `kvm_pair_peer` | Establishes the active single-peer link from Main PC to Linked PC. |
-| **Unlink** | `kvm_disconnect_peer` | Role-aware disconnect: closes outgoing client + stops hooks on Main PC, or closes incoming controller sessions on Linked PC. |
+| **Link** | `kvm_link`, `kvm_pair_peer` | Establishes the active single-peer link from Main PC to Linked PC. |
+| **Unlink** | `kvm_unlink` | Role-aware disconnect: closes outgoing client + stops hooks on Main PC, or closes incoming controller sessions on Linked PC. |
 | **Forget** | `kvm_forget_peer` | Removes a peer's pinned fingerprint from `TrustStore` by `computer_id` and closes any active session with it. |
 | **Bring cursor back** | `kvm_emergency_release` | Un-traps the Main PC cursor and sends `EmergencyRelease` / `ReleaseAll`. |
 
@@ -50,8 +50,9 @@ The spatial transition mechanism that lets a cursor move seamlessly between PCs 
 - **Seam (`Seam` / `LinkedSeam`)**: A strictly positive overlapping segment where a Main PC monitor edge touches a Linked PC monitor edge with zero gap and zero overlap. Controller leaps (`CursorEnter`) and receiver returns (`CursorReturn`) trigger only across active seams (with per-seam `dwell_ms` and end-of-seam `deadzone_px`) and carry `target_monitor` (`device_name`) and `along_px` (local pixel coordinate along the target monitor's entry edge). Crossing an uncovered edge clamps inside the local desktop.
 
 ### Saved Layout & Automatic Link (`SPEC-37`)
-- **Saved layout**: the `remote_origin` and side the user chose (drag or preset), kept on the Main PC per Linked PC and per monitor geometry of both PCs (`anyleap_kvm_layouts`, 8 per PC). Device names are not part of the key. Automatic changes never write it.
-- **Automatic link**: the per-PC **Link automatically** choice (`anyleap_kvm_auto_link`). Paced by the backend `kvm-tick` event; it dials a discovered, paired PC through the same path as **Link** and gives way to a link made by hand.
+- **Saved layout**: the `remote_origin` and side the user chose (drag or preset), kept on the Main PC per Linked PC and per monitor geometry of both PCs (`layouts` in the settings file, 8 per PC). Device names are not part of the key. Automatic changes never write it.
+- **Automatic link**: the per-PC **Link automatically** choice (`autoLink` in the settings file). Paced by the 2 s backend loop; it dials a discovered, paired PC through the same path as **Link** and gives way to a link made by hand.
+- **Link engine** (`SPEC-38`, `kvm/link_engine.rs`): the backend code that owns automatic link, the Link button and the screen layout of a live link. The window sends intentions and shows the **link snapshot** (`kvm-state` event, `kvm_state` command).
 - **Unlinked vs lost**: a session ended by a user (the `SessionDisconnect` frame, or the QUIC close reason `unlinked`, `disconnect` or `shutdown`) raises `kvm-peer-unlinked` and stops automatic tries; any other end is a lost link and is retried.
 - **Silent peer**: the other PC sent no datagram for 1.5 s while the cursor is over there (3 s on the controlled PC). The cursor and held keys are released and no leap starts until it answers; the link itself stays until the QUIC idle timeout (`kvm/link_watch.rs`).
 

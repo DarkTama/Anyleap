@@ -135,6 +135,20 @@ describe("TopologyCanvas (SPEC-24)", () => {
     });
   });
 
+  /** The poll after a layout was sent. */
+  function mockRust() {
+    const { status, topology } = useKvmStore.getState();
+    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue(status);
+    vi.spyOn(kvmService, "kvmState").mockResolvedValue({
+      prefs: null,
+      topology,
+      linking: null,
+      autoLinkBlocked: {},
+      layoutNotice: null,
+      saveError: null,
+    });
+  }
+
   afterEach(() => {
     act(() => {
       root.unmount();
@@ -144,11 +158,9 @@ describe("TopologyCanvas (SPEC-24)", () => {
 
   it("renders per-monitor gold seam highlights and updates remote_origin via preset buttons", async () => {
     const updateTopoSpy = vi
-      .spyOn(kvmService, "kvmUpdateTopology")
+      .spyOn(kvmService, "kvmSetLayout")
       .mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue(
-      useKvmStore.getState().status
-    );
+    mockRust();
 
     await act(async () => {
       root.render(<TopologyCanvas />);
@@ -170,17 +182,16 @@ describe("TopologyCanvas (SPEC-24)", () => {
     expect(updateTopoSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         remote_origin: { x: -1920, y: -420 },
-      })
+      }),
+      true
     );
   });
 
   it("supports pointer-capture drag snapping and rejects overlapping drops", async () => {
     const updateTopoSpy = vi
-      .spyOn(kvmService, "kvmUpdateTopology")
+      .spyOn(kvmService, "kvmSetLayout")
       .mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue(
-      useKvmStore.getState().status
-    );
+    mockRust();
 
     await act(async () => {
       root.render(<TopologyCanvas />);
@@ -231,6 +242,7 @@ describe("TopologyCanvas (SPEC-24)", () => {
       });
     });
 
+    vi.spyOn(kvmService, "kvmDismissLayoutNotice").mockResolvedValue(undefined);
     await act(async () => {
       root.render(<TopologyCanvas />);
     });

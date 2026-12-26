@@ -63,6 +63,7 @@ export function TopologyCanvas() {
   const topology = useKvmStore((s) => s.topology);
   const status = useKvmStore((s) => s.status);
   const settings = useKvmStore((s) => s.settings);
+  const placement = useKvmStore((s) => s.placement);
   const cursorPos = useKvmStore((s) => s.cursorPos);
   const monitorChangeNotice = useKvmStore((s) => s.monitorChangeNotice);
   const dismissMonitorChangeNotice = useKvmStore((s) => s.dismissMonitorChangeNotice);
@@ -104,11 +105,8 @@ export function TopologyCanvas() {
   const fallbackSide = useMemo<EdgeSide>(() => {
     if (activeLink?.from_edge) return getLinkEdge(activeLink.from_edge);
     if (status.controller_edge) return getLinkEdge(status.controller_edge);
-    if (typeof localStorage !== "undefined") {
-      return getLinkEdge(localStorage.getItem("anyleap_kvm_placement"));
-    }
-    return "right";
-  }, [activeLink?.from_edge, status.controller_edge]);
+    return placement;
+  }, [activeLink?.from_edge, status.controller_edge, placement]);
 
   const resolvedSavedOrigin = useMemo<Point>(
     () =>
@@ -298,9 +296,6 @@ export function TopologyCanvas() {
     if (!peer) return;
     const presetOrigin = computePresetOrigin(mainMonitors, peerMonitors, side);
     setDraftOrigin(presetOrigin);
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem("anyleap_kvm_placement", side);
-    }
     submitTopology(presetOrigin, side);
   };
 

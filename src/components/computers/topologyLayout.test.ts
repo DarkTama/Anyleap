@@ -499,3 +499,30 @@ describe("SPEC-24 per-monitor seams, snapping, overlap rejection, and presets", 
     expect(direct).toEqual(layout.seamRects);
   });
 });
+
+describe("seams beside a portrait monitor that starts above the primary", () => {
+  const rect = (id: string, x: number, y: number, width: number, height: number) => ({
+    id,
+    device_name: id,
+    x,
+    y,
+    width,
+    height,
+    is_primary: x === 0 && y === 0,
+  });
+  const main = [rect("A", 0, 0, 1920, 1080), rect("B", 1920, -500, 1080, 1920)];
+  const linked = [rect("L", 0, 0, 1920, 1200)];
+
+  it("finds the seam on the tall monitor above the primary", () => {
+    expect(computeSeams(main, linked, { x: 3000, y: -500 })).toEqual([
+      { main_monitor_id: "B", linked_monitor_id: "L", side: "right", start: -500, end: 700 },
+    ]);
+  });
+
+  it("keeps both seams when the other PC touches both monitors", () => {
+    expect(computeSeams(main, linked, { x: 0, y: -1200 })).toEqual([
+      { main_monitor_id: "A", linked_monitor_id: "L", side: "top", start: 0, end: 1920 },
+      { main_monitor_id: "B", linked_monitor_id: "L", side: "left", start: -500, end: 0 },
+    ]);
+  });
+});

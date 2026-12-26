@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { PhoneMirroringSection } from "@/components/settings/PhoneMirroringSection";
 import { GeneralSection } from "@/components/settings/GeneralSection";
 import { ControlBarSection } from "@/components/settings/ControlBarSection";
@@ -10,8 +9,6 @@ import { AboutSection } from "@/components/settings/AboutSection";
 import { SettingsShell, type SettingsFocusTarget } from "@/components/settings/SettingsShell";
 import type { SectionId } from "@/components/settings/registry";
 import type { MirrorMode } from "@/lib/modeSettings";
-import { useKvmStore } from "@/stores/kvmStore";
-import { kvmSetSyncSettings } from "@/services/kvmService";
 
 export interface SettingsTarget {
   section: SectionId;
@@ -33,14 +30,6 @@ export function SettingsPanel({
   focusTarget?: SettingsFocusTarget | null;
   target?: SettingsTarget | null;
 }) {
-  const text = useKvmStore((s) => s.settings.syncClipboardText);
-  const image = useKvmStore((s) => s.settings.syncClipboardImage);
-
-  useEffect(() => {
-    // Retired gate (SPEC-28 §9.3): always on; "Copy and paste files" is the only file switch.
-    void kvmSetSyncSettings(text, image, true).catch(() => {});
-  }, [text, image]);
-
   return (
     <SettingsShell
       focusTarget={focusTarget}

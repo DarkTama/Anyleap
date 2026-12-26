@@ -68,6 +68,21 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.
 - **Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.
 - **Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.
+- Flaky test: `allow_control_off_keeps_controller_hooks` shares the static `HOOK_ACTIVE` with other tests and can fail in a full `cargo test` run; it passes alone.
+
+## KVM: reported by the user (verified 2026-12-26, nothing built yet)
+
+**Audio bridge between PCs breaks up** (queue 16a). The real `JitterBuffer` was run in a stand-alone simulation:
+- The buffer holds 40 ms (8 frames of 5 ms). The capturing PC sends nothing during silence and does not advance `seq`, while the player goes on counting. After a pause of 60–300 ms the resumed sound counts as late and is dropped until 64 misses reset the buffer: about 350 ms without sound in all.
+- Nothing corrects the difference between the two sound clocks. With 100 ppm (30 ppm) the break-up starts after about 6 (19) minutes and returns. The real difference between two PCs is not measured.
+- Wi-Fi: 45 s of pings between the two PCs gave a median of 4 ms and p99 of 13 ms, but one burst of about 2 s with delays up to 90 ms.
+- The capture and playback threads ask for no audio priority (MMCSS). An effect is not proven.
+- The user suspects typing into the Linked PC as a trigger. Not proven: nothing records a drop-out today.
+- Direction: a buffer that adapts and recovers at once after a pause, clock correction, audio thread priority, and drop-out counters in the debug log. Cost: more delay on a bad network.
+
+**The cursor comes out at another height than it went in** (queue 16b). The crossing is right in pixels, as in Windows, but pixel sizes differ: a 1920x1200 laptop screen of 302x188 mm beside a 1920x1080 monitor of 530x290 mm puts y = 805 about 126 mm and 216 mm below the top edge. The canvas also draws the smaller laptop larger than the monitor.
+- Direction: each PC reports the physical size of its monitors (an optional field, so an older version ignores it); canvas and crossing work in millimetres, and the user places the screens as they stand on the desk. Where the shorter screen has no counterpart the cursor enters at its nearest end, so there is no wall. Without a known size, pixels as today.
+- Saved layouts are in pixels: the spec has to say how they carry over.
 
 ## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)
 
