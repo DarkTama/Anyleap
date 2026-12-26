@@ -368,21 +368,25 @@ fn is_preserved_on_disconnect(path: &Path) -> bool {
         || (path.extension().is_some_and(|e| e == "done") && path.with_extension("").is_dir())
 }
 
-/// Remove the staging entries inside `root`, preserving `_cursors`, `open-*` and fully
-/// received clips.
-pub fn cleanup_all_staging(root: &Path) {
+/// The staging entries an ended link leaves behind: all but `_cursors`, `open-*` and fully
+/// received clips. Only lists, so it may run while `state.kvm` is held.
+pub fn disconnect_leftovers(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_preserved_on_disconnect(&path) {
-            continue;
-        }
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !is_preserved_on_disconnect(path))
+        .collect()
+}
+
+pub fn remove_staged(paths: &[PathBuf]) {
+    for path in paths {
         if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_dir_all(path);
         } else {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1000,16 +1004,18 @@ pub fn clear_pending_outbound_clips() {
     pending_outbound_clips().lock().unwrap().clear();
 }
 
-pub fn cancel_all_transfers() {
+/// Forgets every transfer and returns the staged folders to delete.
+#[must_use]
+pub fn take_all_transfers() -> Vec<PathBuf> {
     let removed: Vec<ActiveTransfer> = {
         let mut reg = registry().lock().unwrap();
         reg.drain().map(|(_, v)| v).collect()
     };
-    for entry in removed {
-        if entry.destination == TransferDestination::Staging {
-            let _ = std::fs::remove_dir_all(&entry.base_dir);
-        }
-    }
+    removed
+        .into_iter()
+        .filter(|entry| entry.destination == TransferDestination::Staging)
+        .map(|entry| entry.base_dir)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1167,7 +1173,7 @@ mod tests {
         assert!(!root.join("drag-1").exists());
         assert!(root.join("drag-2").exists());
 
-        cleanup_all_staging(&root);
+        remove_staged(&disconnect_leftovers(&root));
         assert!(!root.join("drag-2").exists());
         assert!(root.join("_cursors").exists());
 
@@ -1211,7 +1217,7 @@ mod tests {
         std::fs::create_dir_all(root.join("clip-z")).unwrap();
         std::fs::write(done_marker(&root.join("clip-z")), []).unwrap();
 
-        cleanup_all_staging(&root);
+        remove_staged(&disconnect_leftovers(&root));
         assert!(root.join("clip-z").exists());
         assert!(!root.join("drag-x").exists());
         assert!(root.join("open-y").exists());
@@ -1256,7 +1262,7 @@ mod tests {
         let drag = stage("keep-drag", TransferKind::Drag, &one);
 
         cancel_transfer("keep-half");
-        cleanup_all_staging(tmp.path());
+        remove_staged(&disconnect_leftovers(tmp.path()));
 
         assert!(whole.join("a.txt").exists(), "still on the clipboard");
         assert!(!half.exists());

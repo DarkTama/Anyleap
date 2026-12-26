@@ -9,6 +9,7 @@ use super::input_logic::{
     compute_seams, monitors_changed, or_full_hd, primary_seam_side, union_rect, Edge,
 };
 use super::layouts::{choose, remember};
+use super::monitors::layout_changed;
 use super::monitors::MonitorDisplay;
 use super::prefs::{KvmPrefs, KvmSettings, Store};
 use super::protocol::{ComputerNode, Point, TopologyConfig, TopologyLink};
@@ -388,7 +389,7 @@ pub async fn link<H: Host>(
     Ok(true)
 }
 
-/// A changed monitor layout of this PC under a live link: the saved layout for the new
+/// A changed monitor layout of either PC under a live link: the saved layout for the new
 /// one, or the preset on the side in use.
 fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     let Some((peer_id, peer_monitors)) = host.main_link() else {
@@ -404,11 +405,15 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     let Ok(local) = host.local() else {
         return;
     };
-    if before.monitors.is_empty() || !monitors_changed(&before.monitors, &local.monitors) {
+    let here = !before.monitors.is_empty() && monitors_changed(&before.monitors, &local.monitors);
+    // Geometry only, and an empty report says nothing: Windows renumbers display names.
+    let mut peer = peer.clone();
+    let there = layout_changed(&mut peer.monitors, peer_monitors.clone());
+    if !here && !there {
         return;
     }
     let layout_monitors = if peer_monitors.is_empty() {
-        node_monitors(peer)
+        node_monitors(&peer)
     } else {
         peer_monitors
     };
@@ -426,7 +431,7 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     );
     let next = linked_topology(
         &local,
-        peer.clone(),
+        peer,
         &layout_monitors,
         chosen.origin,
         chosen.side,
@@ -437,7 +442,8 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     }
     engine.rules().layout_notice = (!chosen.saved).then(|| {
         format!(
-            "Display layout changed on Main PC — reset to {} preset.",
+            "Display layout changed on {} PC — reset to {} preset.",
+            if here { "Main" } else { "Linked" },
             chosen.side.as_str().to_uppercase()
         )
     });
@@ -1172,6 +1178,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pc_linked_elsewhere_is_tried_again_and_not_blocked() {
+        let (engine, host) = setup();
+        host.w().fail = Some(crate::kvm::client::PEER_BUSY.into());
+        tick(&engine, &host).await;
+        host.after(5);
+        tick(&engine, &host).await;
+        assert_eq!(host.dialled().len(), 2);
+        assert!(snapshot(&engine, &host).auto_link_blocked.is_empty());
+    }
+
+    #[tokio::test]
     async fn unlink_here_holds_until_link_is_pressed() {
         let (engine, host) = setup();
         tick(&engine, &host).await;
@@ -1507,6 +1524,53 @@ mod tests {
         host.w().monitors = vec![mon(0, 1920)];
         tick(&engine, &host).await;
         assert_eq!(host.origin(), Some(CHOSEN));
+        assert_eq!(snapshot(&engine, &host).layout_notice, None);
+    }
+
+    /// What the Linked PC reports while the link is up.
+    fn linked_pc_reports(host: &Fake, monitors: Vec<MonitorDisplay>) {
+        host.w().main.as_mut().unwrap().1 = monitors;
+    }
+
+    #[tokio::test]
+    async fn a_changed_monitor_on_the_linked_pc_brings_its_saved_layout() {
+        let (engine, host) = (Engine::default(), Fake::new());
+        linked_and_dragged(&engine, &host).await;
+
+        linked_pc_reports(&host, vec![mon(0, 1920), mon(1920, 1920)]);
+        tick(&engine, &host).await;
+        assert_eq!(host.origin(), Some(Point { x: 0, y: 1080 }));
+        assert_eq!(host.topology().links[0].from_edge, "bottom");
+        assert_eq!(host.topology().computers[1].monitors.len(), 2);
+        assert_eq!(host.topology().computers[1].bounds.width, 3840);
+        assert_eq!(
+            snapshot(&engine, &host).layout_notice.as_deref(),
+            Some("Display layout changed on Linked PC — reset to BOTTOM preset.")
+        );
+        let applied = host.w().applied;
+        tick(&engine, &host).await;
+        assert_eq!(host.w().applied, applied, "nothing changed since");
+
+        // Back to the arrangement the dragged layout was saved for.
+        linked_pc_reports(&host, vec![mon(0, 1920)]);
+        tick(&engine, &host).await;
+        assert_eq!(host.origin(), Some(CHOSEN));
+        assert_eq!(snapshot(&engine, &host).layout_notice, None);
+    }
+
+    #[tokio::test]
+    async fn the_same_monitors_again_or_none_at_all_move_nothing() {
+        let (engine, host) = (Engine::default(), Fake::new());
+        linked_and_dragged(&engine, &host).await;
+        let applied = host.w().applied;
+        let mut renamed = mon(0, 1920);
+        renamed.id = "renumbered".into();
+        renamed.device_name = "renumbered".into();
+        for reported in [vec![mon(0, 1920)], vec![renamed], Vec::new()] {
+            linked_pc_reports(&host, reported);
+            tick(&engine, &host).await;
+        }
+        assert_eq!(host.w().applied, applied);
         assert_eq!(snapshot(&engine, &host).layout_notice, None);
     }
 

@@ -47,6 +47,19 @@ pub fn send_delta(conn: &quinn::Connection, d: &UdpMouseDelta) {
     let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&encode_delta(d)));
 }
 
+/// What the dialler is told when the other PC turns it away. It must not read as "not paired",
+/// which would stop the automatic link from trying again.
+pub(crate) const PEER_BUSY: &str = "That PC is linked with another PC. Unlink it there first.";
+
+fn turned_away(conn: &quinn::Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code == super::server::BUSY_CODE.into()
+                && close.reason[..] == *super::server::BUSY_REASON
+    )
+}
+
 /// Connect, present our certificate, and complete the `Pair`/`PairAck` exchange.
 /// `pin = Some(..)` pairs (and pins the server fingerprint); `None` requires a
 /// previously paired peer whose fingerprint must still match.
@@ -96,7 +109,14 @@ pub async fn handshake(
         return Err("Peer not paired — enter its PIN first".into());
     }
 
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let lost = |e: String| {
+        if turned_away(&conn) {
+            PEER_BUSY.to_string()
+        } else {
+            e
+        }
+    };
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| lost(e.to_string()))?;
     let hello = KvmPacket::Pair {
         computer_id: local_id,
         name: local_name,
@@ -105,7 +125,7 @@ pub async fn handshake(
     };
     write_frame(&mut send, &hello)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| lost(e.to_string()))?;
     let ack = timeout(
         Duration::from_secs(10),
         read_frame::<_, KvmPacket>(&mut recv),
@@ -146,7 +166,7 @@ pub async fn handshake(
                 Err("Incorrect PIN".into())
             }
         }
-        _ => Err("Peer closed the connection during pairing".into()),
+        _ => Err(lost("Peer closed the connection during pairing".into())),
     }
 }
 
