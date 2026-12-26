@@ -61,6 +61,10 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
 - ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`; Money transactions added by hand. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
 
+## Notifications (SPEC-38)
+
+- **An updated notification is not announced again**: an app that posts a chat's next message under the same key shows no new Windows notification; unchanged since 1.4.0.
+
 ## KVM (from the audit, SPEC-37)
 
 - ~~**Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.~~ (SPEC-38, done: the server's clipboard loop now stands down while this PC holds its own link; the single slot was not the cause).
