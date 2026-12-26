@@ -54,6 +54,9 @@ anyleap-proto = { path = "../crates/anyleap-proto" }
 anyleap-proto = { path = "../crates/anyleap-proto", features = ["loopback"] }
 
 [target.'cfg(windows)'.dependencies]
+# The versions tauri itself uses for its WebView; move them together with tauri.
+webview2-com = "0.39"
+webview2-windows-core = { package = "windows-core", version = "0.62" }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",

@@ -23,13 +23,13 @@
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
-| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | review | — | Done; findings below. |
-| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | review | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | review | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
-| 3 | Money on the phone and per-PC sync | review | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
-| 4 | Media and sharing | review | — | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
-| 5 | Cutover and final PR | review | — | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
-| v2 | ADB-free camera and view-only mirror; Money added by hand | queued | — | |
+| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | shipped | v1.4.0 (#154) | Done; findings below. |
+| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | shipped | v1.4.0 (#154) | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | shipped | v1.4.0 (#154) | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
+| 3 | Money on the phone and per-PC sync | shipped | v1.4.0 (#154) | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
+| 4 | Media and sharing | shipped | v1.4.0 (#154) | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
+| 5 | Cutover and final PR | shipped | v1.4.0 (#154) | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
+| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | queued | — | Order in `docs/QUEUE.md`, items 15–19 |
 
 ## Checklists
 
@@ -306,6 +306,22 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
 - [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
+- [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
+  - [x] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measured 2026-12-26 on one PC, one run each, WebView2 processes together:
+
+    | In RAM (private working set) | Before | After |
+    |---|---|---|
+    | 25 s after closing to the tray | 142 MB | 89 MB |
+    | Started in the tray, after 30 s | 120 MB | 102 MB |
+    | About 1.5 to 2 min in the tray | not measured | 46–48 MB |
+
+    Reserved (private) memory stays at about 230 MB, more than half of it the graphics process: only letting the window go (step 3) can free that. A second PC on the old version held 109 MB in RAM after 5 h in the tray. The automatic link and a copied file worked while the new version sat in the tray
+  - [ ] Step 2, whatever step 1 saves (approved 2026-12-25): move the background work out of the main window's scripts into Rust. The window then only shows and configures. Needs its own spec
+    - [ ] Automatic link and saved layout first: choosing the PC, retries, tie-break, applying the layout. The settings live in the WebView's `localStorage` today; carry them over once, so nobody sets them again
+    - [ ] Companion notification toasts (muted and sensitive apps, no repeats) and received-file notices
+    - [ ] The "administrator window" notice: a small window made only when needed, or a Windows notification
+    - [ ] Session clean-up and the activity log
+  - [ ] Step 3, if memory still matters after steps 1 and 2: destroy the main window in the tray and build it again on open. `WindowEvent::Destroyed` for `main` ends every session and stops the phone hub today, so that must change first
 
 ## Later (not scheduled)
 

@@ -131,6 +131,9 @@ export const onMirrorScrollStep = (
 
 export const showMainWindow = () => invoke<void>("show_main_window");
 
+/** Hides the main window to the tray; its scripts keep running with less memory. */
+export const hideMainWindow = () => invoke<void>("hide_main_window");
+
 export interface AutostartState {
   /** The Windows `Run` entry exists and starts this exe. */
   enabled: boolean;

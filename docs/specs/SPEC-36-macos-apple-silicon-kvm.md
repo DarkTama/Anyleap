@@ -1,6 +1,6 @@
 # SPEC-36: Windows ↔ macOS (Apple Silicon) Computer Link & Cross-Platform KVM
 
-> **Status:** Draft (2026-12-09) — proposed; not approved until the docs PR (this spec + its plan) is merged
+> **Status:** Approved (#151, merged 2026-12-25); implementation not started
 > **Implemented so far:** — (Phases 0–4 pending; execution plan: [2026-12-09-macos-apple-silicon-kvm.md](../superpowers/plans/2026-12-09-macos-apple-silicon-kvm.md))
 > **Scope:** `src-tauri/tauri.conf.json`, `src-tauri/tauri.windows.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/src/kvm/`, `src/components/computers/`, `src/components/settings/`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`
 > **Target Architecture:** Apple Silicon (`aarch64-apple-darwin`) primary — built and manually verified on a MacBook Pro M1 Pro. Intel macOS (`x86_64-apple-darwin`) uses the same macOS APIs and is expected to build, but is **builds, untested** (no Intel CI runner and no Intel hardware in the verification matrix).

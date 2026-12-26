@@ -1,0 +1,82 @@
+# SPEC-38: Background work in Rust
+
+Status: Draft (2026-12-26), waits for the maintainer's approval
+
+## 1. Problem
+
+AnyLeap spends most of its life in the tray, yet part of its background work runs in the scripts of the hidden main window. That window's WebView can therefore never be let go, its timers are slowed while it is hidden (SPEC-37 already needed a tick from Rust), and the settings that this work needs live in the WebView's `localStorage`, where Rust cannot read them.
+
+## 2. Goal
+
+The Rust process does all background work. The main window shows state and changes settings; nothing stops working when it is hidden, frozen or, later, gone. No setting has to be made again, and nothing looks or behaves differently except where §6 says so.
+
+Not a goal: destroying the main window in the tray. That is a later step (tracker "v2", step 3) which this spec makes possible.
+
+## 3. What runs in the window today
+
+| # | Work | Where | Part |
+|---|---|---|---|
+| 1 | Automatic link: choice of the PC, retries, tie-break | `kvmStore.autoLinkTick`, `kvmAutoLink.ts` | A |
+| 2 | The link itself: connect, choose the layout, start the edges | `kvmStore.linkPeer` | A |
+| 3 | Saved layouts, preset after a monitor change | `kvmLayouts.ts`, `reconcileTopologyOnStatus` | A |
+| 4 | Pushing the KVM settings and "Allow control" at start | `App.tsx`, `kvmStore` | A |
+| 5 | Phone notification toasts | `App.tsx` (`onPhoneNotifications`) | B |
+| 6 | Notices for received files and links | `App.tsx`, `companionSend.ts` | B |
+| 7 | "Administrator window" notice, cursor HUD, transfer bar | `App.tsx` | C |
+| 8 | Activity log, for sessions, links and received files | `activityStore.ts`, called from many places | C |
+| 9 | Reconnecting wireless `adb` phones (health check) | `deviceHealth.ts` | C |
+| 10 | Windows for mirror and controls, session clean-up | `App.tsx` | C |
+
+Rows 9 and 10 and the HUD and transfer bar in row 7 were missing from the tracker's list.
+
+## 4. Design
+
+### Part A: link and layout
+
+**Settings file.** `kvm_prefs.json` in the app's data directory, written with `safe_file::write_atomic`, version 1: the KVM settings, "Allow control", the preferred side, automatic link per PC, saved layouts per PC. Rust is the only writer. An unreadable file is renamed aside and reported, never overwritten silently.
+
+**Carry-over, once.** At start the window sends its five `localStorage` values when Rust reports that no file exists. Rust validates each value on its own, keeps the good ones, writes the file and only then starts the link engine. `localStorage` is left alone for one release, so going back to v1.4.0 finds the old settings. Without a window answer nothing is linked and nothing is written.
+
+**Link engine** (`kvm/auto_link.rs`). One Rust function links, for the button and for automatic tries; the rules of SPEC-37 stay word for word: enabled, paired and discovered PCs, most recently linked first, 5 s to 60 s retry, 5 s tie-break, an Unlink holds until Link is pressed, a link by hand wins. State is in memory behind one lock that is never held across a network call.
+
+**Layout** (`kvm/layouts.rs`). Saving, matching by geometry, falling back to the preset. `input_logic.rs` already has overlap, seams and presets; the TypeScript versions stay only for the drawing. One shared fixture file is read by a Rust and a Vitest test, so both give the same origin for the same monitors.
+
+**Window.** Reads one `kvm-state` event and one command for the first read, and sends intentions (`link`, `unlink`, `set_auto_link`, `set_layout`, `update_settings`). It no longer calls `kvm_update_topology` by itself.
+
+**Taken along, same code** (backlog, KVM audit): the slow Unlink while a lock is held; pairing a third PC into a linked one; the shared slot for the previous clipboard offer; the clipboard echo timer; monitor changes on the Linked PC during a link. The last one needs a new message on the PC link; an older peer ignores it.
+
+### Part B: notifications
+
+Rust shows the toast when a Companion pushes notifications: toasts on or off, muted apps, sensitive apps without content, no repeat for one already seen, the first list after a connection is silent. The lists are read from the store file they are in today. Received files and links work the same way; the notice inside the window stays when the window is in front.
+
+### Part C: windows, log, reconnect
+
+- HUD, administrator notice and transfer bar are opened from Rust. They stay small windows made on demand: a Windows notification can be held back by Do Not Disturb.
+- The activity log gets one Rust writer with the same store file and limit (200). The window sends its own entries there.
+- Phone reconnect and session clean-up move as they are; mirror and control windows are opened from Rust when a session starts.
+
+## 5. Order
+
+| PR | Content | Proof |
+|---|---|---|
+| 1 | Part A without the audit items | Rust tests for every SPEC-37 rule, carry-over tests with real v1.4.0 value shapes, then a two-PC check |
+| 2 | Audit items | One failing test each first; the old and new version linked with each other |
+| 3 | Part B | Rust tests; one check with the real phone |
+| 4 | Part C | Rust tests; a walk through mirror, Flex, camera, HUD, transfer bar |
+
+All of them ship in one release. Each is complete by itself, so `main` stays usable in between.
+
+## 6. Decisions for the maintainer
+
+1. **Going back to v1.4.0** after the update keeps the old settings, but changes made after the update are not in them. Proposed: accept.
+2. **Administrator notice** stays a small window (§4 C). Proposed: yes.
+3. **Destroying the window in the tray** is decided after PR 4, with a new measurement. Proposed: yes.
+
+## 7. Risks
+
+| Risk | Answer |
+|---|---|
+| Settings lost at the carry-over | Values validated one by one, file written before use, `localStorage` untouched, back-up of both PCs before the first test build |
+| Two dialers during the change | The script's dialer is removed in the same commit in which the Rust engine starts |
+| A lock held across a network call freezes the hooks | Engine state has its own lock; `state.kvm` rules stay as audited |
+| Notification content in logs | Counts and ids only |

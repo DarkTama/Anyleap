@@ -86,3 +86,4 @@ Planned manual major upgrades (require two-PC testing and/or release verificatio
 - **`windows` / `windows-core` `0.61` → `0.62`**: touches unsafe Win32/COM code across audio loopback, input hooks, and OLE drag & drop; verify `PROPVARIANT` and drop semantics with two-PC testing.
 - **`rcgen` `0.13` → `0.14`**: pairing certificate generation and TLS identity (`identity.rs`); verify pairing and fingerprint pinning across two PCs.
 - **`sha2` `0.10` → `0.11`**: certificate fingerprint hashing; verify pairing and existing trusted peer compatibility across two PCs.
+- **`rand` `0.8` → `0.10`** (#150 closed 2026-12-25): the random source behind the pairing PIN, link ids and money salts, in both `src-tauri` and `crates/anyleap-proto`; move both together, keep the operating system's generator, and verify pairing between two PCs and with a phone.
