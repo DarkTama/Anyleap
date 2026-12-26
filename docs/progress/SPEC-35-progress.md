@@ -23,13 +23,13 @@
 |---|---|---|---|---|
 | 0 | `anyleap-proto` crate and Android build pipeline | merged | `0bd42c8` (#144) | Define not extract; `src-tauri` untouched; `android-ci` green, `.so` 1.3 MB. |
 | 1a | Desktop phone link (Rust only): `phone_link`, QR/PIN pairing, trust store | merged | `5be3fa7` | Loopback-tested with a stand-in phone; `src-tauri` now links `anyleap-proto` (FFI gated off). |
-| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | review | — | Done; findings below. |
-| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | review | — | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
-| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | review | — | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
-| 3 | Money on the phone and per-PC sync | review | — | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
-| 4 | Media and sharing | review | — | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
-| 5 | Cutover and final PR | review | — | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
-| v2 | ADB-free camera and view-only mirror; Money added by hand | queued | — | |
+| 1b | On-phone platform proofs, Companion scaffold, link client, pairing screens | shipped | v1.4.0 (#154) | Done; findings below. |
+| 1c | Overview payload, one-entry identity, `adb` awareness and assist, link latency, desktop pairing UI | shipped | v1.4.0 (#154) | Plan `docs/superpowers/plans/2026-12-05-spec35-phase1c.md`. |
+| 2 | Notifications, Messages, reply, dismiss, forwarding filter, DND | shipped | v1.4.0 (#154) | Code done; first phone session 2026-12-23 (partly checked, two problems found, see the Phase 2b checklist). Plans `2026-12-10-spec35-phase2a-notifications.md`, `2026-12-22-spec35-phase2b-forwarding.md`, `2026-12-23-spec35-phase2b-dnd.md`. |
+| 3 | Money on the phone and per-PC sync | shipped | v1.4.0 (#154) | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
+| 4 | Media and sharing | shipped | v1.4.0 (#154) | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
+| 5 | Cutover and final PR | shipped | v1.4.0 (#154) | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
+| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | queued | — | Order in `docs/QUEUE.md`, items 15–19 |
 
 ## Checklists
 
