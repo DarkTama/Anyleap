@@ -30,7 +30,7 @@ jobs:
       matrix: ${{ steps.kind.outputs.matrix }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # The release run adds the part `extras`: what a shrunk build must still do.
       - name: Decide which build to walk
@@ -86,7 +86,7 @@ jobs:
           workspaces: .
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -141,7 +141,7 @@ jobs:
           cp android-companion/app/build/outputs/apk/debug/app-debug.apk walk-build/app-debug.apk
 
       - name: Hand over the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: walk-build
           path: walk-build/
@@ -161,10 +161,10 @@ jobs:
         include: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Fetch the build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: walk-build
           path: walk-build
@@ -233,7 +233,7 @@ jobs:
 
       - name: Upload screenshots and the stand-in PC log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: walk-${{ env.APK_KIND }}-${{ matrix.part }}-api-${{ matrix.api }}
           path: walk-out/
