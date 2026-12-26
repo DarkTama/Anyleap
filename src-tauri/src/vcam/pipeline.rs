@@ -122,6 +122,8 @@ type PreviewFrameSlot = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
 pub struct LiveVcamSession {
     pub session_id: String,
     pub serial: String,
+    /// Milliseconds since 1970.
+    pub started_at: i64,
     vcam: SendVirtualCamera,
     telemetry: TelemetryHost,
     stop_flag: Arc<AtomicBool>,
@@ -224,6 +226,7 @@ impl LiveVcamSession {
         Ok(Self {
             session_id,
             serial: serial.to_string(),
+            started_at: crate::commands::now_ms(),
             vcam: SendVirtualCamera(vcam),
             telemetry,
             stop_flag,

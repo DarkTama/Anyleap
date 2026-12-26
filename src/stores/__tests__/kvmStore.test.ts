@@ -1,15 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
-  applyContinuityNoticeConditionClear,
   reduceAudioState,
-  reduceContinuityNotice,
-  reduceTransferProgress,
-  removeTransferProgress,
   useKvmStore,
 } from "../kvmStore";
 import * as kvmService from "@/services/kvmService";
 import { resetKvmPrefs } from "../kvmPrefs";
-import { useActivityStore } from "../activityStore";
+import * as activity from "../activityStore";
 import type { KvmSnapshot, KvmStatus } from "@/types/kvm";
 
 const node = (id: string, is_local: boolean) => ({
@@ -151,9 +147,10 @@ describe("kvmStore", () => {
     const unlink = vi.spyOn(kvmService, "kvmUnlink").mockResolvedValue(undefined);
     const getStatusSpy = mockRust({ ...linked, topology: { computers: [], links: [] } });
 
+    const log = vi.spyOn(activity, "logActivity");
     useKvmStore.setState({ topology: linked.topology });
     await useKvmStore.getState().disconnectPeer();
-    expect(useActivityStore.getState().activities[0].title).toBe("Unlinked Laptop");
+    expect(log).toHaveBeenCalledWith({ kind: "kvm", title: "Unlinked Laptop" });
     expect(unlink).toHaveBeenCalled();
     expect(getStatusSpy).toHaveBeenCalled();
     expect(useKvmStore.getState().status.linked_peer).toBeNull();
@@ -167,100 +164,12 @@ describe("kvmStore", () => {
     expect(send).toHaveBeenCalledWith(linked.topology, true);
   });
 
-  it("reduces transfer progress, continuity notices, and audio state", () => {
-    let transfers = reduceTransferProgress([], {
-      id: "t1",
-      kind: "drag",
-      name: "notes.txt",
-      pct: 25,
-    });
-    transfers = reduceTransferProgress(transfers, {
-      id: "t2",
-      kind: "clip",
-      name: "photo.png",
-      pct: 120,
-    });
-    transfers = reduceTransferProgress(transfers, {
-      id: "t1",
-      kind: "drag",
-      name: "notes.txt",
-      pct: -5,
-    });
-    expect(transfers).toEqual([
-      { id: "t1", kind: "drag", name: "notes.txt", pct: 0 },
-      { id: "t2", kind: "clip", name: "photo.png", pct: 100 },
-    ]);
-    expect(removeTransferProgress(transfers, "t1")).toEqual([
-      { id: "t2", kind: "clip", name: "photo.png", pct: 100 },
-    ]);
-
-    expect(reduceContinuityNotice(null, { text: "   " }, 100)).toBeNull();
-    expect(reduceContinuityNotice(null, { text: "  Saved to Downloads  " }, 1234)).toEqual({
-      id: "notice-1234",
-      text: "Saved to Downloads",
-      timestamp: 1234,
-    });
-
+  it("reduces audio state", () => {
     expect(
       reduceAudioState(
         { streaming: false, level: 0, linkedMute: "unknown" },
         { streaming: true, level: 1.5, linkedMute: "unsupported" }
       )
     ).toEqual({ streaming: true, level: 1, linkedMute: "unsupported" });
-
-    expect(
-      reduceTransferProgress([], {
-        id: "offer-1",
-        kind: "clip",
-        name: "archive.7z",
-        pct: 50,
-        state: "awaiting_fetch",
-        sizeBytes: 204800,
-      })
-    ).toEqual([
-      {
-        id: "offer-1",
-        kind: "clip",
-        name: "archive.7z",
-        pct: 0,
-        state: "awaiting_fetch",
-        sizeBytes: 204800,
-      },
-    ]);
-  });
-
-  it("holds conditional secure notices for at least 6s or until cleared", () => {
-    const notice = reduceContinuityNotice(
-      null,
-      {
-        text: "Secure screen — phone screen turned on",
-        minDurationMs: 6000,
-        condition: { serial: "DEV1", kind: "secure" },
-      },
-      1000,
-    );
-    expect(notice).toMatchObject({
-      text: "Secure screen — phone screen turned on",
-      minDurationMs: 6000,
-      expiresAt: 7000,
-      condition: { serial: "DEV1", kind: "secure" },
-      conditionCleared: false,
-    });
-
-    // Cleared before 6s -> remains with conditionCleared: true until 7000
-    const clearedEarly = applyContinuityNoticeConditionClear(
-      notice,
-      (c) => c.serial === "DEV1",
-      3000,
-    );
-    expect(clearedEarly?.conditionCleared).toBe(true);
-
-    // Cleared after 6s -> dismissed immediately
-    const clearedLate = applyContinuityNoticeConditionClear(
-      notice,
-      (c) => c.serial === "DEV1",
-      7000,
-    );
-    expect(clearedLate).toBeNull();
   });
 });

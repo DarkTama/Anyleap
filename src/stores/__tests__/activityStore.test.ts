@@ -1,67 +1,72 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 const mockStorage = new Map<string, unknown>();
+const events = new Map<string, (event: { payload: unknown }) => void>();
 
 vi.mock("@/lib/persist", () => ({
-  loadActivities: vi.fn(async () => {
-    const val = mockStorage.get("activities");
-    return Array.isArray(val) ? structuredClone(val) : [];
-  }),
-  saveActivities: vi.fn(async (items: unknown[]) => {
-    mockStorage.set("activities", structuredClone(items));
+  loadActivities: vi.fn(async () => structuredClone(mockStorage.get("activities") ?? [])),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    events.set(name, handler);
+    return () => {};
   }),
 }));
 
+import { invoke } from "@tauri-apps/api/core";
 import {
   logActivity,
   MAX_ACTIVITIES,
   useActivityStore,
   formatRelativeTime,
   formatDuration,
+  type Activity,
 } from "../activityStore";
+
+const entry = (id: string, at: number): Activity => ({ id, kind: "device", title: id, at });
+const added = (a: Activity) => events.get("activity-added")!({ payload: a });
+const ids = () => useActivityStore.getState().activities.map((a) => a.id);
 
 describe("activityStore", () => {
   beforeEach(() => {
     mockStorage.clear();
+    vi.mocked(invoke).mockClear();
     useActivityStore.setState({ activities: [], loaded: false });
   });
 
-  it("prepends newest activities first and caps at MAX_ACTIVITIES (200)", () => {
-    for (let i = 0; i < MAX_ACTIVITIES + 15; i++) {
-      logActivity({ kind: "device", title: `Event ${i}` });
-    }
-
-    const items = useActivityStore.getState().activities;
-    expect(items).toHaveLength(MAX_ACTIVITIES);
-    expect(items[0].title).toBe(`Event ${MAX_ACTIVITIES + 14}`);
-    expect(items[MAX_ACTIVITIES - 1].title).toBe("Event 15");
-  });
-
-  it("persists and restores activities across load()", async () => {
-    logActivity({ kind: "mirror", title: "Mirrored TECNO CM7", durationMs: 720_000 });
-    logActivity({ kind: "files", title: "Sent 3 files", detail: "192.168.1.10:5555" });
-
-    // Wait a microtask for fire-and-forget saveActivities
-    await Promise.resolve();
-
-    // Reset in-memory store and reload from mocked persistence
-    useActivityStore.setState({ activities: [], loaded: false });
-    await useActivityStore.getState().load();
-
-    const restored = useActivityStore.getState().activities;
-    expect(restored).toHaveLength(2);
-    expect(restored[0].title).toBe("Sent 3 files");
-    expect(restored[1].title).toBe("Mirrored TECNO CM7");
-    expect(restored[1].durationMs).toBe(720_000);
-  });
-
-  it("clears history in memory and persistence", async () => {
+  it("sends an entry to Rust and keeps no list of its own, so a window that never loaded the log cannot replace it", () => {
     logActivity({ kind: "screenshot", title: "Screenshot taken" });
-    await Promise.resolve();
-    await useActivityStore.getState().clear();
+    expect(invoke).toHaveBeenCalledWith("activity_add", {
+      activity: { kind: "screenshot", title: "Screenshot taken" },
+    });
+    expect(ids()).toEqual([]);
+  });
 
-    expect(useActivityStore.getState().activities).toHaveLength(0);
-    expect(mockStorage.get("activities")).toEqual([]);
+  it("reads the stored entries once and adds what Rust wrote, newest first, each once", async () => {
+    mockStorage.set("activities", [entry("old", 1)]);
+    await useActivityStore.getState().load();
+    added(entry("new", 2));
+    added(entry("new", 2));
+    expect(ids()).toEqual(["new", "old"]);
+    await useActivityStore.getState().load();
+    expect(ids()).toEqual(["new", "old"]);
+  });
+
+  it("caps the list at 200", async () => {
+    await useActivityStore.getState().load();
+    for (let i = 0; i < MAX_ACTIVITIES + 15; i++) added(entry(`e${i}`, i));
+    expect(ids()).toHaveLength(MAX_ACTIVITIES);
+    expect(ids()[0]).toBe(`e${MAX_ACTIVITIES + 14}`);
+  });
+
+  it("asks Rust to clear and empties the list when Rust says so", async () => {
+    await useActivityStore.getState().load();
+    added(entry("a", 1));
+    await useActivityStore.getState().clear();
+    expect(invoke).toHaveBeenCalledWith("activity_clear");
+    events.get("activity-cleared")!({ payload: null });
+    expect(ids()).toEqual([]);
   });
 
   it("formats relative time and duration", () => {

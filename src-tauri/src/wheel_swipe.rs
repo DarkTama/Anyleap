@@ -205,6 +205,15 @@ mod imp {
         REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
     }
 
+    /// Forget the scroll settings of phones that have no session.
+    /// A restart in place counts as running: between the old session and the new one
+    /// nothing else would give the phone its settings back without the main window.
+    fn forget_ended(reg: &mut Registry, running: &[&str], restarting: &[String]) {
+        let stays = |s: &String| running.contains(&s.as_str()) || restarting.contains(s);
+        reg.configs.retain(|s, _| stays(s));
+        reg.paged_override.retain(|s, _| stays(s));
+    }
+
     fn lock_registry() -> Result<std::sync::MutexGuard<'static, Registry>, String> {
         registry().lock().map_err(poison_error)
     }
@@ -518,24 +527,33 @@ mod imp {
 
             // Snapshot display sessions (tiny lock scope — see state.rs).
             type SessionSnapshot = (String, String, Option<u32>, Option<(u32, u32)>, bool);
-            let sessions: Vec<SessionSnapshot> = {
+            let (sessions, restarting): (Vec<SessionSnapshot>, Vec<String>) = {
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
                 };
                 let list = match state.sessions.lock() {
-                    Ok(map) => map
-                        .values()
-                        .filter(|s| s.mode != "camera")
-                        .map(|s| {
-                            (
-                                s.id.clone(),
-                                s.serial.clone(),
-                                s.display_id,
-                                s.virtual_size,
-                                s.args.iter().any(|a| a.starts_with("--new-display")),
-                            )
-                        })
-                        .collect(),
+                    Ok(map) => {
+                        // Read under the sessions lock, the order a restart takes them in.
+                        let restarting = state
+                            .restarting_serials
+                            .lock()
+                            .map(|r| r.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let list = map
+                            .values()
+                            .filter(|s| s.mode != "camera")
+                            .map(|s| {
+                                (
+                                    s.id.clone(),
+                                    s.serial.clone(),
+                                    s.display_id,
+                                    s.virtual_size,
+                                    s.args.iter().any(|a| a.starts_with("--new-display")),
+                                )
+                            })
+                            .collect();
+                        (list, restarting)
+                    }
                     Err(e) => {
                         eprintln!("Sessions mutex poisoned in refresher: {e}");
                         continue;
@@ -547,8 +565,7 @@ mod imp {
             if sessions.is_empty() {
                 if let Ok(mut reg) = lock_registry() {
                     reg.targets.clear();
-                    reg.configs.clear();
-                    reg.paged_override.clear();
+                    forget_ended(&mut reg, &[], &restarting);
                     reg.densities.clear();
                     reg.multipliers.clear();
                     ANY_ENABLED.store(false, Ordering::Relaxed);
@@ -735,10 +752,8 @@ mod imp {
             }
 
             reg.targets = targets;
-            reg.configs
-                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
-            reg.paged_override
-                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
+            let running: Vec<&str> = sessions.iter().map(|(_, s, ..)| s.as_str()).collect();
+            forget_ended(&mut reg, &running, &restarting);
             reg.densities
                 .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             reg.multipliers
@@ -1076,7 +1091,21 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::parse_wm_size;
+        use super::{forget_ended, parse_wm_size, Registry};
+
+        #[test]
+        fn a_restart_in_place_keeps_the_scroll_settings_of_the_phone() {
+            let mut reg = Registry::default();
+            reg.configs.insert("SER1".into(), Default::default());
+            reg.paged_override.insert("SER1".into(), true);
+            // The old session is gone and the new one is not there yet.
+            forget_ended(&mut reg, &[], &["SER1".to_string()]);
+            assert!(reg.configs.contains_key("SER1"));
+            assert!(reg.paged_override.contains_key("SER1"));
+            forget_ended(&mut reg, &[], &[]);
+            assert!(reg.configs.is_empty());
+            assert!(reg.paged_override.is_empty());
+        }
 
         #[test]
         fn wm_size_physical_only() {

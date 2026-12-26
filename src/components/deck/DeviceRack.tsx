@@ -60,7 +60,6 @@ export function DeviceRack({
   const sessions = useAppStore((s) => s.sessions);
   const setSavedDevices = useAppStore((s) => s.setSavedDevices);
   const setError = useAppStore((s) => s.setError);
-  const appPrefs = useAppStore((s) => s.appPrefs);
   const nicknames = useAppStore((s) => s.nicknames);
   const setNickname = useAppStore((s) => s.setNickname);
   const batteryMap = useAppStore((s) => s.batteryMap);
@@ -80,7 +79,7 @@ export function DeviceRack({
 
   const { savedRows, otherDevices } = buildRows(devices, savedDevices, sessions);
 
-  useBatteryPolling(devices, setBatteryInfo, appPrefs.batteryAlerts);
+  useBatteryPolling(devices, setBatteryInfo);
 
   const openQuickInput = async (serial: string, kind: "url" | "call") => {
     if (quickAction?.serial === serial && quickAction.kind === kind) {

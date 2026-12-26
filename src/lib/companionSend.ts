@@ -145,10 +145,9 @@ export function receivedNotice(e: {
   total: number;
   folder: string | null;
   fallback: string | null;
-}): { kind: "files" | "clipboard"; title: string; toast: string } {
+}): { title: string; toast: string } {
   if (e.kind === "text") {
     return {
-      kind: "clipboard",
       title: `Text from ${e.phoneName} copied`,
       toast: `Text from ${e.phoneName} copied. It is on this PC's clipboard.`,
     };
@@ -160,19 +159,17 @@ export function receivedNotice(e: {
   const title = `${count} from ${e.phoneName}`;
   const where = e.folder ? ` Saved in ${e.folder}` : "";
   const fallback = e.fallback ? ` ${e.fallback}` : "";
-  return { kind: "files", title, toast: `${title}.${where}${fallback}`.trim() };
+  return { title, toast: `${title}.${where}${fallback}`.trim() };
 }
 
 /** What `announceReceived` needs from the app, so it can be tried without a window. */
 export interface AnnounceIo {
   toast: (text: string, open?: string) => void;
-  log: (kind: "files" | "clipboard", title: string) => void;
 }
 
-/** Tells the user in the window what a phone sent: the toast and the Activity entry. Rust shows
- * the system notification when the window is out of sight (SPEC-38). Counts only, never names. */
+/** Tells the user in the window what a phone sent. Rust writes the Activity entry and, when
+ * the window is out of sight, shows the system notification (SPEC-38). */
 export function announceReceived(e: PhoneReceived, io: AnnounceIo) {
   const note = receivedNotice(e);
-  io.log(note.kind, note.title);
   io.toast(note.toast, e.kind === "files" ? (e.first ?? e.folder ?? undefined) : undefined);
 }
