@@ -38,12 +38,6 @@ let lastSyncResult: SyncResult | null = null;
 let lastSyncAtMs: number | null = null;
 let lastRefreshResult: RefreshResult | null = null;
 let lastRefreshAtMs: number | null = null;
-let activeReconnects = 0;
-
-/** True while a refresh or any reconnect is running (background health checks skip then). */
-export function isDeviceSyncBusy(): boolean {
-  return inFlightRefresh !== null || activeReconnects > 0;
-}
 
 /**
  * Pure decision helper: reuse a recently completed device sync/refresh result
@@ -67,7 +61,6 @@ export function resetDeviceSyncStateForTest(): void {
   lastSyncAtMs = null;
   lastRefreshResult = null;
   lastRefreshAtMs = null;
-  activeReconnects = 0;
 }
 
 export function repairKeyFor(target: {
@@ -222,6 +215,8 @@ function applyReconnectedTransport(
   return { next, changed };
 }
 
+type ReconnectOpts = { silent?: boolean; skipSync?: boolean };
+
 /**
  * Reconnect a saved wireless device: tries its stored IP:port and falls back to
  * `_adb-tls-connect` mDNS matching `hw_serial`. Only a refused authentication is a pairing
@@ -229,65 +224,21 @@ function applyReconnectedTransport(
  */
 export async function reconnectSavedDevice(
   saved: SavedDevice,
-  opts?: { silent?: boolean; skipSync?: boolean },
-): Promise<ReconnectResult> {
-  activeReconnects++;
-  try {
-    return await reconnectSavedDeviceInner(saved, opts);
-  } finally {
-    activeReconnects--;
-  }
-}
-
-async function reconnectSavedDeviceInner(
-  saved: SavedDevice,
-  opts?: { silent?: boolean; skipSync?: boolean },
+  opts?: ReconnectOpts,
 ): Promise<ReconnectResult> {
   const silent = opts?.silent ?? false;
-  const key = savedHardwareKey(saved);
-
   try {
     const res = await reconnectWireless({
       hwSerial: saved.hw_serial ?? null,
       host: saved.host,
       port: saved.port,
     });
-
-    const store = useAppStore.getState();
-
-    if (isReconnected(res)) {
-      store.setRepairNeeded(key, null);
-      if (saved.id && saved.id !== key) store.setRepairNeeded(saved.id, null);
-      if (res.hwSerial) store.setRepairNeeded(res.hwSerial, null);
-
-      const { next, changed } = applyReconnectedTransport(store.savedDevices, saved, res);
-      if (changed) {
-        const persisted = await replaceSavedDevices(next).catch(() => next);
-        useAppStore.getState().setSavedDevices(persisted);
-      }
-
-      if (!opts?.skipSync) {
-        await syncDevicesAndMigrate().catch(() => {});
-      }
-      return res;
-    }
-
-    const off = store.devices.some(
-      (d) => debuggingOff(d) && Boolean(saved.hw_serial) && d.hw_serial === saved.hw_serial,
-    );
-    const refused = res.status === "needs_repair";
-    const msg = off ? MSG_DEBUGGING_OFF : refused ? MSG_NEEDS_REPAIR : MSG_UNREACHABLE;
-    // An unreachable phone says nothing about its pairing: an earlier refusal stands.
-    if (off || refused) store.setRepairNeeded(key, off ? null : msg);
-    if (!silent) {
-      store.setError(msg);
-    }
-    return { ...res, message: msg };
+    return await applyReconnectResult(saved, res, opts);
   } catch (e) {
     const rawMsg = String(e);
     const store = useAppStore.getState();
     if (isAuthConnectError(rawMsg)) {
-      store.setRepairNeeded(key, MSG_NEEDS_REPAIR);
+      store.setRepairNeeded(savedHardwareKey(saved), MSG_NEEDS_REPAIR);
       if (!silent) store.setError(MSG_NEEDS_REPAIR);
       return {
         status: "needs_repair",
@@ -309,6 +260,58 @@ async function reconnectSavedDeviceInner(
       hwSerial: saved.hw_serial ?? null,
       message: rawMsg,
     };
+  }
+}
+
+/** Put what a reconnect answered into the store, and save a changed address. */
+async function applyReconnectResult(
+  saved: SavedDevice,
+  res: ReconnectResult,
+  opts?: ReconnectOpts,
+): Promise<ReconnectResult> {
+  const key = savedHardwareKey(saved);
+  const store = useAppStore.getState();
+
+  if (isReconnected(res)) {
+    store.setRepairNeeded(key, null);
+    if (saved.id && saved.id !== key) store.setRepairNeeded(saved.id, null);
+    if (res.hwSerial) store.setRepairNeeded(res.hwSerial, null);
+
+    const { next, changed } = applyReconnectedTransport(store.savedDevices, saved, res);
+    if (changed) {
+      const persisted = await replaceSavedDevices(next).catch(() => next);
+      useAppStore.getState().setSavedDevices(persisted);
+    }
+
+    if (!opts?.skipSync) {
+      await syncDevicesAndMigrate().catch(() => {});
+    }
+    return res;
+  }
+
+  const off = store.devices.some(
+    (d) => debuggingOff(d) && Boolean(saved.hw_serial) && d.hw_serial === saved.hw_serial,
+  );
+  const refused = res.status === "needs_repair";
+  const msg = off ? MSG_DEBUGGING_OFF : refused ? MSG_NEEDS_REPAIR : MSG_UNREACHABLE;
+  // An unreachable phone says nothing about its pairing: an earlier refusal stands.
+  if (off || refused) store.setRepairNeeded(key, off ? null : msg);
+  if (!opts?.silent) {
+    store.setError(msg);
+  }
+  return { ...res, message: msg };
+}
+
+/** A reconnect Rust made by itself (`phone-reconnect`): `result` is null when it starts. */
+export async function applyPhoneReconnect(event: {
+  key: string;
+  result: ReconnectResult | null;
+}): Promise<void> {
+  const { setReconnecting, savedDevices } = useAppStore.getState();
+  setReconnecting(event.key, event.result === null);
+  const saved = savedDevices.find((s) => savedHardwareKey(s) === event.key);
+  if (event.result && saved) {
+    await applyReconnectResult(saved, event.result, { silent: true });
   }
 }
 

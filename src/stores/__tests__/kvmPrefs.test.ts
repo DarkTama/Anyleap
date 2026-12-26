@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useKvmStore } from "../kvmStore";
 import { resetKvmPrefs } from "../kvmPrefs";
 import * as kvmService from "@/services/kvmService";
-import { useActivityStore } from "../activityStore";
 import type { KvmPrefs, KvmSettingsConfig, KvmStatus } from "@/types/kvm";
 
 // `init` subscribes to Rust events; there is no Rust here.
@@ -158,7 +157,7 @@ describe("link settings from the file", () => {
     expect(store().autoLink.bbb).toEqual({ enabled: true, lastLinked: 0 });
   });
 
-  it("takes the snapshot of a kvm-state event and logs a made link", async () => {
+  it("takes the snapshot of a kvm-state event", async () => {
     vi.spyOn(kvmService, "kvmPrefs").mockResolvedValue({ prefs: prefs(), restored: false, startError: null });
     vi.spyOn(kvmService, "kvmGetAudioState").mockRejectedValue("none");
     await store().init();
@@ -170,11 +169,5 @@ describe("link settings from the file", () => {
     }));
     events.get("kvm-state")!({ payload: { ...snapshot(), autoLinkBlocked: { ccc: "why" } } });
     expect(store().autoLinkBlocked).toEqual({ ccc: "why" });
-
-    events.get("kvm-linked")!({ payload: { name: "Laptop", address: "10.0.0.2" } });
-    expect(useActivityStore.getState().activities[0]).toMatchObject({
-      title: "Connected KVM peer Laptop",
-      detail: "10.0.0.2",
-    });
   });
 });

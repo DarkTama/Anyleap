@@ -260,6 +260,8 @@ pub struct Session {
     /// window; refreshed from `dumpsys display`).
     pub virtual_size: Option<(u32, u32)>,
     pub mode: String, // "display" or "camera"
+    /// What its window is opened with; a restart in place keeps it.
+    pub(crate) window: crate::session_windows::WindowSpec,
     /// A Flex session without a known display id already ran its one `dumpsys` lookup.
     pub display_lookup_done: bool,
     /// The "phone blocks input from the PC" guidance was already shown for this session.

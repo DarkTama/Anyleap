@@ -33,12 +33,14 @@ describe("open-app new-window settings", () => {
       serial: "s1",
       package: "com.x",
       settings: expected,
+      preset: resolved,
     });
     await launchAppWindow("s1", "com.x");
     expect(invokeMock).toHaveBeenLastCalledWith("launch_app_window", {
       serial: "s1",
       package: "com.x",
       settings: expected,
+      preset: resolved,
     });
   });
 });

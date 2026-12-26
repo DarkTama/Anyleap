@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { resolveSelectedLaunchSettings } from "@/lib/modeActions";
+import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
-import { listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit, listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioBufferSetting,
   CameraDeviceOption,
@@ -30,6 +30,8 @@ export const startMirror = async (serial: string, settings: CoreSettings) => {
     // SPEC-29: additive optional fields; the backend defaults both to true.
     secureDetection: settings.secureDetection ?? true,
     wakeOnSecure: settings.wakeOnSecure ?? true,
+    // SPEC-38: Rust opens the session's window and keeps this for it.
+    preset: selectedPreset(),
   });
   if (settings.flexDisplay) void showFlexSecureWarningOnce();
   return info;
@@ -38,29 +40,10 @@ export const startMirror = async (serial: string, settings: CoreSettings) => {
 /** SPEC-29 §7.4: first Flex session only; shown on the Transfer Bar notice path. */
 async function showFlexSecureWarningOnce(): Promise<void> {
   try {
-    const [{ getSharedStore }, { takeFlexSecureWarning, FLEX_SECURE_WARNING_TEXT }, { useKvmStore }] =
-      await Promise.all([
-        import("./settingsStore"),
-        import("./flexWarning"),
-        import("@/stores/kvmStore"),
-      ]);
+    const [{ getSharedStore }, { takeFlexSecureWarning, FLEX_SECURE_WARNING_TEXT }] =
+      await Promise.all([import("./settingsStore"), import("./flexWarning")]);
     if (!(await takeFlexSecureWarning(await getSharedStore()))) return;
-    const id = `notice-${Date.now()}`;
-    const now = Date.now();
-    useKvmStore.setState({
-      continuityNotice: {
-        id,
-        text: FLEX_SECURE_WARNING_TEXT,
-        timestamp: now,
-        minDurationMs: 8000,
-        expiresAt: now + 8000,
-      },
-    });
-    setTimeout(() => {
-      if (useKvmStore.getState().continuityNotice?.id === id) {
-        useKvmStore.setState({ continuityNotice: null });
-      }
-    }, 8000);
+    await emit("kvm-continuity-notice", { text: FLEX_SECURE_WARNING_TEXT, minDurationMs: 8000 });
   } catch {
     /* the warning is best effort */
   }
@@ -351,7 +334,12 @@ export const launchAppWindow = (
   serial: string,
   packageName: string,
   settings: CoreSettings = resolveSelectedLaunchSettings(),
-) => invoke<OpenAppResult>("launch_app_window", { serial, package: packageName, settings });
+) => invoke<OpenAppResult>("launch_app_window", {
+  serial,
+  package: packageName,
+  settings,
+  preset: selectedPreset(),
+});
 
 
 

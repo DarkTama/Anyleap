@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { StudioDeck } from "@/components/deck/StudioDeck";
 import { PhoneView, type PhoneSubTab } from "@/components/phone/PhoneView";
 import { ComputersView } from "@/components/computers/ComputersView";
@@ -37,10 +37,9 @@ import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
 import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
 import { surfaceAdbError } from "@/lib/adbError";
-import { refreshAndReconnectDevices } from "@/lib/deviceSync";
+import { applyPhoneReconnect, refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
 import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
-import { deviceHealth } from "@/lib/deviceHealth";
 import { listSaved } from "@/lib/savedDevices";
 import { loadControlConfig } from "@/lib/controlConfig";
 import {
@@ -59,11 +58,8 @@ import {
 import { resolveLaunchSettings, toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
 import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
 import {
-  isNativeVcamSession,
   isStaleSessionExit,
-  mirrorLabelForSerial,
-  shouldCloseMirrorWindowOnExit,
-  shouldKeepMirrorWindowOpen,
+  lastWindowedSessionEnded,
 } from "@/lib/mirrorWindowPlan";
 import {
   onPhoneNotifications,
@@ -76,21 +72,16 @@ import { DND_ACCESS_LINE, DND_ASKED_LINE } from "@/components/phone/useCompanion
 import type { PhoneHubNotification } from "@/types/phone";
 import { UpdateModal } from "@/components/shell/UpdateModal";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
-import {
-  TRANSFER_BAR_CLOSE_WAIT_MS,
-  TRANSFER_BAR_REVEAL_VERIFY_MS,
-  decideTransferBarWindowAction,
-} from "@/components/desktop/transferBarWindowPolicy";
 import { useKvmStore } from "@/stores/kvmStore";
 import { kvmPrefsLoaded } from "@/stores/kvmPrefs";
-import { kvmDebugNote, kvmOpenUrlOnLinked } from "@/services/kvmService";
+import { kvmOpenUrlOnLinked } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
 import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
 import type { StudioMode } from "@/components/deck/LaunchMatrix";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 const EMPTY_NOTIFICATIONS: PhoneHubNotification[] = [];
@@ -101,6 +92,21 @@ interface AppToast {
   onAction?: () => void;
 }
 
+
+/** Tells Rust what the log calls this phone when its session ends (SPEC-38). */
+function sendSessionLabel(serial: string) {
+  const { devices, savedDevices, nicknames } = useAppStore.getState();
+  const resolved = resolveDeviceTarget(serial, devices, savedDevices);
+  const device = resolved.device ?? undefined;
+  const saved = resolved.saved ?? undefined;
+  const label =
+    resolveDeviceNickname(nicknames, { serial, device, saved }) ||
+    saved?.label ||
+    device?.model ||
+    device?.product ||
+    serial;
+  void invoke("session_label", { serial, label, deviceId: resolved.hwSerial })?.catch(() => {});
+}
 
 function App() {
   const error = useAppStore((s) => s.error);
@@ -130,11 +136,6 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<AppToast | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [hudNotice, setHudNotice] = useState<string | null>(null);
-  const hudNoticeRef = useRef<string | null>(null);
-  const hudNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wasHudNoticeRef = useRef(false);
-  const hudOpIdRef = useRef(0);
   const restartingSerialsRef = useRef<Set<string>>(new Set());
   const restartingIdsRef = useRef<Map<string, string>>(new Map());
   const restartingModesRef = useRef<Map<string, MirrorMode>>(new Map());
@@ -215,6 +216,7 @@ function App() {
         restartingSerialsRef.current.delete(e.payload.serial);
         restartingIdsRef.current.delete(e.payload.serial);
         restartingModesRef.current.delete(e.payload.serial);
+        sendSessionLabel(e.payload.serial);
         if (e.payload.mode !== "camera") {
           const st = useAppStore.getState();
           const sessionMode = st.sessionModes[e.payload.id] ?? savedMode ?? launchMode(st.currentMode);
@@ -251,48 +253,9 @@ function App() {
           restartingIdsRef.current.delete(targetSerial);
           restartingModesRef.current.delete(targetSerial);
         }
-        if (endedSession) {
-          const resolved = resolveDeviceTarget(
-            endedSession.serial,
-            state.devices,
-            state.savedDevices,
-          );
-          const dev = resolved.device ?? undefined;
-          const saved = resolved.saved ?? undefined;
-          const label =
-            resolveDeviceNickname(state.nicknames, {
-              serial: endedSession.serial,
-              device: dev,
-              saved,
-            }) ||
-            saved?.label ||
-            dev?.model ||
-            dev?.product ||
-            endedSession.serial;
-          const durationMs = Math.max(0, Date.now() - endedSession.started_at);
-          logActivity({
-            kind: endedSession.mode === "camera" ? "camera" : "mirror",
-            title:
-              endedSession.mode === "camera"
-                ? `Camera Studio ${label}`
-                : `Mirrored ${label}`,
-            detail: e.payload.last_error || undefined,
-            deviceId: resolved.hwSerial ?? undefined,
-            durationMs,
-          });
-          if (endedSession.recording_path) {
-            logActivity({
-              kind: "mirror",
-              title: `Recording saved (${label})`,
-              detail: endedSession.recording_path,
-              deviceId: resolved.hwSerial ?? undefined,
-              durationMs,
-            });
-          }
-        }
         if (targetSerial) {
           if (
-            shouldCloseMirrorWindowOnExit({
+            lastWindowedSessionEnded({
               exitedSerial: targetSerial,
               activeSessions: useAppStore.getState().sessions,
               restartingSerials: restartingSerialsRef.current,
@@ -301,24 +264,6 @@ function App() {
             useAppStore.getState().setDeviceToggle(targetSerial, "swipeScroll", false);
             useAppStore.getState().setDeviceToggle(targetSerial, "screenOff", false);
           }
-          const mirrorLabel = mirrorLabelForSerial(targetSerial);
-          const closeMirror = () => {
-            if (
-              !shouldCloseMirrorWindowOnExit({
-                exitedSerial: targetSerial,
-                activeSessions: useAppStore.getState().sessions,
-                restartingSerials: restartingSerialsRef.current,
-              })
-            ) {
-              return;
-            }
-            WebviewWindow.getByLabel(mirrorLabel)
-              .then((w) => w?.destroy().catch(() => w?.close().catch(() => {})))
-              .catch(() => {});
-          };
-          closeMirror();
-          setTimeout(closeMirror, 150);
-          setTimeout(closeMirror, 500);
         }
         if (e.payload.last_error) {
           setError(e.payload.last_error);
@@ -336,13 +281,6 @@ function App() {
         setToast({ text: msg });
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(null), 4000);
-        hudNoticeRef.current = msg;
-        setHudNotice(msg);
-        if (hudNoticeTimerRef.current) clearTimeout(hudNoticeTimerRef.current);
-        hudNoticeTimerRef.current = setTimeout(() => {
-          hudNoticeRef.current = null;
-          setHudNotice(null);
-        }, 4000);
       }),
       listen<ModeDefaultsV2>("mode-defaults", (e) => {
         if (e.payload) useAppStore.getState().setModeDefaults(e.payload);
@@ -363,7 +301,6 @@ function App() {
       }),
       onPhoneLinkReceived((e) => {
         announceReceived(e, {
-          log: (kind, title) => logActivity({ kind, title, deviceId: e.deviceId }),
           toast: (text, open) => {
             setToast({
               text,
@@ -382,6 +319,10 @@ function App() {
         });
       }),
       onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
+      // SPEC-38: Rust reconnects dropped wireless phones; this shows it and saves a new address.
+      listen<Parameters<typeof applyPhoneReconnect>[0]>("phone-reconnect", (e) => {
+        void applyPhoneReconnect(e.payload).catch(() => {});
+      }),
     ];
     const onWindowOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenSettingsPayload>).detail;
@@ -406,7 +347,6 @@ function App() {
       .catch(() => {});
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      if (hudNoticeTimerRef.current) clearTimeout(hudNoticeTimerRef.current);
       window.removeEventListener("anyleap:open-settings", onWindowOpenSettings);
       unlisteners.forEach((p) => p.then((un) => un()));
     };
@@ -427,12 +367,6 @@ function App() {
       cancelled = true;
     };
   }, [setSavedDevices, setError]);
-
-  // Background health check: notice dropped wireless phones and reconnect via mDNS.
-  useEffect(() => {
-    deviceHealth.start();
-    return () => deviceHealth.stop();
-  }, []);
 
   // Load the persisted control-bar config on launch.
   useEffect(() => {
@@ -555,360 +489,7 @@ function App() {
     };
   }, []);
 
-  // Floating, always-on-top control window: open while mirroring, close when idle.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const allWindows = await WebviewWindow.getAll();
-      if (cancelled) return;
-      const existingControls = allWindows.find((w) => w.label === "controls");
-
-      // Close any mirror windows whose sessions have ended (unless restarting in-place).
-      // Always read live store state after awaiting getAll() so an in-flight
-      // session-started event never races a stale sessions closure.
-      for (const w of allWindows) {
-        if (
-          w.label.startsWith("mirror-") &&
-          !shouldKeepMirrorWindowOpen(
-            w.label,
-            useAppStore.getState().sessions,
-            restartingSerialsRef.current,
-          )
-        ) {
-          await w.destroy().catch(() => w.close().catch(() => {}));
-        }
-      }
-      if (cancelled) return;
-
-      const windowSessions = sessions.filter((s) => !isNativeVcamSession(s));
-      if (windowSessions.length > 0) {
-        const lastSession = windowSessions[windowSessions.length - 1];
-        const serial = lastSession.serial;
-        const mode = lastSession.mode || "display";
-        const mirrorLabel = mirrorLabelForSerial(serial);
-        const existingMirror = await WebviewWindow.getByLabel(mirrorLabel);
-        if (cancelled) return;
-        const st = useAppStore.getState();
-        const sessionMode = st.sessionModes[lastSession.id] ?? st.currentMode;
-        const isEmbedded =
-          sessionMode === "camera"
-            ? st.modeDefaults.camera.embedded
-            : resolveLaunchSettings(sessionMode, st.modeDefaults).embedded;
-        const isFlex = sessionMode === "flex";
-        const preset = launchMode(sessionMode);
-
-        const openMirrorWindow = (attempt = 0) => {
-          if (cancelled) return;
-          if (
-            !useAppStore
-              .getState()
-              .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
-          ) {
-            return;
-          }
-          try {
-            const w = new WebviewWindow(mirrorLabel, {
-              url: `index.html?mirror=1&serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(mode)}&flex=${isFlex ? 1 : 0}&preset=${encodeURIComponent(preset)}`,
-              title: mode === "camera" ? `AnyLeap Camera Studio — ${serial}` : `AnyLeap Workstation — ${serial}`,
-              width: 480,
-              height: 860,
-              resizable: true,
-              decorations: false,
-              transparent: false,
-            });
-            w.once("tauri://error", (e) => {
-              console.error("mirror window:", e);
-              if (!cancelled && attempt < 3) {
-                setTimeout(() => {
-                  void WebviewWindow.getByLabel(mirrorLabel).then((live) => {
-                    if (!live && !cancelled) openMirrorWindow(attempt + 1);
-                  });
-                }, 200);
-              }
-            });
-          } catch (e) {
-            console.error("mirror window create failed:", e);
-          }
-        };
-
-        if (isEmbedded) {
-          if (existingControls) {
-            await existingControls.close().catch(() => {});
-          }
-          if (!existingMirror) {
-            openMirrorWindow();
-          } else if (!restartingSerialsRef.current.has(serial)) {
-            // If an old wrapper was mid-teardown when the session reopened, recreate once it finishes destroying.
-            void existingMirror
-              .once("tauri://destroyed", () => {
-                if (
-                  !cancelled &&
-                  !restartingSerialsRef.current.has(serial) &&
-                  useAppStore
-                    .getState()
-                    .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
-                ) {
-                  openMirrorWindow();
-                }
-              })
-              .catch(() => {});
-          }
-        } else {
-          if (existingMirror) {
-            await existingMirror.close().catch(() => {});
-          }
-          if (!existingControls) {
-            try {
-              const w = new WebviewWindow("controls", {
-                url: `index.html?control=1&serial=${encodeURIComponent(serial)}&flex=${isFlex ? 1 : 0}&preset=${encodeURIComponent(preset)}`,
-                title: "AnyLeap Controls",
-                width: 88,
-                height: 560,
-                x: 24,
-                y: 80,
-                resizable: false,
-                decorations: false,
-                alwaysOnTop: true,
-                skipTaskbar: true,
-                transparent: true,
-                shadow: false,
-              });
-              w.once("tauri://error", (e) => console.error("controls window:", e));
-            } catch (e) {
-              console.error("controls window create failed:", e);
-            }
-          }
-        }
-      } else {
-        if (existingControls) await existingControls.close().catch(() => {});
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [sessions]);
-
-  // Manage native OS topmost Desktop HUD Overlay window
-  const kvmIndicatorHud = useKvmStore((s) => s.settings.indicatorHud);
-  const kvmHudCorner = useKvmStore((s) => s.settings.indicatorHudCorner);
   const kvmHasPeers = useKvmStore((s) => s.status.connected_peers.length > 0 || s.topology.computers.length > 1);
-  const continuityTransfers = useKvmStore((s) => s.continuityTransfers);
-  const continuityNotice = useKvmStore((s) => s.continuityNotice);
-  // The cursor is on this machine when it is a controller that is not trapped,
-  // or a receiver that a remote controller has entered.
-  const kvmOwnsCursor = useKvmStore(
-    (s) => !!s.status.receiver_entered || (!!s.status.controller_edge && !s.status.is_input_trapped)
-  );
-
-  const destroyExistingHudWindow = useCallback(async () => {
-    const w = await WebviewWindow.getByLabel("kvm-hud").catch(() => null);
-    if (w) {
-      await w.close().catch(() => {});
-      void kvmDebugNote("HUD_CLOSE").catch(() => {});
-    }
-  }, []);
-
-  const closeHudWindow = useCallback(async () => {
-    hudOpIdRef.current += 1;
-    await destroyExistingHudWindow();
-  }, [destroyExistingHudWindow]);
-
-  const openHudWindow = useCallback(
-    async (opts: { width: number; height: number; url: string }): Promise<boolean> => {
-      const opId = ++hudOpIdRef.current;
-      const MARGIN = 16;
-      const screenW = window.screen.availWidth || 1920;
-      const screenH = window.screen.availHeight || 1080;
-      const right = kvmHudCorner === "top-right" || kvmHudCorner === "bottom-right";
-      const bottom = kvmHudCorner === "bottom-left" || kvmHudCorner === "bottom-right";
-      const x = right ? Math.max(MARGIN, screenW - opts.width - MARGIN) : MARGIN;
-      const y = bottom ? Math.max(MARGIN, screenH - opts.height - MARGIN) : MARGIN;
-
-      await destroyExistingHudWindow();
-      if (hudOpIdRef.current !== opId) {
-        return false;
-      }
-      try {
-        const w = new WebviewWindow("kvm-hud", {
-          url: opts.url,
-          title: "AnyLeap KVM HUD",
-          width: opts.width,
-          height: opts.height,
-          x,
-          y,
-          resizable: false,
-          decorations: false,
-          alwaysOnTop: true,
-          skipTaskbar: true,
-          transparent: true,
-          shadow: false,
-          focus: false,
-        });
-        w.once("tauri://created", () => {
-          void kvmDebugNote("HUD_CREATE").catch(() => {});
-          void w.setIgnoreCursorEvents(true).catch(() => {});
-        });
-        w.once("tauri://error", (e) => console.error("kvm-hud window error:", e));
-        return true;
-      } catch (e) {
-        console.error("Failed to spawn native desktop HUD overlay:", e);
-        return false;
-      }
-    },
-    [kvmHudCorner, destroyExistingHudWindow]
-  );
-
-  // Transient toast: appears on the machine that just received the cursor,
-  // stays ~1.8 s, is click-through, and never lingers over the user's work.
-  useEffect(() => {
-    if (hudNoticeRef.current) return;
-    let cancelled = false;
-    let closeTimer: ReturnType<typeof setTimeout> | undefined;
-
-    if (!(kvmIndicatorHud && kvmHasPeers && kvmOwnsCursor)) {
-      void closeHudWindow();
-      return;
-    }
-
-    (async () => {
-      const opened = await openHudWindow({
-        width: 200,
-        height: 36,
-        url: "index.html?kvm_hud=1",
-      });
-      if (cancelled || !opened) return;
-      closeTimer = setTimeout(() => void closeHudWindow(), 1800);
-    })();
-
-    return () => {
-      cancelled = true;
-      if (closeTimer) clearTimeout(closeTimer);
-    };
-  }, [kvmIndicatorHud, kvmHudCorner, kvmHasPeers, kvmOwnsCursor, openHudWindow, closeHudWindow]);
-
-  // Show admin-window leap-blocked notice in the floating HUD overlay even if
-  // the main window is hidden behind the elevated window.
-  useEffect(() => {
-    if (hudNotice) {
-      wasHudNoticeRef.current = true;
-      void openHudWindow({
-        width: 460,
-        height: 44,
-        url: `index.html?kvm_hud=1&notice=${encodeURIComponent(hudNotice)}`,
-      });
-    } else if (wasHudNoticeRef.current) {
-      wasHudNoticeRef.current = false;
-      void closeHudWindow();
-    }
-  }, [hudNotice, openHudWindow, closeHudWindow]);
-
-  // Manage native OS topmost floating Transfer Bar window (independent of leap HUD)
-  const transferBarQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const hadTransferBarContentRef = useRef(false);
-
-  const spawnTransferBarWindow = useCallback(() => {
-    const BAR_WIDTH = 340;
-    const BAR_HEIGHT = 40;
-    const MARGIN_BOTTOM = 24;
-    const screenW = window.screen.availWidth || 1920;
-    const screenH = window.screen.availHeight || 1080;
-    const x = Math.max(0, Math.round((screenW - BAR_WIDTH) / 2));
-    const y = Math.max(0, screenH - BAR_HEIGHT - MARGIN_BOTTOM);
-
-    const state = useKvmStore.getState();
-    const n = state.continuityNotice;
-    const initPayload = JSON.stringify({
-      transfers: state.continuityTransfers,
-      notice: n
-        ? {
-            text: n.text,
-            remainingMs: Math.max(
-              0,
-              (n.expiresAt ?? n.timestamp + (n.minDurationMs ?? 4000)) - Date.now(),
-            ),
-            condition: n.condition ?? null,
-            conditionCleared: n.conditionCleared ?? false,
-          }
-        : null,
-    });
-
-    try {
-      const w = new WebviewWindow("kvm-transfer-bar", {
-        url: `index.html?kvm_transfer_bar=1&init=${encodeURIComponent(initPayload)}`,
-        title: "AnyLeap Continuity Transfers",
-        width: BAR_WIDTH,
-        height: BAR_HEIGHT,
-        x,
-        y,
-        resizable: false,
-        decorations: false,
-        alwaysOnTop: true,
-        skipTaskbar: true,
-        transparent: true,
-        shadow: false,
-        focus: false,
-      });
-      void w.once("tauri://error", (e) => console.error("kvm-transfer-bar window error:", e));
-    } catch (e) {
-      console.error("Failed to spawn floating transfer bar:", e);
-    }
-  }, []);
-
-  const closeTransferBarAndWait = useCallback(async () => {
-    const w = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-    if (w) await w.close().catch(() => {});
-    const deadline = Date.now() + TRANSFER_BAR_CLOSE_WAIT_MS;
-    while (Date.now() < deadline) {
-      const cur = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-      if (!cur) return;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }, []);
-
-  // Bar window operations run serialized so an open never races a pending close.
-  const syncTransferBarWindow = useCallback(
-    async (hasContent: boolean) => {
-      const hadContent = hadTransferBarContentRef.current;
-      hadTransferBarContentRef.current = hasContent;
-      const existing = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-      const action = decideTransferBarWindowAction({
-        hasContent,
-        hadContent,
-        windowExists: existing !== null,
-      });
-      if (action === "close") {
-        await closeTransferBarAndWait();
-      } else if (action === "open") {
-        spawnTransferBarWindow();
-      } else if (action === "recreate") {
-        await closeTransferBarAndWait();
-        spawnTransferBarWindow();
-      } else if (action === "reveal" && existing) {
-        await existing.show().catch(() => {});
-        // Window may be mid self-close: if it vanished, recreate it.
-        await new Promise((r) => setTimeout(r, TRANSFER_BAR_REVEAL_VERIFY_MS));
-        const still = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-        const st = useKvmStore.getState();
-        if (!still && (st.continuityNotice !== null || st.continuityTransfers.length > 0)) {
-          spawnTransferBarWindow();
-        }
-      }
-    },
-    [spawnTransferBarWindow, closeTransferBarAndWait],
-  );
-
-  const transferBarTriggerKey = `${continuityTransfers.map((t) => t.id).join(",")}|${continuityNotice?.id ?? ""}`;
-  useEffect(() => {
-    const hasContent = continuityTransfers.length > 0 || continuityNotice !== null;
-    transferBarQueueRef.current = transferBarQueueRef.current
-      .then(() => syncTransferBarWindow(hasContent))
-      .catch(() => {});
-  }, [
-    transferBarTriggerKey,
-    continuityTransfers.length,
-    continuityNotice,
-    syncTransferBarWindow,
-  ]);
 
   const paletteCommands = useMemo(() => {
     const hasOnlineDevice = Boolean(

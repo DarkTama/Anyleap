@@ -381,11 +381,8 @@ impl VcamState {
         self.stop();
 
         let session_id = format!("vcam-{}", uuid::Uuid::new_v4());
-        let started_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let live = LiveVcamSession::start(app, serial, settings, session_id.clone())?;
+        let started_at = live.started_at;
         *self.session.lock().unwrap() = Some(ActiveVcamKind::Live(live));
 
         let info = SessionInfo {
@@ -408,7 +405,7 @@ impl VcamState {
                 id: live.session_id.clone(),
                 serial: live.serial.clone(),
                 pid: std::process::id(),
-                started_at: 0,
+                started_at: live.started_at,
                 mode: "camera".to_string(),
                 recording_path: None,
                 turn_screen_off: false,
@@ -430,6 +427,15 @@ impl VcamState {
         if let Some(ActiveVcamKind::Live(mut live)) = guard.take() {
             let sid = live.session_id.clone();
             let serial = live.serial.clone();
+            let info = SessionInfo {
+                id: sid.clone(),
+                serial: serial.clone(),
+                pid: std::process::id(),
+                started_at: live.started_at,
+                mode: "camera".to_string(),
+                recording_path: None,
+                turn_screen_off: false,
+            };
             drop(guard);
             live.stop();
             let _ = app.emit(
@@ -441,6 +447,7 @@ impl VcamState {
                     "signal": null
                 }),
             );
+            crate::activity::session_ended(app, &info, crate::activity::End::Stopped);
         }
         true
     }

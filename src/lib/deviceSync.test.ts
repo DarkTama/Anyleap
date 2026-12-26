@@ -14,6 +14,7 @@ vi.mock("./settingsStore", () => ({
 import { useAppStore } from "../store/useAppStore";
 import { adbErrorDeduper } from "./adbError";
 import {
+  applyPhoneReconnect,
   DEVICE_SYNC_COOLDOWN_MS,
   reconnectSavedDevice,
   refreshAndReconnectDevices,
@@ -258,6 +259,54 @@ describe("deviceSync", () => {
       vi.mocked(discoverWireless).mockResolvedValue([]);
       await syncDevicesAndMigrate(undefined, undefined, { force: true });
       expect(useAppStore.getState().repairNeeded.HW1).toBe(MSG_NEEDS_REPAIR);
+    });
+  });
+
+  describe("a reconnect Rust made", () => {
+    const phone: SavedDevice = {
+      id: "HW9",
+      hw_serial: "HW9",
+      label: "Phone",
+      host: "10.0.0.9",
+      port: 1111,
+      lastSerial: "10.0.0.9:1111",
+    };
+    const answer = {
+      status: "reconnected" as const,
+      serial: "10.0.0.9:2222",
+      host: "10.0.0.9",
+      port: 2222,
+      hwSerial: "HW9",
+      message: null,
+    };
+
+    beforeEach(() => {
+      useAppStore.setState({ savedDevices: [phone], reconnecting: {} });
+      vi.mocked(listDevices).mockResolvedValue([]);
+      vi.mocked(discoverWireless).mockResolvedValue([]);
+    });
+
+    it("flags the phone from start to end and saves the changed address", async () => {
+      await applyPhoneReconnect({ key: "HW9", result: null });
+      expect(useAppStore.getState().reconnecting).toEqual({ HW9: true });
+
+      await applyPhoneReconnect({ key: "HW9", result: answer });
+      expect(useAppStore.getState().reconnecting).toEqual({});
+      expect(useAppStore.getState().savedDevices[0].port).toBe(2222);
+      expect(reconnectWireless).not.toHaveBeenCalled();
+    });
+
+    it("marks a refused phone and shows no error", async () => {
+      await applyPhoneReconnect({ key: "HW9", result: { ...answer, status: "needs_repair" } });
+      expect(useAppStore.getState().repairNeeded.HW9).toBe(MSG_NEEDS_REPAIR);
+      expect(useAppStore.getState().error).toBeNull();
+    });
+
+    it("ends the flag of a phone it does not know", async () => {
+      await applyPhoneReconnect({ key: "OTHER", result: null });
+      await applyPhoneReconnect({ key: "OTHER", result: answer });
+      expect(useAppStore.getState().reconnecting).toEqual({});
+      expect(useAppStore.getState().savedDevices).toEqual([phone]);
     });
   });
 });

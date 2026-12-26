@@ -243,13 +243,3 @@ export interface KvmContinuityNoticePayload {
   minDurationMs?: number;
   condition?: ContinuityNoticeCondition | null;
 }
-
-export interface ContinuityNotice {
-  id: string;
-  text: string;
-  timestamp: number;
-  minDurationMs?: number;
-  expiresAt?: number;
-  condition?: ContinuityNoticeCondition | null;
-  conditionCleared?: boolean;
-}
