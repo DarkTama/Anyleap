@@ -85,6 +85,7 @@ vi.mock("@tauri-apps/api/path", () => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async () => {}),
   convertFileSrc: (p: string) => `asset://${p}`,
 }));
 

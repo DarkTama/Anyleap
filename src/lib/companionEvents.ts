@@ -21,8 +21,8 @@ export function useCompanionEvents(overviewVisible: boolean): void {
   }, []);
 
   useEffect(() => {
-    // ponytail: follows `document.hidden` like the adb health check; a tray-hidden window
-    // that WebView2 still reports as visible keeps the phones sending every 30 s.
+    // ponytail: follows `document.hidden`; a tray-hidden window that WebView2 still reports
+    // as visible keeps the phones sending every 30 s.
     const tell = () =>
       // Best effort: without the phone link there is nobody to tell.
       void Promise.resolve(phoneLinkWatch(overviewVisible && !document.hidden)).catch(() => {});

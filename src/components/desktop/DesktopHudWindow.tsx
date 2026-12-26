@@ -6,10 +6,8 @@ import type { KvmStatus } from "@/types/kvm";
 
 export function DesktopHudWindow() {
   const [status, setStatus] = useState<KvmStatus | null>(null);
-  const [notice, setNotice] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get("notice");
-  });
+  // Rust opens a window of its own for the administrator notice (SPEC-38).
+  const [notice] = useState(() => new URLSearchParams(window.location.search).get("notice"));
 
   useEffect(() => {
     void kvmGetStatus().then(setStatus).catch(() => {});
@@ -30,14 +28,6 @@ export function DesktopHudWindow() {
       void kvmGetStatus().then(setStatus).catch(() => {});
     });
 
-    const unlistenBlocked = listen<{ reason?: string; proc?: string }>("kvm-leap-blocked", () => {
-      setStatus((cur) => {
-        const linkedName = cur?.linked_peer?.name || "Linked PC";
-        setNotice(`Can't move to ${linkedName} while an administrator window is focused`);
-        return cur;
-      });
-    });
-
     const timer = setInterval(() => {
       void kvmGetStatus().then(setStatus).catch(() => {});
     }, 1200);
@@ -48,7 +38,6 @@ export function DesktopHudWindow() {
       void unlistenDisconnected.then((f) => f());
       void unlistenLeap.then((f) => f());
       void unlistenReturn.then((f) => f());
-      void unlistenBlocked.then((f) => f());
     };
   }, []);
 

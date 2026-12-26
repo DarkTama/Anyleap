@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { OpenAppResult } from "@/lib/types";
 import type { NotificationStorageSettings } from "@/lib/notificationStorage";
-import { resolveSelectedLaunchSettings } from "@/lib/modeActions";
+import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { GalleryState } from "@/lib/galleryState";
 import type {
   Album,
@@ -46,6 +46,7 @@ export const phoneOpenApp = (serial: string, packageName: string) =>
     serial,
     package: packageName,
     settings: resolveSelectedLaunchSettings(),
+    preset: selectedPreset(),
   });
 
 export const phoneGetConversations = (serial: string) =>

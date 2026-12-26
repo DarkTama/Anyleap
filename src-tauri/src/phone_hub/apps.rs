@@ -147,10 +147,11 @@ pub async fn phone_open_app(
     serial: String,
     package: String,
     settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<OpenAppResult, String> {
     validate_serial(&serial)?;
     validate_app_package(&package)?;
-    launch_app_window(app, serial, package, settings).await
+    launch_app_window(app, serial, package, settings, preset).await
 }
 
 /// Where an "Open app" request ended up.
@@ -336,6 +337,7 @@ pub(crate) async fn open_app(
     serial: String,
     package: String,
     settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<OpenAppResult, String> {
     match plan_open_app(&sessions_for_serial(app, &serial)?) {
         OpenAppPlan::Flex { display_id } => {
@@ -368,7 +370,7 @@ pub(crate) async fn open_app(
             })
         }
         OpenAppPlan::NewWindow => {
-            let info = spawn_app_window(app, serial, &package, settings).await?;
+            let info = spawn_app_window(app, serial, &package, settings, preset).await?;
             Ok(OpenAppResult {
                 outcome: OpenAppOutcome::NewWindow,
                 session: Some(info),

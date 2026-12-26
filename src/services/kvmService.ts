@@ -3,17 +3,16 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   DiscoveredPeer,
   KvmAudioStatePayload,
-  KvmContinuityNoticePayload,
   KvmPrefs,
   KvmPrefsReply,
   KvmRawPrefs,
   KvmSettingsConfig,
   KvmSnapshot,
   KvmStatus,
-  KvmTransferProgressPayload,
   TopologyConfig,
   TrustedPeerInfo,
 } from "@/types/kvm";
+import type { TransferBarState } from "@/components/desktop/transferBarReducer";
 
 export async function kvmGetStatus(): Promise<KvmStatus> {
   return await invoke<KvmStatus>("kvm_get_status");
@@ -120,10 +119,6 @@ export async function openAppDataFolder(): Promise<void> {
   return await invoke<void>("open_app_data_folder");
 }
 
-export async function kvmDebugNote(text: string): Promise<void> {
-  return await invoke<void>("kvm_debug_note", { text });
-}
-
 // --- SPEC-25a: Files & Pointer ---
 export async function kvmCancelTransfer(id: string): Promise<void> {
   return await invoke<void>("kvm_cancel_transfer", { id });
@@ -148,14 +143,6 @@ export async function kvmOpenFileOnLinked(path: string): Promise<void> {
 }
 
 // --- SPEC-25 Events ---
-export function listenKvmTransferProgress(
-  handler: (payload: KvmTransferProgressPayload) => void
-): Promise<UnlistenFn> {
-  return listen<KvmTransferProgressPayload>("kvm-transfer-progress", (e) =>
-    handler(e.payload)
-  );
-}
-
 export function listenKvmAudioState(
   handler: (payload: KvmAudioStatePayload) => void
 ): Promise<UnlistenFn> {
@@ -164,10 +151,18 @@ export function listenKvmAudioState(
   );
 }
 
-export function listenKvmContinuityNotice(
-  handler: (payload: KvmContinuityNoticePayload) => void
-): Promise<UnlistenFn> {
-  return listen<KvmContinuityNoticePayload>("kvm-continuity-notice", (e) =>
-    handler(e.payload)
-  );
+export function listenOverlayBar(handler: (bar: TransferBarState) => void): Promise<UnlistenFn> {
+  return listen<TransferBarState>("overlay-bar", (e) => handler(e.payload));
+}
+
+export async function overlayBarState(): Promise<TransferBarState> {
+  return await invoke<TransferBarState>("overlay_bar_state");
+}
+
+export async function overlayBarDismissNotice(id: string): Promise<void> {
+  return await invoke<void>("overlay_bar_dismiss_notice", { id });
+}
+
+export async function overlayBarDismissTransfer(id: string): Promise<void> {
+  return await invoke<void>("overlay_bar_dismiss_transfer", { id });
 }

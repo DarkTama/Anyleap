@@ -897,6 +897,7 @@ pub fn app_env(app: &AppHandle) -> Env {
         }),
         received: Arc::new(move |r| {
             super::toasts::received(&notices, &r);
+            crate::activity::add(&notices, crate::activity::received_entry(&r));
             let _ = notices.emit(RECEIVED_EVENT, r);
         }),
     }
