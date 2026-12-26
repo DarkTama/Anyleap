@@ -390,6 +390,17 @@ pub fn note(build: impl FnOnce() -> String) {
     }
 }
 
+/// [`note`] for an audio thread: queued only, never waits for the writer.
+pub fn note_unflushed(build: impl FnOnce() -> String) {
+    if is_enabled() {
+        record_event(DebugEvent::Note {
+            ts_us: now_us(),
+            hwnd: 0,
+            text: build(),
+        });
+    }
+}
+
 /// Synchronously waits (up to 50 ms) for the background log writer to write and
 /// flush all previously queued events to disk. Safe to call on shutdown or panic.
 pub fn flush() {

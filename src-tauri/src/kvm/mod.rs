@@ -22,6 +22,7 @@ pub mod session_sync;
 // --- end SPEC-25c ---
 // --- SPEC-25b ---
 pub mod audio;
+pub mod jitter;
 pub mod media_keys;
 // --- /SPEC-25b ---
 // --- SPEC-25a ---
