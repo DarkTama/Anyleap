@@ -36,8 +36,13 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 11 | Phone hub | SPEC-27 | in-progress | In progress (27a backend data service; 27b/27c UI). |
 | 5 | Native virtual webcam (Media Foundation) | SPEC-15 | queued | Windows 11 only; phone camera AND Linked PC webcam. Existing spec. |
 | 6 | PC display streaming | SPEC-13 | queued | Reuse the QUIC connection from #1 (SPEC-19). |
-| 13 | Cross-platform macOS/Linux input adapters — Apple Silicon Computer Link | SPEC-36 | spec-draft | Phase 0 (build/packaging/CI) + Phase 1 (bidirectional Core KVM) planned; spec awaiting approval. Linux deferred to a separate spec. |
-| 14 | Android companion app (notification replies, SMS, calls, QUIC link reusing SPEC-19 pairing) | SPEC-35, ADR-0008 | review | Ships in v1.4.0; history in `docs/progress/SPEC-35-progress.md`. Revised 2026-12-04: Companion-primary (ADR-0009). |
+| 13 | Cross-platform macOS/Linux input adapters — Apple Silicon Computer Link | SPEC-36 | spec-approved | Phase 0 (build/packaging/CI) + Phase 1 (bidirectional Core KVM) planned; spec and plan approved and merged (#151); the contributor implements and tests on a Mac. Linux deferred to a separate spec. |
+| 14 | Android companion app (notification replies, SMS, calls, QUIC link reusing SPEC-19 pairing) | SPEC-35, ADR-0008 | shipped | Shipped in v1.4.0 (#154); history in `docs/progress/SPEC-35-progress.md`. Revised 2026-12-04: Companion-primary (ADR-0009). |
+| 15 | v2: less memory in the tray, step 1 (WebView2 memory target low while hidden) | SPEC-35 tracker, "v2" | review | Measured on one PC; numbers in the tracker. |
+| 16 | v2: background work from the main window into Rust (automatic link and saved layout, toasts, administrator notice, session clean-up, activity log) | SPEC-38 | spec-draft | After 15. Take the open KVM audit items along where the code is touched. |
+| 17 | v2: Money added by hand | own spec needed; extends ADR-0010 | queued | The sync needs a message for removed rows first. |
+| 18 | v2: camera without `adb`, then the view-only mirror | SPEC-35 §4.4 | queued | Needs the real phone. |
+| 19 | v2: Flex without `adb` | research done, no spec | queued | One experiment on the real phone decides whether it is possible. |
 
 ## Out of scope (requires an Android companion app)
 
