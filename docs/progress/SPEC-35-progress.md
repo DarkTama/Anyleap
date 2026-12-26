@@ -307,7 +307,15 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Optional view-only `MediaProjection` mirror
 - [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
-  - [ ] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measure before and after
+  - [x] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measured 2026-12-26 on one PC, one run each, WebView2 processes together:
+
+    | In RAM (private working set) | Before | After |
+    |---|---|---|
+    | 25 s after closing to the tray | 142 MB | 89 MB |
+    | Started in the tray, after 30 s | 120 MB | 102 MB |
+    | About 1.5 to 2 min in the tray | not measured | 46–48 MB |
+
+    Reserved (private) memory stays at about 230 MB, more than half of it the graphics process: only letting the window go (step 3) can free that. A second PC on the old version held 109 MB in RAM after 5 h in the tray. The automatic link and a copied file worked while the new version sat in the tray
   - [ ] Step 2, whatever step 1 saves (approved 2026-12-25): move the background work out of the main window's scripts into Rust. The window then only shows and configures. Needs its own spec
     - [ ] Automatic link and saved layout first: choosing the PC, retries, tie-break, applying the layout. The settings live in the WebView's `localStorage` today; carry them over once, so nobody sets them again
     - [ ] Companion notification toasts (muted and sensitive apps, no repeats) and received-file notices
