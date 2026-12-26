@@ -90,6 +90,10 @@ Settled: mirroring needs nothing installed; phone data comes from the optional *
 
 Settled: work that must go on without a window belongs to the Rust process, `kvm_prefs.json` holds the PC link settings, and a PC has one link at a time (ADR-0014). The link engine, the notifications for a phone, battery alerts, the small and session windows, the activity log and phone reconnect are implemented; walks through the running app are open, and the main window is not yet destroyed in the tray (SPEC-38 §6.3).
 
+### Screens at their real size (SPEC-40)
+
+Settled: when every monitor of both PCs reports its size, the layout and the crossing work in millimetres; else in pixels as before (ADR-0015). Implemented; the checks on two PCs are open.
+
 ## Milestones
 
 1. **M0 — Docs & decisions** (this commit): plan, architecture, wireless flows, settings map.

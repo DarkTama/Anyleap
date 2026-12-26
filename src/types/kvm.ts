@@ -18,6 +18,8 @@ export interface MonitorDisplay {
   width: number;
   height: number;
   is_primary: boolean;
+  /** Width and height of the panel in millimetres; missing when unknown. */
+  mm?: [number, number];
 }
 
 export interface Seam {
@@ -63,6 +65,8 @@ export interface TopologyConfig {
   computers: ComputerNode[];
   links: TopologyLink[];
   remote_origin?: Point | null;
+  /** What `remote_origin` is measured in; pixels when missing. */
+  origin_unit?: "px" | "desk";
 }
 
 export interface LinkedPeerInfo {

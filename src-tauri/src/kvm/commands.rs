@@ -1,12 +1,14 @@
 use super::client::{handshake, send_delta, KvmClientHandle};
 use super::clipboard::{set_clipboard_image, set_clipboard_text, start_clipboard_sync};
 use super::debug_log;
+use super::desk::{fits, rects, Placed};
 use super::discovery::DiscoveredNode;
 use super::files::{send_file, send_image};
 use super::identity::{Identity, TrustStore};
 use super::injector;
+use super::input_logic::Crossing;
 use super::input_logic::{
-    compute_linked_seams, handle_monitor_change_fallback, has_any_overlap, map_cursor_enter_spec24,
+    crossing, handle_monitor_change_fallback, has_any_overlap, map_cursor_enter_spec24,
     monitors_changed, normalize_in_union, receiver_step_with_dwell, receiver_step_with_seams,
     resolve_remote_origin, union_rect, Edge, PressedInputTracker, ReceiverSeamStep, ReceiverStep,
 };
@@ -1706,7 +1708,7 @@ fn compute_linked_drag_return(
         edge,
         relative_y,
         Some(seam.main_monitor_id.clone()),
-        Some(perp + seam.main_offset),
+        Some(seam.along_px(perp)),
     ))
 }
 // --- end SPEC-25a ---
@@ -3281,6 +3283,7 @@ impl Host for AppHost {
             let mut kvm = state.kvm.lock().unwrap();
             let leftovers = disconnect_peer_in_state(&mut kvm, Some(&self.0));
             kvm.topology.remote_origin = None;
+            kvm.topology.origin_unit = Default::default();
             leftovers
         };
         leftovers.run();
@@ -3296,6 +3299,7 @@ impl Host for AppHost {
             }
             let leftovers = disconnect_client_in_state(&mut kvm, Some(&self.0));
             kvm.topology.remote_origin = None;
+            kvm.topology.origin_unit = Default::default();
             leftovers
         };
         leftovers.run();
@@ -3855,21 +3859,25 @@ async fn connect_peer(
             .find(|c| !c.is_local && c.id == peer_node.id)
             .map(|c| c.monitors.clone())
             .unwrap_or_default();
-        if let Some((fallback_origin, side)) = handle_monitor_change_fallback(
+        if let Some((fallback, side)) = handle_monitor_change_fallback(
             &prev_main,
             &local_monitors,
             &prev_linked,
             &peer_node.monitors,
-            prev_origin,
+            Placed {
+                origin: prev_origin,
+                unit: kvm.topology.origin_unit,
+            },
             None,
         ) {
-            kvm.topology.remote_origin = Some(fallback_origin);
+            kvm.topology.remote_origin = Some(fallback.origin);
+            kvm.topology.origin_unit = fallback.unit;
             let _ = app_handle.emit(
                 "kvm-layout-notice",
                 serde_json::json!({
                     "reason": "monitors_changed",
                     "side": side.as_str(),
-                    "remoteOrigin": fallback_origin,
+                    "remoteOrigin": fallback.origin,
                 }),
             );
         }
@@ -3999,44 +4007,53 @@ pub(crate) fn prepare_topology_update(
 
     // An origin that fits the live monitors is the caller's choice for them (a saved
     // layout, or a preset): the fallback below only repairs one that does not fit.
-    let caller_fits = next_topology.remote_origin.is_some_and(|origin| {
-        !has_any_overlap(&next_main, &next_linked, origin)
-            && !compute_linked_seams(&next_main, &next_linked, origin).is_empty()
+    let caller = next_topology.remote_origin.map(|origin| Placed {
+        origin,
+        unit: next_topology.origin_unit,
     });
+    let caller_fits = caller.is_some_and(|p| fits(&next_main, &next_linked, p));
     if changed && !caller_fits {
-        if let Some(prev_origin) = prev_topology.remote_origin.or(next_topology.remote_origin) {
-            if let Some((fallback_origin, side)) = handle_monitor_change_fallback(
+        let prev = prev_topology.remote_origin.map(|origin| Placed {
+            origin,
+            unit: prev_topology.origin_unit,
+        });
+        if let Some(prev) = prev.or(caller) {
+            if let Some((fallback, side)) = handle_monitor_change_fallback(
                 &prev_main,
                 &next_main,
                 &prev_linked,
                 &next_linked,
-                prev_origin,
+                prev,
                 None,
             ) {
-                next_topology.remote_origin = Some(fallback_origin);
+                next_topology.remote_origin = Some(fallback.origin);
+                next_topology.origin_unit = fallback.unit;
                 notice = Some(serde_json::json!({
                     "reason": "monitors_changed",
                     "side": side.as_str(),
-                    "remoteOrigin": fallback_origin,
+                    "remoteOrigin": fallback.origin,
                 }));
             }
         }
-    } else if let Some(origin) = next_topology.remote_origin.filter(|_| !changed) {
+    } else if let Some(p) = caller.filter(|_| !changed) {
         if !next_main.is_empty()
             && !next_linked.is_empty()
-            && has_any_overlap(&next_main, &next_linked, origin)
+            && rects(&next_main, &next_linked, p.unit)
+                .is_some_and(|(main, linked)| has_any_overlap(&main, &linked, p.origin))
         {
             return Err("Monitor layout has overlapping displays".to_string());
         }
     }
 
-    if next_topology.remote_origin.is_none() {
-        next_topology.remote_origin = resolve_remote_origin(
-            &next_topology,
-            &next_main,
-            &next_linked,
-            local_id.as_deref(),
-        );
+    // Whatever it came as, it leaves in the unit of these monitors' layout.
+    if let Some(p) = resolve_remote_origin(
+        &next_topology,
+        &next_main,
+        &next_linked,
+        local_id.as_deref(),
+    ) {
+        next_topology.remote_origin = Some(p.origin);
+        next_topology.origin_unit = p.unit;
     }
 
     if !next_main.is_empty() {
@@ -4075,14 +4092,15 @@ fn apply_controller_topology(kvm: &mut KvmState, topology: TopologyConfig, app_h
             .iter()
             .find(|c| c.is_local)
             .map(|c| c.id.as_str());
-        let origin = resolve_remote_origin(&topology, &main_monitors, &linked_monitors, local_id);
-        let seams = origin
-            .map(|o| compute_linked_seams(&main_monitors, &linked_monitors, o))
-            .unwrap_or_default();
+        let Crossing {
+            origin,
+            seams: main_seams,
+            linked: seams,
+        } = crossing(&topology, &main_monitors, &linked_monitors, local_id);
+        if let Some(p) = origin {
+            (kvm.topology.remote_origin, kvm.topology.origin_unit) = (Some(p.origin), p.unit);
+        }
         // --- SPEC-25a ---
-        let main_seams = origin
-            .map(|o| super::input_logic::compute_seams(&main_monitors, &linked_monitors, o))
-            .unwrap_or_default();
         let mut main_strips =
             super::dragdrop::compute_main_seam_strips(&main_monitors, &main_seams);
         if main_strips.is_empty() {
@@ -4564,6 +4582,7 @@ pub async fn kvm_get_audio_state() -> Result<super::audio::AudioStatePayload, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kvm::input_logic::compute_linked_seams;
     use crate::kvm::input_logic::Edge;
 
     fn test_mons() -> Vec<MonitorDisplay> {
@@ -4575,6 +4594,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: true,
+            mm: None,
         }]
     }
 
@@ -4882,10 +4902,18 @@ mod tests {
         // Main on the right of both, then, with the right monitor gone, of the one left.
         let origin = |x| super::super::protocol::Point { x, y: 0 };
         let mut st = ReceiverSessionState::new(both.clone());
-        st.set_seams(compute_linked_seams(&main, &both, origin(-3840)), both);
+        st.set_seams(
+            compute_linked_seams(&main, &both, origin(-3840), crate::kvm::desk::Unit::Px),
+            both,
+        );
         st.is_entered = true;
 
-        let seams = compute_linked_seams(&main, std::slice::from_ref(&left), origin(-1920));
+        let seams = compute_linked_seams(
+            &main,
+            std::slice::from_ref(&left),
+            origin(-1920),
+            crate::kvm::desk::Unit::Px,
+        );
         st.set_seams(seams, vec![left]);
         let step = receiver_step_with_seams(
             (1919, 500),
@@ -5269,6 +5297,7 @@ mod tests {
             width: 1920,
             height: 1200,
             is_primary: true,
+            mm: None,
         }];
         let topo = TopologyConfig {
             computers: vec![
@@ -5291,6 +5320,7 @@ mod tests {
             ],
             links: vec![],
             remote_origin: Some(super::super::protocol::Point { x: 1000, y: 0 }),
+            origin_unit: Default::default(),
         };
         let err = prepare_topology_update(
             &topo,
@@ -5313,6 +5343,7 @@ mod tests {
             width: 2560,
             height: 1440,
             is_primary: true,
+            mm: None,
         }];
         let linked_mons = vec![MonitorDisplay {
             id: "\\\\.\\DISPLAY1".into(),
@@ -5322,6 +5353,7 @@ mod tests {
             width: 1920,
             height: 1200,
             is_primary: true,
+            mm: None,
         }];
         let prev_topo = TopologyConfig {
             computers: vec![
@@ -5344,6 +5376,7 @@ mod tests {
             ],
             links: vec![],
             remote_origin: Some(super::super::protocol::Point { x: 1920, y: 100 }),
+            origin_unit: Default::default(),
         };
         let mut next_topo = prev_topo.clone();
         next_topo.computers[0].monitors = next_main.clone();
@@ -5392,6 +5425,7 @@ mod tests {
             computers: vec![node("main", true, &stale)],
             links: vec![],
             remote_origin: None,
+            origin_unit: Default::default(),
         };
         let chosen = super::super::protocol::Point {
             x: 300,
@@ -5401,6 +5435,7 @@ mod tests {
             computers: vec![node("main", true, &live), node("linked", false, &linked)],
             links: vec![],
             remote_origin: Some(chosen),
+            origin_unit: Default::default(),
         };
 
         let (prepared, notice) =
@@ -5454,10 +5489,16 @@ mod linked_drag_return_tests {
             width,
             height,
             is_primary: x == 0 && y == 0,
+            mm: None,
         };
         let main = [mon("A", 0, 0, 1920, 1080), mon("B", 1920, -500, 1080, 1920)];
         let linked = [mon("L", 0, 0, 1920, 1200)];
-        let seams = compute_linked_seams(&main, &linked, Point { x: 0, y: -1200 });
+        let seams = compute_linked_seams(
+            &main,
+            &linked,
+            Point { x: 0, y: -1200 },
+            crate::kvm::desk::Unit::Px,
+        );
         let back = |cur| {
             let (edge, _, target, along) =
                 compute_linked_drag_return(cur, &linked, &union_rect(&linked), &seams).unwrap();
@@ -5467,5 +5508,143 @@ mod linked_drag_return_tests {
         assert_eq!(back((1919, 700)), (Edge::Right, "B".to_string(), 0));
         assert_eq!(back((1919, 1198)), (Edge::Right, "B".to_string(), 498));
         assert_eq!(back((960, 1199)), (Edge::Bottom, "A".to_string(), 960));
+    }
+
+    /// SPEC-40: a drag comes back where the cursor would.
+    #[test]
+    fn a_drag_returns_in_proportion_on_a_desk_layout() {
+        let seam = crate::kvm::protocol::LinkedSeam {
+            linked_monitor_id: "L".into(),
+            side: "right".into(),
+            start: 0,
+            end: 1200,
+            main_monitor_id: "M".into(),
+            main_offset: 380,
+            main_start: Some(380),
+            main_end: Some(1080),
+            open: Some([0, 1200]),
+        };
+        let linked = [MonitorDisplay {
+            id: "L".into(),
+            device_name: "L".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1200,
+            is_primary: true,
+            mm: None,
+        }];
+        let (_, _, _, along) =
+            compute_linked_drag_return((1919, 727), &linked, &union_rect(&linked), &[seam])
+                .unwrap();
+        assert_eq!(along, Some(804));
+    }
+}
+
+#[cfg(test)]
+mod origin_unit_tests {
+    use super::*;
+    use crate::kvm::desk::Unit;
+    use crate::kvm::protocol::Point;
+
+    fn screen(height: i32, mm: Option<[i32; 2]>) -> Vec<MonitorDisplay> {
+        vec![MonitorDisplay {
+            id: "A".into(),
+            device_name: "A".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height,
+            is_primary: true,
+            mm,
+        }]
+    }
+
+    fn monitor() -> Vec<MonitorDisplay> {
+        screen(1080, Some([530, 290]))
+    }
+
+    fn laptop() -> Vec<MonitorDisplay> {
+        screen(1200, Some([302, 188]))
+    }
+
+    fn topology(
+        main: &[MonitorDisplay],
+        linked: &[MonitorDisplay],
+        origin: (i32, i32),
+        unit: Unit,
+    ) -> TopologyConfig {
+        let node = |id: &str, is_local, monitors: &[MonitorDisplay]| ComputerNode {
+            id: id.into(),
+            name: id.into(),
+            is_local,
+            address: None,
+            bounds: union_rect(monitors),
+            monitors: monitors.to_vec(),
+        };
+        TopologyConfig {
+            computers: vec![node("main", true, main), node("linked", false, linked)],
+            links: vec![],
+            remote_origin: Some(Point {
+                x: origin.0,
+                y: origin.1,
+            }),
+            origin_unit: unit,
+        }
+    }
+
+    fn prepared(
+        prev: &TopologyConfig,
+        next: TopologyConfig,
+        main: &[MonitorDisplay],
+        linked: &[MonitorDisplay],
+    ) -> ((i32, i32), Unit) {
+        let (t, _) =
+            prepare_topology_update(prev, next, main, Some(("linked", linked))).expect("applies");
+        let origin = t.remote_origin.expect("an origin");
+        ((origin.x, origin.y), t.origin_unit)
+    }
+
+    #[test]
+    fn a_pixel_origin_is_converted_and_a_desk_origin_is_taken_unchanged() {
+        let (m, l) = (monitor(), laptop());
+        let px = topology(&m, &l, (-1920, 540), Unit::Px);
+        let desk = ((-3020, 1752), Unit::Desk);
+        assert_eq!(prepared(&Default::default(), px.clone(), &m, &l), desk);
+        let back = topology(&m, &l, (-3020, 1000), Unit::Desk);
+        assert_eq!(prepared(&px, back, &m, &l), ((-3020, 1000), Unit::Desk));
+    }
+
+    #[test]
+    fn an_overlap_is_still_refused_in_the_unit_it_was_made_in() {
+        let (m, l) = (monitor(), laptop());
+        for next in [
+            topology(&m, &l, (100, 0), Unit::Px),
+            topology(&m, &l, (100, 0), Unit::Desk),
+            // 2000 tenths of a millimetre overlap; 2000 pixels would not.
+            topology(&m, &l, (-2000, 0), Unit::Desk),
+        ] {
+            let prev = next.clone();
+            let got = prepare_topology_update(&prev, next, &m, Some(("linked", &l)));
+            assert!(got.is_err());
+        }
+    }
+
+    #[test]
+    fn a_size_that_disappears_leaves_no_desk_origin() {
+        let (m, l, gone) = (monitor(), laptop(), screen(1200, None));
+        let prev = topology(&m, &l, (-3020, 1752), Unit::Desk);
+        let mut next = prev.clone();
+        next.computers[1].monitors = gone.clone();
+        assert_eq!(prepared(&prev, next, &m, &gone), ((-1920, 0), Unit::Px));
+    }
+
+    #[test]
+    fn a_size_that_appears_turns_the_kept_origin_into_a_desk_origin() {
+        let (m, l, unsized_) = (monitor(), laptop(), screen(1200, None));
+        let prev = topology(&m, &unsized_, (-1920, 540), Unit::Px);
+        let mut next = prev.clone();
+        next.computers[1].monitors = l.clone();
+        assert_eq!(prepared(&prev, next, &m, &l), ((-3020, 1752), Unit::Desk));
     }
 }

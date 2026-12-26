@@ -1,6 +1,7 @@
 //! SPEC-38: the PC link settings, in one file that only this process writes.
 
 use super::commands::AppHost;
+use super::desk::Unit;
 use super::input_logic::Edge;
 use super::link_engine::{self, Engine, Host};
 use super::{audio, clipboard, commands, debug_log, dragdrop, open_on_linked, session_sync};
@@ -92,6 +93,9 @@ pub struct SavedLayout {
     pub x: i32,
     pub y: i32,
     pub side: Edge,
+    /// What `x` and `y` are measured in; an unknown unit drops the entry.
+    #[serde(default, skip_serializing_if = "Unit::is_px")]
+    pub unit: Unit,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -626,7 +630,8 @@ mod tests {
                 peer: "0,0,1920x1080".into(),
                 x: 200,
                 y: 1080,
-                side: Edge::Bottom
+                side: Edge::Bottom,
+                unit: Unit::Px,
             }]
         );
         assert_eq!(p.version, 1);
@@ -928,5 +933,35 @@ mod tests {
                 "{key}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_unit_drops_that_entry_only_and_pixels_write_no_unit() {
+        let raw = RawPrefs {
+            layouts: Some(
+                r#"{"pc":[
+                    {"main":"a","peer":"b","x":1,"y":2,"side":"left"},
+                    {"main":"c","peer":"d","x":1,"y":2,"side":"left","unit":"furlong"},
+                    {"main":"e","peer":"f","x":1,"y":2,"side":"left","unit":"desk"}
+                ]}"#
+                .into(),
+            ),
+            ..RawPrefs::default()
+        };
+        let list = &import(raw).layouts["pc"];
+        assert_eq!(
+            list.iter().map(|e| e.main.as_str()).collect::<Vec<_>>(),
+            ["a", "e"]
+        );
+        assert_eq!(list[1].unit, Unit::Desk);
+        assert_eq!(
+            serde_json::to_string(&list[0]).unwrap(),
+            r#"{"main":"a","peer":"b","x":1,"y":2,"side":"left"}"#
+        );
     }
 }

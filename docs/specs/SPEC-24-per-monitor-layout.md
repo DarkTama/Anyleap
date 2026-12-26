@@ -19,7 +19,7 @@ Out of scope:
 - Existing fields (`x`, `y`, `width`, `height`, `is_primary`) are preserved.
 
 ### `TopologyConfig`
-- Gains `remote_origin: Option<Point { x: i32, y: i32 }>`, representing where the Linked PC's virtual-desktop origin `(0, 0)` sits in the Main PC's virtual-desktop coordinates (physical px).
+- Gains `remote_origin: Option<Point { x: i32, y: i32 }>`, representing where the Linked PC's virtual-desktop origin `(0, 0)` sits in the Main PC's virtual-desktop coordinates (physical px). Since SPEC-40 the origin and the layout are in tenths of a millimetre when every monitor reports its size (`origin_unit`); see [SPEC-40](SPEC-40-real-size-layout.md).
 - When present, `remote_origin` supersedes SPEC-23 link `edge` + `offset_px` placement.
 - **Migration**: If `remote_origin` is absent and a SPEC-23 `TopologyLink` exists for the Linked PC, `remote_origin` is derived from that link's `edge` and offsets (`offset_px` / `offset_x` / `offset_y`) so existing behavior is preserved cleanly.
 

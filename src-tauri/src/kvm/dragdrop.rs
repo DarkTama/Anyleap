@@ -136,7 +136,8 @@ pub fn compute_main_seam_strips(
             let mon = main_monitors
                 .iter()
                 .find(|m| m.effective_id() == s.main_monitor_id)?;
-            compute_seam_strip(mon, s.side, s.start, s.end, 2)
+            let [start, end] = s.open.unwrap_or([s.start, s.end]);
+            compute_seam_strip(mon, s.side, start, end, 2)
         })
         .collect()
 }
@@ -152,7 +153,8 @@ pub fn compute_linked_seam_strips(
             let mon = linked_monitors
                 .iter()
                 .find(|m| m.effective_id() == s.linked_monitor_id)?;
-            compute_seam_strip(mon, side, s.start, s.end, 2)
+            let [start, end] = s.open.unwrap_or([s.start, s.end]);
+            compute_seam_strip(mon, side, start, end, 2)
         })
         .collect()
 }
@@ -2654,6 +2656,45 @@ mod tests {
     }
 
     #[test]
+    fn strips_cover_the_open_part_of_an_edge() {
+        let mon = |id: &str| MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+            mm: None,
+        };
+        let main = Seam {
+            main_monitor_id: "M".into(),
+            linked_monitor_id: "L".into(),
+            side: Edge::Left,
+            start: 380,
+            end: 1080,
+            linked_start: 0,
+            linked_end: 1200,
+            open: Some([0, 1080]),
+        };
+        let strips = compute_main_seam_strips(&[mon("M")], &[main]);
+        assert_eq!((strips[0].y, strips[0].height), (0, 1080));
+        let linked = LinkedSeam {
+            linked_monitor_id: "L".into(),
+            side: "right".into(),
+            start: 100,
+            end: 500,
+            main_monitor_id: "M".into(),
+            main_offset: 0,
+            main_start: Some(0),
+            main_end: Some(10),
+            open: Some([0, 700]),
+        };
+        let strips = compute_linked_seam_strips(&[mon("L")], &[linked]);
+        assert_eq!((strips[0].y, strips[0].height), (0, 700));
+    }
+
+    #[test]
     fn compute_seam_strip_builds_2px_edge_windows() {
         let mon = MonitorDisplay {
             id: "m1".into(),
@@ -2663,6 +2704,7 @@ mod tests {
             width: 1080,
             height: 1920,
             is_primary: false,
+            mm: None,
         };
         assert_eq!(
             compute_seam_strip(&mon, Edge::Left, 0, 1080, 2),
