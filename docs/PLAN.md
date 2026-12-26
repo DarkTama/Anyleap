@@ -88,7 +88,7 @@ Settled: mirroring needs nothing installed; phone data comes from the optional *
 
 ### Background work in Rust (SPEC-38)
 
-Settled: work that must go on without a window belongs to the Rust process, `kvm_prefs.json` holds the PC link settings, and a PC has one link at a time (ADR-0014). The link engine is implemented; notifications, small windows, activity log and phone reconnect are open.
+Settled: work that must go on without a window belongs to the Rust process, `kvm_prefs.json` holds the PC link settings, and a PC has one link at a time (ADR-0014). The link engine and the notifications for a phone are implemented; battery alerts, small windows, activity log and phone reconnect are open.
 
 ## Milestones
 
