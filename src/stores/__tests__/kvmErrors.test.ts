@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useKvmStore } from "../kvmStore";
 import * as kvmService from "@/services/kvmService";
+import { resetKvmPrefs } from "../kvmPrefs";
 
 const status = {
   is_host_running: false,
@@ -19,8 +20,17 @@ const store = () => useKvmStore.getState();
 describe("KVM error message", () => {
   beforeEach(() => {
     localStorage.clear();
+    resetKvmPrefs();
     store().reset();
     vi.restoreAllMocks();
+    vi.spyOn(kvmService, "kvmState").mockResolvedValue({
+      prefs: null,
+      topology: { computers: [], links: [] },
+      linking: null,
+      autoLinkBlocked: {},
+      layoutNotice: null,
+      saveError: null,
+    });
   });
 
   it("stays across the status poll and goes with the next user action", async () => {
@@ -40,41 +50,5 @@ describe("KVM error message", () => {
     poll.mockResolvedValue(status);
     await store().refreshStatus();
     expect(store().error).toBeNull();
-  });
-});
-
-describe("settings and the screen layout", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    store().reset();
-    vi.restoreAllMocks();
-  });
-
-  it("is pushed again only for a changed deadzone or dwell", () => {
-    const push = vi.spyOn(kvmService, "kvmUpdateTopology").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmSetAudioSettings").mockResolvedValue(undefined as never);
-    useKvmStore.setState({
-      topology: {
-        computers: [],
-        links: [
-          {
-            from_id: "a",
-            from_edge: "right",
-            to_id: "b",
-            to_edge: "left",
-            offset_x: 0,
-            offset_y: 0,
-            deadzone_px: store().settings.cornerDeadzonePx,
-            resistance_ms: store().settings.edgeResistanceMs,
-          },
-        ],
-        remote_origin: null,
-      },
-    });
-    store().updateSettings({ continuityAudioVolume: 40 });
-    store().updateSettings({ cornerDeadzonePx: store().settings.cornerDeadzonePx });
-    expect(push).not.toHaveBeenCalled();
-    store().updateSettings({ edgeResistanceMs: store().settings.edgeResistanceMs + 50 });
-    expect(push).toHaveBeenCalledTimes(1);
   });
 });

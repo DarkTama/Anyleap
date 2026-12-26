@@ -3,13 +3,11 @@
 use super::input_logic::{Edge, Seam};
 use super::monitors::MonitorDisplay;
 use super::protocol::{DragOutcome, LinkedSeam};
-use crate::state::AppState;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, State};
 
 pub const DEFAULT_DRAG_DROP_ENABLED: bool = false;
 
@@ -49,31 +47,6 @@ pub fn set_files_settings(
         ensure_edge_catcher_thread();
     }
     post_edge_catcher_msg(WM_EC_RELOAD_STRIPS);
-}
-
-#[tauri::command]
-pub async fn kvm_set_files_settings(
-    drag_drop: bool,
-    file_clipboard: bool,
-    staging_limit_mb: u32,
-    pointer_scheme: bool,
-    clip_prefetch_limit_mb: Option<u32>,
-    state: State<'_, AppState>,
-    app_handle: AppHandle,
-) -> Result<(), String> {
-    let prev_pointer = pointer_scheme_enabled();
-    set_files_settings(
-        drag_drop,
-        file_clipboard,
-        staging_limit_mb,
-        pointer_scheme,
-        clip_prefetch_limit_mb.unwrap_or(super::staging::DEFAULT_CLIP_PREFETCH_LIMIT_MB),
-    );
-
-    if prev_pointer != pointer_scheme {
-        super::commands::on_pointer_scheme_setting_changed(&state, &app_handle, pointer_scheme);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -920,85 +920,92 @@ pub fn resolve_remote_origin(
     ))
 }
 
-/// Computes a non-overlapping preset `remote_origin` on `side` of the Main PC
-/// that guarantees at least one positive-overlap seam when monitors are non-empty.
+/// The window's stand-in for a PC that has not reported its monitors.
+pub fn or_full_hd(monitors: &[MonitorDisplay]) -> Vec<MonitorDisplay> {
+    if !monitors.is_empty() {
+        return monitors.to_vec();
+    }
+    vec![MonitorDisplay {
+        id: "fallback".into(),
+        device_name: "fallback".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+    }]
+}
+
+/// The preset `remote_origin` on `side` of the Main PC, the same as `computePresetOrigin` in
+/// the window: the edge of the whole desktop, else against one Main monitor, aligned at its
+/// start, centre or end. The shared fixture holds both to the same results.
 pub fn preset_remote_origin(
     main_monitors: &[MonitorDisplay],
     linked_monitors: &[MonitorDisplay],
     side: Edge,
 ) -> Point {
-    let valid_main: Vec<&MonitorDisplay> = main_monitors
+    let main = or_full_hd(main_monitors);
+    let linked = or_full_hd(linked_monitors);
+    let main_u = union_rect(&main);
+    let linked_u = union_rect(&linked);
+    // `x`, `y`: where the Linked PC's union goes.
+    let origin = |x: i32, y: i32| Point {
+        x: x - linked_u.x,
+        y: y - linked_u.y,
+    };
+    let beside = |r: &ScreenRect| match side {
+        Edge::Right => origin(r.x + r.width, r.y),
+        Edge::Left => origin(r.x - linked_u.width, r.y),
+        Edge::Bottom => origin(r.x, r.y + r.height),
+        Edge::Top => origin(r.x, r.y - linked_u.height),
+    };
+    let whole = beside(&main_u);
+    if is_valid_placement(&main, &linked, whole) {
+        return whole;
+    }
+
+    // Outermost first; the sort is stable, as in the window.
+    let mut sorted: Vec<&MonitorDisplay> = main.iter().collect();
+    sorted.sort_by_key(|m| match side {
+        Edge::Left => m.x,
+        Edge::Right => -(m.x + m.width),
+        Edge::Top => m.y,
+        Edge::Bottom => -(m.y + m.height),
+    });
+    // Halves round towards +infinity, as JavaScript's `Math.round` does.
+    let half = |d: i32| (d + 1).div_euclid(2);
+    for m in sorted {
+        let start = beside(&ScreenRect {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+        });
+        let (room_x, room_y) = match side {
+            Edge::Left | Edge::Right => (0, m.height - linked_u.height),
+            Edge::Top | Edge::Bottom => (m.width - linked_u.width, 0),
+        };
+        for (dx, dy) in [(0, 0), (half(room_x), half(room_y)), (room_x, room_y)] {
+            let candidate = Point {
+                x: start.x + dx,
+                y: start.y + dy,
+            };
+            if is_valid_placement(&main, &linked, candidate) {
+                return candidate;
+            }
+        }
+    }
+    whole
+}
+
+/// The side of the longest seam; of two equally long ones, the first, as in the window.
+pub fn primary_seam_side(seams: &[Seam], fallback: Edge) -> Edge {
+    // `max_by_key` keeps the last of equals, hence the reverse.
+    seams
         .iter()
-        .filter(|m| m.width > 0 && m.height > 0)
-        .collect();
-    if valid_main.is_empty() || linked_monitors.is_empty() {
-        return Point::default();
-    }
-    let linked_u = union_rect(linked_monitors);
-    let anchor = match side {
-        Edge::Right => valid_main
-            .iter()
-            .copied()
-            .max_by_key(|m| (m.x + m.width, m.is_primary, m.height))
-            .unwrap(),
-        Edge::Left => valid_main
-            .iter()
-            .copied()
-            .min_by_key(|m| (m.x, !m.is_primary, -m.height))
-            .unwrap(),
-        Edge::Bottom => valid_main
-            .iter()
-            .copied()
-            .max_by_key(|m| (m.y + m.height, m.is_primary, m.width))
-            .unwrap(),
-        Edge::Top => valid_main
-            .iter()
-            .copied()
-            .min_by_key(|m| (m.y, !m.is_primary, -m.width))
-            .unwrap(),
-    };
-
-    let candidate = match side {
-        Edge::Right => Point {
-            x: anchor.x + anchor.width - linked_u.x,
-            y: anchor.y - linked_u.y,
-        },
-        Edge::Left => Point {
-            x: anchor.x - linked_u.width - linked_u.x,
-            y: anchor.y - linked_u.y,
-        },
-        Edge::Bottom => Point {
-            x: anchor.x - linked_u.x,
-            y: anchor.y + anchor.height - linked_u.y,
-        },
-        Edge::Top => Point {
-            x: anchor.x - linked_u.x,
-            y: anchor.y - linked_u.height - linked_u.y,
-        },
-    };
-    if is_valid_placement(main_monitors, linked_monitors, candidate) {
-        return candidate;
-    }
-
-    let local_u = union_rect(main_monitors);
-    match side {
-        Edge::Right => Point {
-            x: local_u.x + local_u.width - linked_u.x,
-            y: anchor.y - linked_u.y,
-        },
-        Edge::Left => Point {
-            x: local_u.x - linked_u.width - linked_u.x,
-            y: anchor.y - linked_u.y,
-        },
-        Edge::Bottom => Point {
-            x: anchor.x - linked_u.x,
-            y: local_u.y + local_u.height - linked_u.y,
-        },
-        Edge::Top => Point {
-            x: anchor.x - linked_u.x,
-            y: local_u.y - linked_u.height - linked_u.y,
-        },
-    }
+        .rev()
+        .max_by_key(|s| s.end - s.start)
+        .map_or(fallback, |s| s.side)
 }
 
 /// Infers the dominant side (`Left | Right | Top | Bottom`) of Main PC where Linked PC sits.
@@ -1008,8 +1015,8 @@ pub fn infer_placement_side(
     remote_origin: Point,
 ) -> Edge {
     let seams = compute_seams(main_monitors, linked_monitors, remote_origin);
-    if let Some(best) = seams.iter().max_by_key(|s| s.end - s.start) {
-        return best.side;
+    if let Some(first) = seams.first() {
+        return primary_seam_side(&seams, first.side);
     }
     let main_u = union_rect(main_monitors);
     let linked_u = union_rect(linked_monitors);
@@ -2786,6 +2793,26 @@ mod tests {
     }
 
     #[test]
+    fn of_two_equally_long_seams_the_first_names_the_side() {
+        // A on top of the Linked PC and B left of it, 500 px each.
+        let main = vec![
+            mon("A", 0, 0, 500, 500, true),
+            mon("B", 500, 500, 500, 500, false),
+        ];
+        let linked = vec![mon("L", 0, 0, 500, 500, true)];
+        let origin = Point { x: 0, y: 500 };
+        let seams = compute_seams(&main, &linked, origin);
+        assert_eq!(
+            seams
+                .iter()
+                .map(|s| (s.side, s.end - s.start))
+                .collect::<Vec<_>>(),
+            [(Edge::Bottom, 500), (Edge::Left, 500)]
+        );
+        assert_eq!(infer_placement_side(&main, &linked, origin), Edge::Bottom);
+    }
+
+    #[test]
     fn spec24_monitor_change_fallback_resets_to_preset_on_previous_side() {
         let prev_main = vec![
             mon(r"\\.\DISPLAY2", 0, 0, 1920, 1080, true),
@@ -2835,7 +2862,7 @@ mod tests {
         )
         .expect("fallback on linked resolution change");
         assert_eq!(top_side, Edge::Top);
-        assert_eq!(top_fallback, Point { x: 1920, y: -1860 });
+        assert_eq!(top_fallback, Point { x: 0, y: -1860 });
         assert!(is_valid_placement(&prev_main, &next_linked, top_fallback));
     }
 }

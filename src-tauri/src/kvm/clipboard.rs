@@ -26,11 +26,6 @@ pub fn set_sync_settings(text: bool, image: bool, files: bool) {
     SYNC_FILES.store(files, Ordering::SeqCst);
 }
 
-#[tauri::command]
-pub fn kvm_set_sync_settings(text: bool, image: bool, files: bool) {
-    set_sync_settings(text, image, files);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardSyncAction {
     SendText,
