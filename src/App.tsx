@@ -31,6 +31,7 @@ import {
   setScrollFeel,
   onPhoneLinkReceived,
   onPhoneLinkTransfer,
+  hideMainWindow,
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
@@ -608,7 +609,7 @@ function App() {
     const unlisten = getCurrentWindow().onCloseRequested((e) => {
       if (useAppStore.getState().appPrefs.minimizeToTrayOnClose) {
         e.preventDefault();
-        void getCurrentWindow().hide();
+        void hideMainWindow();
       }
     });
     return () => {

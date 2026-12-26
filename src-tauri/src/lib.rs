@@ -26,9 +26,51 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
+/// Asks the WebView to hold less memory while its window is hidden. Its scripts keep running,
+/// so the background work in the main window goes on. An older WebView2 runtime stays as it is.
+#[cfg(windows)]
+fn set_webview_memory_low(win: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use webview2_windows_core::Interface;
+
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = win.with_webview(move |webview| {
+        let set = || unsafe {
+            webview
+                .controller()
+                .CoreWebView2()?
+                .cast::<ICoreWebView2_19>()?
+                .SetMemoryUsageTargetLevel(level)
+        };
+        if let Err(e) = set() {
+            eprintln!("WebView memory level not set: {e}");
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn set_webview_memory_low(_win: &tauri::WebviewWindow, _low: bool) {}
+
+/// Hide the main window to the tray.
+#[tauri::command]
+fn hide_main_window(app: tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+        set_webview_memory_low(&win, true);
+    }
+}
+
 /// Bring the main window back to the foreground (from tray / minimized).
 fn show_main(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        set_webview_memory_low(&win, false);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -223,6 +265,7 @@ pub fn run() {
             phone_link::settings::phone_link_set_forwarding,
             // --- end SPEC-35 ---
             show_main_window,
+            hide_main_window,
             autostart::autostart_state,
             autostart::autostart_set,
             autostart::show_on_next_start,
@@ -240,6 +283,8 @@ pub fn run() {
             // never flashes; every other start shows it here.
             if !autostart::init(app.handle()) {
                 show_main(app.handle());
+            } else if let Some(win) = app.get_webview_window("main") {
+                set_webview_memory_low(&win, true);
             }
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
