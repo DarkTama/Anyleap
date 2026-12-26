@@ -12,9 +12,13 @@ use tauri::AppHandle;
 use crate::commands::{resolve_server_path, CameraSettings};
 
 pub const SCRCPY_SERVER_VERSION: &str = "5.0.1";
-pub const SC_PACKET_FLAG_CONFIG: u64 = 1u64 << 63;
-pub const SC_PACKET_FLAG_KEYFRAME: u64 = 1u64 << 62;
-pub const SC_PACKET_PTS_MASK: u64 = !(SC_PACKET_FLAG_CONFIG | SC_PACKET_FLAG_KEYFRAME);
+/// Packet flags of the bundled server (`Streamer.java`, 5.x); check them when it is updated.
+/// Bit 63 marks session metadata, which `send_stream_meta=false` turns off.
+const SC_PACKET_FLAG_SESSION: u64 = 1u64 << 63;
+pub const SC_PACKET_FLAG_CONFIG: u64 = 1u64 << 62;
+pub const SC_PACKET_FLAG_KEYFRAME: u64 = 1u64 << 61;
+pub const SC_PACKET_PTS_MASK: u64 =
+    !(SC_PACKET_FLAG_SESSION | SC_PACKET_FLAG_CONFIG | SC_PACKET_FLAG_KEYFRAME);
 pub const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
 const REMOTE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
 
@@ -449,12 +453,12 @@ mod tests {
     #[test]
     fn parses_video_packets_flags_pts_and_eof() {
         let mut raw = Vec::new();
-        // Config packet
-        raw.extend_from_slice(&SC_PACKET_FLAG_CONFIG.to_be_bytes());
+        // Config packet, bytes as the 5.0.1 server writes them
+        raw.extend_from_slice(&0x4000_0000_0000_0000u64.to_be_bytes());
         raw.extend_from_slice(&3u32.to_be_bytes());
         raw.extend_from_slice(&[0x00, 0x00, 0x01]);
         // Keyframe packet with PTS=12345
-        let flags_pts = SC_PACKET_FLAG_KEYFRAME | 12_345u64;
+        let flags_pts = 0x2000_0000_0000_0000u64 | 12_345;
         raw.extend_from_slice(&flags_pts.to_be_bytes());
         raw.extend_from_slice(&2u32.to_be_bytes());
         raw.extend_from_slice(&[0xAA, 0xBB]);
