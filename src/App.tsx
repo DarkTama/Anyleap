@@ -41,11 +41,6 @@ import { refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
 import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
 import { deviceHealth } from "@/lib/deviceHealth";
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification,
-} from "@tauri-apps/plugin-notification";
 import { listSaved } from "@/lib/savedDevices";
 import { loadControlConfig } from "@/lib/controlConfig";
 import {
@@ -130,7 +125,6 @@ function App() {
   const [phoneSubTab, setPhoneSubTab] = useState<PhoneSubTab>("overview");
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<SettingsFocusTarget | null>(null);
   const [selectedPhoneSerial, setSelectedPhoneSerial] = useState<string | null>(null);
-  const seenNotifKeysBySerialRef = useRef<Map<string, Set<string>>>(new Map());
   const prevOnlineSerialsRef = useRef<Set<string>>(new Set());
   const [pairOpen, setPairOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -155,8 +149,7 @@ function App() {
   );
 
   const onlineDevices = devices.filter((d) => d.state === "device");
-  // SPEC-35: a Companion-only phone has notifications too. The cleanup below stays on adb
-  // devices, so a link that reconnects does not announce its notifications again.
+  // SPEC-35: a Companion-only phone has notifications too.
   const phoneDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
   const activePhoneSerial =
     selectedPhoneSerial && phoneDevices.some((d) => d.serial === selectedPhoneSerial)
@@ -177,7 +170,6 @@ function App() {
     for (const prevSerial of prevOnlineSerialsRef.current) {
       if (!current.has(prevSerial)) {
         markSerialDisconnected(prevSerial);
-        seenNotifKeysBySerialRef.current.delete(prevSerial);
       }
     }
     prevOnlineSerialsRef.current = current;
@@ -188,53 +180,10 @@ function App() {
     void usePhoneHubStore.getState().loadPersistedSettings();
   }, []);
 
-  // What the Companions push: the list, and a toast for what is new.
+  // What the Companions push. Rust shows the notification for what is new (SPEC-38).
   useEffect(() => {
-    const unlistenPromise = onPhoneNotifications(async ({ serial, items }) => {
+    const unlistenPromise = onPhoneNotifications(({ serial, items }) => {
       applyNotifications(serial, items);
-
-      const seenMap = seenNotifKeysBySerialRef.current;
-      const existingSeen = seenMap.get(serial);
-      if (!existingSeen) {
-        seenMap.set(serial, new Set(items.map((n) => n.key)));
-        return;
-      }
-
-      const { desktopNotifications: toastsEnabled } = useAppStore.getState().appPrefs;
-      const { mutedPackages, sensitivePackages } = usePhoneHubStore.getState();
-      const mutedSet = new Set(mutedPackages);
-      const sensitiveSet = new Set(sensitivePackages);
-
-      const fresh = items.filter((n) => !existingSeen.has(n.key));
-      for (const n of fresh) {
-        existingSeen.add(n.key);
-      }
-
-      if (!toastsEnabled) return;
-      const unmutedFresh = fresh.filter((n) => !mutedSet.has(n.package));
-      if (unmutedFresh.length === 0) return;
-
-      let granted = await isPermissionGranted().catch(() => false);
-      if (!granted) {
-        const perm = await requestPermission().catch(() => "denied");
-        granted = perm === "granted";
-      }
-      if (granted) {
-        for (const n of unmutedFresh) {
-          const appName = n.appLabel || n.package;
-          if (sensitiveSet.has(n.package)) {
-            sendNotification({
-              title: appName,
-              body: `New notification from ${appName}`,
-            });
-          } else {
-            sendNotification({
-              title: n.title || appName,
-              body: n.text || undefined,
-            });
-          }
-        }
-      }
     });
 
     return () => {
@@ -413,16 +362,7 @@ function App() {
         toastTimerRef.current = setTimeout(() => setToast(null), 6000);
       }),
       onPhoneLinkReceived((e) => {
-        void announceReceived(e, {
-          windowInSight: async () => {
-            const win = getCurrentWindow();
-            return (await win.isVisible()) && (await win.isFocused());
-          },
-          notify: async (title, body) => {
-            let granted = await isPermissionGranted().catch(() => false);
-            if (!granted) granted = (await requestPermission().catch(() => "denied")) === "granted";
-            if (granted) sendNotification({ title, body: body || undefined });
-          },
+        announceReceived(e, {
           log: (kind, title) => logActivity({ kind, title, deviceId: e.deviceId }),
           toast: (text, open) => {
             setToast({
