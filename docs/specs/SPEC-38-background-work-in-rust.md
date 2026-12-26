@@ -1,6 +1,6 @@
 # SPEC-38: Background work in Rust
 
-Status: Draft (2026-12-26), waits for the maintainer's approval
+Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items, Parts B and C open
 
 ## 1. Problem
 
@@ -33,13 +33,13 @@ Rows 9 and 10 and the HUD and transfer bar in row 7 were missing from the tracke
 
 ### Part A: link and layout
 
-**Settings file.** `kvm_prefs.json` in the app's data directory, written with `safe_file::write_atomic`, version 1: the KVM settings, "Allow control", the preferred side, automatic link per PC, saved layouts per PC. Rust is the only writer. An unreadable file is renamed aside and reported, never overwritten silently.
+**Settings file.** `kvm_prefs.json` in the app's data directory, written with `safe_file::write_atomic`, version 1: the KVM settings, "Allow control", the preferred side, automatic link per PC, saved layouts per PC. Rust is the only writer. Each save keeps the previous good copy beside it. An unreadable file is renamed aside, the copy is used, and the window says so.
 
 **Carry-over, once.** At start the window sends its five `localStorage` values when Rust reports that no file exists. Rust validates each value on its own, keeps the good ones, writes the file and only then starts the link engine. `localStorage` is left alone for one release, so going back to v1.4.0 finds the old settings. Without a window answer nothing is linked and nothing is written.
 
-**Link engine** (`kvm/auto_link.rs`). One Rust function links, for the button and for automatic tries; the rules of SPEC-37 stay word for word: enabled, paired and discovered PCs, most recently linked first, 5 s to 60 s retry, 5 s tie-break, an Unlink holds until Link is pressed, a link by hand wins. State is in memory behind one lock that is never held across a network call.
+**Link engine** (`kvm/link_engine.rs`). One Rust function links, for the button and for automatic tries; the rules of SPEC-37 stay word for word: enabled, paired and discovered PCs, most recently linked first, 5 s to 60 s retry, 5 s tie-break, an Unlink holds until Link is pressed, a link by hand wins. State is in memory behind one lock that is never held across a network call.
 
-**Layout** (`kvm/layouts.rs`). Saving, matching by geometry, falling back to the preset. `input_logic.rs` already has overlap, seams and presets; the TypeScript versions stay only for the drawing. One shared fixture file is read by a Rust and a Vitest test, so both give the same origin for the same monitors.
+**Layout** (`kvm/layouts.rs`). Saving, matching by geometry, falling back to the preset. `input_logic.rs` already has overlap and seams, but its presets differ from what the window computes today; the window's result is the one users know, so Rust takes it over; the TypeScript versions stay only for the drawing. One shared fixture file is read by a Rust and a Vitest test, so both give the same origin for the same monitors.
 
 **Window.** Reads one `kvm-state` event and one command for the first read, and sends intentions (`link`, `unlink`, `set_auto_link`, `set_layout`, `update_settings`). It no longer calls `kvm_update_topology` by itself.
 
@@ -66,7 +66,7 @@ Rust shows the toast when a Companion pushes notifications: toasts on or off, mu
 
 All of them ship in one release. Each is complete by itself, so `main` stays usable in between.
 
-## 6. Decisions for the maintainer
+## 6. Decisions (approved 2026-12-26)
 
 1. **Going back to v1.4.0** after the update keeps the old settings, but changes made after the update are not in them. Proposed: accept.
 2. **Administrator notice** stays a small window (§4 C). Proposed: yes.

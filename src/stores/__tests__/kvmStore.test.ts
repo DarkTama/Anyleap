@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   applyContinuityNoticeConditionClear,
-  parseSavedSettings,
   reduceAudioState,
   reduceContinuityNotice,
   reduceTransferProgress,
@@ -9,10 +8,57 @@ import {
   useKvmStore,
 } from "../kvmStore";
 import * as kvmService from "@/services/kvmService";
+import { resetKvmPrefs } from "../kvmPrefs";
+import { useActivityStore } from "../activityStore";
+import type { KvmSnapshot, KvmStatus } from "@/types/kvm";
+
+const node = (id: string, is_local: boolean) => ({
+  id,
+  name: is_local ? "Main (This PC)" : "Laptop",
+  is_local,
+  bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+  monitors: [{ id: "mon-1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true }],
+});
+
+const linked: KvmSnapshot = {
+  prefs: {
+    version: 1,
+    settings: { edgeResistanceMs: 250 } as never,
+    allowControl: true,
+    placement: "top",
+    autoLink: { bbb: { enabled: true, lastLinked: 5 } },
+    layouts: {},
+  },
+  topology: {
+    computers: [node("main-pc", true), node("peer-1", false)],
+    links: [],
+    remote_origin: { x: 1920, y: 0 },
+  },
+  linking: null,
+  autoLinkBlocked: {},
+  layoutNotice: null,
+  saveError: null,
+};
+
+function mockRust(snapshot: KvmSnapshot) {
+  vi.spyOn(kvmService, "kvmState").mockResolvedValue(snapshot);
+  const status: KvmStatus = {
+    is_host_running: true,
+    port: 4177,
+    security_pin: "123456",
+    connected_peers: [],
+    is_input_trapped: false,
+    controller_edge: null,
+    linked_peer: null,
+    peers: [],
+  };
+  return vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue(status);
+}
 
 describe("kvmStore", () => {
   beforeEach(() => {
     localStorage.clear();
+    resetKvmPrefs();
     useKvmStore.getState().reset();
     vi.restoreAllMocks();
   });
@@ -40,388 +86,85 @@ describe("kvmStore", () => {
     expect(state.status.security_pin).toBe("123456");
   });
 
-  it("connectPeer updates topology and links peer to right edge", async () => {
-    vi.spyOn(kvmService, "kvmConnectPeer").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmUpdateTopology").mockResolvedValue(undefined);
+  it("connectPeer asks Rust to link and shows what Rust holds", async () => {
+    const link = vi.spyOn(kvmService, "kvmLink").mockResolvedValue(true);
+    mockRust(linked);
 
-    const peer = {
-      id: "laptop-1",
-      name: "Office Laptop",
-      ip: "192.168.1.50",
-      port: 4177,
-    };
+    // A typed IP: the real id comes from the answer.
+    const typed = { id: "peer-192-168-1-60", name: "PC", ip: "192.168.1.60", port: 4177 };
+    await useKvmStore.getState().connectPeer(typed);
 
-    await useKvmStore.getState().connectPeer(peer);
+    expect(link).toHaveBeenCalledWith(typed);
     const state = useKvmStore.getState();
-    expect(state.selectedPeer?.id).toBe("laptop-1");
-    expect(state.topology.computers).toHaveLength(2);
-    expect(state.topology.computers[1].id).toBe("laptop-1");
-    expect(state.topology.links).toHaveLength(1);
-    expect(state.topology.links[0].from_edge).toBe("right");
+    expect(state.selectedPeer).toMatchObject({ id: "peer-1", name: "Laptop" });
+    expect(state.topology).toEqual(linked.topology);
+    expect(state.settings.edgeResistanceMs).toBe(250);
+    expect(state.autoLink.bbb.enabled).toBe(true);
+    expect(state.placement).toBe("top");
+    expect(state.isLoading).toBe(false);
   });
 
-  it("connectPeer uses received peer monitor layout union instead of 1920x1080 defaults", async () => {
-    vi.spyOn(kvmService, "kvmConnectPeer").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmUpdateTopology").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "111222",
-      connected_peers: [],
-      is_input_trapped: false,
-      local_id: "0123456789abcdef",
-      local_name: "Desktop",
-      monitors: [{ id: "mon-1", x: 0, y: 0, width: 2560, height: 1440, is_primary: true }],
-      peers: [
-        {
-          id: "fedcba9876543210",
-          name: "Workstation",
-          is_local: false,
-          address: "192.168.1.60",
-          bounds: { x: 0, y: 0, width: 3840, height: 1200 },
-          monitors: [
-            { id: "mon-1", x: 0, y: 0, width: 1920, height: 1200, is_primary: true },
-            { id: "mon-2", x: 1920, y: 0, width: 1920, height: 1080, is_primary: false },
-          ],
-        },
-      ],
-    });
-
-    await useKvmStore.getState().connectPeer({
-      id: "peer-192-168-1-60",
-      name: "PC (192.168.1.60)",
-      ip: "192.168.1.60",
-      port: 4177,
-    });
-
-    const state = useKvmStore.getState();
-    const remote = state.topology.computers.find((c) => !c.is_local);
-    expect(remote?.id).toBe("fedcba9876543210");
-    expect(remote?.bounds.width).toBe(3840);
-    expect(remote?.bounds.height).toBe(1200);
-    expect(remote?.monitors).toHaveLength(2);
-  });
-
-  it("refreshStatus merges receiver peers with their received bounds", async () => {
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "654321",
-      connected_peers: ["Laptop"],
-      is_input_trapped: false,
-      peers: [
-        {
-          id: "aaaa1111bbbb2222",
-          name: "Laptop",
-          is_local: false,
-          bounds: { x: 0, y: 0, width: 1600, height: 900 },
-          monitors: [{ id: "mon-1", x: 0, y: 0, width: 1600, height: 900, is_primary: true }],
-        },
-      ],
-    });
+  it("shows the notice and the blocked reasons, and sends a dismissal", async () => {
+    mockRust({ ...linked, layoutNotice: "Display layout changed", autoLinkBlocked: { bbb: "why" } });
+    const dismiss = vi.spyOn(kvmService, "kvmDismissLayoutNotice").mockResolvedValue(undefined);
 
     await useKvmStore.getState().refreshStatus();
-    const remote = useKvmStore.getState().topology.computers.find((c) => !c.is_local);
-    expect(remote?.id).toBe("aaaa1111bbbb2222");
-    expect(remote?.bounds).toEqual({ x: 0, y: 0, width: 1600, height: 900 });
+    expect(useKvmStore.getState().monitorChangeNotice).toBe("Display layout changed");
+    expect(useKvmStore.getState().autoLinkBlocked).toEqual({ bbb: "why" });
+
+    useKvmStore.getState().dismissMonitorChangeNotice();
+    expect(useKvmStore.getState().monitorChangeNotice).toBeNull();
+    expect(dismiss).toHaveBeenCalled();
   });
 
-  it("refreshStatus prunes remote peers and links absent from status.peers (M1)", async () => {
-    vi.spyOn(kvmService, "kvmConnectPeer").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmUpdateTopology").mockResolvedValue(undefined);
+  it("drops the selected PC once it is gone, but not under the PIN dialog", async () => {
+    vi.spyOn(kvmService, "kvmSetPairingOpen").mockResolvedValue(undefined);
+    mockRust({ ...linked, topology: { computers: [], links: [], remote_origin: null } });
+    const peer = { id: "old", name: "Old", ip: "192.168.1.99", port: 4177 };
 
-    await useKvmStore.getState().connectPeer({
-      id: "stale-peer",
-      name: "Old Laptop",
-      ip: "192.168.1.99",
-      port: 4177,
-    });
-    expect(useKvmStore.getState().topology.computers).toHaveLength(2);
-    expect(useKvmStore.getState().topology.links).toHaveLength(1);
-
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue({
-      is_host_running: true,
-      allow_control: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: [],
-      is_input_trapped: false,
-      linked_peer: null,
-      peers: [],
-    });
-
+    useKvmStore.getState().openPairingModal(peer);
     await useKvmStore.getState().refreshStatus();
-    const state = useKvmStore.getState();
-    expect(state.topology.computers).toHaveLength(1);
-    expect(state.topology.computers[0].is_local).toBe(true);
-    expect(state.topology.links).toHaveLength(0);
-    expect(state.selectedPeer).toBeNull();
+    expect(useKvmStore.getState().selectedPeer).toEqual(peer);
+
+    useKvmStore.getState().closePairingModal();
+    await useKvmStore.getState().refreshStatus();
+    expect(useKvmStore.getState().selectedPeer).toBeNull();
+  });
+
+  it("tells Rust while the PIN dialog is open", () => {
+    const open = vi.spyOn(kvmService, "kvmSetPairingOpen").mockResolvedValue(undefined);
+    useKvmStore.getState().openPairingModal();
+    useKvmStore.getState().closePairingModal();
+    expect(open.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it("shows a failed save once", async () => {
+    mockRust({ ...linked, saveError: "disk full" });
+    await useKvmStore.getState().refreshStatus();
+    expect(useKvmStore.getState().error).toBe("disk full");
+    useKvmStore.getState().setError(null);
+    await useKvmStore.getState().refreshStatus();
+    expect(useKvmStore.getState().error).toBeNull();
   });
 
   it("disconnectPeer (Unlink) refreshes status from backend (H3)", async () => {
-    vi.spyOn(kvmService, "kvmDisconnectPeer").mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmUpdateTopology").mockResolvedValue(undefined);
-    const getStatusSpy = vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue({
-      is_host_running: true,
-      allow_control: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: [],
-      is_input_trapped: false,
-      controller_edge: null,
-      linked_peer: null,
-      peers: [],
-    });
+    const unlink = vi.spyOn(kvmService, "kvmUnlink").mockResolvedValue(undefined);
+    const getStatusSpy = mockRust({ ...linked, topology: { computers: [], links: [] } });
 
+    useKvmStore.setState({ topology: linked.topology });
     await useKvmStore.getState().disconnectPeer();
+    expect(useActivityStore.getState().activities[0].title).toBe("Unlinked Laptop");
+    expect(unlink).toHaveBeenCalled();
     expect(getStatusSpy).toHaveBeenCalled();
     expect(useKvmStore.getState().status.linked_peer).toBeNull();
     expect(useKvmStore.getState().status.controller_edge).toBeNull();
   });
 
-  it("updateSettings immediately calls kvmSetSyncSettings when sync toggles change (L1)", () => {
-    const syncSpy = vi.spyOn(kvmService, "kvmSetSyncSettings").mockResolvedValue(undefined);
-    useKvmStore.getState().updateSettings({ syncClipboardText: false });
-    expect(syncSpy).toHaveBeenCalledWith(false, true, true);
-  });
-
-  it("debugLog defaults to false and updateSettings calls kvmSetDebugLog", () => {
-    expect(useKvmStore.getState().settings.debugLog).toBe(false);
-    const dbgSpy = vi
-      .spyOn(kvmService, "kvmSetDebugLog")
-      .mockResolvedValue("C:\\logs\\kvm-debug.log");
-    useKvmStore.getState().updateSettings({ debugLog: true });
-    expect(useKvmStore.getState().settings.debugLog).toBe(true);
-    expect(dbgSpy).toHaveBeenCalledWith(true);
-  });
-
-  it("connectPeer computes remote_origin and sends it via kvmUpdateTopology", async () => {
-    vi.spyOn(kvmService, "kvmConnectPeer").mockResolvedValue(undefined);
-    const updateTopoSpy = vi
-      .spyOn(kvmService, "kvmUpdateTopology")
-      .mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: ["Workstation"],
-      is_input_trapped: false,
-      local_id: "main-pc",
-      local_name: "Main",
-      monitors: [
-        { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-      ],
-      peers: [
-        {
-          id: "peer-pc",
-          name: "Workstation",
-          is_local: false,
-          address: "192.168.1.60",
-          bounds: { x: 0, y: 0, width: 1920, height: 1200 },
-          monitors: [
-            { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1200, is_primary: true },
-          ],
-        },
-      ],
-    });
-
-    await useKvmStore.getState().connectPeer({
-      id: "peer-pc",
-      name: "Workstation",
-      ip: "192.168.1.60",
-      port: 4177,
-    });
-
-    const state = useKvmStore.getState();
-    expect(state.topology.remote_origin).toEqual({ x: 1920, y: 0 });
-    expect(updateTopoSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        remote_origin: { x: 1920, y: 0 },
-      })
-    );
-  });
-
-  it("refreshStatus falls back to preset on previously used side and shows notice when monitors change", async () => {
-    vi.spyOn(kvmService, "kvmConnectPeer").mockResolvedValue(undefined);
-    const updateTopoSpy = vi
-      .spyOn(kvmService, "kvmUpdateTopology")
-      .mockResolvedValue(undefined);
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValueOnce({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: ["Laptop"],
-      is_input_trapped: false,
-      local_id: "main-pc",
-      local_name: "Main",
-      monitors: [
-        { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-      ],
-      peers: [
-        {
-          id: "peer-1",
-          name: "Laptop",
-          is_local: false,
-          address: "192.168.1.77",
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          monitors: [
-            { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-          ],
-        },
-      ],
-    }).mockResolvedValueOnce({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: ["Laptop"],
-      is_input_trapped: false,
-      local_id: "main-pc",
-      local_name: "Main",
-      monitors: [
-        { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-      ],
-      peers: [
-        {
-          id: "peer-1",
-          name: "Laptop",
-          is_local: false,
-          address: "192.168.1.77",
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          monitors: [
-            { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-          ],
-        },
-      ],
-    });
-
-    await useKvmStore.getState().connectPeer({
-      id: "peer-1",
-      name: "Laptop",
-      ip: "192.168.1.77",
-      port: 4177,
-    });
-
-    // Move peer to bottom via setTopology
-    const cur = useKvmStore.getState().topology;
-    await useKvmStore.getState().setTopology({
-      ...cur,
-      links: [{ ...cur.links[0], from_edge: "bottom", to_edge: "top" }],
-      remote_origin: { x: 200, y: 1080 },
-    });
-
-    // Now Main PC gains a second monitor on refreshStatus
-    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValueOnce({
-      is_host_running: true,
-      port: 4177,
-      security_pin: "123456",
-      connected_peers: ["Laptop"],
-      is_input_trapped: false,
-      local_id: "main-pc",
-      local_name: "Main",
-      monitors: [
-        { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-        { id: "\\\\.\\DISPLAY2", device_name: "\\\\.\\DISPLAY2", x: 1920, y: 0, width: 1920, height: 1080, is_primary: false },
-      ],
-      peers: [
-        {
-          id: "peer-1",
-          name: "Laptop",
-          is_local: false,
-          address: "192.168.1.77",
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          monitors: [
-            { id: "\\\\.\\DISPLAY1", device_name: "\\\\.\\DISPLAY1", x: 0, y: 0, width: 1920, height: 1080, is_primary: true },
-          ],
-        },
-      ],
-    });
-
-    updateTopoSpy.mockClear();
-    await useKvmStore.getState().refreshStatus();
-
-    const after = useKvmStore.getState();
-    expect(after.monitorChangeNotice).toMatch(/Main PC.*BOTTOM preset/i);
-    expect(after.topology.remote_origin).toEqual({ x: 0, y: 1080 });
-    expect(after.topology.links[0].from_edge).toBe("bottom");
-    expect(updateTopoSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        remote_origin: { x: 0, y: 1080 },
-      })
-    );
-
-    after.dismissMonitorChangeNotice();
-    expect(useKvmStore.getState().monitorChangeNotice).toBeNull();
-  });
-
-  it("persists continuity settings and dispatches per-part commands on startup and change", () => {
-    const filesSpy = vi.spyOn(kvmService, "kvmSetFilesSettings").mockResolvedValue(undefined);
-    const audioSpy = vi.spyOn(kvmService, "kvmSetAudioSettings").mockResolvedValue(undefined);
-    const sessionSpy = vi.spyOn(kvmService, "kvmSetSessionSettings").mockResolvedValue(undefined);
-
-    useKvmStore.getState().syncContinuitySettings();
-    expect(filesSpy).toHaveBeenCalledWith(false, true, 2048, false, 100);
-    expect(audioSpy).toHaveBeenCalledWith(false, 100, true, true);
-    expect(sessionSpy).toHaveBeenCalledWith(true, false, true);
-
-    filesSpy.mockClear();
-    audioSpy.mockClear();
-    sessionSpy.mockClear();
-
-    useKvmStore.getState().updateSettings({
-      continuityPointerScheme: true,
-      continuityClipPrefetchLimitMb: 250,
-    });
-    expect(filesSpy).toHaveBeenCalledWith(false, true, 2048, true, 250);
-    expect(audioSpy).not.toHaveBeenCalled();
-    expect(sessionSpy).not.toHaveBeenCalled();
-
-    filesSpy.mockClear();
-    useKvmStore.getState().updateSettings({
-      continuityAudioBridge: true,
-      continuityAudioVolume: 65,
-      continuityMuteLinkedWhileBridging: false,
-    });
-    expect(audioSpy).toHaveBeenCalledWith(true, 65, true, false);
-    expect(filesSpy).not.toHaveBeenCalled();
-    expect(sessionSpy).not.toHaveBeenCalled();
-
-    audioSpy.mockClear();
-    useKvmStore.getState().updateSettings({ continuitySleepTogether: true });
-    expect(sessionSpy).toHaveBeenCalledWith(true, true, true);
-    expect(filesSpy).not.toHaveBeenCalled();
-    expect(audioSpy).not.toHaveBeenCalled();
-
-    const saved = JSON.parse(localStorage.getItem("anyleap_kvm_settings") || "{}");
-    expect(saved.continuityPointerScheme).toBe(true);
-    expect(saved.continuityClipPrefetchLimitMb).toBe(250);
-    expect(saved.continuityAudioBridge).toBe(true);
-    expect(saved.continuityAudioVolume).toBe(65);
-    expect(saved.continuityMuteLinkedWhileBridging).toBe(false);
-    expect(saved.continuitySleepTogether).toBe(true);
-  });
-
-  it("defaults continuityDragDropExperimental to false and ignores legacy continuityDragDrop key", () => {
-    expect(useKvmStore.getState().settings.continuityDragDropExperimental).toBe(false);
-    expect(parseSavedSettings(null).continuityDragDropExperimental).toBe(false);
-
-    // Testers who previously persisted continuityDragDrop: true must migrate to false once
-    const migrated = parseSavedSettings(
-      JSON.stringify({ continuityDragDrop: true, continuityFileClipboard: true })
-    );
-    expect(migrated.continuityDragDropExperimental).toBe(false);
-    expect("continuityDragDrop" in migrated).toBe(false);
-
-    // Explicit opt-in under the new key is preserved
-    const optedIn = parseSavedSettings(
-      JSON.stringify({ continuityDragDrop: true, continuityDragDropExperimental: true })
-    );
-    expect(optedIn.continuityDragDropExperimental).toBe(true);
-
-    const filesSpy = vi.spyOn(kvmService, "kvmSetFilesSettings").mockResolvedValue(undefined);
-    useKvmStore.getState().updateSettings({ continuityDragDropExperimental: true });
-    expect(filesSpy).toHaveBeenCalledWith(true, true, 2048, true, 250);
-    const saved = JSON.parse(localStorage.getItem("anyleap_kvm_settings") || "{}");
-    expect(saved.continuityDragDropExperimental).toBe(true);
+  it("setTopology sends the layout to Rust with who chose it", async () => {
+    const send = vi.spyOn(kvmService, "kvmSetLayout").mockResolvedValue(undefined);
+    mockRust(linked);
+    await useKvmStore.getState().setTopology(linked.topology, { userChoice: true });
+    expect(send).toHaveBeenCalledWith(linked.topology, true);
   });
 
   it("reduces transfer progress, continuity notices, and audio state", () => {

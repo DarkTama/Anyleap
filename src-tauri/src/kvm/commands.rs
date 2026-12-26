@@ -10,7 +10,9 @@ use super::input_logic::{
     monitors_changed, normalize_in_union, receiver_step_with_dwell, receiver_step_with_seams,
     resolve_remote_origin, union_rect, Edge, PressedInputTracker, ReceiverSeamStep, ReceiverStep,
 };
+use super::link_engine::{self, Engine, Host, How, LinkedPeer, Local, Snapshot, Target};
 use super::monitors::{get_local_monitors, MonitorDisplay};
+use super::prefs::{PrefsState, Store};
 use super::protocol::{
     ComputerNode, KvmPacket, KvmStatus, LinkedPeerInfo, LinkedSeam, Outbound, ScreenRect,
     TopologyConfig, TransferEvent, TrustedPeerInfo, UdpMouseDelta,
@@ -1687,6 +1689,30 @@ fn get_local_machine_info(
     Ok((id, name, sw, sh, monitors))
 }
 
+/// Who this PC is linked with, and in which role.
+fn linked_peer_of(kvm: &KvmState) -> Option<LinkedPeerInfo> {
+    if let Some(ref client) = kvm.client {
+        return client
+            .is_connected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| LinkedPeerInfo {
+                computer_id: client.peer_id.clone(),
+                name: client.peer_name.clone(),
+                role: "main".to_string(),
+            });
+    }
+    let is_host_running = kvm
+        .server
+        .as_ref()
+        .is_some_and(|s| s.is_running.load(std::sync::atomic::Ordering::Relaxed));
+    let peer = kvm.topology.computers.iter().find(|c| !c.is_local)?;
+    is_host_running.then(|| LinkedPeerInfo {
+        computer_id: peer.id.clone(),
+        name: peer.name.clone(),
+        role: "linked".to_string(),
+    })
+}
+
 fn build_status(
     id: String,
     name: String,
@@ -1711,24 +1737,7 @@ fn build_status(
         .filter(|c| !c.is_local)
         .cloned()
         .collect();
-    let linked_peer = if let Some(ref client) = kvm.client {
-        client
-            .is_connected
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| LinkedPeerInfo {
-                computer_id: client.peer_id.clone(),
-                name: client.peer_name.clone(),
-                role: "main".to_string(),
-            })
-    } else if is_host_running {
-        peers.first().map(|p| LinkedPeerInfo {
-            computer_id: p.id.clone(),
-            name: p.name.clone(),
-            role: "linked".to_string(),
-        })
-    } else {
-        None
-    };
+    let linked_peer = linked_peer_of(kvm);
 
     KvmStatus {
         is_host_running,
@@ -1984,7 +1993,7 @@ pub async fn kvm_get_status(
     app_handle: AppHandle,
 ) -> Result<KvmStatus, String> {
     let (id, name, sw, sh, monitors) = get_local_machine_info(&app_handle, &state)?;
-    let mut kvm = state.kvm.lock().unwrap();
+    let kvm = state.kvm.lock().unwrap();
     let port = kvm.server.as_ref().map(|s| s.port).unwrap_or(KVM_PORT);
 
     // Auto-start discovery listener if not already running
@@ -1992,58 +2001,10 @@ pub async fn kvm_get_status(
         kvm.discovery.start(id.clone(), name.clone(), port, sw, sh);
     }
 
-    if let Some(prev_origin) = kvm.topology.remote_origin {
-        let prev_main = kvm
-            .topology
-            .computers
-            .iter()
-            .find(|c| c.is_local)
-            .map(|c| c.monitors.clone())
-            .unwrap_or_default();
-        if !prev_main.is_empty() && monitors_changed(&prev_main, &monitors) {
-            let linked_mons = kvm
-                .client
-                .as_ref()
-                .map(|c| c.peer_monitors.clone())
-                .or_else(|| {
-                    kvm.topology
-                        .computers
-                        .iter()
-                        .find(|c| !c.is_local)
-                        .map(|c| c.monitors.clone())
-                })
-                .unwrap_or_default();
-            if let Some((fallback_origin, side)) = handle_monitor_change_fallback(
-                &prev_main,
-                &monitors,
-                &linked_mons,
-                &linked_mons,
-                prev_origin,
-                None,
-            ) {
-                let mut updated = kvm.topology.clone();
-                if let Some(local_node) = updated.computers.iter_mut().find(|c| c.is_local) {
-                    local_node.monitors = monitors.clone();
-                    local_node.bounds = union_rect(&monitors);
-                }
-                updated.remote_origin = Some(fallback_origin);
-                let _ = app_handle.emit(
-                    "kvm-layout-notice",
-                    serde_json::json!({
-                        "reason": "monitors_changed",
-                        "side": side.as_str(),
-                        "remoteOrigin": fallback_origin,
-                    }),
-                );
-                apply_controller_topology(&mut kvm, updated, &app_handle);
-            }
-        }
-    }
-
     Ok(build_status(id, name, sw, sh, monitors, &kvm))
 }
 
-async fn start_server_inner(
+pub(crate) async fn start_server_inner(
     port: Option<u16>,
     state: &AppState,
     app_handle: &AppHandle,
@@ -3013,16 +2974,22 @@ pub async fn kvm_start_server(
 pub async fn kvm_set_allow_control(
     enabled: bool,
     state: State<'_, AppState>,
+    prefs: State<'_, PrefsState>,
     app_handle: AppHandle,
 ) -> Result<KvmStatus, String> {
-    if enabled {
-        start_server_inner(None, &state, &app_handle).await
+    let saved = prefs.with(&app_handle, |s| match s.prefs() {
+        Some(_) => s.change(|p| p.allow_control = enabled),
+        None => Ok(()),
+    })?;
+    let status = if enabled {
+        start_server_inner(None, &state, &app_handle).await?
     } else {
         let (id, name, sw, sh, monitors) = get_local_machine_info(&app_handle, &state)?;
         let mut kvm = state.kvm.lock().unwrap();
         stop_server_in_state(&mut kvm, Some(&app_handle));
-        Ok(build_status(id, name, sw, sh, monitors, &kvm))
-    }
+        build_status(id, name, sw, sh, monitors, &kvm)
+    };
+    saved.map(|()| status)
 }
 
 #[tauri::command]
@@ -3098,10 +3065,191 @@ pub async fn kvm_forget_peer(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let (_, trust) = get_security(&app_handle, &state)?;
-    let mut kvm = state.kvm.lock().unwrap();
-    forget_peer_in_state(&mut kvm, &trust, &computer_id, Some(&app_handle));
+    {
+        let mut kvm = state.kvm.lock().unwrap();
+        forget_peer_in_state(&mut kvm, &trust, &computer_id, Some(&app_handle));
+    }
+    // A failed save reaches the window's error line through the snapshot.
+    let engine = app_handle.state::<Engine>();
+    let _ = link_engine::forget(&engine, &AppHost(app_handle.clone()), &computer_id);
     Ok(())
 }
+
+// --- SPEC-38: the link engine's view of the app ---
+
+pub(crate) struct AppHost(pub(crate) AppHandle);
+
+impl Host for AppHost {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn now_ms(&self) -> i64 {
+        now_ms() as i64
+    }
+
+    fn local(&self) -> Result<Local, String> {
+        let (id, name, _, _, monitors) = get_local_machine_info(&self.0, &self.0.state())?;
+        Ok(Local { id, name, monitors })
+    }
+
+    fn ensure_discovery(&self) {
+        let state = self.0.state::<AppState>();
+        if state.kvm.lock().unwrap().discovery.is_running() {
+            return;
+        }
+        let Ok((id, name, sw, sh, _)) = get_local_machine_info(&self.0, &state) else {
+            return;
+        };
+        let kvm = state.kvm.lock().unwrap();
+        let port = kvm.server.as_ref().map(|s| s.port).unwrap_or(KVM_PORT);
+        if !kvm.discovery.is_running() {
+            kvm.discovery.start(id, name, port, sw, sh);
+        }
+    }
+
+    fn discovered(&self) -> Vec<DiscoveredNode> {
+        let state = self.0.state::<AppState>();
+        let kvm = state.kvm.lock().unwrap();
+        kvm.discovery.list_discovered()
+    }
+
+    fn trusted_ids(&self) -> Vec<String> {
+        match get_security(&self.0, &self.0.state()) {
+            Ok((_, trust)) => trust.list().into_iter().map(|p| p.computer_id).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn is_linked(&self) -> bool {
+        let state = self.0.state::<AppState>();
+        let kvm = state.kvm.lock().unwrap();
+        linked_peer_of(&kvm).is_some() || !kvm.connected_peers.is_empty()
+    }
+
+    fn main_link(&self) -> Option<(String, Vec<MonitorDisplay>)> {
+        let state = self.0.state::<AppState>();
+        let kvm = state.kvm.lock().unwrap();
+        kvm.client
+            .as_ref()
+            .filter(|c| c.is_connected.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|c| (c.peer_id.clone(), c.peer_monitors.clone()))
+    }
+
+    fn topology(&self) -> TopologyConfig {
+        let state = self.0.state::<AppState>();
+        let kvm = state.kvm.lock().unwrap();
+        kvm.topology.clone()
+    }
+
+    async fn dial(
+        &self,
+        ip: &str,
+        port: u16,
+        expected_id: Option<&str>,
+    ) -> Result<LinkedPeer, String> {
+        let state = self.0.state::<AppState>();
+        connect_peer(ip.into(), port, expected_id, &state, &self.0).await
+    }
+
+    fn apply(&self, peer: Option<&str>, topology: TopologyConfig) -> Result<bool, String> {
+        update_topology(peer, topology, &self.0.state(), &self.0)
+    }
+
+    fn disconnect(&self) {
+        let state = self.0.state::<AppState>();
+        {
+            let mut kvm = state.kvm.lock().unwrap();
+            disconnect_peer_in_state(&mut kvm, Some(&self.0));
+            kvm.topology.remote_origin = None;
+        }
+        cancel_outbound_clip_transfers(&self.0, "peer_disconnected");
+    }
+
+    fn drop_link(&self, peer_id: &str) {
+        let state = self.0.state::<AppState>();
+        let mut kvm = state.kvm.lock().unwrap();
+        if kvm.client.as_ref().is_some_and(|c| c.peer_id == peer_id) {
+            disconnect_client_in_state(&mut kvm, Some(&self.0));
+            kvm.topology.remote_origin = None;
+        }
+    }
+
+    fn prefs<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Result<R, String> {
+        self.0.state::<PrefsState>().with(&self.0, f)
+    }
+
+    fn linked(&self, name: &str, address: &str) {
+        let _ = self.0.emit(
+            "kvm-linked",
+            serde_json::json!({ "name": name, "address": address }),
+        );
+    }
+
+    fn changed(&self) {
+        self.0.state::<Engine>().changed.notify_one();
+    }
+}
+
+/// The one link button. `false`: nothing to do, another link took over.
+#[tauri::command]
+pub async fn kvm_link(
+    target: Target,
+    engine: State<'_, Engine>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    link_engine::link(&engine, &AppHost(app), target, How::ByHand).await
+}
+
+#[tauri::command]
+pub async fn kvm_unlink(engine: State<'_, Engine>, app: AppHandle) -> Result<(), String> {
+    link_engine::unlink(&engine, &AppHost(app));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn kvm_set_auto_link(
+    computer_id: String,
+    enabled: bool,
+    engine: State<'_, Engine>,
+    app: AppHandle,
+) -> Result<(), String> {
+    link_engine::set_auto_link(&engine, &AppHost(app), &computer_id, enabled)
+}
+
+#[tauri::command]
+pub async fn kvm_set_layout(
+    topology: TopologyConfig,
+    user_choice: bool,
+    engine: State<'_, Engine>,
+    app: AppHandle,
+) -> Result<(), String> {
+    link_engine::set_layout(&engine, &AppHost(app), topology, user_choice)
+}
+
+#[tauri::command]
+pub async fn kvm_state(engine: State<'_, Engine>, app: AppHandle) -> Result<Snapshot, String> {
+    Ok(link_engine::snapshot(&engine, &AppHost(app)))
+}
+
+/// An automatic try waits while the PIN dialog is open.
+#[tauri::command]
+pub async fn kvm_set_pairing_open(open: bool, engine: State<'_, Engine>) -> Result<(), String> {
+    engine.set_pairing_open(open);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn kvm_dismiss_layout_notice(
+    engine: State<'_, Engine>,
+    app: AppHandle,
+) -> Result<(), String> {
+    engine.dismiss_layout_notice();
+    AppHost(app).changed();
+    Ok(())
+}
+
+// --- end SPEC-38 ---
 
 /// Why an automatic link must be dropped once the other PC has answered, if at all.
 fn auto_link_refusal(
@@ -3119,16 +3267,16 @@ fn auto_link_refusal(
     }
 }
 
-#[tauri::command]
-pub async fn kvm_connect_peer(
+/// Dials and keeps the link; the screen layout is applied by the caller.
+async fn connect_peer(
     ip: String,
-    port: Option<u16>,
-    expected_id: Option<String>,
-    state: State<'_, AppState>,
-    app_handle: AppHandle,
-) -> Result<(), String> {
-    let (id, name, _sw, _sh, monitors) = get_local_machine_info(&app_handle, &state)?;
-    let (identity, trust) = get_security(&app_handle, &state)?;
+    port: u16,
+    expected_id: Option<&str>,
+    state: &AppState,
+    app_handle: &AppHandle,
+) -> Result<LinkedPeer, String> {
+    let (id, name, _sw, _sh, monitors) = get_local_machine_info(app_handle, state)?;
+    let (identity, trust) = get_security(app_handle, state)?;
     // --- SPEC-25c ---
     super::open_on_linked::cleanup_expired_open_staging(
         &super::open_on_linked::open_staging_root(),
@@ -3152,20 +3300,11 @@ pub async fn kvm_connect_peer(
         kvm.manual_dials
     };
 
-    let client = KvmClientHandle::connect(
-        &ip,
-        port.unwrap_or(KVM_PORT),
-        id,
-        name,
-        monitors,
-        None,
-        &identity,
-        &trust,
-        None,
-    )
-    .await?;
+    let client =
+        KvmClientHandle::connect(&ip, port, id, name, monitors, None, &identity, &trust, None)
+            .await?;
 
-    if let Some(expected) = expected_id.as_deref() {
+    if let Some(expected) = expected_id {
         let refusal = {
             let kvm = state.kvm.lock().unwrap();
             auto_link_refusal(
@@ -3539,14 +3678,21 @@ pub async fn kvm_connect_peer(
         id: client.peer_id.clone(),
         name: client.peer_name.clone(),
         is_local: false,
-        address: Some(ip),
+        address: Some(ip.clone()),
         bounds: union_rect(&client.peer_monitors),
+        monitors: client.peer_monitors.clone(),
+    };
+
+    let linked = LinkedPeer {
+        id: client.peer_id.clone(),
+        name: client.peer_name.clone(),
+        address: ip,
         monitors: client.peer_monitors.clone(),
     };
 
     let mut kvm = state.kvm.lock().unwrap();
     if kvm.client.is_some() {
-        disconnect_client_in_state(&mut kvm, Some(&app_handle));
+        disconnect_client_in_state(&mut kvm, Some(app_handle));
     }
 
     let local_monitors = get_local_monitors();
@@ -3597,7 +3743,7 @@ pub async fn kvm_connect_peer(
     }
     kvm.client = Some(client);
     // --- SPEC-25b ---
-    super::audio::on_main_connected(main_audio_pkt_tx, &app_handle);
+    super::audio::on_main_connected(main_audio_pkt_tx, app_handle);
     // --- /SPEC-25b ---
 
     if kvm.topology.remote_origin.is_some() || !kvm.topology.links.is_empty() {
@@ -3608,19 +3754,9 @@ pub async fn kvm_connect_peer(
                 local_node.bounds = union_rect(&local_monitors);
             }
         }
-        apply_controller_topology(&mut kvm, updated, &app_handle);
+        apply_controller_topology(&mut kvm, updated, app_handle);
     }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn kvm_disconnect_peer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let mut kvm = state.kvm.lock().unwrap();
-        disconnect_peer_in_state(&mut kvm, Some(&app));
-    }
-    cancel_outbound_clip_transfers(&app, "peer_disconnected");
-    Ok(())
+    Ok(linked)
 }
 
 #[tauri::command]
@@ -3986,32 +4122,35 @@ fn apply_controller_topology(kvm: &mut KvmState, topology: TopologyConfig, app_h
     }
 }
 
-#[tauri::command]
-pub async fn kvm_update_topology(
+/// `false`: `peer` is given and is no longer the linked PC, so nothing was applied.
+fn update_topology(
+    peer: Option<&str>,
     topology: TopologyConfig,
-    state: State<'_, AppState>,
-    app_handle: AppHandle,
-) -> Result<(), String> {
+    state: &AppState,
+    app_handle: &AppHandle,
+) -> Result<bool, String> {
     let live_local_monitors = get_local_monitors();
-    let mut kvm = state.kvm.lock().unwrap();
-    let live_peer_pair = kvm
-        .client
-        .as_ref()
-        .map(|c| (c.peer_id.clone(), c.peer_monitors.clone()));
-    let live_peer_ref = live_peer_pair
-        .as_ref()
-        .map(|(id, mons)| (id.as_str(), mons.as_slice()));
-
-    let (prepared, notice) =
-        prepare_topology_update(&kvm.topology, topology, &live_local_monitors, live_peer_ref)?;
-
+    let notice = {
+        let mut kvm = state.kvm.lock().unwrap();
+        if peer.is_some() && kvm.client.as_ref().map(|c| c.peer_id.as_str()) != peer {
+            return Ok(false);
+        }
+        let live_peer_pair = kvm
+            .client
+            .as_ref()
+            .map(|c| (c.peer_id.clone(), c.peer_monitors.clone()));
+        let live_peer_ref = live_peer_pair
+            .as_ref()
+            .map(|(id, mons)| (id.as_str(), mons.as_slice()));
+        let (prepared, notice) =
+            prepare_topology_update(&kvm.topology, topology, &live_local_monitors, live_peer_ref)?;
+        apply_controller_topology(&mut kvm, prepared, app_handle);
+        notice
+    };
     if let Some(payload) = notice {
         let _ = app_handle.emit("kvm-layout-notice", payload);
     }
-
-    apply_controller_topology(&mut kvm, prepared, &app_handle);
-
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -4019,14 +4158,6 @@ pub async fn kvm_emergency_release(state: State<'_, AppState>) -> Result<(), Str
     let kvm = state.kvm.lock().unwrap();
     kvm.hooks.emergency_release();
     Ok(())
-}
-
-#[tauri::command]
-pub async fn kvm_set_debug_log(enabled: bool, app_handle: AppHandle) -> Result<String, String> {
-    let log_dir = app_handle.path().app_log_dir().map_err(|e| e.to_string())?;
-    let log_path = debug_log::log_path_for_dir(&log_dir);
-    debug_log::set_enabled(enabled, log_path.clone());
-    Ok(log_path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -4082,17 +4213,6 @@ pub async fn kvm_debug_note(text: String) -> Result<(), String> {
 }
 
 // --- SPEC-25c ---
-#[tauri::command]
-pub fn kvm_set_session_settings(
-    lock_together: bool,
-    sleep_together: bool,
-    open_on_linked_menu: bool,
-) -> Result<(), String> {
-    super::session_sync::set_session_sync_settings(lock_together, sleep_together);
-    super::open_on_linked::set_open_on_linked_menu_enabled(open_on_linked_menu);
-    super::open_on_linked::sync_context_menu(open_on_linked_menu)
-}
-
 #[tauri::command]
 pub async fn kvm_open_url_on_linked(url: String, state: State<'_, AppState>) -> Result<(), String> {
     super::open_on_linked::send_open_url_from_state(&state, &url)
@@ -4302,24 +4422,6 @@ pub async fn kvm_fetch_clip(
 // --- end SPEC-25c ---
 
 // --- SPEC-25b ---
-#[tauri::command]
-pub async fn kvm_set_audio_settings(
-    audio_bridge: bool,
-    audio_volume: u8,
-    media_keys_follow_audio: bool,
-    mute_linked_while_bridging: Option<bool>,
-    app_handle: AppHandle,
-) -> Result<(), String> {
-    super::audio::set_audio_settings(
-        audio_bridge,
-        audio_volume,
-        media_keys_follow_audio,
-        mute_linked_while_bridging.unwrap_or(true),
-        &app_handle,
-    );
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn kvm_get_audio_state() -> Result<super::audio::AudioStatePayload, String> {
     Ok(super::audio::get_audio_state())

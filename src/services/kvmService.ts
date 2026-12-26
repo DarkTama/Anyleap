@@ -4,6 +4,11 @@ import type {
   DiscoveredPeer,
   KvmAudioStatePayload,
   KvmContinuityNoticePayload,
+  KvmPrefs,
+  KvmPrefsReply,
+  KvmRawPrefs,
+  KvmSettingsConfig,
+  KvmSnapshot,
   KvmStatus,
   KvmTransferProgressPayload,
   TopologyConfig,
@@ -12,6 +17,18 @@ import type {
 
 export async function kvmGetStatus(): Promise<KvmStatus> {
   return await invoke<KvmStatus>("kvm_get_status");
+}
+
+export async function kvmPrefs(): Promise<KvmPrefsReply> {
+  return await invoke<KvmPrefsReply>("kvm_prefs");
+}
+
+export async function kvmPrefsImport(raw: KvmRawPrefs): Promise<KvmPrefs> {
+  return await invoke<KvmPrefs>("kvm_prefs_import", { raw });
+}
+
+export async function kvmUpdateSettings(patch: Partial<KvmSettingsConfig>): Promise<KvmPrefs> {
+  return await invoke<KvmPrefs>("kvm_update_settings", { patch });
 }
 
 export async function kvmSetAllowControl(enabled: boolean): Promise<KvmStatus> {
@@ -34,9 +51,37 @@ export async function kvmGetDiscoveredPeers(): Promise<DiscoveredPeer[]> {
   return await invoke<DiscoveredPeer[]>("kvm_get_discovered_peers");
 }
 
-/** `expectedId` marks an automatic link: it gives way to a link made by hand. */
-export async function kvmConnectPeer(ip: string, port = 4177, expectedId?: string): Promise<void> {
-  return await invoke<void>("kvm_connect_peer", { ip, port, expectedId });
+/** The Link button. `false`: another link took over. */
+export async function kvmLink(peer: DiscoveredPeer): Promise<boolean> {
+  const { id, name, ip, port, screen_w = 0, screen_h = 0 } = peer;
+  return await invoke<boolean>("kvm_link", {
+    target: { id, name, ip, port, screen_w, screen_h },
+  });
+}
+
+export async function kvmUnlink(): Promise<void> {
+  return await invoke<void>("kvm_unlink");
+}
+
+export async function kvmSetAutoLink(computerId: string, enabled: boolean): Promise<void> {
+  return await invoke<void>("kvm_set_auto_link", { computerId, enabled });
+}
+
+/** `userChoice`: the user placed the screens, so remember it. */
+export async function kvmSetLayout(topology: TopologyConfig, userChoice: boolean): Promise<void> {
+  return await invoke<void>("kvm_set_layout", { topology, userChoice });
+}
+
+export async function kvmState(): Promise<KvmSnapshot> {
+  return await invoke<KvmSnapshot>("kvm_state");
+}
+
+export async function kvmSetPairingOpen(open: boolean): Promise<void> {
+  return await invoke<void>("kvm_set_pairing_open", { open });
+}
+
+export async function kvmDismissLayoutNotice(): Promise<void> {
+  return await invoke<void>("kvm_dismiss_layout_notice");
 }
 
 export async function kvmPairPeer(
@@ -51,36 +96,12 @@ export async function kvmForgetPeer(computerId: string): Promise<void> {
   return await invoke<void>("kvm_forget_peer", { computerId });
 }
 
-export async function kvmDisconnectPeer(): Promise<void> {
-  return await invoke<void>("kvm_disconnect_peer");
-}
-
-export async function kvmUpdateTopology(
-  topology: TopologyConfig
-): Promise<void> {
-  return await invoke<void>("kvm_update_topology", {
-    topology,
-  });
-}
-
 export async function kvmEmergencyRelease(): Promise<void> {
   return await invoke<void>("kvm_emergency_release");
 }
 
 export async function kvmSendFile(filePath: string): Promise<void> {
   return await invoke<void>("kvm_send_file", { filePath });
-}
-
-export async function kvmSetSyncSettings(
-  text: boolean,
-  image: boolean,
-  files: boolean
-): Promise<void> {
-  return await invoke<void>("kvm_set_sync_settings", { text, image, files });
-}
-
-export async function kvmSetDebugLog(enabled: boolean): Promise<string> {
-  return await invoke<string>("kvm_set_debug_log", { enabled });
 }
 
 export async function kvmGetDebugLogPath(): Promise<string> {
@@ -104,22 +125,6 @@ export async function kvmDebugNote(text: string): Promise<void> {
 }
 
 // --- SPEC-25a: Files & Pointer ---
-export async function kvmSetFilesSettings(
-  dragDrop: boolean,
-  fileClipboard: boolean,
-  stagingLimitMb: number,
-  pointerScheme: boolean,
-  clipPrefetchLimitMb = 100
-): Promise<void> {
-  return await invoke<void>("kvm_set_files_settings", {
-    dragDrop,
-    fileClipboard,
-    stagingLimitMb,
-    pointerScheme,
-    clipPrefetchLimitMb,
-  });
-}
-
 export async function kvmCancelTransfer(id: string): Promise<void> {
   return await invoke<void>("kvm_cancel_transfer", { id });
 }
@@ -129,37 +134,11 @@ export async function kvmFetchClip(offerId: string): Promise<void> {
 }
 
 // --- SPEC-25b: Audio & Media Keys ---
-export async function kvmSetAudioSettings(
-  audioBridge: boolean,
-  audioVolume: number,
-  mediaKeysFollowAudio: boolean,
-  muteLinkedWhileBridging = true
-): Promise<void> {
-  return await invoke<void>("kvm_set_audio_settings", {
-    audioBridge,
-    audioVolume,
-    mediaKeysFollowAudio,
-    muteLinkedWhileBridging,
-  });
-}
-
 export async function kvmGetAudioState(): Promise<KvmAudioStatePayload> {
   return await invoke<KvmAudioStatePayload>("kvm_get_audio_state");
 }
 
 // --- SPEC-25c: Session & Open on Linked PC ---
-export async function kvmSetSessionSettings(
-  lockTogether: boolean,
-  sleepTogether: boolean,
-  openOnLinkedMenu: boolean
-): Promise<void> {
-  return await invoke<void>("kvm_set_session_settings", {
-    lockTogether,
-    sleepTogether,
-    openOnLinkedMenu,
-  });
-}
-
 export async function kvmOpenUrlOnLinked(url: string): Promise<void> {
   return await invoke<void>("kvm_open_url_on_linked", { url });
 }

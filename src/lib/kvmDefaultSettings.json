@@ -1,0 +1,23 @@
+{
+  "edgeResistanceMs": 120,
+  "cornerDeadzonePx": 48,
+  "indicatorHud": true,
+  "indicatorHudCorner": "top-right",
+  "indicatorCanvasDot": true,
+  "syncClipboardText": true,
+  "syncClipboardImage": true,
+  "syncFileTransfer": true,
+  "debugLog": false,
+  "continuityDragDropExperimental": false,
+  "continuityFileClipboard": true,
+  "continuityStagingLimitMb": 2048,
+  "continuityClipPrefetchLimitMb": 100,
+  "continuityPointerScheme": false,
+  "continuityAudioBridge": false,
+  "continuityAudioVolume": 100,
+  "continuityMediaKeysFollowAudio": true,
+  "continuityMuteLinkedWhileBridging": true,
+  "continuityLockTogether": true,
+  "continuitySleepTogether": false,
+  "continuityOpenOnLinkedMenu": true
+}

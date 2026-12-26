@@ -86,8 +86,9 @@ import {
   TRANSFER_BAR_REVEAL_VERIFY_MS,
   decideTransferBarWindowAction,
 } from "@/components/desktop/transferBarWindowPolicy";
-import { loadAllowControl, useKvmStore } from "@/stores/kvmStore";
-import { kvmDebugNote, kvmOpenUrlOnLinked, kvmSetDebugLog } from "@/services/kvmService";
+import { useKvmStore } from "@/stores/kvmStore";
+import { kvmPrefsLoaded } from "@/stores/kvmPrefs";
+import { kvmDebugNote, kvmOpenUrlOnLinked } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
 import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
 import type { StudioMode } from "@/components/deck/LaunchMatrix";
@@ -498,13 +499,6 @@ function App() {
     loadControlConfig().then(setControlConfig).catch(() => {});
   }, [setControlConfig]);
 
-  // SPEC-37: automatic link, in the main window only. The tick comes from the backend
-  // because WebView timers slow to once a minute while the window is hidden.
-  useEffect(() => {
-    const unlisten = listen("kvm-tick", () => void useKvmStore.getState().autoLinkTick());
-    return () => void unlisten.then((stop) => stop()).catch(() => {});
-  }, []);
-
   // Load persisted quality settings + app prefs on launch; run the update check.
   useEffect(() => {
     loadModeDefaults()
@@ -576,15 +570,19 @@ function App() {
       });
     getNicknames().then(setNicknames).catch(() => {});
     void useActivityStore.getState().load();
-    void useKvmStore.getState().setAllowControl(loadAllowControl());
-    void kvmSetDebugLog(Boolean(useKvmStore.getState().settings.debugLog)).catch(() => {});
-    useKvmStore.getState().syncContinuitySettings();
-    void useKvmStore.getState().init();
-    // SPEC-28 §5.4 step 6: keep file copy-paste off for users who had the retired gate off.
-    void runFileSyncMigration({
-      get: () => useKvmStore.getState().settings,
-      update: (patch) => useKvmStore.getState().updateSettings(patch),
-    }).catch(() => {});
+    void useKvmStore
+      .getState()
+      .init()
+      .then(() => {
+        // SPEC-28 §5.4 step 6: keep file copy-paste off for users who had the retired gate
+        // off. Without the settings it would only mark itself done.
+        if (!kvmPrefsLoaded()) return;
+        return runFileSyncMigration({
+          get: () => useKvmStore.getState().settings,
+          update: (patch) => useKvmStore.getState().updateSettings(patch),
+        });
+      })
+      .catch(() => {});
   }, [setModeDefaults, setAppPrefs, setTransferFolders, setDefaultTransferFolders, setNotificationStorage, setVaultError, setNicknames]);
 
   // Global Ctrl+K shortcut for Command Palette
