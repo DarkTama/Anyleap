@@ -8,11 +8,13 @@ use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 9;
+pub const PHONE_PROTO_VERSION: u32 = 10;
 /// The first version that is told what the phone sends (`DataRules`).
 pub const DATA_RULES_PROTO: u32 = 8;
 /// The first version that takes a PC's older Money rows (`AddMoney`).
 pub const ADD_MONEY_PROTO: u32 = 9;
+/// The first version that takes rows added by hand (`MoneyOp::Put` and `Remove`).
+pub const MANUAL_MONEY_PROTO: u32 = 10;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -136,6 +138,9 @@ pub enum PhoneMsg {
         items: Vec<MoneyItem>,
         up_to: u64,
         more: bool,
+        /// v10: ids of deleted rows added by hand (`MoneyBatch::removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
     },
     /// Phone -> PC (v6): the phone's Money settings, after `Welcome` and after each change.
     MoneyConfig(MoneyConfigWire),
@@ -622,6 +627,18 @@ mod tests {
                     items: vec![],
                     up_to: 9,
                     more: true,
+                    removed: vec![],
+                },
+            ),
+            (
+                "money_batch",
+                PhoneMsg::MoneyBatch {
+                    epoch: "e1".into(),
+                    from: 4,
+                    items: vec![],
+                    up_to: 9,
+                    more: false,
+                    removed: vec!["manual-1".into()],
                 },
             ),
             (
@@ -656,6 +673,32 @@ mod tests {
                 },
             ),
             (
+                "correct_money",
+                PhoneMsg::CorrectMoney {
+                    id: 11,
+                    op: MoneyOp::Put {
+                        tx: crate::money::manual::ManualTx {
+                            id: "manual-1".into(),
+                            direction: crate::money::types::TxDirection::Out,
+                            amount_minor: 5,
+                            currency: "IDR".into(),
+                            category: "Snacks".into(),
+                            note: Some(String::new()),
+                            timestamp_ms: 1,
+                        },
+                    },
+                },
+            ),
+            (
+                "correct_money",
+                PhoneMsg::CorrectMoney {
+                    id: 12,
+                    op: MoneyOp::Remove {
+                        tx: "manual-1".into(),
+                    },
+                },
+            ),
+            (
                 "add_money",
                 PhoneMsg::AddMoney {
                     id: 10,
@@ -663,6 +706,11 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn manual_money_is_protocol_10() {
+        assert_eq!((PHONE_PROTO_VERSION, MANUAL_MONEY_PROTO), (10, 10));
     }
 
     #[tokio::test]
@@ -677,6 +725,93 @@ mod tests {
                 .unwrap();
             assert_eq!(got, Some(msg));
         }
+    }
+
+    /// What 1.4.0 (protocol 9) makes of what is new in 10.
+    #[tokio::test]
+    async fn a_v9_peer_reads_a_batch_with_deleted_ids_and_skips_the_new_ops() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum V9Op {
+            Classify {},
+            Resolve {},
+            Nickname {},
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V9Msg {
+            MoneyBatch {
+                epoch: String,
+                #[serde(default)]
+                from: u64,
+                items: Vec<MoneyItem>,
+                up_to: u64,
+                more: bool,
+            },
+            CorrectMoney {
+                id: u32,
+                op: V9Op,
+            },
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in money_kinds() {
+            let new = matches!(
+                &msg,
+                PhoneMsg::MoneyBatch { removed, .. } if !removed.is_empty()
+            ) || matches!(
+                &msg,
+                PhoneMsg::CorrectMoney {
+                    op: MoneyOp::Put { .. } | MoneyOp::Remove { .. },
+                    ..
+                }
+            );
+            if new {
+                write_frame(&mut buf, &msg).await.unwrap();
+            }
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let mut r = buf.as_slice();
+        let mut got = Vec::new();
+        while let Some(msg) = read_frame_skip_unknown::<_, V9Msg>(&mut r).await.unwrap() {
+            got.push(msg);
+        }
+        let batch = V9Msg::MoneyBatch {
+            epoch: "e1".into(),
+            from: 4,
+            items: vec![],
+            up_to: 9,
+            more: false,
+        };
+        assert_eq!(got, [batch, V9Msg::Unpair {}]);
+    }
+
+    #[test]
+    fn nothing_deleted_and_no_note_leave_no_trace_on_the_wire() {
+        let empty = PhoneMsg::MoneyBatch {
+            epoch: "e1".into(),
+            from: 0,
+            items: vec![],
+            up_to: 0,
+            more: false,
+            removed: vec![],
+        };
+        assert!(!serde_json::to_string(&empty).unwrap().contains("removed"));
+        let put = money_kinds()
+            .into_iter()
+            .find_map(|(_, msg)| match msg {
+                PhoneMsg::CorrectMoney {
+                    op: MoneyOp::Put { tx },
+                    ..
+                } => Some(tx),
+                _ => None,
+            })
+            .unwrap();
+        let unsent = crate::money::manual::ManualTx { note: None, ..put };
+        let json = serde_json::to_string(&unsent).unwrap();
+        assert!(!json.contains("note"), "{json}");
+        let back: crate::money::manual::ManualTx = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, unsent);
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 
 pub mod book;
 pub mod import;
+pub mod manual;
 pub mod matching;
 pub mod parse;
 pub mod retention;
@@ -34,5 +35,7 @@ pub(crate) fn sha256_hex_parts(parts: &[&[u8]]) -> String {
 mod book_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod manual_tests;
 #[cfg(test)]
 mod tests;

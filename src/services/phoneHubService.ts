@@ -5,6 +5,7 @@ import type { NotificationStorageSettings } from "@/lib/notificationStorage";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { GalleryState } from "@/lib/galleryState";
 import type {
+  ManualTx,
   Album,
   Conversation,
   CorrectionResult,
@@ -196,6 +197,10 @@ export interface PhoneMoneyStatus {
   olderRefused?: number;
   /** They are being sent. */
   adding?: boolean;
+  /** A transaction can be added, edited or deleted by hand. */
+  canAdd?: boolean;
+  /** Transactions added here that the phone refused, since the app started. */
+  notAccepted?: number;
 }
 
 export const phoneLinkMoneyStatus = (serial: string) =>
@@ -204,6 +209,13 @@ export const phoneLinkMoneyStatus = (serial: string) =>
 /** Adds the rows only this PC has to the phone; rejects with what to tell the user. */
 export const phoneLinkMoneyAdd = (serial: string) =>
   invoke<void>("phone_link_money_add", { serial });
+
+/** Adds (empty id) or changes a transaction by hand; rejects with what to tell the user. */
+export const phoneLinkMoneyPut = (serial: string, tx: ManualTx) =>
+  invoke<void>("phone_link_money_put", { serial, tx });
+
+export const phoneLinkMoneyRemove = (serial: string, id: string) =>
+  invoke<void>("phone_link_money_remove", { serial, id });
 
 /**
  * Something about the phone's Money changed: `"data"` when its rows in this PC's vault did,

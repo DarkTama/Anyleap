@@ -39,6 +39,8 @@ const SERVES_COMPANION: &[&str] = &[
     "phone_get_transactions",
     "phone_link_money_status",
     "phone_link_money_add",
+    "phone_link_money_put",
+    "phone_link_money_remove",
     "phone_link_money_sources",
     "phone_link_set_money_sources",
     "phone_link_copy_money_sources",

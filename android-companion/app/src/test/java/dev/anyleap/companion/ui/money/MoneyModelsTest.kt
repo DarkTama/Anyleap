@@ -1,19 +1,27 @@
 package dev.anyleap.companion.ui.money
 
 import dev.anyleap.companion.data.MoneyState
+import java.time.Instant
+import java.time.ZoneId
+import java.util.Locale
+import kotlinx.coroutines.runBlocking
+import dev.anyleap.companion.platform.HandResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.anyleap_proto.DayTotals
+import uniffi.anyleap_proto.ManualTx
 import uniffi.anyleap_proto.MoneyDirectionFilter
 import uniffi.anyleap_proto.MoneyOp
 import uniffi.anyleap_proto.MoneyPeriod
 import uniffi.anyleap_proto.MoneyRow
 import uniffi.anyleap_proto.MoneyRowKind
 import uniffi.anyleap_proto.MoneySourceType
+import uniffi.anyleap_proto.TransactionRetention
 import uniffi.anyleap_proto.TxClassification
+import uniffi.anyleap_proto.TxDirection
 
 /** Made-up apps and amounts only. */
 class MoneyModelsTest {
@@ -29,10 +37,12 @@ class MoneyModelsTest {
         label: String? = null,
         review: Boolean = false,
         at: Long = DAY,
+        byHand: Boolean = false,
+        note: String? = null,
     ) = MoneyRow(
-        id, kind, at, "com.example.wallet", "Sample Wallet", label, MoneySourceType.EWALLET, nickname, number,
+        id, kind, at, "com.example.wallet", if (byHand) "Added by hand" else "Sample Wallet", label, MoneySourceType.EWALLET, nickname, number,
         if (number != null || nickname != null) "sa_1" else null, signed, 2u, "IDR", category, cls, review,
-        manual != null, manual, null,
+        manual != null, manual, null, byHand, note,
     )
 
     private companion object {
@@ -40,6 +50,184 @@ class MoneyModelsTest {
         const val NOW = 1_798_002_600_000L
         const val DAY = NOW
         const val OFFSET = 7 * 60
+    }
+
+    // ---- rows added by hand (SPEC-41) ----
+
+    private fun hand(manual: TxClassification = TxClassification.NORMAL, signed: Long = -3_200_000, note: String? = "Lunch, cash") =
+        row(id = "manual-a", manual = manual, cls = manual, signed = signed, category = "Food", byHand = true, note = note)
+
+    /** The same cases as `parseAmount` in `src/lib/moneySummary.test.ts`. */
+    private val readable = listOf(
+        "32000" to 3_200_000L,
+        "32.000" to 3_200_000L,
+        "32,000" to 3_200_000L,
+        "32 000" to 3_200_000L,
+        "  32.000\u00a0" to 3_200_000L,
+        "1.234.567" to 123_456_700L,
+        "1.234,56" to 123_456L,
+        "1,234.56" to 123_456L,
+        "32.50" to 3_250L,
+        "32,5" to 3_250L,
+        "0,05" to 5L,
+        "1000000000000" to 100_000_000_000_000L,
+    )
+
+    private val unreadable = listOf(
+        "", "   ", "0", "0,00", "-5", "+5", "Rp 32.000", "32.0000", "3.2000", "0.500", "1.000,000", "1.000.50",
+        "1,000 000", "32 5", "32.", ".5", "1e3", "1000000000000,01",
+        // Longer than a Long, and digits that are not ASCII.
+        "9".repeat(40), "\u0663\u0662",
+    )
+
+    @Test
+    fun a_typed_amount_is_read_the_same_whatever_the_language_of_the_phone() {
+        val before = Locale.getDefault()
+        try {
+            for (locale in listOf(Locale.forLanguageTag("id-ID"), Locale.US, Locale.forLanguageTag("ar-EG"))) {
+                Locale.setDefault(locale)
+                for ((text, minor) in readable) assertEquals(text, minor, parseAmount(text))
+                for (text in unreadable) assertNull(text, parseAmount(text))
+                for (minor in listOf(5L, 3_250L, 3_200_000L, 123_456L)) {
+                    assertEquals(minor, parseAmount(amountText(minor)))
+                    assertEquals(minor, parseAmount(plainAmount(minor, 2, "USD")))
+                }
+                assertEquals("32000", amountText(3_200_000))
+                assertEquals("32.50", amountText(3_250))
+                assertEquals("0.05", amountText(5))
+            }
+        } finally {
+            Locale.setDefault(before)
+        }
+    }
+
+    private fun draft() = newDraft("manual-n", "IDR", NOW).copy(amount = "32.000", category = " Food ")
+
+    @Test
+    fun a_new_sheet_starts_as_money_out_now_in_the_currency_on_screen() {
+        val d = newDraft("manual-n", "USD", NOW)
+        assertTrue(d.isNew && d.out)
+        assertEquals(listOf("manual-n", "", "USD", "", ""), listOf(d.id, d.amount, d.currency, d.category, d.note))
+        assertEquals(NOW, d.timestampMs)
+        assertEquals("IDR", newDraft("manual-n", null, NOW).currency)
+    }
+
+    @Test
+    fun a_new_sheet_becomes_a_put_with_the_note_always_said() {
+        assertEquals(
+            MoneyOp.Put(ManualTx("manual-n", TxDirection.OUT, 3_200_000, "IDR", "Food", "", NOW)),
+            putOp(draft()),
+        )
+        assertEquals(TxDirection.IN, (putOp(draft().copy(out = false)) as MoneyOp.Put).tx.direction)
+        assertEquals("cash", (putOp(draft().copy(note = " cash ")) as MoneyOp.Put).tx.note)
+        assertNull(putOp(draft().copy(amount = "3x")))
+    }
+
+    @Test
+    fun an_edited_row_keeps_its_id_and_time() {
+        val d = editDraft(hand())
+        assertFalse(d.isNew)
+        assertEquals(listOf("manual-a", "32000", "IDR", "Food", "Lunch, cash"), listOf(d.id, d.amount, d.currency, d.category, d.note))
+        assertEquals(
+            MoneyOp.Put(ManualTx("manual-a", TxDirection.OUT, 3_200_000, "IDR", "Food", "Lunch, cash", NOW)),
+            putOp(d),
+        )
+        assertFalse(editDraft(hand(signed = 3_250)).out)
+        assertEquals("32.50", editDraft(hand(signed = 3_250)).amount)
+        assertEquals("", editDraft(hand(note = null)).note)
+    }
+
+    @Test
+    fun each_thing_that_is_wrong_is_said_apart_and_without_the_value() {
+        val one = TransactionRetention.ONE_YEAR
+        fun errors(d: ManualDraft, r: TransactionRetention = one) = draftErrors(d, r, NOW)
+        assertTrue(errors(draft()).isEmpty())
+        assertEquals("Enter an amount above zero, like 32000 or 32.50.", errors(draft().copy(amount = "12,3456"))[DraftField.Amount])
+        assertEquals("Use three letters, like IDR.", errors(draft().copy(currency = "Rp"))[DraftField.Currency])
+        assertEquals("Add a category.", errors(draft().copy(category = "  "))[DraftField.Category])
+        assertNull(errors(draft().copy(category = "\uD83C\uDF5C".repeat(64)))[DraftField.Category])
+        assertEquals("Use at most 64 characters.", errors(draft().copy(category = "c".repeat(65)))[DraftField.Category])
+        assertNull(errors(draft().copy(note = "n".repeat(200)))[DraftField.Note])
+        assertEquals("Use at most 200 characters on one line.", errors(draft().copy(note = "n".repeat(201)))[DraftField.Note])
+        assertEquals("Use at most 200 characters on one line.", errors(draft().copy(note = "a\nb"))[DraftField.Note])
+
+        val day = 86_400_000L
+        assertNull(errors(draft().copy(timestampMs = NOW - 365 * day))[DraftField.Time])
+        val old = draft().copy(timestampMs = NOW - 365 * day - 1)
+        assertEquals("Older than the time you keep transactions.", errors(old)[DraftField.Time])
+        assertNull(errors(old, TransactionRetention.TWO_YEARS)[DraftField.Time])
+        assertNull(errors(old, TransactionRetention.FOREVER)[DraftField.Time])
+        assertNull(errors(draft().copy(timestampMs = NOW + day))[DraftField.Time])
+        assertEquals("Choose a time at most one day ahead.", errors(draft().copy(timestampMs = NOW + day + 1))[DraftField.Time])
+    }
+
+    @Test
+    fun a_draft_survives_being_put_away_and_brought_back() {
+        for (d in listOf(draft(), editDraft(hand(manual = TxClassification.TRANSFER)), draft().copy(out = false, note = "x"))) {
+            assertEquals(d, draftOf(d.toList()))
+        }
+    }
+
+    @Test
+    fun undo_of_a_delete_is_a_new_id_with_the_same_values_and_the_same_choice() {
+        val put = MoneyOp.Put(ManualTx("manual-b", TxDirection.OUT, 3_200_000, "IDR", "Food", "Lunch, cash", NOW))
+        assertEquals(listOf(put), undoDeleteOps(editDraft(hand()), "manual-b"))
+        assertEquals(
+            listOf(put, MoneyOp.Classify("manual-b", TxClassification.TRANSFER)),
+            undoDeleteOps(editDraft(hand(manual = TxClassification.TRANSFER)), "manual-b"),
+        )
+    }
+
+    @Test
+    fun a_row_added_by_hand_has_no_automatic_choice_and_starts_at_normal() {
+        val choices = classChoices(hand())
+        assertEquals(4, choices.size)
+        assertFalse(choices.any { it.value == null })
+        assertEquals(TxClassification.NORMAL, choices.single { it.selected }.value)
+        assertEquals(4, classChoices(hand(manual = TxClassification.TRANSFER)).size)
+    }
+
+    @Test
+    fun a_row_added_by_hand_is_named_by_its_category_and_says_its_note() {
+        val v = rowView(hand(), NOW, OFFSET, emptySet())
+        assertEquals("Food", v.title)
+        assertEquals("Today 12:10 \u00b7 Added by hand \u00b7 Lunch, cash", v.subtitle)
+        assertEquals("Food, minus 32,000 rupiah, Added by hand, Lunch, cash, Today 12:10", v.description)
+        assertNull(v.tag)
+        assertEquals("Today 12:10 \u00b7 Added by hand", rowView(hand(note = ""), NOW, OFFSET, emptySet()).subtitle)
+    }
+
+    @Test
+    fun the_pickers_move_the_day_and_the_time_in_the_phones_zone() {
+        val zone = ZoneId.of("Asia/Jakarta")
+        // 05:10 UTC is 12:10 there; 00:30 local is still the day before in UTC.
+        val early = withTime(NOW, 0, 30, zone)
+        assertEquals("00:30", Instant.ofEpochMilli(early).atZone(zone).toLocalTime().toString())
+        assertEquals(pickerDay(NOW, zone), pickerDay(early, zone))
+        val day = 86_400_000L
+        assertEquals(early - 3 * day, withDay(early, pickerDay(early, zone) - 3 * day, zone))
+        assertEquals(0L, pickerDay(NOW, zone) % day)
+    }
+
+    @Test
+    fun an_undo_that_is_kept_in_memory_only_still_gets_its_choice_back() {
+        val ops = undoDeleteOps(editDraft(hand(manual = TxClassification.TRANSFER)), "manual-b")
+        fun run(vararg results: HandResult): Pair<Int, HandResult> {
+            var sent = 0
+            val last = runBlocking { applyUndo(ops) { results[sent++] } }
+            return sent to last
+        }
+        assertEquals(2 to HandResult.Saved, run(HandResult.Saved, HandResult.Saved))
+        assertEquals(2 to HandResult.Unsaved, run(HandResult.Unsaved, HandResult.Saved))
+        assertEquals(2 to HandResult.Unsaved, run(HandResult.Saved, HandResult.Unsaved))
+        assertEquals(1 to HandResult.Full, run(HandResult.Full))
+    }
+
+    @Test
+    fun each_reason_the_book_has_for_no_is_said_apart() {
+        val said = listOf(HandResult.Full, HandResult.NoBook, HandResult.Unsaved, HandResult.Refused).map(::handProblem)
+        assertEquals(4, said.toSet().size)
+        assertTrue(said[0].startsWith("The book is full"))
     }
 
     // ---- the four choices ----

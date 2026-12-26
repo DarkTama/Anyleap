@@ -13,6 +13,8 @@ import {
   formatMinorAmount,
   getSubAccountDisplayLabel,
   moneyPendingLine,
+  amountText,
+  parseAmount,
   moneyStatusLine,
   needsMoneySetup,
   pickPrimaryCurrency,
@@ -406,5 +408,57 @@ describe("the phone's Money status lines", () => {
     expect(needsMoneySetup(on, 0, false)).toBe(true);
     expect(needsMoneySetup(on, 3, false)).toBe(false);
     expect(needsMoneySetup(on, 0, true)).toBe(false);
+  });
+});
+
+describe("amounts typed by hand (SPEC-41)", () => {
+  it("reads thousands in groups of three and one or two decimals, in minor units", () => {
+    for (const [text, minor] of [
+      ["32000", 3_200_000],
+      ["32.000", 3_200_000],
+      ["32,000", 3_200_000],
+      ["32 000", 3_200_000],
+      ["  32.000\u00a0", 3_200_000],
+      ["1.234.567", 123_456_700],
+      ["1.234,56", 123_456],
+      ["1,234.56", 123_456],
+      ["32.50", 3_250],
+      ["32,5", 3_250],
+      ["0,05", 5],
+      ["1000000000000", 100_000_000_000_000],
+    ] as const) {
+      expect(parseAmount(text), text).toBe(minor);
+    }
+  });
+
+  it("refuses what is empty, negative, zero, too large or unclear, and never guesses", () => {
+    for (const text of [
+      "",
+      "   ",
+      "0",
+      "0,00",
+      "-5",
+      "+5",
+      "Rp 32.000",
+      "32.0000",
+      "3.2000",
+      "0.500",
+      "1.000,000",
+      "1.000.50",
+      "1,000 000",
+      "32 5",
+      "32.",
+      ".5",
+      "1e3",
+      "1000000000000,01",
+    ]) {
+      expect(parseAmount(text), JSON.stringify(text)).toBeNull();
+    }
+  });
+
+  it("writes a stored amount back so that it reads as itself", () => {
+    for (const minor of [5, 3_250, 3_200_000, 123_456]) {
+      expect(parseAmount(amountText(minor))).toBe(minor);
+    }
   });
 });

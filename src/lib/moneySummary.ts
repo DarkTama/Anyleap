@@ -606,3 +606,40 @@ export function needsMoneySetup(
 ): boolean {
   return !isMoneySetupActive(storage) && rowCount === 0 && !phoneHasSources;
 }
+
+/** The largest amount the phone takes, in minor units (`MAX_IMPORT_MINOR`). */
+const MAX_TYPED_MINOR = 100_000_000_000_000;
+
+/**
+ * An amount as typed, in minor units. A mark before exactly three digits groups thousands, one
+ * before one or two digits starts the decimals; everything else is `null`, never guessed.
+ */
+export function parseAmount(text: string): number | null {
+  const typed = text.trim().replace(/\s/g, " ");
+  const found = /^(\d+|[1-9]\d{0,2}([., ])\d{3}(?:\2\d{3})*)(?:([.,])(\d{1,2}))?$/.exec(typed);
+  // "1.000.50" would use one mark for both.
+  if (!found || (found[2] && found[2] === found[3])) return null;
+  const minor =
+    Number(found[1].replace(/\D/g, "")) * 100 + Number((found[4] ?? "").padEnd(2, "0"));
+  return minor >= 1 && minor <= MAX_TYPED_MINOR ? minor : null;
+}
+
+/** A stored amount (two decimals) as the field shows it; `parseAmount` reads it back. */
+export function amountText(amountMinor: number): string {
+  return amountMinor % 100 === 0 ? String(amountMinor / 100) : (amountMinor / 100).toFixed(2);
+}
+
+/** A time as a `datetime-local` field takes it: local, to the minute. */
+export function localDateTime(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${toLocalDateKey(timestampMs)}T${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** Rows added here that the phone refused; `null` when there are none. */
+export function notAcceptedLine(count: number | undefined): string | null {
+  if (!count) return null;
+  return count === 1
+    ? "The phone did not accept a transaction you added."
+    : `The phone did not accept ${count} transactions you added.`;
+}

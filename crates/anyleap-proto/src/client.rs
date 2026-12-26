@@ -1684,6 +1684,7 @@ impl PhoneLink {
             items: batch.items,
             up_to: batch.up_to,
             more: batch.more,
+            removed: batch.removed,
         };
         handle.spawn(async move {
             let mut send = session.send.lock().await;
@@ -2429,6 +2430,53 @@ mod tests {
     }
 
     #[test]
+    fn rows_by_hand_pass_the_limits_with_real_ids_only() {
+        use crate::money::manual::ManualTx;
+        let put = |id: String| MoneyOp::Put {
+            tx: ManualTx {
+                id,
+                direction: crate::money::types::TxDirection::Out,
+                amount_minor: 1,
+                currency: "IDR".into(),
+                category: "x".repeat(65),
+                note: Some("x".repeat(201)),
+                timestamp_ms: 1,
+            },
+        };
+        let remove = |tx: String| MoneyOp::Remove { tx };
+        // Text is not cut here: the book refuses it, so nothing is silently changed.
+        assert_eq!(cap_op(put("manual-1".into())), Some(put("manual-1".into())));
+        assert_eq!(
+            cap_op(remove("manual-1".into())),
+            Some(remove("manual-1".into()))
+        );
+        for bad in [String::new(), "x".repeat(4000)] {
+            assert_eq!(cap_op(put(bad.clone())), None);
+            assert_eq!(cap_op(remove(bad)), None);
+        }
+    }
+
+    #[test]
+    fn a_batch_of_a_peer_cannot_grow_the_list_of_deleted_ids() {
+        let mut removed: Vec<String> = (0..600).map(|n| format!("manual-{n}")).collect();
+        removed.push("x".repeat(4000));
+        let batch = crate::money::wire::cap_batch(MoneyBatch {
+            epoch: "e".into(),
+            from: 0,
+            items: Vec::new(),
+            up_to: 1,
+            more: false,
+            removed,
+        });
+        assert_eq!(batch.removed.len(), 500);
+        assert_eq!(
+            batch.removed.first().map(String::as_str),
+            Some("manual-100")
+        );
+        assert_eq!(batch.removed.last().map(String::as_str), Some("manual-599"));
+    }
+
+    #[test]
     fn money_config_is_sent_on_connect_and_change_only() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
@@ -2467,6 +2515,7 @@ mod tests {
             items: vec![],
             up_to: 5,
             more: false,
+            removed: vec!["manual-1".into()],
         };
         link.send_money_batch("a".into(), batch);
         assert_eq!(
@@ -2476,7 +2525,8 @@ mod tests {
                 from: 3,
                 items: vec![],
                 up_to: 5,
-                more: false
+                more: false,
+                removed: vec!["manual-1".into()],
             }
         );
         assert!(rt.block_on(silent(&mut rb)));
@@ -2584,6 +2634,7 @@ mod tests {
             items: vec![],
             up_to: 1,
             more: false,
+            removed: Vec::new(),
         }
     }
 

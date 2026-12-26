@@ -83,7 +83,12 @@ class MoneyCaptureTest {
             sinceCalls += epoch to seq
             return MoneyBatch("e1", 0uL, emptyList(), top, false)
         }
-        override fun correct(op: MoneyOp): Boolean = correct.invoke().also { if (it) top++ }
+        val correctedAt = mutableListOf<Long>()
+        override fun correct(op: MoneyOp, nowUnix: Long): Boolean {
+            correctedAt += nowUnix
+            return correct.invoke().also { if (it) top++ }
+        }
+        override fun categories() = listOf("Food")
         var addOlder: () -> Boolean = { true }
         val olderAt = mutableListOf<Long>()
         override fun addOlder(records: List<MoneyRecord>, nowUnix: Long): Boolean {
@@ -509,6 +514,32 @@ class MoneyCaptureTest {
         val rig = Rig()
         rig.ledger.correct = { error("boom") }
         assertEquals(ActionResult.FAILED, runBlocking { rig.hub.correct(MoneyOp.Resolve("e1", null, true)) })
+    }
+
+    @Test
+    fun a_correction_is_judged_by_the_clock_of_the_hub() {
+        val rig = Rig()
+        runBlocking { rig.hub.correct(MoneyOp.Resolve("e1", null, true)) }
+        assertEquals(listOf(rig.clock / 1000), rig.ledger.correctedAt)
+    }
+
+    @Test
+    fun a_row_by_hand_learns_why_it_was_not_taken() {
+        val rig = Rig()
+        val op = MoneyOp.Remove("manual-a")
+        fun said() = runBlocking { rig.hub.byHand(op) }
+        assertEquals(HandResult.Saved, said())
+        rig.ledger.correct = { throw MoneyException.Rejected("the book is full") }
+        assertEquals(HandResult.Full, said())
+        rig.ledger.correct = { throw MoneyException.Rejected("invalid change") }
+        assertEquals(HandResult.Refused, said())
+        rig.ledger.correct = { throw MoneyException.Rejected("not a row added by hand") }
+        assertEquals(HandResult.Gone, said())
+        rig.ledger.correct = { error("boom") }
+        assertEquals(HandResult.NoBook, said())
+        rig.ledger.correct = { true }
+        rig.wrapper.failWrap = IllegalStateException("disk full")
+        assertEquals(HandResult.Unsaved, said())
     }
 
     @Test

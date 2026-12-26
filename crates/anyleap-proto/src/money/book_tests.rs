@@ -93,10 +93,13 @@ fn every_change_gets_a_newer_seq() {
     // A correction of the first row is a change of that row: it moves to the front of the queue.
     let epoch = first.epoch.clone();
     assert!(b
-        .correct(MoneyOp::Classify {
-            tx: id1.clone(),
-            class: Some(TxClassification::Ignored)
-        })
+        .correct(
+            MoneyOp::Classify {
+                tx: id1.clone(),
+                class: Some(TxClassification::Ignored)
+            },
+            NOW
+        )
         .unwrap());
     let news = b.since(Some(epoch), 2);
     assert_eq!(news.items.len(), 1);
@@ -169,10 +172,13 @@ fn an_interrupted_sync_resumes_without_gap_or_double() {
     let mut seen: Vec<String> = first.items.iter().map(|i| tx_of(i).id.clone()).collect();
 
     // While it was away one row it already has changed.
-    b.correct(MoneyOp::Classify {
-        tx: seen[0].clone(),
-        class: Some(TxClassification::Ignored),
-    })
+    b.correct(
+        MoneyOp::Classify {
+            tx: seen[0].clone(),
+            class: Some(TxClassification::Ignored),
+        },
+        NOW,
+    )
     .unwrap();
 
     let mut cursor = first.up_to;
@@ -277,6 +283,7 @@ async fn a_full_batch_fits_a_frame() {
         items: batch.items,
         up_to: batch.up_to,
         more: batch.more,
+        removed: batch.removed,
     };
     let mut buf = Vec::new();
     write_frame(&mut buf, &msg).await.unwrap();
@@ -473,10 +480,13 @@ fn the_phone_corrects_and_nicknames_what_a_pc_asks() {
     b.ingest(vec![spent("k1", 100, T0)], NOW);
     let id = tx_of(&all(&b).items[0]).id.clone();
     assert!(b
-        .correct(MoneyOp::Classify {
-            tx: id.clone(),
-            class: Some(TxClassification::DebtPayment)
-        })
+        .correct(
+            MoneyOp::Classify {
+                tx: id.clone(),
+                class: Some(TxClassification::DebtPayment)
+            },
+            NOW
+        )
         .unwrap());
     let tx = tx_of(&all(&b).items[0]).clone();
     assert_eq!(
@@ -486,19 +496,25 @@ fn the_phone_corrects_and_nicknames_what_a_pc_asks() {
     // An unknown id is refused and changes nothing.
     let before = b.to_bytes();
     assert!(matches!(
-        b.correct(MoneyOp::Classify {
-            tx: "nope".into(),
-            class: None
-        }),
+        b.correct(
+            MoneyOp::Classify {
+                tx: "nope".into(),
+                class: None
+            },
+            NOW
+        ),
         Err(MoneyError::Rejected { .. })
     ));
     assert_eq!(b.to_bytes(), before);
     // A nickname for a sub-account the book does not have is refused too.
     assert!(matches!(
-        b.correct(MoneyOp::Nickname {
-            sub_account: "sa_missing".into(),
-            name: Some("Daily".into())
-        }),
+        b.correct(
+            MoneyOp::Nickname {
+                sub_account: "sa_missing".into(),
+                name: Some("Daily".into())
+            },
+            NOW
+        ),
         Err(MoneyError::Rejected { .. })
     ));
 }
@@ -628,6 +644,7 @@ fn stored(c: &CaseTx, off: i32) -> StoredTransaction {
         statement_due_unix: None,
         timestamp_ms: at(&c.at, off),
         rule_id: "r".into(),
+        note: None,
     }
 }
 
@@ -756,10 +773,13 @@ fn left_out_rows_show_under_their_own_filter_and_no_other() {
     b.ingest(vec![spent("k1", 100, T0), spent("k2", 200, T0 + 1)], NOW);
     let id = tx_of(&all(&b).items[0]).id.clone();
     assert!(b
-        .correct(MoneyOp::Classify {
-            tx: id.clone(),
-            class: Some(TxClassification::Ignored)
-        })
+        .correct(
+            MoneyOp::Classify {
+                tx: id.clone(),
+                class: Some(TxClassification::Ignored)
+            },
+            NOW
+        )
         .unwrap());
     let rows = |direction| {
         b.rows(
@@ -794,10 +814,13 @@ fn left_out_rows_show_under_their_own_filter_and_no_other() {
     }
     // Back to automatic: it leaves the filter and returns to the list.
     assert!(b
-        .correct(MoneyOp::Classify {
-            tx: id.clone(),
-            class: None
-        })
+        .correct(
+            MoneyOp::Classify {
+                tx: id.clone(),
+                class: None
+            },
+            NOW
+        )
         .unwrap());
     assert!(ids(MoneyDirectionFilter::LeftOut).is_empty());
     assert!(ids(MoneyDirectionFilter::All).contains(&id));
@@ -859,4 +882,21 @@ fn a_batch_that_is_cut_short_stops_its_cursor_at_the_last_item_kept() {
     // A batch within the limits is left alone.
     let fine = all(&book());
     assert_eq!(cap_batch(fine.clone()), fine);
+}
+
+#[test]
+fn a_note_from_a_peer_is_cut_to_the_limit() {
+    let b = book();
+    b.ingest(vec![spent("k", 100, T0)], NOW);
+    let mut batch = all(&b);
+    for item in &mut batch.items {
+        if let MoneyRecord::Tx(t) = &mut item.record {
+            t.note = Some("é".repeat(201));
+        }
+    }
+    let cut = cap_batch(batch);
+    let MoneyRecord::Tx(t) = &cut.items[0].record else {
+        panic!("a transaction");
+    };
+    assert_eq!(t.note, Some("é".repeat(200)));
 }

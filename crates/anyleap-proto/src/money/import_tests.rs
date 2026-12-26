@@ -74,6 +74,7 @@ fn tx(key: &str, amount_minor: i64, at_s: i64) -> StoredTransaction {
         statement_due_unix: None,
         timestamp_ms: at_s * 1000,
         rule_id: "bank-out".into(),
+        note: None,
     }
 }
 
@@ -141,6 +142,15 @@ fn new_rows_are_added_under_the_id_a_later_read_would_give() {
     assert_eq!(got.hw_serial, DEVICE);
     assert!(!b.ingest(vec![spent("k1", 100, T0)], NOW));
     assert_eq!(txs(&b).len(), 1);
+}
+
+#[test]
+fn only_a_row_added_by_hand_brings_a_note() {
+    let b = book();
+    let mut sent = tx("k1", 100, T0);
+    sent.note = Some("x".repeat(5000));
+    assert!(add(&b, vec![MoneyRecord::Tx(sent)]));
+    assert_eq!(txs(&b).remove(0).note, None);
 }
 
 #[test]
@@ -249,10 +259,13 @@ fn rows_the_phone_had_keep_their_figures_and_choices() {
     let b = book();
     b.ingest(vec![spent("k1", 100, T0)], NOW);
     let id = txs(&b).remove(0).id;
-    b.correct(MoneyOp::Classify {
-        tx: id.clone(),
-        class: Some(TxClassification::Ignored),
-    })
+    b.correct(
+        MoneyOp::Classify {
+            tx: id.clone(),
+            class: Some(TxClassification::Ignored),
+        },
+        NOW,
+    )
     .unwrap();
     let had = txs(&b).remove(0);
     let mut sent = tx("k2", 500, T0 + 10);

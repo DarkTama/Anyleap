@@ -1,25 +1,30 @@
 package dev.anyleap.companion.ui.money
 
 import dev.anyleap.companion.data.MoneyState
+import dev.anyleap.companion.platform.HandResult
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.TextStyle
 import java.util.Locale
 import uniffi.anyleap_proto.DayTotals
+import uniffi.anyleap_proto.ManualTx
 import uniffi.anyleap_proto.MoneyDirectionFilter
 import uniffi.anyleap_proto.MoneyFilter
 import uniffi.anyleap_proto.MoneyOp
 import uniffi.anyleap_proto.MoneyPeriod
 import uniffi.anyleap_proto.MoneyRow
 import uniffi.anyleap_proto.MoneyRowKind
+import uniffi.anyleap_proto.TransactionRetention
 import uniffi.anyleap_proto.TxClassification
+import uniffi.anyleap_proto.TxDirection
 
 // ---- the four choices of a transaction ----
 
 class ClassChoice(val label: String, val value: TxClassification?, val selected: Boolean)
 
-/** The mockup's four choices; "Automatic" only once the user has chosen (`manualClass` is set). */
+/** The mockup's four choices; "Automatic" only once the user has chosen (`manualClass` is set), never for a row added by hand. */
 fun classChoices(row: MoneyRow): List<ClassChoice> {
     val chosen = row.manualClass
     val now = chosen ?: row.classification
@@ -29,7 +34,8 @@ fun classChoices(row: MoneyRow): List<ClassChoice> {
         "Debt payment" to TxClassification.DEBT_PAYMENT,
         "Leave out" to TxClassification.IGNORED,
     ).map { (label, value) -> ClassChoice(label, value, value == now) }
-    return if (chosen != null) four + ClassChoice("Automatic", null, false) else four
+    // A row added by hand starts at "normal"; "Automatic" would only say the same.
+    return if (chosen != null && !row.byHand) four + ClassChoice("Automatic", null, false) else four
 }
 
 fun classifyOp(row: MoneyRow, value: TxClassification?) = MoneyOp.Classify(row.id, value)
@@ -72,7 +78,7 @@ private fun classTag(c: TxClassification): String? = when (c) {
 
 fun rowView(row: MoneyRow, nowMs: Long, offsetMin: Int, largeIds: Set<String>): RowView {
     val bill = row.kind == MoneyRowKind.BILL_EVENT
-    val title = row.sourceLabel?.takeIf { it.isNotBlank() } ?: row.appLabel
+    val source = row.sourceLabel?.takeIf { it.isNotBlank() } ?: row.appLabel
     val time = formatWhen(row.timestampMs, nowMs, offsetMin)
     val account = row.subAccountNickname?.takeIf { it.isNotBlank() } ?: row.subAccountNumber?.let { "Card #$it" }
     val category = if (bill) null else row.category.ifBlank { "Uncategorized" }
@@ -80,8 +86,12 @@ fun rowView(row: MoneyRow, nowMs: Long, offsetMin: Int, largeIds: Set<String>): 
     val unknown = bill && row.signedMinor == 0L
     val amount = if (unknown) "Amount unknown" else formatSigned(row.signedMinor, row.scale.toInt(), row.currency)
     val spoken = if (unknown) "amount unknown" else spokenAmount(row.signedMinor, row.scale.toInt(), row.currency)
-    val subtitle = listOfNotNull(time, category, account).joinToString(" · ")
-    val description = listOfNotNull(title, spoken, category, tag, account, time).joinToString(", ")
+    // A row added by hand is named by what it was for; the app's place says where it is from.
+    val title = if (row.byHand) category.orEmpty() else source
+    val second = if (row.byHand) source else category
+    val note = row.note?.takeIf { it.isNotBlank() }
+    val subtitle = listOfNotNull(time, second, note, account).joinToString(" · ")
+    val description = listOfNotNull(title, spoken, second, note, tag, account, time).joinToString(", ")
     return RowView(row.id, title, subtitle, amount, description, tag, bill)
 }
 
@@ -203,3 +213,153 @@ fun unseenSetAside(names: List<String>, dismissed: Set<String>): List<String> = 
 const val CATEGORY_ROWS = 6
 
 fun topCategories(all: List<uniffi.anyleap_proto.CategoryShare>) = all.take(CATEGORY_ROWS)
+
+// ---- rows added by hand (SPEC-41) ----
+
+/** The source filter's key for them, `<package>::<source id>`. */
+const val MANUAL_SOURCE = "anyleap.manual::hand"
+const val MANUAL_LABEL = "Added by hand"
+
+private const val MAX_TYPED_MINOR = 100_000_000_000_000L
+private const val MAX_CATEGORY = 64
+private const val MAX_NOTE = 200
+private const val DAY_MS = 86_400_000L
+
+// `[0-9]`, not `\d`: on Android that also takes digits of other scripts.
+private val TYPED = Regex("([0-9]+|[1-9][0-9]{0,2}([., ])[0-9]{3}(?:\\2[0-9]{3})*)(?:([.,])([0-9]{1,2}))?")
+
+/**
+ * An amount as typed, in minor units, by the rules of the PC's `parseAmount`: a mark before exactly
+ * three digits groups thousands, one before one or two digits starts the decimals; everything
+ * else is null, never guessed. The phone's language has no say.
+ */
+fun parseAmount(text: String): Long? {
+    val typed = text.trim().map { if (it.isWhitespace()) ' ' else it }.joinToString("")
+    val found = TYPED.matchEntire(typed) ?: return null
+    val (whole, grouping, mark, decimals) = found.destructured
+    // "1.000.50" would use one mark for both.
+    if (grouping.isNotEmpty() && grouping == mark) return null
+    val units = whole.filter { it in '0'..'9' }.toLongOrNull() ?: return null
+    if (units > MAX_TYPED_MINOR / 100) return null
+    val minor = units * 100 + decimals.padEnd(2, '0').toLong()
+    return minor.takeIf { it in 1..MAX_TYPED_MINOR }
+}
+
+/** A stored amount (two decimals) as the field shows it; [parseAmount] reads it back. */
+fun amountText(minor: Long): String {
+    val cents = minor % 100
+    return if (cents == 0L) "${minor / 100}" else "${minor / 100}.${cents.toString().padStart(2, '0')}"
+}
+
+/** What the sheet holds. [manualClass] is how the stored row is counted, for an undo. */
+data class ManualDraft(
+    val id: String,
+    val isNew: Boolean,
+    val out: Boolean,
+    val amount: String,
+    val currency: String,
+    val category: String,
+    val note: String,
+    val timestampMs: Long,
+    val manualClass: TxClassification? = null,
+) {
+    /** For the saved state: it keeps what was typed over a rotation and a new process. */
+    fun toList(): List<String> = listOf(
+        id, isNew.toString(), out.toString(), amount, currency, category, note, timestampMs.toString(), manualClass?.name.orEmpty(),
+    )
+}
+
+fun draftOf(saved: List<String>) = ManualDraft(
+    saved[0], saved[1].toBoolean(), saved[2].toBoolean(), saved[3], saved[4], saved[5], saved[6], saved[7].toLong(),
+    TxClassification.entries.firstOrNull { it.name == saved[8] },
+)
+
+/** [id] is made once, here, so pressing "Add" twice cannot add two rows. */
+fun newDraft(id: String, currency: String?, nowMs: Long) =
+    ManualDraft(id, true, true, "", currency ?: "IDR", "", "", nowMs)
+
+fun editDraft(row: MoneyRow) = ManualDraft(
+    row.id, false, row.signedMinor < 0, amountText(kotlin.math.abs(row.signedMinor)), row.currency,
+    row.category, row.note.orEmpty(), row.timestampMs, row.manualClass,
+)
+
+/** Null while the amount cannot be read. The note is always said, empty when there is none. */
+fun putOp(d: ManualDraft): MoneyOp.Put? {
+    val minor = parseAmount(d.amount) ?: return null
+    val direction = if (d.out) TxDirection.OUT else TxDirection.IN
+    return MoneyOp.Put(ManualTx(d.id, direction, minor, d.currency, d.category.trim(), d.note.trim(), d.timestampMs))
+}
+
+enum class DraftField { Amount, Currency, Category, Note, Time }
+
+/** What the book would refuse, said field by field and without the value. */
+fun draftErrors(d: ManualDraft, retention: TransactionRetention?, nowMs: Long): Map<DraftField, String> {
+    val found = LinkedHashMap<DraftField, String>()
+    fun length(s: String) = s.codePointCount(0, s.length)
+    fun hasControl(s: String) = s.any { it.isISOControl() }
+    if (parseAmount(d.amount) == null) found[DraftField.Amount] = "Enter an amount above zero, like 32000 or 32.50."
+    if (d.currency.length != 3 || d.currency.any { it !in 'A'..'Z' }) found[DraftField.Currency] = "Use three letters, like IDR."
+    val category = d.category.trim()
+    when {
+        category.isEmpty() -> found[DraftField.Category] = "Add a category."
+        length(category) > MAX_CATEGORY || hasControl(category) -> found[DraftField.Category] = "Use at most 64 characters."
+    }
+    val note = d.note.trim()
+    if (length(note) > MAX_NOTE || hasControl(note)) found[DraftField.Note] = "Use at most 200 characters on one line."
+    val days = when (retention) {
+        TransactionRetention.ONE_YEAR -> 365L
+        TransactionRetention.TWO_YEARS -> 730L
+        TransactionRetention.FOREVER, null -> null
+    }
+    if (d.timestampMs < 1000 || days != null && d.timestampMs < nowMs - days * DAY_MS) {
+        found[DraftField.Time] = "Older than the time you keep transactions."
+    } else if (d.timestampMs > nowMs + DAY_MS) {
+        found[DraftField.Time] = "Choose a time at most one day ahead."
+    }
+    return found
+}
+
+/**
+ * The deleted [row] again: its id is gone for good, so under [newId], and then counted as the
+ * user had chosen, unless that was "normal", where every row by hand starts.
+ */
+fun undoDeleteOps(row: ManualDraft, newId: String): List<MoneyOp> = listOfNotNull(
+    putOp(row.copy(id = newId)),
+    row.manualClass?.takeIf { it != TxClassification.NORMAL }?.let { MoneyOp.Classify(newId, it) },
+)
+
+/** The day of [timestampMs] as the date picker counts days: midnight UTC. */
+fun pickerDay(timestampMs: Long, zone: ZoneId): Long =
+    Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalDate().atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+
+/** [timestampMs] moved to the picker's day, at the same local time. */
+fun withDay(timestampMs: Long, pickerDayMs: Long, zone: ZoneId): Long {
+    val day = Instant.ofEpochMilli(pickerDayMs).atZone(ZoneOffset.UTC).toLocalDate()
+    return day.atTime(Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalTime()).atZone(zone).toInstant().toEpochMilli()
+}
+
+fun withTime(timestampMs: Long, hour: Int, minute: Int, zone: ZoneId): Long =
+    Instant.ofEpochMilli(timestampMs).atZone(zone).withHour(hour).withMinute(minute).toInstant().toEpochMilli()
+
+/**
+ * Sends the steps of an undo and says what became of them. A step kept in memory only is still in
+ * the book, so the next one goes on; anything else stops.
+ */
+suspend fun applyUndo(ops: List<MoneyOp>, send: suspend (MoneyOp) -> HandResult): HandResult {
+    var worst = HandResult.Saved
+    for (op in ops) {
+        val result = send(op)
+        if (result == HandResult.Saved) continue
+        worst = result
+        if (result != HandResult.Unsaved) break
+    }
+    return worst
+}
+
+/** What to say when the book did not take a row; no value in any of it. */
+fun handProblem(result: HandResult): String = when (result) {
+    HandResult.Full -> "The book is full, so this was not added. Delete transactions you no longer need."
+    HandResult.NoBook -> "Money cannot be opened right now. Try again."
+    HandResult.Unsaved -> "Your change could not be saved. It is kept for now."
+    HandResult.Gone, HandResult.Refused, HandResult.Saved -> "This could not be read. Check what you typed."
+}
