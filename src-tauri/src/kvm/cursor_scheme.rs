@@ -7,6 +7,7 @@
 use super::files::sanitize_name;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const MAX_CURSOR_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -187,6 +188,73 @@ fn cache() -> &'static Mutex<CursorSchemeCache> {
     SCHEME_CACHE.get_or_init(|| Mutex::new(CursorSchemeCache::default()))
 }
 
+/// Times pointers were applied: a restore decided before the latest one stays away.
+static APPLIES: AtomicU64 = AtomicU64::new(0);
+/// Orders applying and restoring. Held across the system calls, so never take it while
+/// `state.kvm` is held.
+static SYSTEM_POINTERS: Mutex<()> = Mutex::new(());
+/// Keeps two links' pointer images apart, so the late clean-up of one spares the other's.
+static STORED: AtomicU64 = AtomicU64::new(0);
+
+fn system_pointers() -> std::sync::MutexGuard<'static, ()> {
+    SYSTEM_POINTERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What an ended link leaves of the pointers, decided without touching the system.
+pub struct PointerLeftovers {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    applies: u64,
+}
+
+/// A restore to run later.
+pub fn restore_later(staging_root: &Path) -> PointerLeftovers {
+    PointerLeftovers {
+        root: staging_root.to_path_buf(),
+        files: Vec::new(),
+        applies: APPLIES.load(Ordering::SeqCst),
+    }
+}
+
+/// Forgets the other PC's pointers now; `run` restores ours and deletes the images cached
+/// at this moment. The applied marker stays until the restore has happened.
+pub fn forget_remote_cursors(staging_root: &Path) -> PointerLeftovers {
+    let decided = {
+        let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+        g.offered_roles.clear();
+        g.files.clear();
+        restore_later(staging_root)
+    };
+    let files = std::fs::read_dir(cursors_cache_dir(staging_root))
+        .map(|dir| {
+            dir.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().is_none_or(|n| n != APPLIED_MARKER_NAME))
+                .collect()
+        })
+        .unwrap_or_default();
+    PointerLeftovers { files, ..decided }
+}
+
+impl PointerLeftovers {
+    pub fn run(self) {
+        self.run_with(reset_system_cursors);
+    }
+
+    fn run_with(self, reset: impl FnOnce()) {
+        {
+            let _order = system_pointers();
+            // A newer link's pointers are up: its own end restores them.
+            if APPLIES.load(Ordering::SeqCst) == self.applies {
+                restore_with(&self.root, reset);
+            }
+        }
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 fn cursors_cache_dir(staging_root: &Path) -> PathBuf {
     staging_root.join("_cursors")
 }
@@ -229,7 +297,8 @@ pub fn store_remote_cursor_file(
         .and_then(|e| e.to_str())
         .unwrap_or("cur")
         .to_ascii_lowercase();
-    let dest = dir.join(format!("{canonical}.{ext}"));
+    let seq = STORED.fetch_add(1, Ordering::Relaxed);
+    let dest = dir.join(format!("{canonical}-{seq}.{ext}"));
     std::fs::write(&dest, data).map_err(|e| e.to_string())?;
 
     if let Ok(mut g) = cache().lock() {
@@ -247,6 +316,8 @@ pub fn apply_remote_cursors(staging_root: &Path) {
         if g.files.is_empty() {
             return;
         }
+        // With the cache locked: a decision sees the images and this count together.
+        APPLIES.fetch_add(1, Ordering::SeqCst);
         g.files
             .iter()
             .filter_map(|(role, path)| cursor_role_to_ocr_id(role).map(|id| (id, path.clone())))
@@ -256,6 +327,7 @@ pub fn apply_remote_cursors(staging_root: &Path) {
         return;
     }
 
+    let _order = system_pointers();
     let dir = cursors_cache_dir(staging_root);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(APPLIED_MARKER_NAME), b"1");
@@ -285,23 +357,32 @@ pub fn apply_remote_cursors(staging_root: &Path) {
 
 /// Restore the Linked PC's own system cursors via `SystemParametersInfoW(SPI_SETCURSORS)`.
 pub fn restore_system_cursors(staging_root: &Path) {
+    let _order = system_pointers();
+    restore_with(staging_root, reset_system_cursors);
+}
+
+fn restore_with(staging_root: &Path, reset: impl FnOnce()) {
     let was_applied = cache().lock().map(|g| g.applied).unwrap_or(false);
     let marker = cursors_cache_dir(staging_root).join(APPLIED_MARKER_NAME);
     if !was_applied && !marker.exists() {
         return;
     }
 
+    reset();
+
+    let _ = std::fs::remove_file(&marker);
+    if let Ok(mut g) = cache().lock() {
+        g.applied = false;
+    }
+}
+
+fn reset_system_cursors() {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
             SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETCURSORS,
         };
         let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE);
-    }
-
-    let _ = std::fs::remove_file(&marker);
-    if let Ok(mut g) = cache().lock() {
-        g.applied = false;
     }
 }
 
@@ -330,6 +411,29 @@ pub fn clear_remote_cursors(staging_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_restore_leaves_a_newer_link_s_pointers_alone() {
+        let tmp = crate::test_dir::TempDir::new("anyleap-cur-late");
+        let marker = cursors_cache_dir(tmp.path()).join(APPLIED_MARKER_NAME);
+        std::fs::create_dir_all(cursors_cache_dir(tmp.path())).unwrap();
+        std::fs::write(&marker, b"1").unwrap();
+        let resets = std::cell::Cell::new(0);
+        let reset = || {
+            assert!(marker.exists(), "the marker outlives the restore");
+            resets.set(resets.get() + 1);
+        };
+
+        let decided = restore_later(tmp.path());
+        APPLIES.fetch_add(1, Ordering::SeqCst); // the next link applies its pointers
+        decided.run_with(reset);
+        assert_eq!(resets.get(), 0);
+        assert!(marker.exists(), "crash recovery still needs it");
+
+        restore_later(tmp.path()).run_with(reset);
+        assert_eq!(resets.get(), 1);
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn cursor_role_mapping_covers_standard_roles_and_rejects_unknown() {
@@ -371,7 +475,8 @@ mod tests {
         assert!(store_remote_cursor_file(&root, "InvalidRole", "a.cur", b"CUR").is_err());
         assert!(store_remote_cursor_file(&root, "Arrow", "a.exe", b"CUR").is_err());
         assert!(store_remote_cursor_file(&root, "Arrow", "../a.cur", b"CUR").is_ok()); // sanitize_name strips path to a.cur
-        assert!(root.join("_cursors").join("Arrow.cur").exists());
+        let stored = std::fs::read_dir(root.join("_cursors")).unwrap().count();
+        assert_eq!(stored, 1);
 
         clear_remote_cursors(&root);
         assert!(!root.join("_cursors").exists());

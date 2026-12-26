@@ -1,6 +1,6 @@
 # SPEC-38: Background work in Rust
 
-Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items, Parts B and C open
+Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items implemented (two-PC check open), Parts B and C open
 
 ## 1. Problem
 

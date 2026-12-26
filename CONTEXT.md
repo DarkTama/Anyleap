@@ -54,6 +54,8 @@ The spatial transition mechanism that lets a cursor move seamlessly between PCs 
 - **Automatic link**: the per-PC **Link automatically** choice (`autoLink` in the settings file). Paced by the 2 s backend loop; it dials a discovered, paired PC through the same path as **Link** and gives way to a link made by hand.
 - **Link engine** (`SPEC-38`, `kvm/link_engine.rs`): the backend code that owns automatic link, the Link button and the screen layout of a live link. The window sends intentions and shows the **link snapshot** (`kvm-state` event, `kvm_state` command).
 - **Unlinked vs lost**: a session ended by a user (the `SessionDisconnect` frame, or the QUIC close reason `unlinked`, `disconnect` or `shutdown`) raises `kvm-peer-unlinked` and stops automatic tries; any other end is a lost link and is retried.
+- **Busy**: a PC that has a session from, or its own link to, one PC turns every other PC away (QUIC close code 5, reason `busy`) before the PIN is looked at. The linked PC itself always gets in (reconnect, mutual link).
+- **Monitors changed**: the Linked PC reports its new monitors to its controller (`MonitorsChanged` packet, skipped by older peers); the link engine chooses the layout.
 - **Silent peer**: the other PC sent no datagram for 1.5 s while the cursor is over there (3 s on the controlled PC). The cursor and held keys are released and no leap starts until it answers; the link itself stays until the QUIC idle timeout (`kvm/link_watch.rs`).
 
 ### Continuity (`SPEC-25`)

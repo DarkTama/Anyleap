@@ -86,6 +86,10 @@ Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion on
 
 Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented; v2 (camera and view-only mirror without `adb`) is open.
 
+### Background work in Rust (SPEC-38)
+
+Settled: work that must go on without a window belongs to the Rust process, `kvm_prefs.json` holds the PC link settings, and a PC has one link at a time (ADR-0014). The link engine is implemented; notifications, small windows, activity log and phone reconnect are open.
+
 ## Milestones
 
 1. **M0 — Docs & decisions** (this commit): plan, architecture, wireless flows, settings map.
