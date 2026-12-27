@@ -347,6 +347,47 @@ fn collect_dir_recursive(
     Ok(())
 }
 
+/// Deals with a drag's staged files once `DoDragDrop` has returned.
+///
+/// A successful drop keeps them: a target may accept the drop and copy afterwards.
+/// How much that holds on disk is bounded like every staged transfer, by the staging
+/// limit per transfer and by [`TOTAL_STAGING_CAP_MB`], which evicts the oldest first.
+pub fn finish_drag_staging(root: &Path, id: &str, dropped: bool) {
+    match staging_dir_for(root, id).filter(|_| dropped) {
+        // A marker that cannot be written leaves the folder to the 24 h sweep.
+        Some(dir) => drop(std::fs::write(dropped_marker(&dir), b"")),
+        None => cleanup_staging_entry(root, id),
+    }
+}
+
+/// How long the files of a successful drop stay: the target may still be copying.
+pub const DROPPED_KEEP: Duration = Duration::from_secs(600);
+
+/// Removes the drops kept longer than [`DROPPED_KEEP`].
+pub fn sweep_dropped(root: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for marker in entries.flatten().map(|entry| entry.path()) {
+        if marker.extension().is_none_or(|e| e != "dropped") {
+            continue;
+        }
+        let Ok(modified) = marker.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_expired(modified, now, DROPPED_KEEP) {
+            let dir = marker.with_extension("");
+            // What cannot be removed yet keeps the marker, for the next pass.
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                let _ = std::fs::remove_file(&marker);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Remove `<root>/<id>` recursively if present.
 pub fn cleanup_staging_entry(root: &Path, id: &str) {
     if let Some(dir) = staging_dir_for(root, id) {
@@ -354,18 +395,22 @@ pub fn cleanup_staging_entry(root: &Path, id: &str) {
             let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = std::fs::remove_file(done_marker(&dir));
+        let _ = std::fs::remove_file(dropped_marker(&dir));
     }
 }
 
 /// Entries preserved across peer disconnects: `_cursors` (cleared by cursor_scheme),
-/// `open-<transfer_id>` (Open-on-Linked temporary copies) and fully received clips with
-/// their markers. The last two are swept only after 24 h.
+/// `open-<transfer_id>` (Open-on-Linked temporary copies), fully received clips and
+/// dropped drags with their markers. All but `_cursors` are swept by age.
 fn is_preserved_on_disconnect(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == "_cursors" || name.starts_with("open-"))
-        || (done_marker(path).is_file() && path.is_dir())
-        || (path.extension().is_some_and(|e| e == "done") && path.with_extension("").is_dir())
+        || (path.is_dir() && (done_marker(path).is_file() || dropped_marker(path).is_file()))
+        || (path
+            .extension()
+            .is_some_and(|e| e == "done" || e == "dropped")
+            && path.with_extension("").is_dir())
 }
 
 /// The staging entries an ended link leaves behind: all but `_cursors`, `open-*` and fully
@@ -680,8 +725,17 @@ pub fn record_file_received(
 /// Marks a fully received staged clip, `<dir>.done`: its files are on the clipboard, so they
 /// outlive the link (and an app restart) until the 24 h sweep.
 fn done_marker(dir: &Path) -> PathBuf {
+    marker(dir, ".done")
+}
+
+/// Marks a dropped drag, `<dir>.dropped`; its time is the time of the drop.
+fn dropped_marker(dir: &Path) -> PathBuf {
+    marker(dir, ".dropped")
+}
+
+fn marker(dir: &Path, suffix: &str) -> PathBuf {
     let mut name = dir.as_os_str().to_os_string();
-    name.push(".done");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -1160,6 +1214,54 @@ mod tests {
         );
     }
 
+    fn empty_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anyleap-stg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn dropped_folder(root: &Path, id: &str) -> PathBuf {
+        let dir = root.join(id).join("photos");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        finish_drag_staging(root, id, true);
+        root.join(id)
+    }
+
+    #[test]
+    fn a_dropped_folder_stays_for_ten_minutes() {
+        let tmp = empty_root("kept");
+        let dir = dropped_folder(&tmp, "drag-1");
+        assert!(dir.join("photos").join("a.txt").is_file());
+        let now = SystemTime::now();
+        assert_eq!(sweep_dropped(&tmp, now + Duration::from_secs(590)), 0);
+        assert!(dir.exists());
+        // A link that ends meanwhile leaves it alone.
+        remove_staged(&disconnect_leftovers(&tmp));
+        assert!(dir.exists());
+        assert_eq!(sweep_dropped(&tmp, now + Duration::from_secs(660)), 1);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_dropped_folder_left_by_a_closed_app_goes_with_the_24h_clean_up() {
+        let tmp = empty_root("left");
+        let dir = dropped_folder(&tmp, "drag-2");
+        assert!(dir.exists());
+        let later = SystemTime::now() + Duration::from_secs(25 * 3600);
+        cleanup_expired_staging(&tmp, STAGING_MAX_AGE, later);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_drag_is_cleaned_at_once() {
+        let tmp = empty_root("cancelled");
+        std::fs::create_dir_all(tmp.join("drag-3")).unwrap();
+        finish_drag_staging(&tmp, "drag-3", false);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
     #[test]
     fn staging_cleanup_removes_entry_all_and_expired_over_24h() {
         let root = std::env::temp_dir().join(format!("anyleap-stg-clean-{}", std::process::id()));
@@ -1262,7 +1364,7 @@ mod tests {
         let drag = stage("keep-drag", TransferKind::Drag, &one);
 
         cancel_transfer("keep-half");
-        remove_staged(&disconnect_leftovers(tmp.path()));
+        remove_staged(&disconnect_leftovers(&tmp));
 
         assert!(whole.join("a.txt").exists(), "still on the clipboard");
         assert!(!half.exists());

@@ -377,6 +377,10 @@ pub fn run() {
                         kvm::prefs::apply_once(&tick_app).await;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    kvm::staging::sweep_dropped(
+                        &kvm::staging::default_staging_root(),
+                        std::time::SystemTime::now(),
+                    );
                     let now = kvm::monitors::get_local_monitors();
                     if kvm::monitors::layout_changed(&mut monitors, now) {
                         let _ = tick_app.emit("kvm-monitors-changed", ());
