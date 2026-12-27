@@ -504,3 +504,47 @@ describe("CameraStudioPanel over the Companion", () => {
     expect(startCameraMirror).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("what the badge says while there is no running picture", () => {
+  const status = (over: Partial<VcamStatus>): VcamStatus => ({
+    supported: true,
+    registered: true,
+    enumerable: true,
+    active: true,
+    inUse: false,
+    paused: false,
+    consumerCount: 0,
+    state: "streaming",
+    dllPath: null,
+    lastError: null,
+    ...over,
+  });
+  const button = (name: string) =>
+    Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.trim() === name);
+  const panel = async (over: Partial<VcamStatus>) => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status(over));
+    await act(async () => {
+      root.render(<CameraStudioPanel serial="companion-abc" deviceName="Phone" />);
+    });
+  };
+
+  it.each([
+    ["phone_camera_busy", "PHONE BUSY"],
+    ["reconnecting", "RECONNECTING"],
+    ["connecting", "CONNECTING"],
+    ["error", "ERROR"],
+  ])("%s", async (state, badge) => {
+    await panel({ state });
+    expect(el.textContent).toContain(badge);
+    expect(el.textContent).not.toContain("LIVE");
+    expect(button("Capture")?.disabled).toBe(true);
+    expect(button("Pause")?.disabled).toBe(true);
+    expect(button("Stop Camera")?.disabled).toBe(false);
+  });
+
+  it("can still resume a picture paused before the link dropped", async () => {
+    await panel({ state: "reconnecting", paused: true });
+    expect(button("Resume")?.disabled).toBe(false);
+    expect(button("Capture")?.disabled).toBe(true);
+  });
+});

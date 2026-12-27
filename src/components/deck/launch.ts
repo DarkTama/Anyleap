@@ -1,5 +1,11 @@
 /** Starting and reconnecting from the Devices page: one way for the cards and the list. */
-import { adbActionMessage, isReconnected, isWifiSerial, parseHostPort } from "@/lib/deviceStatus";
+import {
+  adbActionMessage,
+  isReconnected,
+  isWifiSerial,
+  parseHostPort,
+  resolveDeviceTarget,
+} from "@/lib/deviceStatus";
 import { reconnectSavedDevice } from "@/lib/deviceSync";
 import { resolveSelectedLaunchSettings } from "@/lib/modeActions";
 import type { DisplayMode } from "@/lib/modeSettings";
@@ -98,4 +104,12 @@ export async function reconnectPhone(target: {
   } catch (e) {
     setError(String(e));
   }
+}
+
+/** Starts `mode` for the selected phone, as the Devices page does: the command palette's way. */
+export async function launchSelected(mode: DisplayMode): Promise<void> {
+  const { selectedSerial, devices, savedDevices } = useAppStore.getState();
+  if (!selectedSerial) return;
+  const { activeSerial, saved, hwSerial, isLive } = resolveDeviceTarget(selectedSerial, devices, savedDevices);
+  if (activeSerial) await launchDisplay(mode, { serial: activeSerial, saved, hwSerial, isLive });
 }

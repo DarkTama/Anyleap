@@ -40,7 +40,7 @@ At each start: `adb` reaches the phone now → today's path. Otherwise the Compa
 
 ### 4.2 Wire (protocol 11)
 - `FromPc::Cameras {}`: answered with `Bytes`, a JSON list of cameras (id, facing, sizes, frame rates, torch).
-- `FromPc::Camera { want }`: answered with `Bytes { size: None, mime: "video/h264" }`, then packets `[pts_flags: u64 BE][size: u32 BE][Annex-B]` with the flags `scrcpy_stream.rs` reads. The PC keeps its half of the stream open and writes the `pts` (u64 BE) of the newest packet it has read, at most every 100 ms.
+- `FromPc::Camera { want, retry }` (`retry`: §4.4; left out when false): answered with `Bytes { size: None, mime: "video/h264" }`, then packets `[pts_flags: u64 BE][size: u32 BE][Annex-B]` with the flags `scrcpy_stream.rs` reads. The PC keeps its half of the stream open and writes the `pts` (u64 BE) of the newest packet it has read, at most every 100 ms.
 - `FromPc::CameraEnd {}`: the user stopped the camera on the PC. Answered with `Saved`.
 - `TransferAnswer::Busy`: another PC or another app has the camera. Only sent to a peer of protocol 11.
 - An older phone is sent none of these.
@@ -55,6 +55,7 @@ When the newest encoded picture is more than 800 ms ahead of what the PC has rea
 - One session at a time. A second request of the same PC replaces the stream without a tap (lens, size, torch, reconnect). Another PC gets `Busy`.
 - A stream that breaks closes the camera at once and keeps the service for 60 s ("Waiting for NAME"), because the PC tries again after 2, 5, 10 and 20 s. `CameraEnd`, Stop, unpairing or the end of the 60 s end the service.
 - Stop on the phone ends the stream cleanly. The PC then ends its session and does not ask again. A camera that the phone takes back is waited for (below).
+- When the stream is already broken, the PC does not hear that Stop and asks again. So the PC marks what it asks again by itself (`retry`), never a start by its user. After **Stop**, noticed outage or not, the phone refuses that PC's marked requests until an unmarked one arrives, which asks as always, or the PC says that the session ended. A screen share that Android ends by itself counts as a Stop (SPEC-43). Other PCs are not affected. A PC or phone without the field works as before: an unmarked request is a start.
 - The phone chooses the nearest size and frame rate it supports; limits: 1920x1080, 60 frames a second, 20 Mbit/s. Pictures are sent as the sensor sees them, as today.
 
 ### 4.5 The PC
@@ -72,9 +73,9 @@ Where this differs from §4, this counts.
 **B. Unlisted lenses, a log line only.** At the first request for the lens list after the app starts, the phone reads the characteristics of the ids "0" to "9" that are not listed, opens none of them and logs per id: readable, facing, lowest zoom ratio (Android 11 and newer), focal length, sensor width. Nothing changes for the user or on the wire.
 
 **C. A camera taken for a moment.** When the phone takes the camera during a stream, the phone breaks the stream (not a clean end) and waits its 60 s, as after a lost link.
-- The PC tries again after 2, 5, 10 and 20 s. While the answer is "busy" it goes on until 55 s after the loss and says "The phone is using its camera. The picture comes back by itself." from the first such answer; then it says that the camera is in use.
+- The PC tries again after 2, 5, 10 and 20 s. While the answer is "busy" it goes on until 55 s after the loss and says "The phone is using its camera. The picture comes back by itself." from the first such answer; then it says that the camera is in use and ends the session, with its entry in the activity log. The phone is told to stop waiting.
 - A retry that finds the camera in use is answered "busy" and the 60 s run on from the first loss. A first request that finds it in use is answered "busy" and ends, as before.
-- **Stop** during the wait also refuses that PC's next retry, so no new question comes up. No new tap inside the 60 s, a new one after.
+- **Stop** during the wait refuses that PC's retries like any Stop (§4.4).
 - The notification says "Waiting for NAME" meanwhile. The screen session is not touched: it never loses its source this way.
 - A Companion without this change ends the stream cleanly, and the PC ends the session as before.
 

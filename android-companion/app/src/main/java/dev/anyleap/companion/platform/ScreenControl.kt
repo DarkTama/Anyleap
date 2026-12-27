@@ -54,8 +54,8 @@ class ScreenControl(
     }
 
     /** A PC asks. The token tells this question's notification from an older one. */
-    fun asked(pcId: String, request: ULong, want: ScreenWant) =
-        on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk()))
+    fun asked(pcId: String, request: ULong, want: ScreenWant, retry: Boolean) =
+        on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk(), retry))
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 
@@ -98,7 +98,7 @@ class ScreenControl(
         which.release()
         share = null
         // A question for a new session is left alone.
-        on(SessionEvent.Stop)
+        on(SessionEvent.SystemStopped)
     }
 
     private fun run(effect: SessionEffect<ScreenWant>, pause: Boolean) {

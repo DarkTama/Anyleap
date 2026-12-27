@@ -9,6 +9,7 @@ import {
   type ModeSettings,
 } from "./modeSettings";
 import { saveModeDefaults, saveModeDefaultsNotice } from "./persist";
+import { sessionIdFor } from "./sessionChoice";
 import { restartWithAudioBuffer, setScrollFeel, showMainWindow } from "./tauri";
 import type { CoreSettings } from "./types";
 
@@ -53,7 +54,9 @@ export function editMode<M extends MirrorMode>(
         if (s.mode === "camera") continue;
         const sessionMode = state.sessionModes[s.id] ?? launchMode(state.currentMode);
         if (sessionMode === mode) {
-          void restartWithAudioBuffer?.(s.serial, buf)?.catch(() => {});
+          // Named by itself where the phone has several, so that each gets it.
+          const named: [] | [string] = sessionIdFor(state.sessions, s.serial) ? [s.id] : [];
+          void restartWithAudioBuffer?.(s.serial, buf, ...named)?.catch(() => {});
         }
       }
     }

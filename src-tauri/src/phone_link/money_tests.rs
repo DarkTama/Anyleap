@@ -1962,6 +1962,33 @@ mod on_disk {
     }
 
     #[test]
+    fn a_row_of_another_phone_is_neither_changed_nor_removed() {
+        let dir = folder("hand_other_phone");
+        let mut store = off_store(&dir);
+        let mut tx = hand_at(1, Some("lunch"));
+        tx.id.clear();
+        store.put_manual("dev1", TO, tx, T0 + 600).unwrap();
+        let before = store.transactions_vault().transactions.clone();
+        let mut edit = hand_at(2, None);
+        edit.id = before[0].id.clone();
+
+        assert!(store
+            .put_manual("dev2", "OTHER", edit.clone(), T0 + 600)
+            .is_err());
+        assert!(store.remove_manual("dev2", "OTHER", &edit.id).is_err());
+        assert_eq!(store.transactions_vault().transactions, before);
+        assert!(store.money_rows_waiting("dev2").is_empty());
+
+        // A new row of the second phone is added as before, and the first can still edit.
+        let mut new = hand_at(3, None);
+        new.id.clear();
+        store.put_manual("dev2", "OTHER", new, T0 + 600).unwrap();
+        assert_eq!(store.money_rows_waiting("dev2").len(), 1);
+        store.put_manual("dev1", TO, edit, T0 + 600).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_row_that_cannot_be_taken_changes_nothing_and_says_no_values() {
         let dir = folder("hand_bad");
         let mut store = off_store(&dir);
@@ -1976,7 +2003,7 @@ mod on_disk {
         let mut bank = hand_at(1, None);
         bank.id = "n1".into();
         assert!(edit(&mut store, bank).is_err());
-        assert!(store.remove_manual("dev1", "n1").is_err());
+        assert!(store.remove_manual("dev1", TO, "n1").is_err());
         assert_eq!(store.transactions_vault().transactions.len(), 1);
         assert!(store.money_rows_waiting("dev1").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2018,7 +2045,7 @@ mod on_disk {
         let dir = folder("hand_unsent");
         let mut store = off_store(&dir);
         let (id, op) = new_row(&mut store);
-        store.remove_manual("dev1", &id).unwrap();
+        store.remove_manual("dev1", TO, &id).unwrap();
         assert!(store.money_rows_waiting("dev1").is_empty());
         // A send that listed it before does not send it now.
         assert!(!store.money_row_goes("dev1", &op));
@@ -2031,7 +2058,7 @@ mod on_disk {
         let mut store = off_store(&dir);
         let (id, op) = new_row(&mut store);
         assert!(store.money_row_goes("dev1", &op));
-        store.remove_manual("dev1", &id).unwrap();
+        store.remove_manual("dev1", TO, &id).unwrap();
         assert_eq!(
             store.money_rows_waiting("dev1"),
             vec![MoneyOp::Remove { tx: id }]
@@ -2141,7 +2168,7 @@ mod on_disk {
         put(&mut store, one_row("n1", 1));
         let (id, op) = new_row(&mut store);
         assert!(store.money_row_goes("dev1", &op));
-        store.remove_manual("dev1", &id).unwrap();
+        store.remove_manual("dev1", TO, &id).unwrap();
         store.delete_for_package(BANK, None, false).unwrap();
         assert_eq!(store.money_rows_waiting("dev1").len(), 1);
         // "Delete all" empties the queue with everything else.

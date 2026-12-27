@@ -388,6 +388,40 @@ pub fn sweep_dropped(root: &Path, now: SystemTime) -> usize {
     removed
 }
 
+/// Runs `job` off the async loop unless the last one is still at it.
+pub fn one_at_a_time(
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    job: impl FnOnce() + Send + 'static,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    /// Freed also when the job panics.
+    struct Running(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let running = Running(busy.clone());
+    Some(tokio::task::spawn_blocking(move || {
+        let _running = running;
+        job();
+    }))
+}
+
+/// The loop's sweep of what was dropped: a big one takes a while to delete.
+pub fn sweep_off_the_loop(
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    root: PathBuf,
+    now: SystemTime,
+) -> Option<tokio::task::JoinHandle<()>> {
+    one_at_a_time(busy, move || {
+        sweep_dropped(&root, now);
+    })
+}
+
 /// Remove `<root>/<id>` recursively if present.
 pub fn cleanup_staging_entry(root: &Path, id: &str) {
     if let Some(dir) = staging_dir_for(root, id) {
@@ -1505,6 +1539,42 @@ mod tests {
         // Now total = 400 (open) + 300 (drag-new) = 700. Incoming 900 with cap 1200 -> 700 - 300 + 900 = 1300 > 1200 -> refused.
         assert!(enforce_staging_cap(&root, 900, 1200).is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_runs_off_the_loop_and_never_twice_at_once() {
+        let busy = std::sync::Arc::default();
+        let here = std::thread::current().id();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ran, on) = std::sync::mpsc::channel();
+        let first = one_at_a_time(&busy, move || {
+            ran.send(std::thread::current().id()).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        });
+        assert_ne!(on.recv().unwrap(), here, "the delete blocks the loop");
+        assert!(one_at_a_time(&busy, || panic!("two at a time")).is_none());
+        go.send(()).unwrap();
+        first.unwrap().await.unwrap();
+        one_at_a_time(&busy, || {}).unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_loops_sweep_deletes_only_off_it_and_only_once_at_a_time() {
+        let root = std::env::temp_dir().join(format!("anyleap-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("big")).unwrap();
+        std::fs::write(root.join("big.dropped"), b"").unwrap();
+        let later = SystemTime::now() + DROPPED_KEEP + std::time::Duration::from_secs(60);
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // The last one is still at it: nothing is touched by this tick.
+        assert!(sweep_off_the_loop(&busy, root.clone(), later).is_none());
+        assert!(root.join("big").exists(), "deleted on the loop");
+        busy.store(false, std::sync::atomic::Ordering::Release);
+        sweep_off_the_loop(&busy, root.clone(), later)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(!root.join("big").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

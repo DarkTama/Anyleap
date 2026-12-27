@@ -68,6 +68,10 @@ export interface SessionInfo {
   mode: SessionMode;
   recording_path?: string | null;
   turn_screen_off?: boolean;
+  /** Shown in a mirror window of its phone. */
+  embedded?: boolean;
+  /** An app in its own window that has no window of ours. */
+  windowless?: boolean;
 }
 
 export type OpenAppOutcome = "flex" | "mirror" | "newWindow";

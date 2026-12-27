@@ -8,6 +8,9 @@ import {
   listSessions,
   restartWithScreenOff,
   sendKeyevent,
+  startRecording,
+  stopMirror,
+  stopRecording,
 } from "@/lib/tauri";
 import type { SessionInfo } from "@/lib/types";
 
@@ -25,6 +28,9 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     getCallActive: vi.fn(async () => false),
     listSessions: vi.fn(async () => []),
     restartWithScreenOff: vi.fn(),
+    startRecording: vi.fn(),
+    stopRecording: vi.fn(),
+    stopMirror: vi.fn(async () => {}),
     sendKeyevent: vi.fn(async () => {}),
     onScreenPower: vi.fn(async (cb: (e: { payload: { serial: string; off: boolean } }) => void) => {
       screenPowerHandler = cb;
@@ -72,6 +78,81 @@ describe("ControlBar screenOff toggle", () => {
     host.querySelector<HTMLButtonElement>(
       'button[aria-label="Turn phone screen off (keep mirroring)"]',
     )!;
+
+  it("acts on the session its window shows, not on an app's own window", async () => {
+    const mirrored: SessionInfo = {
+      id: "mirrored",
+      serial: "ACME-1",
+      pid: 1,
+      started_at: 1,
+      mode: "display",
+      recording_path: null,
+      turn_screen_off: false,
+      embedded: true,
+      windowless: false,
+    };
+    // Started later, records and has the screen off: none of it is this window's.
+    const app: SessionInfo = {
+      ...mirrored,
+      id: "app",
+      started_at: 2,
+      embedded: false,
+      windowless: true,
+      recording_path: "C:/Videos/app.mp4",
+      turn_screen_off: true,
+    };
+    useAppStore.setState({ sessions: [app, mirrored] });
+    vi.mocked(listSessions).mockResolvedValue([app, mirrored]);
+    vi.mocked(startRecording).mockResolvedValue(mirrored);
+    vi.mocked(restartWithScreenOff).mockResolvedValue(mirrored);
+    await act(async () => {
+      root.render(
+        <ControlBar serial="ACME-1" config={DEFAULT_CONTROL_CONFIG} orientation="vertical" />,
+      );
+    });
+    expect(screenOffBtn().getAttribute("aria-pressed")).toBe("false");
+    await act(async () => {
+      sessionStartedHandler?.({ payload: app });
+    });
+    expect(screenOffBtn().getAttribute("aria-pressed")).toBe("false");
+    await act(async () => {
+      screenOffBtn().click();
+    });
+    expect(restartWithScreenOff).toHaveBeenCalledWith("ACME-1", true, "mirrored");
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Record screen"]')!.click();
+    });
+    expect(startRecording).toHaveBeenCalledWith("ACME-1", "mirrored");
+    expect(stopRecording).not.toHaveBeenCalled();
+    vi.mocked(listSessions).mockResolvedValue([]);
+  });
+
+  it("stops the camera, not the mirroring of the same phone", async () => {
+    const mirrored: SessionInfo = {
+      id: "mirrored",
+      serial: "ACME-1",
+      pid: 1,
+      started_at: 1,
+      mode: "display",
+      recording_path: null,
+    };
+    vi.mocked(listSessions).mockResolvedValue([mirrored, { ...mirrored, id: "cam", mode: "camera" }]);
+    await act(async () => {
+      root.render(
+        <ControlBar
+          serial="ACME-1"
+          config={DEFAULT_CONTROL_CONFIG}
+          orientation="vertical"
+          sessionMode="camera"
+        />,
+      );
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Stop camera"]')!.click();
+    });
+    expect(stopMirror).toHaveBeenCalledWith("cam");
+    vi.mocked(listSessions).mockResolvedValue([]);
+  });
 
   it("calls restartWithScreenOff, updates session + button state, and never sends POWER/SLEEP on failure", async () => {
     const onNotice = vi.fn<(n: ControlBarNotice) => void>();

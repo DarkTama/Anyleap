@@ -83,9 +83,11 @@ export function MissingRow({ offers, unauthorized, adbSerial, phoneName, busy, o
     );
   }
 
+  // A saved phone still has its starts, which connect first.
+  const heading = offers.ready.length > 0 ? "Not connected yet" : "Nothing can start yet";
   return (
-    <section className="space-y-2" aria-label="Nothing can start yet">
-      <h3 className={HEADING}>Nothing can start yet</h3>
+    <section className="space-y-2" aria-label={heading}>
+      <h3 className={HEADING}>{heading}</h3>
       {row(
         unauthorized ? "The phone waits for your answer" : "The phone is out of reach",
         unauthorized

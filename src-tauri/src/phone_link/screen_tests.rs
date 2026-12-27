@@ -70,7 +70,7 @@ async fn run(tries: &[Try]) -> (Vec<Out>, Vec<u64>, u64) {
     let left = Mutex::new(tries.iter().copied().collect::<VecDeque<_>>());
     let at = Mutex::new(Vec::new());
     let start = Instant::now();
-    let open = || {
+    let open = |_| {
         at.lock().unwrap().push(start.elapsed().as_secs());
         let next = left.lock().unwrap().pop_front().expect("no more requests");
         async move {
@@ -243,7 +243,13 @@ async fn started(
     screens.start(&phone.device_id, lookup(rig), sink);
     assert_eq!(next(&mut rx).await, state("asking"));
     let (head, send, recv) = asked(phone).await;
-    assert_eq!(head, FromPc::Screen { want: WANT });
+    assert_eq!(
+        head,
+        FromPc::Screen {
+            want: WANT,
+            retry: false
+        }
+    );
     (rx, send, recv)
 }
 
@@ -266,7 +272,7 @@ fn the_pc_asks_for_1600_at_60() {
 async fn an_older_companion_is_not_asked() {
     let rig = rig().await;
     let phone = phone(&rig, SCREEN_PROTO - 1).await;
-    let got = rig.server.open_screen(&phone.device_id, WANT).await;
+    let got = rig.server.open_screen(&phone.device_id, WANT, false).await;
     assert_eq!(got.err(), Some(VideoRefusal::TooOld));
     rig.server.end_screen(&phone.device_id).await;
     nothing_more(&phone).await;
@@ -438,4 +444,24 @@ async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
     let (key, pts) = pts_of(&got);
     assert!(key && pts >= 4_200_000, "{key} {pts}");
     serving.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_requests_the_pc_makes_again_by_itself_are_marked_as_retries() {
+    let (sink, _rx) = sink();
+    let marked = Mutex::new(Vec::new());
+    let mut tries = VecDeque::from([LOSS, OFFLINE, LOSS, Try::Yes(Played::Clean)]);
+    let open = |retry| {
+        marked.lock().unwrap().push(retry);
+        let next = tries.pop_front().expect("no more requests");
+        async move {
+            match next {
+                Try::Yes(played) => Ok(played),
+                Try::No(why) => Err(why),
+                Try::Silent => std::future::pending().await,
+            }
+        }
+    };
+    session(&sink, open, |played| async move { played }).await;
+    assert_eq!(marked.into_inner().unwrap(), [false, true, true, true]);
 }

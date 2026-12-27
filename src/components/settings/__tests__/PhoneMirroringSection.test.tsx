@@ -415,6 +415,24 @@ describe("PhoneMirroringSection", () => {
     expect(useAppStore.getState().modeDefaults.flex.audioBuffer).toBe(100);
     expect(restartWithAudioBuffer).toHaveBeenCalledWith("192.168.1.24:36431", 100);
 
+    // Mirror and an app's own window of one phone: each gets the new buffer, by name.
+    vi.mocked(restartWithAudioBuffer).mockClear();
+    const two = { serial: "S2", pid: 4, started_at: 1, mode: "display" as const };
+    await act(async () => {
+      useAppStore.setState({
+        sessions: [
+          { ...two, id: "mirrored", embedded: true },
+          { ...two, id: "app", embedded: false, windowless: true },
+        ],
+        sessionModes: { mirrored: "flex", app: "flex" },
+      });
+    });
+    await act(async () => radio("200 ms").click());
+    expect(vi.mocked(restartWithAudioBuffer).mock.calls).toEqual([
+      ["S2", 200, "mirrored"],
+      ["S2", 200, "app"],
+    ]);
+
     // Running USB session on High fidelity shows 50 ms on USB.
     await act(async () => {
       useAppStore.setState({

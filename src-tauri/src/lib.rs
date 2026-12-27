@@ -328,7 +328,9 @@ pub fn run() {
                 std::time::SystemTime::now(),
             );
             // A crash may have left a controller's pointer images; "Allow" may be off now.
-            kvm::cursor_scheme::restore_if_crash_marker(&kvm::staging::default_staging_root());
+            kvm::cursor_scheme::clear_leftovers_of_an_earlier_run(
+                &kvm::staging::default_staging_root(),
+            );
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---
@@ -372,6 +374,7 @@ pub fn run() {
             let tick_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut monitors = kvm::monitors::get_local_monitors();
+                let sweeping = std::sync::Arc::default();
                 loop {
                     // The link settings are in use before the window has loaded. On the
                     // first start the window brings them over; after a read error this
@@ -380,8 +383,10 @@ pub fn run() {
                         kvm::prefs::apply_once(&tick_app).await;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    kvm::staging::sweep_dropped(
-                        &kvm::staging::default_staging_root(),
+                    // A big drop takes a while to delete: not on the async runtime.
+                    kvm::staging::sweep_off_the_loop(
+                        &sweeping,
+                        kvm::staging::default_staging_root(),
                         std::time::SystemTime::now(),
                     );
                     let now = kvm::monitors::get_local_monitors();
@@ -451,8 +456,12 @@ pub fn run() {
                             state
                                 .end_sessions_matching(
                                     |s| {
-                                        commands::mirror_label_for_serial(&s.serial) == label
-                                            && !state.is_restarting_serial(&s.serial)
+                                        session_windows::ends_with_window(
+                                            label,
+                                            &s.serial,
+                                            s.window,
+                                            state.is_restarting_serial(&s.serial),
+                                        )
                                     },
                                     state::FlexEndPath::WindowClose,
                                     false,

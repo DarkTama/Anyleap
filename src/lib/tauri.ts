@@ -87,6 +87,7 @@ export interface SessionRestarting {
   id: string;
   serial: string;
   reason: string;
+  embedded?: boolean;
 }
 
 export const onSessionRestarting = (cb: EventCallback<SessionRestarting>): Promise<UnlistenFn> =>
@@ -159,11 +160,15 @@ export const sendKeyevent = (serial: string, keycode: number) =>
 export const openNotifications = (serial: string) =>
   invoke<void>("open_notifications", { serial });
 
-export const restartWithScreenOff = (serial: string, off: boolean) =>
-  invoke<SessionInfo>("restart_with_screen_off", { serial, off });
+export const restartWithScreenOff = (serial: string, off: boolean, sessionId?: string) =>
+  invoke<SessionInfo>("restart_with_screen_off", { serial, off, sessionId });
 
-export const restartWithAudioBuffer = (serial: string, audioBuffer: AudioBufferSetting) =>
-  invoke<SessionInfo | null>("restart_with_audio_buffer", { serial, audioBuffer });
+export const restartWithAudioBuffer = (
+  serial: string,
+  audioBuffer: AudioBufferSetting,
+  sessionId?: string,
+) =>
+  invoke<SessionInfo | null>("restart_with_audio_buffer", { serial, audioBuffer, sessionId });
 
 export const mirrorRect = (title: string) =>
   invoke<MirrorRect | null>("mirror_rect", { title });
@@ -354,11 +359,11 @@ export const launchAppWindow = (
 
 
 
-export const startRecording = (serial: string) =>
-  invoke<SessionInfo>("start_recording", { serial });
+export const startRecording = (serial: string, sessionId?: string) =>
+  invoke<SessionInfo>("start_recording", { serial, sessionId });
 
-export const stopRecording = (serial: string) =>
-  invoke<SessionInfo>("stop_recording", { serial });
+export const stopRecording = (serial: string, sessionId?: string) =>
+  invoke<SessionInfo>("stop_recording", { serial, sessionId });
 
 export const placeCall = (serial: string, number: string) =>
   invoke<string>("place_call", { serial, number });

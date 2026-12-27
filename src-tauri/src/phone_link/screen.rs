@@ -91,16 +91,16 @@ pub(crate) async fn play<R: AsyncRead + Unpin>(
 }
 
 /// The states of one window's session, from the question to its final end. `open` asks the
-/// phone, `play` runs the stream it gave.
+/// phone, told whether the PC asks again by itself; `play` runs the stream it gave.
 pub(crate) async fn session<S, O, OF, P, PF>(sink: &Sink, mut open: O, mut play: P)
 where
-    O: FnMut() -> OF,
+    O: FnMut(bool) -> OF,
     OF: Future<Output = Result<S, VideoRefusal>>,
     P: FnMut(S) -> PF,
     PF: Future<Output = Played>,
 {
     tell(sink, "asking", None);
-    let mut stream = match open().await {
+    let mut stream = match open(false).await {
         Ok(stream) => stream,
         Err(why) => return tell(sink, "ended", Some(refusal_text(why))),
     };
@@ -127,7 +127,7 @@ where
                 return tell(sink, "ended", Some(LOST));
             }
             sleep(at - Instant::now()).await;
-            match timeout_at(*deadline, open()).await {
+            match timeout_at(*deadline, open(true)).await {
                 Ok(Ok(stream)) => break stream,
                 Ok(Err(VideoRefusal::Offline)) => {}
                 // Given up here or by `open`: the link is what failed.
@@ -284,11 +284,14 @@ async fn run(
     // The phone has a session for this PC that only `ScreenEnd` or its own wait ends.
     let held = AtomicBool::new(false);
     let tell_phone = {
-        let open = || async {
-            let server = lookup().ok_or(VideoRefusal::Offline)?;
-            let stream = server.open_screen(&device_id, WANT).await?;
-            held.store(true, Ordering::Release);
-            Ok(stream)
+        let open = |retry: bool| {
+            let (lookup, device_id, held) = (&lookup, &device_id, &held);
+            async move {
+                let server = lookup().ok_or(VideoRefusal::Offline)?;
+                let stream = server.open_screen(device_id, WANT, retry).await?;
+                held.store(true, Ordering::Release);
+                Ok(stream)
+            }
         };
         let play_stream = |stream: VideoStream| async {
             let VideoStream { send, recv, permit } = stream;

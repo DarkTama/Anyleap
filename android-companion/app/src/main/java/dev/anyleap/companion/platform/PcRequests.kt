@@ -64,11 +64,11 @@ class PcRequests(
     fun handle(pcId: String, request: ULong, what: FromPc) {
         // These wait for a tap on the phone: their session answers them.
         if (what is FromPc.Camera) {
-            camera().asked(pcId, request, what.want)
+            camera().asked(pcId, request, what.want, what.retry)
             return
         }
         if (what is FromPc.Screen) {
-            screen().asked(pcId, request, what.want)
+            screen().asked(pcId, request, what.want, what.retry)
             return
         }
         if (what is FromPc.File) fileRequests += request

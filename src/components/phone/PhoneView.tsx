@@ -15,7 +15,7 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "@/store/useAppStore";
-import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/deviceStatus";
+import { isCompanionSerial, isLinkOnly, isWifiSerial, phonePath, resolveDeviceNickname } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   onPhoneLinkMoney,
@@ -108,7 +108,7 @@ export function PhoneView({
   const nicknames = useAppStore((s) => s.nicknames);
   const notificationStorage = useAppStore((s) => s.notificationStorage);
   // "companion": reached over the phone link while adb is not (SPEC-35).
-  const onlineDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
+  const onlineDevices = devices.filter((d) => phonePath(d) !== null);
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
   // Of those, the ones with notifications, readable even with saving off here.
@@ -197,7 +197,7 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
+  const noAdb = isLinkOnly(activeDevice?.serial, devices);
   const subTab = NAV_ITEMS.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
 
   const overview = usePhoneHubStore((s) =>

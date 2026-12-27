@@ -17,6 +17,7 @@ import {
   onMirrorScrollStep,
 } from "@/lib/tauri";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
+import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
 import { DEFAULT_CONTROL_CONFIG, loadControlConfig, type ControlConfig } from "@/lib/controlConfig";
@@ -64,6 +65,13 @@ export function EmbeddedMirrorWindow({
     toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
   }, []);
 
+  // A session of this phone that lives elsewhere, as an app in its own window, is not this
+  // window's to show or stop.
+  const shownHere = useCallback(
+    (s: SessionInfo) => s.serial === serial && onSide(s, "embedded"),
+    [serial],
+  );
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -100,7 +108,7 @@ export function EmbeddedMirrorWindow({
         try {
           const sessions = await listSessions();
           if (!active) return;
-          const found = sessions.find((s) => s.serial === serial);
+          const found = sessions.find(shownHere);
           if (found) {
             setSession(found);
             latestSessionIdRef.current = found.id;
@@ -124,7 +132,7 @@ export function EmbeddedMirrorWindow({
     return () => {
       active = false;
     };
-  }, [serial, win]);
+  }, [serial, win, shownHere]);
 
   useEffect(() => {
     let mounted = true;
@@ -136,24 +144,27 @@ export function EmbeddedMirrorWindow({
       }
       const activeSessions = await listSessions().catch(() => []);
       if (!mounted) return;
-      if (activeSessions.some((s) => s.serial === serial && s.id !== e.payload.id)) {
+      if (activeSessions.some((s) => shownHere(s) && s.id !== e.payload.id)) {
         return;
       }
       setReconnecting(false);
       if (e.payload.serial === serial || currentId === e.payload.id) {
         await win.destroy().catch(() => win.close().catch(() => {}));
-      } else if (!activeSessions.some((s) => s.serial === serial)) {
+      } else if (!activeSessions.some(shownHere)) {
         await win.destroy().catch(() => win.close().catch(() => {}));
       }
     });
 
     const unlistenRestartingPromise = onSessionRestarting((e) => {
       if (e.payload.serial !== serial || !mounted) return;
+      // An app's own window restarting is none of this one's business.
+      if (e.payload.embedded === false) return;
+      if (latestSessionIdRef.current && e.payload.id !== latestSessionIdRef.current) return;
       setReconnecting(true);
     });
 
     const unlistenStartedPromise = onSessionStarted(async (e) => {
-      if (e.payload.serial !== serial || !mounted) return;
+      if (!shownHere(e.payload) || !mounted) return;
       latestSessionIdRef.current = e.payload.id;
       setSession(e.payload);
       useAppStore
@@ -194,7 +205,7 @@ export function EmbeddedMirrorWindow({
     const unlistenClosePromise = win.onCloseRequested(async (e) => {
       e.preventDefault();
       const activeSessions = await listSessions().catch(() => []);
-      const active = activeSessions.find((s) => s.serial === serial);
+      const active = activeSessions.find(shownHere);
       if (active) {
         await stopMirror(active.id).catch(() => {});
       }
@@ -208,7 +219,7 @@ export function EmbeddedMirrorWindow({
       unlistenReplacedPromise.then((un) => un()).catch(() => {});
       unlistenClosePromise.then((un) => un()).catch(() => {});
     };
-  }, [serial, win, activeDisplayMode]);
+  }, [serial, win, activeDisplayMode, shownHere]);
 
   useEffect(() => {
     const label = win.label;
@@ -422,7 +433,7 @@ export function EmbeddedMirrorWindow({
                 await stopMirror(sessionRef.current.id).catch(() => {});
               } else {
                 const activeSessions = await listSessions().catch(() => []);
-                const active = activeSessions.find((s) => s.serial === serial);
+                const active = activeSessions.find(shownHere);
                 if (active) await stopMirror(active.id).catch(() => {});
               }
               await win.destroy().catch(() => win.close().catch(() => {}));

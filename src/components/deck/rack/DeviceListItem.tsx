@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Pencil, Play, Square, X } from "lucide-react";
+import { Check, Pencil, Play, RefreshCw, Square, X } from "lucide-react";
 import type { Running } from "@/lib/deviceOffers";
 import { Chip } from "../Chip";
 import { BUTTON, STOP } from "../ui";
@@ -27,7 +27,7 @@ interface DeviceListItemProps {
   foreignDebugger: boolean;
   battery: { level: number | null; charging: boolean } | null;
   /** The one thing the row can start or stop right now. */
-  action: { label: string; stop?: boolean; run: () => void } | null;
+  action: { label: string; stop?: boolean; reconnect?: boolean; run: () => void } | null;
   busy: boolean;
   onSelect: () => void;
   onRename: (name: string) => void;
@@ -127,6 +127,8 @@ export function DeviceListItem(props: DeviceListItemProps) {
         >
           {action.stop ? (
             <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+          ) : action.reconnect ? (
+            <RefreshCw className={`h-3 w-3 ${props.busy ? "animate-spin" : ""}`} aria-hidden="true" />
           ) : (
             <Play className="h-3 w-3 fill-current" aria-hidden="true" />
           )}

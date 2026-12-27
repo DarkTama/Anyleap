@@ -20,7 +20,7 @@ Top to bottom, for the selected phone:
    - **Debugging**: "Wireless", "USB", "USB and wireless", "Off" (the Companion says it is off) or "Not connected"; what it adds. Behind **More**: address, **Reconnect**, **Disconnect**, **Troubleshoot**, **Forget**.
 3. **Ready to use**: only what can start now (§4), one card each with one button. The first one is the primary button.
 4. **Needs debugging** or **Needs the Companion**: one row that names what is missing, with one button.
-5. **Recent activity**: the last three entries of this phone, a mark for failures, **See all** opens today's list.
+5. **Recent activity**: the last three entries of this phone, how many of all its entries failed, **See all** opens today's list.
 
 Opening Camera, or the settings of Mirror and Flex (size, DPI, taskbar, screen off, touches), shows them in place below the cards; the page keeps the choice as today.
 
@@ -33,22 +33,25 @@ Questions and warnings stay above the path cards: "Is this the same phone", an u
 | Debugging, with or without the Companion | Mirror, Flex, High fidelity, Camera, Audio only |
 | Companion only | Show screen (view only), Camera |
 | None | nothing; **Try now** |
+| A saved wireless phone that `adb` does not reach, with or without the Companion | Mirror, Flex, High fidelity, which **connect first**; after what works now |
 
 - Companion only: one row "Mirror with control, Flex, High fidelity, Audio only" with **Show how** (the steps on the phone; the wireless pairing dialog when this PC was never paired for debugging).
 - Debugging only: one row "Messages, notifications, Money, gallery" with **Install Companion** (today's install card), or "Open the Companion on the phone" when it is installed.
 - An older Companion that lacks the camera or the screen: that card says "Update the Companion on the phone" and has no start button.
-- A saved phone that `adb` can probably reach but is not connected to is not "ready". **Try now** and **Reconnect** connect it.
+- A saved phone with a known address that `adb` is not connected to keeps its starts of Mirror, Flex and High fidelity. One line says that they connect first; pressing one reconnects once and then starts that mode. A failed reconnect shows the reason and starts nothing. **Try now** and **Reconnect** only connect. Camera and Audio only are not offered this way.
+- Not offered this way: a phone that was never paired for debugging, a saved entry without an address, a phone whose Companion says Wireless debugging is off, and while "Is this the same phone" is open.
+- The command palette follows the same rules for its four modes.
 - A running session keeps its card and its **Stop** when its path drops for a moment.
 
 The choice is one pure function of the device entry, tested with every row above.
 
 ## 5. The list on the left
 
-One row per phone: name with its rename button, one chip per connected path, "Offline" when none, battery. "Reconnecting" and "Pair again" as today. No address, no button for a path that is not there. Open link and call, shown today with debugging, move to **More** of the Debugging card. **Add a phone** below.
+One row per phone: name with its rename button, one chip per connected path, "Offline" when none, battery. "Reconnecting" and "Pair again" as today. No address. A button for what the page offers (§4), so also the connect-first start of a saved phone. With no start to offer there, such as with the mode set to Camera, a saved phone with a known address that `adb` does not reach has **Connect**, which reconnects and starts nothing. Open link and call, shown today with debugging, move to **More** of the Debugging card. **Add a phone** below.
 
 ## 6. Kept
 
-Selecting a phone, nicknames, automatic reconnect and its messages, start of a saved phone with one reconnect, session stop, camera start from the list and the command palette, all mode settings, Connection Doctor, activity with its failure count, the empty state with **Pair** and rescan. No change in Rust, on the wire or in stored settings, except a value that no longer has a reader.
+Selecting a phone, nicknames, automatic reconnect and its messages, start of a saved phone with one reconnect (§4: the cards, the list and the command palette), session stop, camera start from the list and the command palette, all mode settings, Connection Doctor, activity with the failure count of this phone, the empty state with **Pair** and rescan. No change in Rust, on the wire or in stored settings, except a value that no longer has a reader.
 
 ## 7. Wording and form
 

@@ -57,8 +57,8 @@ class CameraControl(
     }
 
     /** A PC asks. The token tells this question's notification from an older one. */
-    fun asked(pcId: String, request: ULong, want: CameraWant) =
-        on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk()))
+    fun asked(pcId: String, request: ULong, want: CameraWant, retry: Boolean) =
+        on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk(), retry))
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 

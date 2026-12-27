@@ -52,14 +52,6 @@ impl Drop for Claim {
     }
 }
 
-enum Admission {
-    /// Linked with another PC.
-    Busy,
-    /// `check` said no.
-    Rejected,
-    In(Claim),
-}
-
 #[derive(Clone)]
 struct ServerContext {
     security_pin: Arc<Mutex<String>>,
@@ -88,21 +80,19 @@ struct ServerContext {
 
 impl ServerContext {
     /// Lets `computer_id` in unless this PC has a session from, or its own link to, another
-    /// PC. `check` runs only then, under the same lock, so that two diallers cannot both get in.
-    fn admit(&self, computer_id: &str, conn_id: usize, check: impl FnOnce() -> bool) -> Admission {
+    /// PC (`None`). Looked at and entered under one lock, so that two diallers cannot both
+    /// get in.
+    fn admit(&self, computer_id: &str, conn_id: usize) -> Option<Claim> {
         // Asked before the lock: the provider takes the app's KVM state.
         let controlled = self.controlled.get().and_then(|provider| provider());
         let mut admitted = self.admitted.lock().unwrap();
         if controlled.is_some_and(|id| id != computer_id)
             || admitted.values().any(|id| id != computer_id)
         {
-            return Admission::Busy;
-        }
-        if !check() {
-            return Admission::Rejected;
+            return None;
         }
         admitted.insert(conn_id, computer_id.to_string());
-        Admission::In(Claim {
+        Some(Claim {
             admitted: Arc::clone(&self.admitted),
             conn_id,
         })
@@ -111,7 +101,7 @@ impl ServerContext {
     /// Makes `conn_id` the session of `computer_id`. A controller that restarted is back
     /// before its dead session times out: that one ends here, so that its late end cannot
     /// take the new session down with it.
-    fn begin_session(&self, computer_id: &str, conn_id: usize, hello: Option<KvmPacket>) {
+    fn begin_session(&self, computer_id: &str, conn_id: usize, hello: KvmPacket) {
         let mut current = self.current.lock().unwrap();
         if current.insert(computer_id.to_string(), conn_id).is_some() {
             self.unlinked.lock().unwrap().remove(computer_id);
@@ -119,9 +109,7 @@ impl ServerContext {
                 computer_id: computer_id.to_string(),
             });
         }
-        if let Some(hello) = hello {
-            let _ = self.incoming_tx.send(hello);
-        }
+        let _ = self.incoming_tx.send(hello);
     }
 
     /// Reports the end of a session unless a newer one has replaced it.
@@ -327,7 +315,8 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         return;
     };
 
-    // Authorisation: unknown peers may only send `Pair`; anything else closes the connection.
+    // Authorisation: a session starts with `Pair`, from a paired PC too; anything else
+    // closes the connection. The window shows what `Pair` opened, and Unlink ends it.
     let first = match timeout(
         Duration::from_secs(10),
         read_frame_capped::<_, KvmPacket>(&mut recv, MAX_HELLO),
@@ -340,102 +329,67 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
             return;
         }
     };
-
-    let peer_computer_id: Option<String>;
-    let mut disconnected_early = false;
-    let _claim: Claim;
-
-    match first {
-        KvmPacket::Pair {
-            name,
-            pin,
-            monitors,
-            ..
-        } => {
-            let computer_id = computer_id_of(&fp);
-            // Before the PIN: a PC turned away is not counted, trusted or given a session.
-            let claim = match ctx.admit(&computer_id, conn.stable_id(), || {
-                trusted || ctx.check_pin(&pin)
-            }) {
-                Admission::Busy => {
-                    conn.close(BUSY_CODE.into(), BUSY_REASON);
-                    return;
-                }
-                Admission::Rejected => None,
-                Admission::In(claim) => Some(claim),
-            };
-            let accepted = claim.is_some();
-            let ack = KvmPacket::PairAck {
-                accepted,
-                computer_id: ctx.local_id.clone(),
-                name: ctx.local_name.clone(),
-                monitors: (ctx.monitor_provider)(),
-            };
-            let _ = write_frame(&mut send, &ack).await;
-            let Some(claim) = claim else {
-                let _ = send.finish();
-                let _ = timeout(Duration::from_secs(2), send.stopped()).await;
-                conn.close(2u32.into(), b"pairing rejected");
-                return;
-            };
-            _claim = claim;
-            peer_computer_id = Some(computer_id.clone());
-            if let Some(mut entry) = trusted_entry {
-                if entry.address != remote_ip || entry.name != name {
-                    entry.address = remote_ip;
-                    entry.name = name.clone();
-                    ctx.trust.add(entry);
-                }
-            } else {
-                ctx.trust.add(TrustedPeer {
-                    computer_id: computer_id.clone(),
-                    name: name.clone(),
-                    fingerprint: fp,
-                    address: remote_ip,
-                });
-            }
-            ctx.begin_session(
-                &computer_id.clone(),
-                conn.stable_id(),
-                Some(KvmPacket::Pair {
-                    computer_id,
-                    name,
-                    pin: String::new(),
-                    monitors,
-                }),
-            );
-        }
-        other if trusted => {
-            let id = computer_id_of(&fp);
-            let Admission::In(claim) = ctx.admit(&id, conn.stable_id(), || true) else {
-                conn.close(BUSY_CODE.into(), BUSY_REASON);
-                return;
-            };
-            _claim = claim;
-            peer_computer_id = Some(id);
-            if let Some(id) = &peer_computer_id {
-                ctx.begin_session(id, conn.stable_id(), None);
-            }
-            if let Some(mut entry) = trusted_entry {
-                if entry.address != remote_ip {
-                    entry.address = remote_ip;
-                    ctx.trust.add(entry);
-                }
-            }
-            if matches!(other, KvmPacket::SessionDisconnect) {
-                disconnected_early = true;
-            } else if !matches!(
-                other,
-                KvmPacket::PairAck { .. } | KvmPacket::PeerDisconnected { .. }
-            ) {
-                let _ = ctx.incoming_tx.send(other);
-            }
-        }
-        _ => {
-            conn.close(3u32.into(), b"not authorised");
+    let KvmPacket::Pair {
+        name,
+        pin,
+        monitors,
+        ..
+    } = first
+    else {
+        conn.close(3u32.into(), b"not authorised");
+        return;
+    };
+    let computer_id = computer_id_of(&fp);
+    // The PIN first: an unpaired device without it learns nothing about a link.
+    let allowed = trusted || ctx.check_pin(&pin);
+    let claim = if allowed {
+        // Before trust and session: a PC turned away gets neither.
+        let Some(claim) = ctx.admit(&computer_id, conn.stable_id()) else {
+            conn.close(BUSY_CODE.into(), BUSY_REASON);
             return;
+        };
+        Some(claim)
+    } else {
+        None
+    };
+    let ack = KvmPacket::PairAck {
+        accepted: claim.is_some(),
+        computer_id: ctx.local_id.clone(),
+        name: ctx.local_name.clone(),
+        monitors: (ctx.monitor_provider)(),
+    };
+    let _ = write_frame(&mut send, &ack).await;
+    let Some(_claim) = claim else {
+        let _ = send.finish();
+        let _ = timeout(Duration::from_secs(2), send.stopped()).await;
+        conn.close(2u32.into(), b"pairing rejected");
+        return;
+    };
+    let peer_computer_id = computer_id.clone();
+    if let Some(mut entry) = trusted_entry {
+        if entry.address != remote_ip || entry.name != name {
+            entry.address = remote_ip;
+            entry.name = name.clone();
+            ctx.trust.add(entry);
         }
+    } else {
+        ctx.trust.add(TrustedPeer {
+            computer_id: computer_id.clone(),
+            name: name.clone(),
+            fingerprint: fp,
+            address: remote_ip,
+        });
     }
+    ctx.begin_session(
+        &peer_computer_id,
+        conn.stable_id(),
+        KvmPacket::Pair {
+            computer_id,
+            name,
+            pin: String::new(),
+            monitors,
+        },
+    );
 
     fn spawn_server_bulk_transfer(
         conn: &quinn::Connection,
@@ -502,250 +456,119 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
 
     let mut disconnected_by_server = false;
     // The controller's own Unlink (frame here, close reason below).
-    let mut unlink_frame = disconnected_early;
-    if !disconnected_early {
-        // Authorised session from here on.
-        let mut tasks = Vec::new();
-        let mut disc_rx = ctx.disconnect_tx.subscribe();
-        let mut out_disc_rx = ctx.disconnect_tx.subscribe();
-        let (disc_done_tx, mut disc_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let out_peer_id = peer_computer_id.clone();
+    let mut unlink_frame = false;
+    // Authorised session from here on.
+    let mut tasks = Vec::new();
+    let mut disc_rx = ctx.disconnect_tx.subscribe();
+    let mut out_disc_rx = ctx.disconnect_tx.subscribe();
+    let (disc_done_tx, mut disc_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let out_peer_id = peer_computer_id.clone();
 
-        // The controller's pointer is over here: it may have keys and buttons held.
-        let holding = Arc::new(AtomicBool::new(false));
-        let (silent_holding, silent_tx) = (holding.clone(), ctx.incoming_tx.clone());
-        tasks.push(tokio::spawn(super::link_watch::watch(
-            conn.clone(),
-            Arc::new(AtomicBool::new(true)),
-            super::link_watch::LINKED_SILENT_TICKS,
-            {
-                let holding = holding.clone();
-                move || holding.load(Ordering::Relaxed)
-            },
-            move |change| {
-                if change == super::link_watch::Change::WentSilent {
-                    silent_holding.store(false, Ordering::Relaxed);
-                    let _ = silent_tx.send(KvmPacket::ReleaseAll);
-                }
-            },
-        )));
-
-        let out_holding = holding.clone();
-        let mut out_rx = ctx.outgoing_tx.subscribe();
-        let out_conn = conn.clone();
-        let out_xfer_tx = ctx.transfer_tx.clone();
-        let out_pkt_tx = ctx.outgoing_tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut disc_done_tx = Some(disc_done_tx);
-            loop {
-                tokio::select! {
-                    res = out_rx.recv() => match res {
-                        Ok(Outbound::Packet(p)) => {
-                            if matches!(p, KvmPacket::CursorReturn { .. }) {
-                                out_holding.store(false, Ordering::Relaxed);
-                            }
-                            if write_frame(&mut send, &p).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Outbound::Image { format, data }) => {
-                            let c = out_conn.clone();
-                            tokio::spawn(async move {
-                                let _ = send_image(&c, format, data).await;
-                            });
-                        }
-                        // --- SPEC-25c ---
-                        Ok(Outbound::OpenFile { transfer_id, path }) => {
-                            let c = out_conn.clone();
-                            let xfer_tx = out_xfer_tx.clone();
-                            let pkt_tx = out_pkt_tx.clone();
-                            tokio::spawn(async move {
-                                if super::open_on_linked::send_open_file_with_events(
-                                    &c,
-                                    &path,
-                                    &transfer_id,
-                                    None,
-                                    Some(&xfer_tx),
-                                )
-                                .await
-                                .is_ok()
-                                {
-                                    let _ = pkt_tx.send(Outbound::Packet(KvmPacket::OpenFile { transfer_id }));
-                                }
-                            });
-                        }
-                        // --- end SPEC-25c ---
-                        // --- SPEC-25a ---
-                        Ok(Outbound::DragFile { drag_id, rel_path, path, size }) => {
-                            spawn_server_bulk_transfer(
-                                &out_conn,
-                                &out_xfer_tx,
-                                super::files::BulkTransferKind::Drag,
-                                drag_id,
-                                rel_path,
-                                path,
-                                size,
-                            );
-                        }
-                        Ok(Outbound::ClipFile { offer_id, rel_path, path, size }) => {
-                            spawn_server_bulk_transfer(
-                                &out_conn,
-                                &out_xfer_tx,
-                                super::files::BulkTransferKind::Clip,
-                                offer_id,
-                                rel_path,
-                                path,
-                                size,
-                            );
-                        }
-                        Ok(Outbound::CursorFile { role, name, data }) => {
-                            let c = out_conn.clone();
-                            tokio::spawn(async move {
-                                let _ = super::files::send_cursor_file(&c, role, name, &data).await;
-                            });
-                        }
-                        // --- end SPEC-25a ---
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => break,
-                    },
-                    res = out_disc_rx.recv() => match res {
-                        Ok(target) => {
-                            let matches = match (&target, &out_peer_id) {
-                                (None, _) => true,
-                                (Some(tid), Some(pid)) => tid == pid,
-                                (Some(_), None) => false,
-                            };
-                            if matches {
-                                let _ = write_frame(&mut send, &KvmPacket::SessionDisconnect).await;
-                                let _ = send.finish();
-                                if let Some(tx) = disc_done_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => break,
-                    }
-                }
+    // The controller's pointer is over here: it may have keys and buttons held.
+    let holding = Arc::new(AtomicBool::new(false));
+    let (silent_holding, silent_tx) = (holding.clone(), ctx.incoming_tx.clone());
+    tasks.push(tokio::spawn(super::link_watch::watch(
+        conn.clone(),
+        Arc::new(AtomicBool::new(true)),
+        super::link_watch::LINKED_SILENT_TICKS,
+        {
+            let holding = holding.clone();
+            move || holding.load(Ordering::Relaxed)
+        },
+        move |change| {
+            if change == super::link_watch::Change::WentSilent {
+                silent_holding.store(false, Ordering::Relaxed);
+                let _ = silent_tx.send(KvmPacket::ReleaseAll);
             }
-        }));
+        },
+    )));
 
-        let (dg_conn, delta_tx) = (conn.clone(), ctx.mouse_delta_tx.clone());
-        tasks.push(tokio::spawn(async move {
-            while let Ok(dg) = dg_conn.read_datagram().await {
-                if let Some(d) = decode_delta(&dg) {
-                    let _ = delta_tx.send(d);
-                }
-            }
-        }));
-
-        // --- SPEC-25b ---
-        let (audio_dg_conn, mut audio_out_rx) = (conn.clone(), ctx.audio_out_tx.subscribe());
-        tasks.push(tokio::spawn(async move {
-            loop {
-                match audio_out_rx.recv().await {
-                    Ok(dg) => {
-                        if audio_dg_conn.send_datagram(dg).is_err() {
-                            super::audio::SEND_FAILED
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        super::audio::count_lagged(&super::audio::SEND_LAGGED, n);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }));
-        // --- /SPEC-25b ---
-
-        let (uni_conn, transfer_tx, dir) = (
-            conn.clone(),
-            ctx.transfer_tx.clone(),
-            ctx.download_dir.clone(),
-        );
-        tasks.push(tokio::spawn(async move {
-            let conn_id = uni_conn.stable_id();
-            while let Ok(mut s) = uni_conn.accept_uni().await {
-                let (tx, dir) = (transfer_tx.clone(), dir.clone());
-                tokio::spawn(async move {
-                    match super::files::receive_with_events_for_conn(
-                        &mut s,
-                        dir.as_deref(),
-                        Some(&tx),
-                        conn_id,
-                    )
-                    .await
-                    {
-                        Ok(ev) => {
-                            let _ = tx.send(ev);
-                        }
-                        Err(e) if e == super::files::TRANSFER_CANCELLED_ERR => {
-                            let _ = s.stop(super::files::quic_cancel_varint());
-                        }
-                        Err(e) => {
-                            super::debug_log::note(|| {
-                                format!(
-                                    "STAGING_FAIL side=server err={}",
-                                    super::debug_log::redact_paths_in_text(&e)
-                                )
-                            });
-                            eprintln!("[KVM-Server] transfer rejected: {e}");
-                        }
-                    }
-                });
-            }
-        }));
-
-        let conn_id = conn.stable_id();
+    let out_holding = holding.clone();
+    let mut out_rx = ctx.outgoing_tx.subscribe();
+    let out_conn = conn.clone();
+    let out_xfer_tx = ctx.transfer_tx.clone();
+    let out_pkt_tx = ctx.outgoing_tx.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut disc_done_tx = Some(disc_done_tx);
         loop {
             tokio::select! {
-                res = read_frame_skip_unknown::<_, KvmPacket>(&mut recv) => match res {
-                    Ok(Some(packet)) => {
-                        if matches!(packet, KvmPacket::SessionDisconnect) {
-                            unlink_frame = true;
+                res = out_rx.recv() => match res {
+                    Ok(Outbound::Packet(p)) => {
+                        if matches!(p, KvmPacket::CursorReturn { .. }) {
+                            out_holding.store(false, Ordering::Relaxed);
+                        }
+                        if write_frame(&mut send, &p).await.is_err() {
                             break;
                         }
-                        if let KvmPacket::TransferCancel { ref id } = packet {
-                            super::debug_log::note(|| format!("TRANSFER_CANCEL_RECV id={id}"));
-                            if let Some(meta) =
-                                super::files::global_cancel_registry().cancel_for_conn(conn_id, id)
-                            {
-                                let _ = ctx.transfer_tx.send(TransferEvent::Cancelled {
-                                    id: meta.id,
-                                    kind: meta.kind,
-                                    name: meta.name,
-                                    size_bytes: meta.size_bytes,
-                                });
-                            }
-                            super::open_on_linked::cancel_pending_open(id);
-                        }
-                        match packet {
-                            KvmPacket::CursorEnter { .. } => holding.store(true, Ordering::Relaxed),
-                            KvmPacket::EmergencyRelease | KvmPacket::ReleaseAll => {
-                                holding.store(false, Ordering::Relaxed)
-                            }
-                            _ => {}
-                        }
-                        if !matches!(
-                            packet,
-                            KvmPacket::Pair { .. } | KvmPacket::PairAck { .. } | KvmPacket::PeerDisconnected { .. }
-                        ) {
-                            let _ = ctx.incoming_tx.send(packet);
-                        }
                     }
-                    _ => break,
+                    Ok(Outbound::Image { format, data }) => {
+                        let c = out_conn.clone();
+                        tokio::spawn(async move {
+                            let _ = send_image(&c, format, data).await;
+                        });
+                    }
+                    // --- SPEC-25c ---
+                    Ok(Outbound::OpenFile { transfer_id, path }) => {
+                        let c = out_conn.clone();
+                        let xfer_tx = out_xfer_tx.clone();
+                        let pkt_tx = out_pkt_tx.clone();
+                        tokio::spawn(async move {
+                            if super::open_on_linked::send_open_file_with_events(
+                                &c,
+                                &path,
+                                &transfer_id,
+                                None,
+                                Some(&xfer_tx),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                let _ = pkt_tx.send(Outbound::Packet(KvmPacket::OpenFile { transfer_id }));
+                            }
+                        });
+                    }
+                    // --- end SPEC-25c ---
+                    // --- SPEC-25a ---
+                    Ok(Outbound::DragFile { drag_id, rel_path, path, size }) => {
+                        spawn_server_bulk_transfer(
+                            &out_conn,
+                            &out_xfer_tx,
+                            super::files::BulkTransferKind::Drag,
+                            drag_id,
+                            rel_path,
+                            path,
+                            size,
+                        );
+                    }
+                    Ok(Outbound::ClipFile { offer_id, rel_path, path, size }) => {
+                        spawn_server_bulk_transfer(
+                            &out_conn,
+                            &out_xfer_tx,
+                            super::files::BulkTransferKind::Clip,
+                            offer_id,
+                            rel_path,
+                            path,
+                            size,
+                        );
+                    }
+                    Ok(Outbound::CursorFile { role, name, data }) => {
+                        let c = out_conn.clone();
+                        tokio::spawn(async move {
+                            let _ = super::files::send_cursor_file(&c, role, name, &data).await;
+                        });
+                    }
+                    // --- end SPEC-25a ---
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 },
-                res = disc_rx.recv() => match res {
+                res = out_disc_rx.recv() => match res {
                     Ok(target) => {
-                        let matches = match (&target, &peer_computer_id) {
-                            (None, _) => true,
-                            (Some(tid), Some(pid)) => tid == pid,
-                            (Some(_), None) => false,
-                        };
-                        if matches {
-                            disconnected_by_server = true;
+                        if target.as_ref().is_none_or(|tid| *tid == out_peer_id) {
+                            let _ = write_frame(&mut send, &KvmPacket::SessionDisconnect).await;
+                            let _ = send.finish();
+                            if let Some(tx) = disc_done_tx.take() {
+                                let _ = tx.send(());
+                            }
                             break;
                         }
                     }
@@ -754,13 +577,132 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                 }
             }
         }
+    }));
 
-        if disconnected_by_server {
-            let _ = timeout(Duration::from_millis(100), &mut disc_done_rx).await;
+    let (dg_conn, delta_tx) = (conn.clone(), ctx.mouse_delta_tx.clone());
+    tasks.push(tokio::spawn(async move {
+        while let Ok(dg) = dg_conn.read_datagram().await {
+            if let Some(d) = decode_delta(&dg) {
+                let _ = delta_tx.send(d);
+            }
         }
-        for t in tasks {
-            t.abort();
+    }));
+
+    // --- SPEC-25b ---
+    let (audio_dg_conn, mut audio_out_rx) = (conn.clone(), ctx.audio_out_tx.subscribe());
+    tasks.push(tokio::spawn(async move {
+        loop {
+            match audio_out_rx.recv().await {
+                Ok(dg) => {
+                    if audio_dg_conn.send_datagram(dg).is_err() {
+                        super::audio::SEND_FAILED
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    super::audio::count_lagged(&super::audio::SEND_LAGGED, n);
+                }
+                Err(_) => break,
+            }
         }
+    }));
+    // --- /SPEC-25b ---
+
+    let (uni_conn, transfer_tx, dir) = (
+        conn.clone(),
+        ctx.transfer_tx.clone(),
+        ctx.download_dir.clone(),
+    );
+    tasks.push(tokio::spawn(async move {
+        let conn_id = uni_conn.stable_id();
+        while let Ok(mut s) = uni_conn.accept_uni().await {
+            let (tx, dir) = (transfer_tx.clone(), dir.clone());
+            tokio::spawn(async move {
+                match super::files::receive_with_events_for_conn(
+                    &mut s,
+                    dir.as_deref(),
+                    Some(&tx),
+                    conn_id,
+                )
+                .await
+                {
+                    Ok(ev) => {
+                        let _ = tx.send(ev);
+                    }
+                    Err(e) if e == super::files::TRANSFER_CANCELLED_ERR => {
+                        let _ = s.stop(super::files::quic_cancel_varint());
+                    }
+                    Err(e) => {
+                        super::debug_log::note(|| {
+                            format!(
+                                "STAGING_FAIL side=server err={}",
+                                super::debug_log::redact_paths_in_text(&e)
+                            )
+                        });
+                        eprintln!("[KVM-Server] transfer rejected: {e}");
+                    }
+                }
+            });
+        }
+    }));
+
+    let conn_id = conn.stable_id();
+    loop {
+        tokio::select! {
+            res = read_frame_skip_unknown::<_, KvmPacket>(&mut recv) => match res {
+                Ok(Some(packet)) => {
+                    if matches!(packet, KvmPacket::SessionDisconnect) {
+                        unlink_frame = true;
+                        break;
+                    }
+                    if let KvmPacket::TransferCancel { ref id } = packet {
+                        super::debug_log::note(|| format!("TRANSFER_CANCEL_RECV id={id}"));
+                        if let Some(meta) =
+                            super::files::global_cancel_registry().cancel_for_conn(conn_id, id)
+                        {
+                            let _ = ctx.transfer_tx.send(TransferEvent::Cancelled {
+                                id: meta.id,
+                                kind: meta.kind,
+                                name: meta.name,
+                                size_bytes: meta.size_bytes,
+                            });
+                        }
+                        super::open_on_linked::cancel_pending_open(id);
+                    }
+                    match packet {
+                        KvmPacket::CursorEnter { .. } => holding.store(true, Ordering::Relaxed),
+                        KvmPacket::EmergencyRelease | KvmPacket::ReleaseAll => {
+                            holding.store(false, Ordering::Relaxed)
+                        }
+                        _ => {}
+                    }
+                    if !matches!(
+                        packet,
+                        KvmPacket::Pair { .. } | KvmPacket::PairAck { .. } | KvmPacket::PeerDisconnected { .. }
+                    ) {
+                        let _ = ctx.incoming_tx.send(packet);
+                    }
+                }
+                _ => break,
+            },
+            res = disc_rx.recv() => match res {
+                Ok(target) => {
+                    if target.as_ref().is_none_or(|tid| *tid == peer_computer_id) {
+                        disconnected_by_server = true;
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    if disconnected_by_server {
+        let _ = timeout(Duration::from_millis(100), &mut disc_done_rx).await;
+    }
+    for t in tasks {
+        t.abort();
     }
 
     let unlinked_by_peer =
@@ -772,11 +714,7 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
         b"bye"
     };
     conn.close(0u32.into(), reason);
-    if let Some(computer_id) = peer_computer_id {
-        ctx.end_session(computer_id, conn.stable_id(), unlinked_by_peer);
-    } else {
-        let _ = ctx.incoming_tx.send(KvmPacket::SessionDisconnect);
-    }
+    ctx.end_session(peer_computer_id, conn.stable_id(), unlinked_by_peer);
 }
 
 #[cfg(test)]
@@ -1093,6 +1031,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
+    /// Only `Pair` opens a session: the window shows it and Unlink ends it. Our clients,
+    /// 1.4.0 too, send nothing else first.
+    #[tokio::test]
+    async fn a_trusted_peer_without_pair_gets_nothing_through() {
+        let r = rig("trusted-no-pair").await;
+        leave(&r, connect(&r, Some(r.srv.pin())).await.unwrap()).await;
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let mut transfers = r.srv.transfer_tx.subscribe();
+        let mut deltas = r.srv.mouse_delta_tx.subscribe();
+        let firsts = [
+            key(65),
+            KvmPacket::OpenUrl {
+                url: "https://example.invalid".into(),
+            },
+            KvmPacket::SessionLock,
+            KvmPacket::SessionDisconnect,
+        ];
+        for first in firsts {
+            let mut ep = quinn::Endpoint::client((BIND_IP, 0).into()).unwrap();
+            ep.set_default_client_config(client_config(&r.cli_id).unwrap());
+            let conn = ep
+                .connect(([127, 0, 0, 1], r.srv.port).into(), "anyleap-kvm")
+                .unwrap()
+                .await
+                .unwrap();
+            // A stream and a datagram ahead of the control stream.
+            let mut uni = conn.open_uni().await.unwrap();
+            let header = crate::kvm::protocol::StreamHeader::ClipboardImage {
+                format: "png".into(),
+            };
+            write_frame(&mut uni, &header).await.unwrap();
+            uni.write_all(b"image").await.unwrap();
+            uni.finish().unwrap();
+            let delta = UdpMouseDelta {
+                dx: 1,
+                dy: 1,
+                seq: 1,
+            };
+            send_delta(&conn, &delta);
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &first).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(3), conn.closed()).await.is_ok(),
+                "server must close after {first:?}"
+            );
+        }
+        let quiet = Duration::from_millis(300);
+        assert!(timeout(quiet, rx.recv()).await.is_err(), "a packet got in");
+        assert!(timeout(quiet, transfers.recv()).await.is_err());
+        assert!(timeout(quiet, deltas.recv()).await.is_err());
+    }
+
     const LINKED: &str = "That PC is linked with another PC. Unlink it there first.";
 
     /// A PC with its own certificate and trust store dials the rig's server.
@@ -1143,19 +1133,29 @@ mod tests {
 
         let refused = dial(&r, &c_id, &c_trust, Some(pin.clone())).await;
         assert_eq!(refused.err().as_deref(), Some(LINKED));
-        // Refused before the PIN is looked at: wrong ones are not counted.
-        for _ in 0..6 {
-            let refused = dial(&r, &c_id, &c_trust, Some("000000".into())).await;
-            assert_eq!(refused.err().as_deref(), Some(LINKED));
-        }
         assert!(!known(&c_id));
-        assert_eq!(r.srv.pin(), pin);
         a.send_packet(key(7)).await.unwrap();
         assert_eq!(next_key(&mut rx).await, Some(7), "A's session lives on");
 
         leave(&r, a).await;
         dial(&r, &c_id, &c_trust, Some(pin)).await.unwrap();
         assert!(known(&c_id));
+    }
+
+    /// An unpaired device learns nothing about the link: a wrong PIN is answered and
+    /// counted as when this PC is idle.
+    #[tokio::test]
+    async fn a_wrong_pin_while_linked_is_answered_and_counted_as_when_idle() {
+        let r = rig("third-wrong-pin").await;
+        let c_id = Identity::load_or_create(&r.dir.join("third")).unwrap();
+        let c_trust = TrustStore::load(None);
+        let _a = connect(&r, Some(r.srv.pin())).await.unwrap();
+        let pin = r.srv.pin();
+        for _ in 0..MAX_PIN_FAILURES {
+            let refused = dial(&r, &c_id, &c_trust, Some("000000".into())).await;
+            assert_eq!(refused.err().as_deref(), Some("Incorrect PIN"));
+        }
+        assert_ne!(r.srv.pin(), pin, "five wrong ones make a new PIN");
     }
 
     #[tokio::test]

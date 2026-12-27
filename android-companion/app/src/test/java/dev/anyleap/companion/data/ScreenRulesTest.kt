@@ -6,6 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.anyleap_proto.ScreenWant
+import uniffi.anyleap_proto.TransferAnswer
 
 class ScreenSizeTest {
     private val any: (Int, Int) -> Boolean = { _, _ -> true }
@@ -91,5 +92,43 @@ class ScreenSessionTest {
     @Test fun stopEndsTheShare() {
         running()
         assertFalse(pauses(s.on(SessionEvent.Stop)))
+    }
+
+    private fun retried() = s.on(SessionEvent.Asked("a", 2u, want, 12, true, retry = true))
+    private val refused = listOf(SessionEffect.Answer(2u, TransferAnswer.NotAllowed))
+
+    /** The phone has not noticed the outage yet. */
+    @Test fun stopWhileStillSharingRefusesTheRetryThatFollows() {
+        running()
+        s.on(SessionEvent.Stop)
+        assertEquals(refused, retried())
+    }
+
+    /** Android's own Stop chip, before the phone noticed an outage. */
+    @Test fun aShareAndroidEndedWhileSharingRefusesTheRetry() {
+        running()
+        s.on(SessionEvent.SystemStopped)
+        assertEquals(refused, retried())
+    }
+
+    @Test fun aStartByTheUserAsksAfterAndroidEndedTheShare() {
+        running()
+        s.on(SessionEvent.SystemStopped)
+        assertEquals(listOf(SessionEffect.Notify("a", 13)), ask(13, request = 3u))
+    }
+
+    @Test fun aShareAndroidEndedDuringTheWaitRefusesTheRetry() {
+        running()
+        s.on(SessionEvent.Broke(1))
+        s.on(SessionEvent.SystemStopped)
+        assertEquals(refused, retried())
+    }
+
+    @Test fun aStartByTheUserAsksAtOnceAfterAStop() {
+        running()
+        s.on(SessionEvent.Broke(1))
+        s.on(SessionEvent.Stop)
+        assertEquals(refused, retried())
+        assertEquals(listOf(SessionEffect.Notify("a", 13)), ask(13, request = 3u))
     }
 }

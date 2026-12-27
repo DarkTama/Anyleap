@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/useAppStore";
-import { isCompanionSerial } from "@/lib/deviceStatus";
+import { isCompanionSerial, phonePath } from "@/lib/deviceStatus";
 import { CompanionInstallCard } from "./CompanionInstallCard";
 import {
   phoneLinkCancelPairing,
@@ -32,7 +32,7 @@ export function CompanionPairPanel({ onClose }: { onClose: () => void }) {
   // touch the pairing window: the code stays valid while an install runs.
   const devices = useAppStore((s) => s.devices);
   const adbPhones = useMemo(
-    () => devices.filter((d) => d.state === "device" && !isCompanionSerial(d.serial)),
+    () => devices.filter((d) => phonePath(d) === "adb" && !isCompanionSerial(d.serial)),
     [devices],
   );
 

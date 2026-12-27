@@ -14,12 +14,11 @@ sealed interface SessionState<out W> {
     /** The source is open or opening; [pending] is the request that still waits for its stream. */
     /** [until]: set while the request is a retry, to the end of the wait it came from. */
     data class Running(val pcId: String, val gen: Int, val pending: ULong?, val until: Long? = null) : SessionState<Nothing>
-    /** [taken]: the source was taken from the session, not the stream from the PC. */
-    data class Waiting(val pcId: String, val gen: Int, val taken: Boolean = false) : SessionState<Nothing>
+    data class Waiting(val pcId: String, val gen: Int) : SessionState<Nothing>
 }
 
 sealed interface SessionEvent<out W> {
-    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean) : SessionEvent<W>
+    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean, val retry: Boolean = false) : SessionEvent<W>
     data class Tapped(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Declined(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Gone(val request: ULong) : SessionEvent<Nothing>
@@ -29,6 +28,8 @@ sealed interface SessionEvent<out W> {
     data class Broke(val gen: Int) : SessionEvent<Nothing>
     data class WaitOver(val gen: Int) : SessionEvent<Nothing>
     data object Stop : SessionEvent<Nothing>
+    /** Android ended the screen share by itself: the lock, another app, the system's own stop. */
+    data object SystemStopped : SessionEvent<Nothing>
     /** The PC stopped, was unpaired or removed this phone; null: the link service ends. */
     data class Ended(val pcId: String?) : SessionEvent<Nothing>
 }
@@ -56,8 +57,11 @@ class Session<W>(private val now: () -> Long) {
     private var gen = 0
     private var waitEnds = 0L
 
-    /** The PC whose next retry is refused, and until when: it was stopped here while waiting. */
-    private var refused: Pair<String, Long>? = null
+    /**
+     * The PCs that were stopped here: what they ask again by themselves is refused, until
+     * their user starts anew or they say the session ended.
+     */
+    private val refused = mutableSetOf<String>()
 
     fun on(event: SessionEvent<W>): List<SessionEffect<W>> = when (event) {
         is SessionEvent.Asked -> asked(event)
@@ -86,18 +90,20 @@ class Session<W>(private val now: () -> Long) {
                 listOf(SessionEffect.Close)
             }
         }
-        SessionEvent.Stop -> stop(TransferAnswer.NotAllowed)
+        // Android's own Stop chip is a Stop too, and nothing tells it from the lock.
+        SessionEvent.Stop, SessionEvent.SystemStopped -> {
+            // Its stream may be broken already, noticed here or not: it will ask again.
+            (state as? SessionState.Running)?.let { refused += it.pcId }
+            (state as? SessionState.Waiting)?.let { refused += it.pcId }
+            stop(TransferAnswer.NotAllowed)
+        }
         is SessionEvent.Ended -> ended(event.pcId)
     }
 
     private fun asked(e: SessionEvent.Asked<W>): List<SessionEffect<W>> {
         val busy = listOf(SessionEffect.Answer(e.request, TransferAnswer.Busy))
-        refused?.let { (pc, until) ->
-            if (pc == e.pcId) {
-                refused = null
-                if (now() < until) return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
-            }
-        }
+        if (!e.retry) refused -= e.pcId
+        else if (e.pcId in refused) return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
         fun ask(): List<SessionEffect<W>> {
             if (!e.canAsk) {
                 state = SessionState.Idle
@@ -166,7 +172,7 @@ class Session<W>(private val now: () -> Long) {
         // A retry does not begin the wait anew.
         val left = s.until?.let { it - now() } ?: SESSION_WAIT_MS
         if (left <= 0) return failed(s, inUse = true)
-        state = SessionState.Waiting(s.pcId, s.gen, taken = true)
+        state = SessionState.Waiting(s.pcId, s.gen)
         waitEnds = now() + left
         return listOfNotNull(
             s.pending?.let { SessionEffect.Answer(it, TransferAnswer.Busy) },
@@ -185,8 +191,6 @@ class Session<W>(private val now: () -> Long) {
     private fun stop(why: TransferAnswer): List<SessionEffect<W>> {
         val s = state
         if (s !is SessionState.Running && s !is SessionState.Waiting) return emptyList()
-        // Its stream is broken, so it is asking again by itself: that must not put a question.
-        if (s is SessionState.Waiting && s.taken) refused = s.pcId to waitEnds
         state = SessionState.Idle
         val pending = (s as? SessionState.Running)?.pending
         return listOfNotNull(pending?.let { SessionEffect.Answer(it, why) }, SessionEffect.Close)
@@ -195,7 +199,7 @@ class Session<W>(private val now: () -> Long) {
     private fun ended(pcId: String?): List<SessionEffect<W>> {
         val effects = close(pcId)
         // The PC stopped by itself, or is gone: nothing of it is left to refuse.
-        if (pcId == null || refused?.first == pcId) refused = null
+        if (pcId != null) refused -= pcId
         return effects
     }
 

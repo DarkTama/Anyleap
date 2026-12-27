@@ -4,6 +4,7 @@ import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
 import { Gamepad2, GripHorizontal, Minimize2, X } from "lucide-react";
 import { ControlBar } from "@/components/ControlBar";
+import { sessionFor } from "@/lib/sessionChoice";
 import { controlBarGroups, DEFAULT_CONTROL_BAR_STATE } from "@/lib/controlBarModel";
 import { listSessions, mirrorRect, onSessionExited, onSessionStarted } from "@/lib/tauri";
 import type { DisplayMode, ModeDefaultsV2 } from "@/lib/modeSettings";
@@ -62,8 +63,8 @@ export function ControlWindow({
         const st = useAppStore.getState();
         st.setSessions(sessions);
         st.setCurrentMode(activeDisplayMode);
-        const found = sessions.find((s) => s.serial === serial && s.mode !== "camera");
-        if (found) st.upsertSession(found, activeDisplayMode);
+        const found = sessionFor(sessions, serial, "floating");
+        if (found && found.mode !== "camera") st.upsertSession(found, activeDisplayMode);
       })
       .catch(() => {});
     const un = listen<ControlConfig>("control-config", (e) => setConfig(e.payload));

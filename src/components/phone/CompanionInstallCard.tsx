@@ -6,7 +6,8 @@ import {
   type InstallError,
   type InstallState,
 } from "@/lib/tauri";
-import { isCompanionSerial, isWifiSerial, MSG_UNREACHABLE } from "@/lib/deviceStatus";
+import { isLinkOnly, isWifiSerial, MSG_UNREACHABLE } from "@/lib/deviceStatus";
+import { useAppStore } from "@/store/useAppStore";
 
 /** The phone's connection changed: what it has is read again. Never on a timer. */
 /** `phone-link-install` comes from the backend when an install ends, whichever view started it. */
@@ -165,7 +166,10 @@ export function CompanionInstallCard({
   }, [serial, state]);
 
   // Without adb there is nothing to press: only the version is worth saying.
-  const noAdb = isCompanionSerial(serial);
+  const noAdb = useAppStore((s) => isLinkOnly(serial, s.devices));
+  const refused = useAppStore((s) =>
+    s.devices.some((d) => d.serial === serial && d.state === "unauthorized"),
+  );
   const upToDate = state?.state === "current" || state?.state === "newer";
   if (noAdb && state?.state !== "outdated" && !upToDate) return null;
 
@@ -236,9 +240,11 @@ export function CompanionInstallCard({
         {heading("Update AnyLeap Companion")}
         <p className="mt-0.5 text-xs text-text-muted">
           The phone has {state.installed}, this PC brings {state.bundled}.{" "}
-          {noAdb
-            ? "Turn on Wireless debugging on the phone to update from here."
-            : "Your data on the phone stays."}
+          {!noAdb
+            ? "Your data on the phone stays."
+            : refused
+              ? "Allow USB debugging on the phone, or turn on Wireless debugging, to update from here."
+              : "Turn on Wireless debugging on the phone to update from here."}
         </p>
         {!noAdb && button("Update", () => void install())}
       </>

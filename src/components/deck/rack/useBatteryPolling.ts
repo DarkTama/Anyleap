@@ -1,3 +1,4 @@
+import { phonePath } from "@/lib/deviceStatus";
 import { useEffect } from "react";
 import { getBatteryInfo } from "@/lib/tauri";
 import type { BatteryInfo, DeviceInfo } from "@/lib/types";
@@ -14,7 +15,7 @@ export function useBatteryPolling(
     let cancelled = false;
     const fetchBatteries = async () => {
       for (const dev of devices) {
-        if (dev.state === "device") {
+        if (phonePath(dev) === "adb") {
           try {
             const info = await getBatteryInfo(dev.serial);
             if (!cancelled) setBatteryInfo(dev.serial, info);

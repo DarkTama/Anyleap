@@ -4832,3 +4832,55 @@ async fn a_second_sync_starts_no_second_retry() {
     next.close().await;
     assert_eq!(retry(), None);
 }
+
+#[tokio::test]
+async fn a_phone_adb_may_not_control_is_asked_over_the_link() {
+    let desk = desk();
+    let (_, t, _) = desk.link.start_pairing().await.unwrap();
+    let (id, port) = (new_phone(), desk.addr.port());
+    let first = hello_from(&id, token(&t), 10301, "1.3.1");
+    let (r, _a) = dial(port, &id, first).await;
+    assert!(welcomed(r));
+    let pid = phone_id(&id);
+    // The stand-in serial: known by itself, and by the adb phone's key once linked.
+    let stand_in = super::linking::companion_serial(&pid);
+    assert_eq!(
+        desk.link.identity_without_adb(&stand_in),
+        Some(stand_in.clone())
+    );
+    desk.link
+        .store
+        .update(&pid, |p| p.hw_serial = Some("USB1".into()));
+    assert_eq!(
+        desk.link.identity_without_adb(&stand_in).as_deref(),
+        Some("USB1")
+    );
+    let listed = |state: &str| {
+        desk.link.merge_devices(vec![DeviceInfo {
+            serial: "USB1".into(),
+            hw_serial: Some("USB1".into()),
+            state: state.into(),
+            transports: DeviceTransports {
+                usb: Some("USB1".into()),
+                wifi: None,
+            },
+            ..Default::default()
+        }]);
+    };
+    listed("unauthorized");
+    assert_eq!(
+        desk.link.version_without_adb("USB1"),
+        Some(Some((10301, "1.3.1".into())))
+    );
+    assert_eq!(
+        desk.link.identity_without_adb("USB1").as_deref(),
+        Some("USB1")
+    );
+    // Adb reaches it: adb is asked, as before.
+    listed("device");
+    assert_eq!(desk.link.version_without_adb("USB1"), None);
+    assert_eq!(desk.link.identity_without_adb("USB1"), None);
+    // A phone no Companion is paired for is left to adb, whatever its state.
+    assert_eq!(desk.link.version_without_adb("OTHER"), None);
+    assert_eq!(desk.link.identity_without_adb("OTHER"), None);
+}

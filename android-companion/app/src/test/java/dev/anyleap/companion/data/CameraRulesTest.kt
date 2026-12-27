@@ -31,8 +31,13 @@ class CameraSessionTest {
     private var now = 0L
     private val s = Session<CameraWant> { now }
 
-    private fun asked(pc: String = "a", request: ULong = 1u, token: Int = 11, canAsk: Boolean = true, w: CameraWant = want) =
-        s.on(Asked(pc, request, w, token, canAsk))
+    private fun asked(pc: String = "a", request: ULong = 1u, token: Int = 11, canAsk: Boolean = true, w: CameraWant = want, retry: Boolean = false) =
+        s.on(Asked(pc, request, w, token, canAsk, retry))
+
+    /** The PC asking again by itself. */
+    private fun retried(pc: String = "a", request: ULong = 2u, token: Int = 12) = asked(pc, request, token, retry = true)
+
+    private fun refused(request: ULong = 2u) = listOf(Answer(request, TransferAnswer.NotAllowed))
 
     /** Asked, tapped and streaming: generation 1. */
     private fun running() {
@@ -155,7 +160,7 @@ class CameraSessionTest {
     @Test fun aCameraTakenFromAStreamIsWaitedForLikeABrokenStream() {
         running()
         assertEquals(listOf(Close, Wait(1)), s.on(Lost(1)))
-        assertEquals(SessionState.Waiting("a", 1, taken = true), s.state)
+        assertEquals(SessionState.Waiting("a", 1), s.state)
         // The PC comes back without a tap.
         assertEquals(listOf(Open(2, want)), asked(request = 2u))
         s.on(Opened(2))
@@ -173,7 +178,7 @@ class CameraSessionTest {
         now = 20_000
         asked(request = 2u)
         assertEquals(listOf(Answer(2u, TransferAnswer.Busy), Close, Wait(2, 40_000)), s.on(Lost(2)))
-        assertEquals(SessionState.Waiting("a", 2, taken = true), s.state)
+        assertEquals(SessionState.Waiting("a", 2), s.state)
         now = 50_000
         asked(request = 3u)
         assertEquals(
@@ -226,14 +231,43 @@ class CameraSessionTest {
         assertEquals(listOf(Answer(9u, TransferAnswer.Busy)), asked(pc = "b", request = 9u))
     }
 
-    @Test fun stopWhileTheCameraIsWaitedForAlsoRefusesTheNextRetry() {
+    @Test fun stopWhileTheCameraIsWaitedForRefusesThePcsRetries() {
         running()
         s.on(Lost(1))
         assertEquals(listOf(Close), s.on(Stop))
         assertEquals(SessionState.Idle, s.state)
-        assertEquals(listOf(Answer(2u, TransferAnswer.NotAllowed)), asked(request = 2u, token = 12))
-        // Only that one: the next is the user pressing Start.
-        assertEquals(listOf(Notify("a", 13)), asked(request = 3u, token = 13))
+        assertEquals(refused(), retried())
+        // Every one of them, however late.
+        now = SESSION_WAIT_MS * 2
+        assertEquals(refused(3u), retried(request = 3u))
+    }
+
+    @Test fun aStartByTheUserAsksAtOnceAndEndsTheRefusal() {
+        waiting()
+        s.on(Stop)
+        assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
+        s.on(Declined("a", 12))
+        assertEquals(listOf(Notify("a", 13)), retried(request = 3u, token = 13))
+    }
+
+    /** The phone has not noticed the outage yet. */
+    @Test fun stopWhileStillStreamingRefusesTheRetryThatFollows() {
+        running()
+        assertEquals(listOf(Close), s.on(Stop))
+        assertEquals(refused(), retried())
+    }
+
+    @Test fun stopWhileARetryOpensRefusesTheNextOne() {
+        waiting()
+        retried()
+        assertEquals(listOf(Answer(2u, TransferAnswer.NotAllowed), Close), s.on(Stop))
+        assertEquals(refused(3u), retried(request = 3u))
+    }
+
+    @Test fun stopDuringABrokenStreamRefusesThePcsRetry() {
+        waiting()
+        assertEquals(listOf(Close), s.on(Stop))
+        assertEquals(refused(), retried())
     }
 
     private fun takenAndStopped() {
@@ -244,19 +278,34 @@ class CameraSessionTest {
 
     @Test fun theRefusalAfterStopIsNotForAnotherPc() {
         takenAndStopped()
-        assertEquals(listOf(Notify("b", 12)), asked(pc = "b", request = 2u, token = 12))
+        assertEquals(listOf(Notify("b", 12)), retried(pc = "b"))
+    }
+
+    @Test fun stoppingAnotherPcKeepsTheFirstRefused() {
+        takenAndStopped()
+        asked(pc = "b", request = 3u, token = 13)
+        s.on(Tapped("b", 13))
+        s.on(Stop)
+        assertEquals(refused(4u), retried(request = 4u))
     }
 
     @Test fun theRefusalAfterStopEndsWithThePcsOwnStop() {
         takenAndStopped()
         s.on(Ended("a"))
-        assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
+        assertEquals(listOf(Notify("a", 12)), retried())
     }
 
-    @Test fun theRefusalAfterStopEndsWithTheWait() {
+    /** The service ending here is not the PC saying its session ended. */
+    @Test fun theRefusalAfterStopOutlivesTheService() {
         takenAndStopped()
-        now = SESSION_WAIT_MS
-        assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
+        s.on(Ended(null))
+        assertEquals(refused(), retried())
+    }
+
+    @Test fun anEndThatIsNotAStopRefusesNothing() {
+        running()
+        s.on(Ended(null))
+        assertEquals(listOf(Notify("a", 12)), retried())
     }
 
     @Test fun unpairingEndsAWaitForTheCamera() {

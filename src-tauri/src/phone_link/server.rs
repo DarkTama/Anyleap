@@ -315,8 +315,9 @@ impl LinkServer {
         &self,
         device_id: &str,
         want: CameraWant,
+        retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
-        self.open_camera_within(device_id, want, CAMERA_TAP_WAIT)
+        self.open_camera_within(device_id, want, retry, CAMERA_TAP_WAIT)
             .await
     }
 
@@ -325,9 +326,10 @@ impl LinkServer {
         &self,
         device_id: &str,
         want: CameraWant,
+        retry: bool,
         wait: Duration,
     ) -> Result<VideoStream, VideoRefusal> {
-        let head = FromPc::Camera { want };
+        let head = FromPc::Camera { want, retry };
         self.open_video(device_id, head, CAMERA_PROTO, wait).await
     }
 
@@ -337,8 +339,9 @@ impl LinkServer {
         &self,
         device_id: &str,
         want: ScreenWant,
+        retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
-        let head = FromPc::Screen { want };
+        let head = FromPc::Screen { want, retry };
         self.open_video(device_id, head, SCREEN_PROTO, SCREEN_TAP_WAIT)
             .await
     }

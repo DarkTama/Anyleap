@@ -1704,8 +1704,11 @@ impl PhoneLink {
     ) -> Result<(), String> {
         let device_id = self.manual_device(serial)?;
         let id = id.to_string();
-        self.change_by_hand(device_id, move |v, device| v.remove_manual(device, &id))
-            .await
+        let key = self.identity_for(&device_id);
+        self.change_by_hand(device_id, move |v, device| {
+            v.remove_manual(device, &key, &id)
+        })
+        .await
     }
 
     /// Ask every connected phone again, e.g. once the app's settings are in.

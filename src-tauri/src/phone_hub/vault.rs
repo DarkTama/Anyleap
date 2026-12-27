@@ -723,7 +723,7 @@ impl VaultStore {
             }
             tx.id = new_manual_id();
         } else {
-            self.manual_row(&tx.id)?;
+            self.manual_row(device_id, serial, &tx.id)?;
         }
         let retention = self
             .phone_sync
@@ -746,20 +746,30 @@ impl VaultStore {
         Ok(())
     }
 
-    /// The row with `id`, which must be one added by hand.
-    fn manual_row(&self, id: &str) -> Result<(), String> {
+    /// The row with `id`, which must be one added by hand and of the phone `device_id`,
+    /// whose history is kept under `serial`.
+    fn manual_row(&self, device_id: &str, serial: &str, id: &str) -> Result<(), String> {
+        let stand_in = crate::phone_link::linking::companion_serial(device_id);
+        let sent_here = || {
+            let sync = self.phone_sync.get(device_id);
+            sync.is_some_and(|s| s.from_phone.contains(id))
+        };
         self.transactions
             .transactions
             .iter()
-            .any(|t| t.id == id && is_by_hand(t))
+            .any(|t| {
+                t.id == id
+                    && is_by_hand(t)
+                    && (t.hw_serial == serial || t.hw_serial == stand_in || sent_here())
+            })
             .then_some(())
             .ok_or_else(|| "This transaction is no longer there.".to_string())
     }
 
     /// Delete a row added by hand, here at once and on the phone once it is there.
-    pub fn remove_manual(&mut self, device_id: &str, id: &str) -> Result<(), String> {
+    pub fn remove_manual(&mut self, device_id: &str, serial: &str, id: &str) -> Result<(), String> {
         self.ensure_loaded()?;
-        self.manual_row(id)?;
+        self.manual_row(device_id, serial, id)?;
         let never_sent = self.unsent.contains(id);
         let sync = self.phone_sync.entry(device_id.to_string()).or_default();
         phone_money::remove_row(&mut self.transactions, sync, id, never_sent);
