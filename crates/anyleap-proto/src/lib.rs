@@ -12,6 +12,7 @@ pub mod pin;
 pub mod settings;
 pub mod tls;
 pub mod transfer;
+pub mod video;
 
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();

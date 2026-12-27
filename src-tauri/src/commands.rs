@@ -17,9 +17,14 @@ pub use crate::device_identity::{
     DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
     HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
+use crate::phone_link::server::CameraRefusal;
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::session_windows::{Preset, WindowSpec};
 use crate::state::{poison_error, AppState, Session};
+#[cfg(windows)]
+use crate::vcam::CameraSource;
+use crate::vcam::{choose_camera_road, CameraRoad};
+use anyleap_proto::video::CameraWire;
 
 /// Filename of the bundled adb sidecar (target-triple suffixed by Tauri).
 /// Kept Windows-only for M1; extend per-platform when we add macOS/Linux.
@@ -1637,12 +1642,65 @@ pub async fn start_mirror(
     spawn_session(&app, serial, args, false, "display", opts, window).await
 }
 
+/// Where this serial's camera is reached right now.
+fn camera_road(app: &AppHandle, serial: &str) -> CameraRoad {
+    let devices = crate::phone_link::known_devices(app).unwrap_or_default();
+    choose_camera_road(serial, &devices)
+}
+
+fn no_camera_road(old_companion: bool) -> String {
+    let why = if old_companion {
+        CameraRefusal::TooOld
+    } else {
+        CameraRefusal::Offline
+    };
+    why.message().to_string()
+}
+
+async fn link_cameras(app: &AppHandle, device_id: &str) -> Result<Vec<CameraDeviceOption>, String> {
+    let server = crate::phone_link::state(app)
+        .ok()
+        .and_then(|link| link.server())
+        .ok_or_else(|| no_camera_road(false))?;
+    let cameras = server
+        .camera_list(device_id)
+        .await
+        .map_err(|why| why.message().to_string())?;
+    Ok(cameras.into_iter().map(camera_option).collect())
+}
+
+fn camera_option(camera: CameraWire) -> CameraDeviceOption {
+    let area = |size: &&String| {
+        size.split_once('x')
+            .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?))
+            .unwrap_or(0)
+    };
+    CameraDeviceOption {
+        resolution: camera
+            .sizes
+            .iter()
+            .max_by_key(area)
+            .cloned()
+            .unwrap_or_default(),
+        id: camera.id,
+        facing: camera.facing,
+        fps: camera.fps,
+        zoom_range: None,
+        sizes: camera.sizes,
+    }
+}
+
 /// Query cameras and supported sizes available on a device via scrcpy --list-camera-sizes.
 #[tauri::command]
 pub async fn list_device_cameras(
     app: AppHandle,
     serial: String,
 ) -> Result<Vec<CameraDeviceOption>, String> {
+    let serial = match camera_road(&app, &serial) {
+        CameraRoad::Adb { serial } => serial,
+        CameraRoad::Link { device_id } => return link_cameras(&app, &device_id).await,
+        CameraRoad::Nothing { old_companion } => return Err(no_camera_road(old_companion)),
+    };
     let sizes_out = scrcpy_cmd(&app)
         .await?
         .args(["--serial", &serial, "--list-camera-sizes"])
@@ -1678,11 +1736,22 @@ pub async fn start_camera_mirror(
     serial: String,
     settings: CameraSettings,
 ) -> Result<SessionInfo, String> {
+    let serial = match camera_road(&app, &serial) {
+        CameraRoad::Adb { serial } => serial,
+        // The link has no window to fall back to: the virtual camera or nothing.
+        CameraRoad::Link { device_id } => {
+            return start_link_camera(&app, device_id, &serial, &settings)
+        }
+        CameraRoad::Nothing { old_companion } => return Err(no_camera_road(old_companion)),
+    };
     #[cfg(windows)]
     if crate::vcam::should_use_native_vcam(&settings) {
-        return app
-            .state::<crate::vcam::VcamState>()
-            .start_live_camera(&app, &serial, &settings);
+        return app.state::<crate::vcam::VcamState>().start_live_camera(
+            &app,
+            CameraSource::Adb,
+            &serial,
+            &settings,
+        );
     }
     let args = build_scrcpy_camera_args(&serial, &settings);
     let window = WindowSpec {
@@ -1691,6 +1760,33 @@ pub async fn start_camera_mirror(
     };
     let opts = WakeOpts::default();
     spawn_session(&app, serial, args, false, "camera", opts, window).await
+}
+
+#[cfg(windows)]
+fn start_link_camera(
+    app: &AppHandle,
+    device_id: String,
+    serial: &str,
+    settings: &CameraSettings,
+) -> Result<SessionInfo, String> {
+    let camera = app.state::<crate::vcam::VcamState>();
+    if !camera.status().supported {
+        return Err("Using the camera without Wireless Debugging needs Windows 11. Turn Wireless Debugging on on the phone instead.".to_string());
+    }
+    if settings.virtual_camera == Some(false) {
+        return Err("Turn on the virtual camera in Settings > Phone mirroring > Camera to use the camera without Wireless Debugging.".to_string());
+    }
+    camera.start_live_camera(app, CameraSource::Link { device_id }, serial, settings)
+}
+
+#[cfg(not(windows))]
+fn start_link_camera(
+    _app: &AppHandle,
+    _device_id: String,
+    _serial: &str,
+    _settings: &CameraSettings,
+) -> Result<SessionInfo, String> {
+    Err("Using the camera without Wireless Debugging needs Windows 11. Turn Wireless Debugging on on the phone instead.".to_string())
 }
 
 #[cfg(windows)]
@@ -1789,6 +1885,10 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
         .handle_shortcut(&serial, &action)
     {
         return res;
+    }
+    // No window and no adb behind a stand-in serial.
+    if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+        return Err("Start the camera first.".to_string());
     }
     #[cfg(windows)]
     {

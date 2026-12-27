@@ -26,6 +26,10 @@ pub fn companion_serial(device_id: &str) -> String {
 /// Commands that answer for a `companion-` serial without running adb.
 const SERVES_COMPANION: &[&str] = &[
     "phone_get_overview",
+    // The camera takes the link when adb does not reach the phone (SPEC-42).
+    "list_device_cameras",
+    "start_camera_mirror",
+    "send_camera_shortcut",
     "phone_get_conversations",
     "phone_mark_conversation_read",
     "phone_get_notification_history",
@@ -101,6 +105,8 @@ pub struct CompanionInfo {
     pub debug: Option<DebugStateWire>,
     pub foreign_adb: bool,
     pub link_question: Option<LinkQuestion>,
+    /// Connected, and its Companion can stream the camera (SPEC-42).
+    pub camera: bool,
     /// What the phone lets this PC have. `None`: offline, or it has not said.
     pub rules: Option<DataRulesWire>,
 }
@@ -475,6 +481,18 @@ mod tests {
             companion_guard("phone_get_overview", &json!({"serial": "companion-a"})),
             Ok(())
         );
+    }
+
+    #[test]
+    fn the_camera_commands_take_a_companion_serial() {
+        let args = serde_json::json!({"serial": "companion-a"});
+        for command in [
+            "list_device_cameras",
+            "start_camera_mirror",
+            "send_camera_shortcut",
+        ] {
+            assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
     }
 
     /// A phone reached only over the Companion has a `companion-` serial: sending files to it

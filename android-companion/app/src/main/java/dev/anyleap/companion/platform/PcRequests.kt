@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.core.graphics.drawable.toBitmap
+import dev.anyleap.companion.data.CameraEvent
 import dev.anyleap.companion.data.iconPx
+import dev.anyleap.companion.data.rates
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -14,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import uniffi.anyleap_proto.CameraWire
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.MediaItemWire
 import uniffi.anyleap_proto.TransferAnswer
@@ -24,6 +27,7 @@ interface RequestPort {
     fun answerBytes(request: ULong, bytes: ByteArray, mime: String)
     fun answerList(request: ULong, version: String, items: List<MediaItemWire>)
     fun answerNot(request: ULong, why: TransferAnswer)
+    fun answerCameras(request: ULong, cameras: List<CameraWire>)
     fun acceptFile(request: ULong, fd: Int)
     fun confirmFile(request: ULong, saved: Boolean)
 }
@@ -40,6 +44,7 @@ class PcRequests(
     private val downloads: Downloads,
     /** Packages the PCs were last sent with a launcher entry: the only ones whose icon may be asked for. */
     private val launcherApp: (String) -> Boolean,
+    private val camera: () -> CameraControl,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
@@ -51,10 +56,16 @@ class PcRequests(
         class Serve(val s: Served) : Reply
         class Accept(val fd: Int) : Reply
         class Not(val why: TransferAnswer) : Reply
+        class Cameras(val list: List<CameraWire>) : Reply
     }
 
     /** Called on a link thread: only hands over. */
     fun handle(pcId: String, request: ULong, what: FromPc) {
+        // Waits for a tap on the phone: the camera session answers it.
+        if (what is FromPc.Camera) {
+            camera().asked(pcId, request, what.want)
+            return
+        }
         if (what is FromPc.File) fileRequests += request
         // Lazy: the job is stored before it runs, so a quick one removes itself after, not before.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -81,6 +92,17 @@ class PcRequests(
         is FromPc.MediaOriginal -> Reply.Serve(media.original(what.id))
         is FromPc.AppIcon -> icon(what.`package`, what.maxPx)
         is FromPc.File -> downloads.begin(request.toLong(), pcId, what)?.let { Reply.Accept(it) } ?: Reply.Not(TransferAnswer.Failed)
+        is FromPc.Cameras -> Reply.Cameras(
+            lenses(context).map { l ->
+                CameraWire(l.id, l.facing, l.sizes.map { "${it.first}x${it.second}" }, rates(l.fps).map { it.toUInt() }, l.torch)
+            },
+        )
+        is FromPc.CameraEnd -> {
+            camera().on(CameraEvent.Ended(pcId))
+            Reply.Not(TransferAnswer.Saved)
+        }
+        // Handed over in [handle].
+        is FromPc.Camera -> Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -102,6 +124,7 @@ class PcRequests(
         when (reply) {
             is Reply.Accept -> port.acceptFile(request, reply.fd)
             is Reply.Not -> port.answerNot(request, reply.why)
+            is Reply.Cameras -> port.answerCameras(request, reply.list)
             is Reply.Serve -> when (val s = reply.s) {
                 is Served.Listing -> port.answerList(request, s.version, s.items)
                 is Served.Unchanged -> port.answerNot(request, TransferAnswer.Unchanged)
@@ -120,6 +143,7 @@ class PcRequests(
 
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {
+        camera().on(CameraEvent.Gone(request))
         jobs.remove(request)?.cancel()
         if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }
     }

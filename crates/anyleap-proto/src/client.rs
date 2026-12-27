@@ -20,6 +20,7 @@ use crate::transfer::{
     self, may_open, Cancel, FromPc, FromPhone, MediaItemWire, MediaMode, Slots, Space,
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
+use crate::video::{self, cap_cameras, check_want, CameraWire};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -1206,13 +1207,21 @@ impl Dialer {
         let permit = slots.take().await;
         // A head that does not come ends this stream, not the ones behind it.
         let head = timeout(HEAD_WAIT, transfer::read_head::<FromPc>(&mut recv)).await;
-        let Ok(Some(head)) = head else {
+        let Ok(Some(mut head)) = head else {
             transfer::reject_head(&mut send, &mut recv);
             return;
         };
         if is_media(&head) && !self.outbox.allows(&pc_id, |r| r.photos) {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::NotAllowed).await;
             return;
+        }
+        if let FromPc::Camera { want } = &mut head {
+            // The app is only ever asked for what is within the limits.
+            let Some(checked) = check_want(want.clone()) else {
+                transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+                return;
+            };
+            *want = checked;
         }
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1236,6 +1245,7 @@ impl Dialer {
             _ => None,
         };
         let media = is_media(&head);
+        let camera = matches!(head, FromPc::Camera { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1278,6 +1288,10 @@ impl Dialer {
                 let body = Some(std::io::Cursor::new(bytes));
                 let serving = transfer::serve(send, &answer, body, |_| {}, &cancel);
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
+            }
+            // The app's pipe: framed pictures until the camera stops.
+            Some(Reply::File { file, .. }) if camera => {
+                video::serve_video(send, recv, file).await;
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
@@ -1816,6 +1830,14 @@ impl PhoneLink {
         self.dialer.reply(request, Reply::List { version, items });
     }
 
+    /// Answer `FromPc::Cameras`. A camera request (`FromPc::Camera`) is answered with
+    /// `answer_file`: the read end of the pipe the encoder writes packets into.
+    pub fn answer_cameras(&self, request: u64, cameras: Vec<CameraWire>) {
+        // Strings, numbers and booleans: this cannot fail.
+        let bytes = serde_json::to_vec(&cap_cameras(cameras)).unwrap_or_default();
+        self.answer_bytes(request, bytes, "application/json".into());
+    }
+
     /// Refuse or end a request: `NotAllowed`, `Gone`, `Unchanged`, `NoSpace` or `Failed`.
     pub fn answer_not(&self, request: u64, why: TransferAnswer) {
         self.dialer.reply(request, Reply::Not(why));
@@ -1954,6 +1976,7 @@ mod tests {
     use crate::money::wire::{MoneyRecord, MAX_BATCH_ITEMS};
     use crate::phone::{DataRulesWire, QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
+    use crate::video::CameraWant;
 
     #[derive(Debug, PartialEq)]
     enum Asked {
@@ -3371,6 +3394,124 @@ mod tests {
             }
         );
         assert_eq!(bytes, vec![9; 3000]);
+        link.shutdown();
+    }
+
+    /// The PC's side of a camera stream: the head, with its half left open.
+    async fn ask_camera(
+        conn: &quinn::Connection,
+        want: CameraWant,
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &FromPc::Camera { want })
+            .await
+            .unwrap();
+        (send, recv)
+    }
+
+    #[test]
+    fn a_camera_request_answered_with_a_pipe_becomes_the_video_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = crate::video::tests::want();
+        want.bit_rate = None;
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, want.clone()));
+        let (request, what) = pc_request(&asked);
+        // The app is given the wish with the limits applied.
+        want.bit_rate = Some(4_000_000);
+        assert_eq!(what, FromPc::Camera { want });
+        let from = scratch("camera.bin");
+        let mut pictures = crate::video::tests::frame(true, false, 0, b"sps");
+        pictures.extend(crate::video::tests::frame(false, true, 5_000, b"key"));
+        std::fs::write(&from, pictures).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264".into()
+                })
+            );
+            let config = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(config.config && config.payload == b"sps");
+            let key = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(key.key && key.pts_us == 5_000 && key.payload == b"key");
+            assert!(video::read_packet(&mut recv).await.unwrap().is_none());
+        });
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_camera_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = crate::video::tests::want();
+        want.width = 4096;
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, want));
+        assert_eq!(
+            rt.block_on(transfer::read_answer(&mut recv)),
+            Some(TransferAnswer::Failed)
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_camera_request_the_pc_gives_up_is_reported_gone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, crate::video::tests::want()));
+        let (request, _) = pc_request(&asked);
+        recv.stop(quinn::VarInt::from_u32(1)).unwrap();
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Asked::Gone(request)
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn the_cameras_go_back_capped_as_json() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Cameras {}));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, FromPc::Cameras {});
+        let camera = CameraWire {
+            id: "0".into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: true,
+        };
+        link.answer_cameras(request, vec![camera.clone(); 20]);
+        let (answer, bytes) = rt.block_on(async {
+            let answer = transfer::read_answer(&mut recv).await.unwrap();
+            (answer, recv.read_to_end(usize::MAX).await.unwrap())
+        });
+        assert_eq!(
+            answer,
+            TransferAnswer::Bytes {
+                size: Some(bytes.len() as u64),
+                mime: "application/json".into()
+            }
+        );
+        let got: Vec<CameraWire> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(got, vec![camera; 16]);
         link.shutdown();
     }
 

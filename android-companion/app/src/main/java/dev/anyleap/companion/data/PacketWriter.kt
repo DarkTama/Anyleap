@@ -1,0 +1,84 @@
+package dev.anyleap.companion.data
+
+import java.io.DataOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.concurrent.thread
+
+/**
+ * Writes video packets `[pts_flags u64 BE][size u32 BE][payload]` into the pipe on a thread of
+ * its own, so that a write that blocks never holds up the camera, and closing it never waits.
+ * The pipe is closed between two packets, which the PC takes as a clean end. What does not fit
+ * the queue is dropped up to the next key frame. [onBroken] is called once when a write fails.
+ */
+class PacketWriter(
+    private val out: OutputStream,
+    private val onBroken: () -> Unit,
+    private val limit: Int = 8 shl 20,
+) {
+    private class Packet(val flags: Long, val payload: ByteArray)
+
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private val queue = ArrayDeque<Packet>()
+    private var queued = 0
+    private var dropping = false
+    private var done = false
+
+    init {
+        thread(isDaemon = true, name = "camera-pipe") { run() }
+    }
+
+    fun offer(config: Boolean, key: Boolean, ptsUs: Long, payload: ByteArray) {
+        lock.withLock {
+            if (done) return
+            if (!config) {
+                if (dropping && !key) return
+                dropping = queued + payload.size > limit
+                if (dropping) return
+            }
+            val flags = (if (config) CONFIG else 0L) or (if (key) KEY else 0L) or (ptsUs and PTS)
+            queue.addLast(Packet(flags, payload))
+            queued += payload.size
+            changed.signal()
+        }
+    }
+
+    /** No packet after the one being written; then the pipe is closed. Returns at once. */
+    fun finish() = lock.withLock {
+        done = true
+        queue.clear()
+        changed.signal()
+    }
+
+    private fun next(): Packet? = lock.withLock {
+        while (queue.isEmpty() && !done) changed.await()
+        queue.removeFirstOrNull()?.also { queued -= it.payload.size }
+    }
+
+    private fun run() {
+        try {
+            val data = DataOutputStream(out)
+            while (true) {
+                val p = next() ?: break
+                data.writeLong(p.flags)
+                data.writeInt(p.payload.size)
+                data.write(p.payload)
+                data.flush()
+            }
+        } catch (e: IOException) {
+            val report = lock.withLock { !done.also { done = true; queue.clear() } }
+            if (report) onBroken()
+        } finally {
+            runCatching { out.close() }
+        }
+    }
+
+    private companion object {
+        const val CONFIG = 1L shl 62
+        const val KEY = 1L shl 61
+        const val PTS = KEY - 1
+    }
+}

@@ -4,6 +4,8 @@ _Planning doc. Last updated: 2026-06-22._
 
 This is the heart of the project: making the connection effortless. Everything here is driven by the **bundled `adb` CLI** — we implement **no networking crypto or mDNS responder ourselves**. This is the same approach proven by [adb-qr](https://github.com/aleixrodriala/adb-qr) and [escrcpy](https://github.com/viarotel-org/escrcpy).
 
+Camera Studio can also run without `adb`, through the Companion and its own pairing ([SPEC-42](specs/SPEC-42-camera-over-the-companion.md)); the flows below are for the `adb` connection only.
+
 ## Background: Android 11+ wireless debugging
 
 Android 11+ supports wireless ADB with two pairing methods, both built on mDNS service discovery:

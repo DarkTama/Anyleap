@@ -1,0 +1,809 @@
+//! The camera of the phone over the link (SPEC-42): what a PC may ask for, the packets of the
+//! video stream, and dropping pictures when the PC falls behind.
+//!
+//! The answer to `FromPc::Camera` is `Bytes` without a size, then packets
+//! `[pts_flags: u64 BE][size: u32 BE][Annex-B]`. The PC keeps its half of the stream open and
+//! writes the `pts` (u64 BE) of the newest packet it has read. Logs carry counts and result
+//! codes only.
+
+use crate::framing::write_frame;
+use crate::transfer::TransferAnswer;
+use quinn::{RecvStream, SendStream, VarInt};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+
+/// The first protocol version that has the camera. An older peer is never sent its heads.
+pub const CAMERA_PROTO: u32 = 11;
+/// The largest payload of one packet.
+pub const MAX_PACKET: usize = 4 * 1024 * 1024;
+const FLAG_SESSION: u64 = 1 << 63;
+const FLAG_CONFIG: u64 = 1 << 62;
+const FLAG_KEY: u64 = 1 << 61;
+
+const MAX_CAMERAS: usize = 16;
+const MAX_SIZES: usize = 64;
+const MAX_RATES: usize = 32;
+const MAX_ID: usize = 64;
+const MAX_WORD: usize = 16;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct CameraWant {
+    pub camera_id: Option<String>,
+    pub facing: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bit_rate: Option<u32>,
+    pub torch: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct CameraWire {
+    pub id: String,
+    pub facing: String,
+    pub sizes: Vec<String>,
+    pub fps: Vec<u32>,
+    pub torch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet {
+    pub config: bool,
+    pub key: bool,
+    pub pts_us: u64,
+    pub payload: Vec<u8>,
+}
+
+/// What a PC asked for, within the limits; `None`: refuse it. A bit rate it did not name is
+/// filled in.
+pub fn check_want(mut want: CameraWant) -> Option<CameraWant> {
+    let side = |v: u32, min, max| (min..=max).contains(&v) && v.is_multiple_of(2);
+    let rate = want.bit_rate.unwrap_or(if want.height >= 1080 {
+        8_000_000
+    } else {
+        4_000_000
+    });
+    want.bit_rate = Some(rate);
+    let ok = side(want.width, 160, 1920)
+        && side(want.height, 120, 1080)
+        && (1..=60).contains(&want.fps)
+        && (500_000..=20_000_000).contains(&rate)
+        && want.camera_id.as_ref().is_none_or(|id| id.len() <= MAX_ID)
+        && matches!(want.facing.as_str(), "" | "front" | "back" | "external");
+    ok.then_some(want)
+}
+
+/// `text` cut to `max` bytes, at a character border.
+fn cut(text: &mut String, max: usize) {
+    let end = (0..=max.min(text.len()))
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    text.truncate(end);
+}
+
+/// The list of cameras as it goes to a PC. A camera whose id `check_want` would refuse is
+/// left out.
+pub fn cap_cameras(mut list: Vec<CameraWire>) -> Vec<CameraWire> {
+    list.retain(|c| c.id.len() <= MAX_ID);
+    list.truncate(MAX_CAMERAS);
+    for c in &mut list {
+        cut(&mut c.facing, MAX_WORD);
+        c.sizes.retain(|s| s.len() <= MAX_WORD);
+        c.sizes.truncate(MAX_SIZES);
+        c.fps.truncate(MAX_RATES);
+    }
+    list
+}
+
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// The next packet; `None` when the stream ended between two packets. Not cancel-safe.
+pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Packet>> {
+    let mut head = [0u8; 12];
+    let mut got = 0;
+    while got < head.len() {
+        match r.read(&mut head[got..]).await? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    let flags = u64::from_be_bytes(head[..8].try_into().unwrap());
+    let size = u32::from_be_bytes(head[8..].try_into().unwrap()) as usize;
+    if flags & FLAG_SESSION != 0 {
+        return Err(bad("unknown packet"));
+    }
+    if size > MAX_PACKET {
+        return Err(bad("packet too large"));
+    }
+    let mut payload = vec![0; size];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(Packet {
+        config: flags & FLAG_CONFIG != 0,
+        key: flags & FLAG_KEY != 0,
+        pts_us: flags & !(FLAG_CONFIG | FLAG_KEY),
+        payload,
+    }))
+}
+
+/// Pictures are dropped above this much between the newest one and what the PC has read.
+const DROP_ABOVE_US: u64 = 800_000;
+/// Dropping ends at a key frame once the sent and read are closer than this.
+const GO_ON_UNDER_US: u64 = 200_000;
+
+/// Which packets still go out, told by the timestamps alone.
+#[derive(Default)]
+struct Pace {
+    /// The first and the newest picture let through.
+    first: Option<u64>,
+    passed: u64,
+    /// The newest one handed to the stream: the PC cannot have read a later one.
+    sent: u64,
+    read: Option<u64>,
+    /// The newest one seen, dropped ones too.
+    newest: u64,
+    dropping: bool,
+}
+
+impl Pace {
+    fn sent(&mut self, pts_us: u64) {
+        self.sent = self.sent.max(pts_us);
+    }
+
+    /// A receipt. One for a picture that was never sent is ignored.
+    fn read(&mut self, pts_us: u64) {
+        if self.first.is_some_and(|f| pts_us >= f) && pts_us <= self.sent {
+            self.read = self.read.max(Some(pts_us));
+        }
+    }
+
+    fn passes(&mut self, packet: &Packet) -> bool {
+        if packet.config {
+            return true;
+        }
+        let pts = packet.pts_us;
+        if pts < self.newest {
+            *self = Pace::default();
+        }
+        self.newest = pts;
+        if let Some(first) = self.first {
+            // Without a receipt the first picture counts as the last one read.
+            let anchor = self.read.unwrap_or(first);
+            let waiting = self.read.is_none_or(|r| self.passed > r);
+            if !self.dropping {
+                self.dropping = waiting && pts - anchor > DROP_ABOVE_US;
+            } else if packet.key
+                && self
+                    .read
+                    .is_some_and(|r| self.passed.saturating_sub(r) < GO_ON_UNDER_US)
+            {
+                // Only a receipt ends it: a PC that never sends one gets nothing more.
+                self.dropping = false;
+            }
+        }
+        if self.dropping {
+            return false;
+        }
+        self.first.get_or_insert(pts);
+        self.passed = pts;
+        true
+    }
+}
+
+/// How a video stream of the phone ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VideoEnd {
+    /// The pipe ended between two packets and the PC has the rest: a clean end.
+    Ended,
+    /// The PC gave up, or the link is gone.
+    Stopped,
+    /// The pipe did not hold whole packets; the PC sees a broken stream.
+    Broken,
+}
+
+/// How long the end of a stream may take to reach the PC.
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Phone side: answers `FromPc::Camera` with the packets of `body` until it ends or the PC
+/// gives up. `body` is dropped on return, which is how its writer learns of it.
+///
+/// Reading the pipe, writing the stream and reading the receipts run side by side, so a write
+/// that waits for the network never stops the pipe being read. What waits in between is
+/// bounded by `Pace`: it lets nothing more through 800 ms after the newest picture the PC
+/// has read.
+pub async fn serve_video<R: AsyncRead + Unpin>(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    mut body: R,
+) -> VideoEnd {
+    // Above files and lists (-1), level with the control stream.
+    let _ = send.set_priority(0);
+    let pace = Mutex::new(Pace::default());
+    let (queue, mut queued) = mpsc::unbounded_channel::<Packet>();
+    let stopped = send.stopped();
+    let pipe = async {
+        // Owns `queue`: when this ends, the writer drains what is left and finishes.
+        let queue = queue;
+        loop {
+            match read_packet(&mut body).await {
+                Ok(Some(packet)) => {
+                    if pace.lock().unwrap().passes(&packet) {
+                        let _ = queue.send(packet);
+                    }
+                }
+                Ok(None) => return VideoEnd::Ended,
+                Err(_) => return VideoEnd::Broken,
+            }
+        }
+    };
+    let receipts = async {
+        let mut pts = [0u8; 8];
+        while recv.read_exact(&mut pts).await.is_ok() {
+            pace.lock().unwrap().read(u64::from_be_bytes(pts));
+        }
+        // The PC finished its half: it still takes the pictures.
+        std::future::pending::<()>().await
+    };
+    let end = {
+        let writer = async {
+            let answer = TransferAnswer::Bytes {
+                size: None,
+                mime: "video/h264".into(),
+            };
+            write_frame(&mut send, &answer).await?;
+            while let Some(p) = queued.recv().await {
+                let flags =
+                    if p.config { FLAG_CONFIG } else { 0 } | if p.key { FLAG_KEY } else { 0 };
+                let mut head = [0u8; 12];
+                head[..8].copy_from_slice(&(p.pts_us | flags).to_be_bytes());
+                head[8..].copy_from_slice(&(p.payload.len() as u32).to_be_bytes());
+                send.write_all(&head).await?;
+                send.write_all(&p.payload).await?;
+                if !p.config {
+                    pace.lock().unwrap().sent(p.pts_us);
+                }
+            }
+            send.finish().map_err(io::Error::other)?;
+            Ok::<_, io::Error>(())
+        };
+        tokio::pin!(writer, stopped);
+        let end = tokio::select! {
+            _ = &mut stopped => VideoEnd::Stopped,
+            _ = receipts => VideoEnd::Stopped,
+            // Only an error ends the writer while the pipe is open.
+            _ = &mut writer => VideoEnd::Stopped,
+            end = pipe => end,
+        };
+        if end == VideoEnd::Ended {
+            let delivered = timeout(END_WAIT, async {
+                writer.await.is_ok() && stopped.await.is_ok()
+            })
+            .await;
+            match delivered {
+                Ok(true) => end,
+                _ => VideoEnd::Stopped,
+            }
+        } else {
+            end
+        }
+    };
+    if end != VideoEnd::Ended {
+        let _ = send.reset(VarInt::from_u32(u32::from(end == VideoEnd::Stopped)));
+    }
+    end
+}
+
+/// How often the PC reports at most.
+const RECEIPT_EVERY: Duration = Duration::from_millis(100);
+
+/// PC side: tells the phone how far this PC has read.
+pub struct Receipts(watch::Sender<u64>);
+
+impl Receipts {
+    /// `send` is the PC's half of the camera stream, after the head. Needs a tokio runtime.
+    pub fn new(mut send: SendStream) -> Self {
+        let (newest, mut latest) = watch::channel(0u64);
+        tokio::spawn(async move {
+            // A task of its own, so the last value goes out even when no packet follows it:
+            // the phone waits for it before it sends again.
+            while latest.changed().await.is_ok() {
+                let pts = *latest.borrow_and_update();
+                if send.write_all(&pts.to_be_bytes()).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(RECEIPT_EVERY).await;
+            }
+        });
+        Receipts(newest)
+    }
+
+    /// The `pts` of the newest packet read. Never waits.
+    pub async fn read(&mut self, pts_us: u64) {
+        self.0.send_replace(pts_us);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::framing::write_frame;
+    use crate::transfer::tests::{pair, Pair};
+    use crate::transfer::{read_answer, read_head, TransferAnswer};
+    use quinn::VarInt;
+    use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio::time::{timeout, Instant};
+
+    pub(crate) fn want() -> CameraWant {
+        CameraWant {
+            camera_id: None,
+            facing: "back".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bit_rate: Some(4_000_000),
+            torch: false,
+        }
+    }
+
+    /// One packet as the phone's app writes it into the pipe.
+    pub(crate) fn frame(config: bool, key: bool, pts_us: u64, payload: &[u8]) -> Vec<u8> {
+        let flags = if config { FLAG_CONFIG } else { 0 } | if key { FLAG_KEY } else { 0 };
+        let mut out = (pts_us | flags).to_be_bytes().to_vec();
+        out.extend((payload.len() as u32).to_be_bytes());
+        out.extend(payload);
+        out
+    }
+
+    struct Cam {
+        /// The PC's two halves of the stream, after the head.
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        /// The app's end of the pipe.
+        pipe: DuplexStream,
+        phone: tokio::task::JoinHandle<VideoEnd>,
+        _pair: Pair,
+    }
+
+    /// A phone that serves its camera to a PC which has read the answer frame.
+    async fn camera_on() -> Cam {
+        let p = pair().await;
+        let (mut send, mut recv) = p.client.open_bi().await.unwrap();
+        write_frame(&mut send, &"camera").await.unwrap();
+        let (s, mut r) = p.server.accept_bi().await.unwrap();
+        read_head::<String>(&mut r).await.unwrap();
+        let (pipe, body) = tokio::io::duplex(64 * 1024);
+        let phone = tokio::spawn(serve_video(s, r, body));
+        assert_eq!(
+            read_answer(&mut recv).await,
+            Some(TransferAnswer::Bytes {
+                size: None,
+                mime: "video/h264".into()
+            })
+        );
+        Cam {
+            send,
+            recv,
+            pipe,
+            phone,
+            _pair: p,
+        }
+    }
+
+    /// Writes `n` pictures, one each `every` of real time, with a key frame every tenth.
+    async fn record(pipe: &mut DuplexStream, n: u64, every_ms: u64, size: usize) {
+        let start = Instant::now();
+        let payload = vec![5; size];
+        for i in 0..n {
+            tokio::time::sleep_until(start + Duration::from_millis(i * every_ms)).await;
+            let pts = start.elapsed().as_micros() as u64;
+            let f = frame(false, i % 10 == 0, pts, &payload);
+            pipe.write_all(&f).await.unwrap();
+        }
+    }
+
+    /// `n` pictures at once, their timestamps `every_ms` apart.
+    async fn dump(pipe: &mut DuplexStream, n: u64, every_ms: u64, size: usize) {
+        let payload = vec![5; size];
+        for i in 0..n {
+            let f = frame(false, i % 10 == 0, i * every_ms * 1000, &payload);
+            pipe.write_all(&f).await.unwrap();
+        }
+    }
+
+    /// Reads to the clean end, sending receipts.
+    async fn watch_all(recv: &mut quinn::RecvStream, receipts: &mut Receipts) -> Vec<Packet> {
+        let mut got = Vec::new();
+        while let Some(p) = read_packet(recv).await.unwrap() {
+            receipts.read(p.pts_us).await;
+            got.push(p);
+        }
+        got
+    }
+
+    async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
+        timeout(Duration::from_secs(5), f).await.expect("in time")
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_keeps_up_gets_every_packet_and_a_clean_end() {
+        let mut cam = camera_on().await;
+        let mut receipts = Receipts::new(cam.send);
+        let app = async {
+            record(&mut cam.pipe, 70, 20, 2_000).await;
+            drop(cam.pipe);
+        };
+        let (_, got) =
+            soon(async { tokio::join!(app, watch_all(&mut cam.recv, &mut receipts)) }).await;
+        assert_eq!(got.len(), 70);
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Ended);
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_paused_gets_no_old_pictures_and_starts_again_at_a_key_frame() {
+        let mut cam = camera_on().await;
+        let mut receipts = Receipts::new(cam.send);
+        let app = async {
+            record(&mut cam.pipe, 130, 30, 2_000).await;
+            drop(cam.pipe);
+        };
+        let pc = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            watch_all(&mut cam.recv, &mut receipts).await
+        };
+        let (_, got) = soon(async { tokio::join!(app, pc) }).await;
+        // What waited for the PC: 800 ms of pictures, whatever the length of the pause.
+        let gap = got
+            .windows(2)
+            .position(|w| w[1].pts_us - w[0].pts_us > 500_000)
+            .expect("pictures were dropped");
+        assert!(got[gap].pts_us < 900_000, "{}", got[gap].pts_us);
+        let after = &got[gap + 1];
+        assert!(after.key && after.pts_us > 2_900_000, "{}", after.pts_us);
+        // It goes on from there without another gap.
+        assert!(got[gap + 1..]
+            .windows(2)
+            .all(|w| w[1].pts_us - w[0].pts_us < 500_000));
+    }
+
+    /// The pipe is read although the stream takes no more: 13 MB go in, far above what QUIC
+    /// buffers for a PC that reads nothing.
+    #[tokio::test]
+    async fn a_pc_that_reads_nothing_never_blocks_the_app() {
+        let mut cam = camera_on().await;
+        soon(dump(&mut cam.pipe, 200, 33, 64 * 1024)).await;
+        assert!(!cam.phone.is_finished());
+        // Big enough pictures that the first 800 ms alone fill the stream window.
+        soon(dump(&mut cam.pipe, 60, 33, 256 * 1024)).await;
+        cam.recv.stop(VarInt::from_u32(1)).unwrap();
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Stopped);
+        // The writer of the pipe learns it.
+        assert!(cam.pipe.write_all(&[0; 12]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_stops_while_nothing_is_sent_ends_the_stream() {
+        let mut cam = camera_on().await;
+        cam.recv.stop(VarInt::from_u32(1)).unwrap();
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Stopped);
+        assert!(cam.pipe.write_all(&[0; 12]).await.is_err());
+    }
+
+    /// 61 pictures over two seconds; only those of the first 800 ms may pass.
+    async fn pictures_without_real_receipts(receipts: &[u8], finish: bool) -> usize {
+        let mut cam = camera_on().await;
+        cam.send.write_all(receipts).await.unwrap();
+        if finish {
+            cam.send.finish().unwrap();
+        }
+        // The receipts are there before the first picture.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let app = async {
+            dump(&mut cam.pipe, 61, 33, 100).await;
+            drop(cam.pipe);
+        };
+        let pc = async {
+            let mut n = 0;
+            while read_packet(&mut cam.recv).await.unwrap().is_some() {
+                n += 1;
+            }
+            n
+        };
+        let (_, n) = soon(async { tokio::join!(app, pc) }).await;
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Ended);
+        n
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_sends_no_receipts_does_not_break_the_phone() {
+        assert_eq!(pictures_without_real_receipts(&[], false).await, 25);
+        assert_eq!(pictures_without_real_receipts(&[], true).await, 25);
+    }
+
+    #[tokio::test]
+    async fn a_pc_that_lies_in_its_receipts_does_not_break_the_phone() {
+        let mut lies = u64::MAX.to_be_bytes().to_vec();
+        lies.extend(10_000_000u64.to_be_bytes());
+        lies.extend([1, 2, 3]);
+        assert_eq!(pictures_without_real_receipts(&lies, false).await, 25);
+        assert_eq!(pictures_without_real_receipts(&lies, true).await, 25);
+    }
+
+    #[tokio::test]
+    async fn a_pipe_that_breaks_is_not_a_clean_end_for_the_pc() {
+        let mut cam = camera_on().await;
+        let f = frame(false, true, 1, b"picture");
+        cam.pipe.write_all(&f[..f.len() - 1]).await.unwrap();
+        drop(cam.pipe);
+        assert!(soon(read_packet(&mut cam.recv)).await.is_err());
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Broken);
+    }
+
+    #[tokio::test]
+    async fn packets_keep_their_flags_and_the_end_between_two_is_clean() {
+        let mut bytes = frame(true, false, 0, b"sps");
+        bytes.extend(frame(false, true, 1_000, b"key"));
+        bytes.extend(frame(false, false, 34_000, b""));
+        let mut r = bytes.as_slice();
+        for (config, key, pts_us, payload) in [
+            (true, false, 0, &b"sps"[..]),
+            (false, true, 1_000, b"key"),
+            (false, false, 34_000, b""),
+        ] {
+            let p = read_packet(&mut r).await.unwrap().unwrap();
+            assert_eq!(
+                (p.config, p.key, p.pts_us, &p.payload[..]),
+                (config, key, pts_us, payload)
+            );
+        }
+        assert!(read_packet(&mut r).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cut_or_impossible_packet_is_an_error() {
+        let whole = frame(false, true, 7, b"picture");
+        for cut in [1, 11, 12, whole.len() - 1] {
+            let mut r = &whole[..cut];
+            assert!(read_packet(&mut r).await.is_err(), "cut at {cut}");
+        }
+        // Over the limit: refused from the header alone, nothing is allocated for it.
+        let mut big = 7u64.to_be_bytes().to_vec();
+        big.extend((MAX_PACKET as u32 + 1).to_be_bytes());
+        let e = read_packet(&mut big.as_slice()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let full = frame(false, false, 1, &vec![0; MAX_PACKET]);
+        let p = read_packet(&mut full.as_slice()).await.unwrap().unwrap();
+        assert_eq!(p.payload.len(), MAX_PACKET);
+        let mut session = frame(false, false, 7, b"x");
+        session[0] |= 0x80;
+        let e = read_packet(&mut session.as_slice()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn checked(change: impl FnOnce(&mut CameraWant)) -> Option<CameraWant> {
+        let mut w = want();
+        change(&mut w);
+        check_want(w)
+    }
+
+    #[test]
+    fn what_a_pc_wants_is_held_to_the_limits() {
+        assert_eq!(check_want(want()), Some(want()));
+        for width in [160, 1920] {
+            assert!(checked(|w| w.width = width).is_some(), "{width}");
+        }
+        for width in [0, 158, 161, 1922] {
+            assert!(checked(|w| w.width = width).is_none(), "{width}");
+        }
+        for height in [120, 1080] {
+            assert!(checked(|w| w.height = height).is_some(), "{height}");
+        }
+        for height in [118, 121, 1082] {
+            assert!(checked(|w| w.height = height).is_none(), "{height}");
+        }
+        for fps in [1, 60] {
+            assert!(checked(|w| w.fps = fps).is_some(), "{fps}");
+        }
+        for fps in [0, 61] {
+            assert!(checked(|w| w.fps = fps).is_none(), "{fps}");
+        }
+        for rate in [500_000, 20_000_000] {
+            assert!(checked(|w| w.bit_rate = Some(rate)).is_some(), "{rate}");
+        }
+        for rate in [0, 499_999, 20_000_001] {
+            assert!(checked(|w| w.bit_rate = Some(rate)).is_none(), "{rate}");
+        }
+        assert!(checked(|w| w.camera_id = Some("x".repeat(64))).is_some());
+        assert!(checked(|w| w.camera_id = Some("x".repeat(65))).is_none());
+        for facing in ["", "front", "back", "external"] {
+            assert!(checked(|w| w.facing = facing.into()).is_some(), "{facing}");
+        }
+        assert!(checked(|w| w.facing = "up".into()).is_none());
+    }
+
+    #[test]
+    fn a_bit_rate_that_is_not_named_follows_the_height() {
+        let rate = |width, height| {
+            checked(|w| {
+                (w.width, w.height, w.bit_rate) = (width, height, None);
+            })
+            .and_then(|w| w.bit_rate)
+        };
+        assert_eq!(rate(1920, 1080), Some(8_000_000));
+        assert_eq!(rate(1920, 1078), Some(4_000_000));
+        assert_eq!(rate(1280, 720), Some(4_000_000));
+    }
+
+    fn camera(id: &str) -> CameraWire {
+        CameraWire {
+            id: id.into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: true,
+        }
+    }
+
+    #[test]
+    fn the_list_of_cameras_is_capped() {
+        assert_eq!(cap_cameras(vec![camera("0")]), vec![camera("0")]);
+        let many = |n: usize| (0..n).map(|i| camera(&i.to_string())).collect::<Vec<_>>();
+        assert_eq!(cap_cameras(many(16)).len(), 16);
+        assert_eq!(cap_cameras(many(17)), many(16));
+        // An id that could not be asked for is not offered.
+        let ids = |list: Vec<CameraWire>| cap_cameras(list).into_iter().map(|c| c.id).collect();
+        let kept: Vec<String> = ids(vec![camera(&"x".repeat(65)), camera(&"y".repeat(64))]);
+        assert_eq!(kept, ["y".repeat(64)]);
+        let mut c = camera("0");
+        c.sizes = vec!["1280x720".into(); 65];
+        c.sizes.insert(0, "s".repeat(17));
+        c.fps = vec![30; 33];
+        c.facing = "é".repeat(20);
+        let got = cap_cameras(vec![c]).remove(0);
+        assert_eq!(got.sizes, vec!["1280x720"; 64]);
+        assert_eq!(got.fps, vec![30; 32]);
+        assert_eq!(got.facing, "é".repeat(8));
+    }
+
+    fn pic(ms: u64, key: bool) -> Packet {
+        Packet {
+            config: false,
+            key,
+            pts_us: ms * 1000,
+            payload: Vec::new(),
+        }
+    }
+
+    /// `passes`, and the packet counts as written when it does.
+    fn feed(pace: &mut Pace, ms: u64, key: bool) -> bool {
+        let p = pic(ms, key);
+        let passed = pace.passes(&p);
+        if passed {
+            pace.sent(p.pts_us);
+        }
+        passed
+    }
+
+    #[test]
+    fn without_a_receipt_800_ms_of_pictures_pass() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 5_000, true));
+        assert!(feed(&mut pace, 5_800, false));
+        assert!(!feed(&mut pace, 5_801, false));
+        // Nothing was read: not even a key frame goes on.
+        assert!(!feed(&mut pace, 9_000, true));
+    }
+
+    #[test]
+    fn it_goes_on_at_a_key_frame_once_the_pc_has_caught_up() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 0, true));
+        assert!(feed(&mut pace, 700, false));
+        pace.read(0);
+        assert!(!feed(&mut pace, 801, false));
+        // Still 700 ms between sent and read.
+        assert!(!feed(&mut pace, 1_000, true));
+        pace.read(500_000);
+        assert!(!feed(&mut pace, 1_500, true), "200 ms is not under 200 ms");
+        pace.read(501_000);
+        assert!(!feed(&mut pace, 1_600, false), "not a key frame");
+        assert!(feed(&mut pace, 2_000, true));
+        pace.read(2_000_000);
+        assert!(feed(&mut pace, 2_100, false));
+    }
+
+    #[test]
+    fn a_config_packet_always_passes_and_counts_for_nothing() {
+        let mut pace = Pace::default();
+        let config = Packet {
+            config: true,
+            ..pic(0, false)
+        };
+        assert!(pace.passes(&config));
+        assert!(feed(&mut pace, 5_000, true));
+        assert!(!feed(&mut pace, 6_000, false));
+        // Its timestamp of zero is no restart of the clock, and no receipt either.
+        assert!(pace.passes(&config));
+        pace.read(0);
+        assert!(!feed(&mut pace, 6_100, true));
+    }
+
+    #[test]
+    fn receipts_for_what_was_never_sent_change_nothing() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 0, true));
+        pace.read(u64::MAX);
+        pace.read(10_000_000);
+        assert!(!feed(&mut pace, 801, false));
+        // Passed but not yet written counts as not sent.
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 0, true));
+        assert!(pace.passes(&pic(500, false)));
+        pace.read(500_000);
+        assert!(!feed(&mut pace, 801, false));
+    }
+
+    #[test]
+    fn a_pause_of_the_camera_is_not_a_slow_pc() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 0, true));
+        pace.read(0);
+        assert!(feed(&mut pace, 5_000, false), "the PC had read everything");
+    }
+
+    #[test]
+    fn a_clock_that_starts_again_is_taken_as_new() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 60_000, true));
+        assert!(!feed(&mut pace, 61_000, false));
+        assert!(feed(&mut pace, 10, false), "the old backlog is gone");
+        // A receipt of the old clock says nothing about the new one.
+        pace.read(60_000_000);
+        assert!(!feed(&mut pace, 811, false));
+    }
+
+    /// A PC whose Wi-Fi carries `link` bytes a second, pictures of `rate` bytes a second at
+    /// 30 a second with a key frame each second, receipts as the PC reads. Returns the worst
+    /// age in milliseconds of a picture when it arrives. Simulated time: nothing is flaky.
+    fn worst_age_ms(rate: u64, link: u64) -> u64 {
+        let size = rate / 30;
+        let mut pace = Pace::default();
+        // When the link is free again, and what is on its way: (arrival, pts).
+        let (mut free, mut worst) = (0u64, 0u64);
+        let mut flying = std::collections::VecDeque::new();
+        for i in 0..1_800u64 {
+            let now = i * 33;
+            while flying.front().is_some_and(|&(at, _)| at <= now) {
+                let (_, pts): (u64, u64) = flying.pop_front().unwrap();
+                pace.read(pts);
+            }
+            if feed(&mut pace, now, i % 30 == 0) {
+                free = free.max(now) + size * 1000 / link;
+                flying.push_back((free, now * 1000));
+                worst = worst.max(free - now);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn at_500_kbit_the_delay_grows_with_the_bit_rate_over_the_throughput() {
+        let link = 500_000 / 8;
+        // Encoded no faster than the link carries: under a second.
+        assert!(worst_age_ms(link, link) < 1_000);
+        // Eight times as much: what was let through in 800 ms takes eight times as long.
+        let worst = worst_age_ms(8 * link, link);
+        assert!((5_000..8_000).contains(&worst), "{worst}");
+    }
+}

@@ -69,6 +69,8 @@ class Link(
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
     private val history: HistoryStore,
+    /** A PC was unpaired here or removed this phone: its camera session ends. */
+    private val pcGone: (pcId: String) -> Unit,
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -112,6 +114,7 @@ class Link(
         // At once and in the order the link reports: a PC that left gets nothing unasked, and
         // one that comes back asks again.
         if (state !is LinkState.Online && money.isInitialized()) money.value.forget(pcId)
+        if (state is LinkState.Removed) pcGone(pcId)
         scope.launch {
             // Before the lock: a newer report must not be applied first and then voided.
             mutableSignals.update { it.state(pcId, state) }
@@ -247,6 +250,9 @@ class Link(
         phone.answerList(request, version, items)
 
     override fun answerNot(request: ULong, why: TransferAnswer) = phone.answerNot(request, why)
+
+    override fun answerCameras(request: ULong, cameras: List<uniffi.anyleap_proto.CameraWire>) =
+        phone.answerCameras(request, cameras)
 
     override fun acceptFile(request: ULong, fd: Int) = phone.acceptFile(request, fd)
 
@@ -425,6 +431,7 @@ class Link(
             val told = phone.unpair(pcId)
             forget(store, unpairs, pcId, told, System.currentTimeMillis())
             if (money.isInitialized()) money.value.forget(pcId)
+            pcGone(pcId)
             setPcs()
             mutableStates.update { it - pcId }
             mutableSignals.update { it.state(pcId, LinkState.Removed) }

@@ -234,3 +234,37 @@ describe("Devices tab, phone never seen over adb", () => {
     expect(container.textContent).toContain("No activity yet");
   });
 });
+
+describe("the camera of a phone without adb (SPEC-42)", () => {
+  const withCamera = (camera: boolean, over: Partial<DeviceInfo> = {}) => {
+    const d = phone(null, over);
+    return { ...d, companion: { ...d.companion!, camera } };
+  };
+
+  it("offers Camera Studio when the Companion can stream it", async () => {
+    useAppStore.setState({ devices: [withCamera(true)] });
+    await render(<StudioDeck />);
+    expect(container.querySelector("#vcam-lens")).toBeTruthy();
+    expect(container.textContent).toContain("Mirror and Flex need this PC");
+    expect(container.textContent).not.toContain("Mirror, Flex and Camera");
+  });
+
+  it("asks an older Companion to be updated", async () => {
+    useAppStore.setState({ devices: [withCamera(false)] });
+    await render(<StudioDeck />);
+    expect(container.querySelector("#vcam-lens")).toBeNull();
+    expect(container.textContent).toContain("Update the Companion on the phone");
+  });
+
+  it("uses the link for a saved phone whose debugging is off", async () => {
+    useAppStore.setState({
+      devices: [withCamera(true, { hw_serial: "HW1" })],
+      savedDevices: [savedPhone],
+      selectedSerial: savedPhone.lastSerial,
+      currentMode: "camera",
+    });
+    await render(<StudioDeck />);
+    expect(calls).toContainEqual(["list_device_cameras", { serial: SERIAL }]);
+    expect(calls.filter(([c]) => c === "list_device_cameras")).toHaveLength(1);
+  });
+});

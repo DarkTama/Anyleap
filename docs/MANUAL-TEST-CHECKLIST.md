@@ -170,3 +170,20 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 - [ ] **USB baseline (`Auto` = 50 ms):** Connect a phone over USB, launch Mirror with **Audio buffer** set to `Auto` (`Currently 50 ms on USB.`), and verify audio plays with crisp lip-sync.
 - [ ] **Wireless (`Auto` = 150 ms) & weak Wi-Fi check:** Connect over wireless ADB (`IP:port`), confirm `Auto` shows `Currently 150 ms on Wi-Fi.`, reproduce crackling at `50 ms` on busy Wi-Fi, then switch to `Auto` or `200 ms` and verify playback stabilizes.
 - [ ] **In-place restart while mirroring:** With an embedded mirror session running and audio on, change **Audio buffer** in **Settings → Phone mirroring** (e.g., `Auto` → `200 ms`); verify the session restarts in place inside the same embedded window (no new window opens) and `No audio` disables the control.
+
+## M. Camera over the Companion (SPEC-42) — needs the real phone and Windows 11
+
+Not tested with a real phone. Both sides from the same build. Phone's wireless debugging off unless said.
+
+- [ ] Devices tab shows Camera Studio; the lens list matches the phone, front camera included
+- [ ] Start on the PC → notification on the phone names that PC; **Start camera** → picture in the Windows Camera app as **AnyLeap Camera**
+- [ ] With the phone locked: the request shows on the lock screen and Start asks to unlock
+- [ ] **Decline**, and nobody tapping for 60 s: the PC says which, and nothing stays running on the phone
+- [ ] Lens, size, frame rate and torch changed on the PC: no new tap
+- [ ] Ten minutes with the screen off: pictures go on; note heat and battery
+- [ ] Weak Wi-Fi: the picture gets jerky but the delay stays short; note the delay
+- [ ] Wi-Fi off and on within 60 s: the picture comes back without a tap
+- [ ] Both PCs: the second one is told the camera is busy
+- [ ] A video call with **AnyLeap Camera**, and the phone's own camera app opened meanwhile: the PC says the phone stopped
+- [ ] **Stop** on the phone and on the PC; unpair during a stream
+- [ ] Debugging on again: Camera Studio works over `adb` as before, microphone included

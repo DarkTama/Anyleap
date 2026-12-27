@@ -319,6 +319,18 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
     resolved.device && !resolved.saved && isCompanionSerial(resolved.device.serial),
   );
 
+  // A phone only the Companion reaches is asked by its stand-in serial: a saved phone's
+  // adb address leads nowhere then.
+  const cameraSerial =
+    resolved.device && isCompanionSerial(resolved.device.serial)
+      ? resolved.device.serial
+      : activeSerial;
+  const companionCamera = resolved.device?.companion;
+  // Kept while a session runs, so that Stop stays when the link drops for a moment.
+  const showCompanionCamera = Boolean(
+    companionCamera?.camera || sessions.some((s) => s.mode === "camera" && s.serial === cameraSerial),
+  );
+
   const targetDisplayName = resolved.device
     ? resolved.device.companion?.name ||
       resolved.device.model || resolved.device.product || resolved.device.serial
@@ -369,6 +381,19 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
             </button>
           </div>
           <CompanionPanel key={resolved.device.serial} device={resolved.device} />
+          {showCompanionCamera ? (
+            <CameraStudioPanel
+              serial={cameraSerial}
+              deviceName={targetDisplayName}
+              autoStartSignal={cameraAutoStartTick}
+            />
+          ) : (
+            companionCamera?.connected && (
+              <p className="rounded-xl border border-ink-700 bg-ink-900 px-4 py-3 text-xs text-text-muted">
+                Update the Companion on the phone to use its camera.
+              </p>
+            )
+          )}
           <ActivityTabPanel />
         </div>
       ) : (
@@ -541,7 +566,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
         {currentMode === "camera" && (
           <CameraStudioPanel
-            serial={activeSerial}
+            serial={cameraSerial}
             deviceName={targetDisplayName}
             autoStartSignal={cameraAutoStartTick}
           />

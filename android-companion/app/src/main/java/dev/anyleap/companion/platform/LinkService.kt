@@ -24,6 +24,7 @@ import androidx.core.content.ContextCompat
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.MainActivity
 import dev.anyleap.companion.R
+import dev.anyleap.companion.data.CameraEvent
 import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.dumpLine
 import dev.anyleap.companion.data.linkSummary
@@ -216,6 +217,8 @@ class LinkService : Service() {
         unregisterReceiver(screenOn)
         unregisterReceiver(changes)
         warn(false)
+        // No link, no camera.
+        app.camera.on(CameraEvent.Ended(null))
         scope.cancel()
         super.onDestroy()
     }
