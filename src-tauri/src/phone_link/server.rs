@@ -15,7 +15,9 @@ use anyleap_proto::phone::{
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
-use anyleap_proto::video::{cap_cameras, CameraWant, CameraWire, CAMERA_PROTO};
+use anyleap_proto::video::{
+    cap_cameras, CameraWant, CameraWire, ScreenWant, CAMERA_PROTO, SCREEN_PROTO,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -127,22 +129,26 @@ const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the user has to tap "Start camera" on the phone.
 pub const CAMERA_TAP_WAIT: Duration = Duration::from_secs(60);
-/// How long telling the phone that the camera was stopped may hold things up.
-const CAMERA_END_WAIT: Duration = Duration::from_secs(1);
+/// How long the user has for the tap and then Android's own question (SPEC-43).
+pub const SCREEN_TAP_WAIT: Duration = Duration::from_secs(90);
+/// The waits before a lost camera or screen stream is asked for again.
+pub const RETRY_SECS: [u64; 4] = [2, 5, 10, 20];
+/// How long telling the phone that the camera or the screen was stopped may hold things up.
+const VIDEO_END_WAIT: Duration = Duration::from_secs(1);
 const MAX_CAMERA_LIST: usize = 256 * 1024;
 
-/// The camera's stream after the phone said yes. The video comes on `recv`; receipts go on
+/// The camera's or the screen's stream after the phone said yes. The video comes on `recv`; receipts go on
 /// `send`, which stays open. The permit is the stream's slot.
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
-pub struct CameraStream {
+pub struct VideoStream {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
     pub permit: OwnedSemaphorePermit,
 }
 
-/// Why the phone's camera did not start.
+/// Why the phone's camera or screen did not start. `message` speaks of the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CameraRefusal {
+pub enum VideoRefusal {
     TooOld,
     Offline,
     Declined,
@@ -151,7 +157,7 @@ pub enum CameraRefusal {
     Failed,
 }
 
-impl CameraRefusal {
+impl VideoRefusal {
     /// What happened and what to do, for the user.
     pub fn message(self) -> &'static str {
         match self {
@@ -309,7 +315,7 @@ impl LinkServer {
         &self,
         device_id: &str,
         want: CameraWant,
-    ) -> Result<CameraStream, CameraRefusal> {
+    ) -> Result<VideoStream, VideoRefusal> {
         self.open_camera_within(device_id, want, CAMERA_TAP_WAIT)
             .await
     }
@@ -320,59 +326,93 @@ impl LinkServer {
         device_id: &str,
         want: CameraWant,
         wait: Duration,
-    ) -> Result<CameraStream, CameraRefusal> {
-        self.speaks_camera(device_id)?;
-        let lost = |_| CameraRefusal::Offline;
+    ) -> Result<VideoStream, VideoRefusal> {
+        let head = FromPc::Camera { want };
+        self.open_video(device_id, head, CAMERA_PROTO, wait).await
+    }
+
+    /// Asks the phone to show its screen and waits for the tap and Android's question.
+    /// Dropping the future while it waits gives the request up, which the phone learns.
+    pub async fn open_screen(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let head = FromPc::Screen { want };
+        self.open_video(device_id, head, SCREEN_PROTO, SCREEN_TAP_WAIT)
+            .await
+    }
+
+    async fn open_video(
+        &self,
+        device_id: &str,
+        head: FromPc,
+        since: u32,
+        wait: Duration,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.speaks(device_id, since)?;
+        let lost = |_| VideoRefusal::Offline;
         // Both halves stay as they are: the PC's carries the receipts.
         let (permit, mut send, mut recv) = self.open_stream(device_id).await.map_err(lost)?;
-        write_frame(&mut send, &FromPc::Camera { want })
+        write_frame(&mut send, &head)
             .await
-            .map_err(|_| CameraRefusal::Offline)?;
+            .map_err(|_| VideoRefusal::Offline)?;
         let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
-            return Err(CameraRefusal::NobodyTapped);
+            return Err(VideoRefusal::NobodyTapped);
         };
         match answer {
-            Some(TransferAnswer::Bytes { .. }) => Ok(CameraStream { send, recv, permit }),
-            Some(TransferAnswer::NotAllowed) => Err(CameraRefusal::Declined),
-            Some(TransferAnswer::Busy) => Err(CameraRefusal::Busy),
-            None if !self.is_live(device_id) => Err(CameraRefusal::Offline),
-            _ => Err(CameraRefusal::Failed),
+            Some(TransferAnswer::Bytes { .. }) => Ok(VideoStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
+            None if !self.is_live(device_id) => Err(VideoRefusal::Offline),
+            _ => Err(VideoRefusal::Failed),
         }
     }
 
     /// The phone's cameras, for a phone whose Companion can stream one.
-    pub async fn camera_list(&self, device_id: &str) -> Result<Vec<CameraWire>, CameraRefusal> {
-        self.speaks_camera(device_id)?;
+    pub async fn camera_list(&self, device_id: &str) -> Result<Vec<CameraWire>, VideoRefusal> {
+        self.speaks(device_id, CAMERA_PROTO)?;
         let (answer, mut recv, _permit) = self
             .request(device_id, FromPc::Cameras {})
             .await
-            .map_err(|_| CameraRefusal::Offline)?;
+            .map_err(|_| VideoRefusal::Offline)?;
         let TransferAnswer::Bytes { .. } = answer else {
-            return Err(CameraRefusal::Failed);
+            return Err(VideoRefusal::Failed);
         };
         let bytes = timeout(REQUEST_WAIT, recv.read_to_end(MAX_CAMERA_LIST))
             .await
-            .map_err(|_| CameraRefusal::Failed)?
-            .map_err(|_| CameraRefusal::Failed)?;
+            .map_err(|_| VideoRefusal::Failed)?
+            .map_err(|_| VideoRefusal::Failed)?;
         serde_json::from_slice(&bytes)
             .map(cap_cameras)
-            .map_err(|_| CameraRefusal::Failed)
+            .map_err(|_| VideoRefusal::Failed)
     }
 
     /// The user stopped the camera on this PC. Best effort: a phone that does not answer
     /// ends its service by itself.
     #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
     pub async fn end_camera(&self, device_id: &str) {
-        if self.speaks_camera(device_id).is_ok() {
-            let end = self.request(device_id, FromPc::CameraEnd {});
-            let _ = timeout(CAMERA_END_WAIT, end).await;
+        self.end_video(device_id, FromPc::CameraEnd {}, CAMERA_PROTO)
+            .await;
+    }
+
+    /// The user closed the screen's window. Best effort, like `end_camera`.
+    pub async fn end_screen(&self, device_id: &str) {
+        self.end_video(device_id, FromPc::ScreenEnd {}, SCREEN_PROTO)
+            .await;
+    }
+
+    async fn end_video(&self, device_id: &str, head: FromPc, since: u32) {
+        if self.speaks(device_id, since).is_ok() {
+            let end = self.request(device_id, head);
+            let _ = timeout(VIDEO_END_WAIT, end).await;
         }
     }
 
-    fn speaks_camera(&self, device_id: &str) -> Result<(), CameraRefusal> {
+    fn speaks(&self, device_id: &str, since: u32) -> Result<(), VideoRefusal> {
         match self.peer_proto(device_id) {
-            None => Err(CameraRefusal::Offline),
-            Some(proto) if proto < CAMERA_PROTO => Err(CameraRefusal::TooOld),
+            None => Err(VideoRefusal::Offline),
+            Some(proto) if proto < since => Err(VideoRefusal::TooOld),
             Some(_) => Ok(()),
         }
     }

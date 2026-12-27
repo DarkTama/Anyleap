@@ -30,7 +30,7 @@ use super::link_stream::{LinkCameraSession, LinkRead};
 use super::mf_decoder::MfH264Decoder;
 use super::scrcpy_stream::{connect_error_is_fatal, ScrcpyCameraSession};
 use super::{link_end_is_final, tells_phone_on_stop, want_from_settings, CameraSource, LinkEnd};
-use crate::phone_link::server::CameraRefusal;
+use crate::phone_link::server::VideoRefusal;
 
 #[derive(Debug, Clone)]
 pub struct VcamTransformState {
@@ -534,7 +534,7 @@ fn run_pipeline_loop(
     let mut had_live_frame = false;
     let mut reconnect_attempts = 0u32;
     let mut last_preview_at = Instant::now() - Duration::from_secs(1);
-    const BACKOFF_SECS: [u64; 4] = [2, 5, 10, 20];
+    use crate::phone_link::server::RETRY_SECS as BACKOFF_SECS;
     let mut final_text = None;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -725,7 +725,7 @@ fn connect_link(
     first: bool,
     live_state: &Mutex<String>,
 ) -> Result<Option<LinkCameraSession>, LinkEnd> {
-    let server = link_server(app).ok_or(LinkEnd::Refused(CameraRefusal::Offline))?;
+    let server = link_server(app).ok_or(LinkEnd::Refused(VideoRefusal::Offline))?;
     let asked = Instant::now();
     // A phone that still runs its service answers at once; a longer wait is a wait for
     // the tap. At the first ask there is nothing else to show.

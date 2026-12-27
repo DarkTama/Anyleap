@@ -164,7 +164,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 ### Android Companion (`SPEC-35`, `ADR-0008`, `ADR-0009`)
 | Term | Meaning |
 |---|---|
-| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio on a phone `adb` reaches (or with the microphone, or on Windows 10), installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
+| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror (with control; a phone `adb` does not reach can be looked at with the View-only mirror, SPEC-43), Flex, Audio only, Camera Studio on a phone `adb` reaches (or with the microphone, or on Windows 10), installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
 | **Short code** | The first 20 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX-XXXX-XXXX`), compared on both screens when pairing. The phone sends a PIN only from the button "Codes match, pair", and asks the same after a QR scan before it connects. |
 | **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a QR token and a 6-digit PIN, both valid 120 s; one pairing per window (the first successful pairing closes it). |
@@ -193,6 +193,9 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 | **Camera request** | `FromPc::Camera`: the phone shows "Camera request from <PC>" and only the tap on **Start camera** opens the camera. The PC gives up after 60 s. |
 | **Camera session** | One per phone, from the tap until Stop, `CameraEnd`, unpairing, or 60 s after a broken stream. While it lasts the same PC replaces the stream without a tap and every other PC gets `Busy`. |
 | **Receipt** | The time stamp of the newest picture the PC has read, written back on the camera stream; the phone drops pictures while it is too far ahead. |
+| **View-only mirror** (SPEC-43) | The phone's screen in a PC window of its own over the phone link, to look at: no input, sound or recording. Offered in the Devices tab (**Show screen**, "View only") only for a connected phone `adb` does not reach, protocol 12. |
+| **Screen request** | `FromPc::Screen`: the phone shows "Screen request from <PC>"; only the tap on **Show screen** and then Android's own consent question start the capture. The PC gives up after 90 s. |
+| **Screen session** | One per phone, separate from the camera session, with the same rules (`data/CameraRules.kt`, `Session`). One consent is one projection with one virtual display for the whole session, waiting included; it ends on Stop, `ScreenEnd`, unpairing, 60 s after a broken stream, or when Android ends the projection (such as a lock). |
 | **Mixed setup** | The phone reads some Money apps and this PC others. A transfer between an app of each side cannot be matched (each side has only its own rows), so both sides count; the card says so and offers to add the PC-only apps to the phone. |
 
 ### Secure Content and Screen-Wake (`SPEC-29`)

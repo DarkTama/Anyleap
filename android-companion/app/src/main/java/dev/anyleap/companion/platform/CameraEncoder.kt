@@ -18,7 +18,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Range
 import android.view.Surface
-import dev.anyleap.companion.data.CameraEvent
+import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.Lens
 import dev.anyleap.companion.data.PacketWriter
 import dev.anyleap.companion.data.chooseFps
@@ -63,7 +63,7 @@ class CameraEncoder(
     private val want: CameraWant,
     private val gen: Int,
     private val handler: Handler,
-    private val on: (CameraEvent) -> Unit,
+    private val on: (SessionEvent<CameraWant>) -> Unit,
 ) {
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
@@ -84,7 +84,7 @@ class CameraEncoder(
             Log.i(CAMERA_TAG, "open failed ${e.javaClass.simpleName}")
             val inUse = e is CameraAccessException && (e.reason == CameraAccessException.CAMERA_IN_USE ||
                 e.reason == CameraAccessException.MAX_CAMERAS_IN_USE)
-            on(CameraEvent.OpenFailed(gen, inUse))
+            on(SessionEvent.OpenFailed(gen, inUse))
         }
     }
 
@@ -104,7 +104,7 @@ class CameraEncoder(
         }
         val pipe = ParcelFileDescriptor.createPipe()
         readEnd = pipe[0]
-        writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]), { handler.post { on(CameraEvent.Broke(gen)) } })
+        writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]), { handler.post { on(SessionEvent.Broke(gen)) } })
         encoder.setCallback(output, handler)
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val input = encoder.createInputSurface().also { surface = it }
@@ -129,12 +129,12 @@ class CameraEncoder(
                         if (closed) return
                         attempt {
                             session.setRepeatingRequest(request, null, handler)
-                            on(CameraEvent.Opened(gen))
+                            on(SessionEvent.Opened(gen))
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (!closed) on(CameraEvent.OpenFailed(gen, false))
+                        if (!closed) on(SessionEvent.OpenFailed(gen, false))
                     }
                 }
                 d.createCaptureSession(
@@ -152,13 +152,13 @@ class CameraEncoder(
         override fun onDisconnected(d: CameraDevice) {
             d.close()
             Log.i(CAMERA_TAG, "camera taken")
-            if (!closed) on(CameraEvent.Lost(gen))
+            if (!closed) on(SessionEvent.Lost(gen))
         }
 
         override fun onError(d: CameraDevice, error: Int) {
             d.close()
             Log.i(CAMERA_TAG, "camera error $error")
-            if (!closed) on(CameraEvent.OpenFailed(gen, error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE))
+            if (!closed) on(SessionEvent.OpenFailed(gen, error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE))
         }
     }
 
@@ -168,7 +168,7 @@ class CameraEncoder(
             block()
         } catch (e: Exception) {
             Log.i(CAMERA_TAG, "setup failed ${e.javaClass.simpleName}")
-            if (!closed) on(CameraEvent.OpenFailed(gen, false))
+            if (!closed) on(SessionEvent.OpenFailed(gen, false))
         }
     }
 
@@ -199,7 +199,7 @@ class CameraEncoder(
 
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
             Log.i(CAMERA_TAG, "encoder error ${e.errorCode}")
-            if (!closed) on(CameraEvent.OpenFailed(gen, false))
+            if (!closed) on(SessionEvent.OpenFailed(gen, false))
         }
     }
 

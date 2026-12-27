@@ -18,7 +18,7 @@ use crate::commands::CameraSettings;
 use crate::commands::SessionInfo;
 use crate::device_identity::DeviceInfo;
 use crate::phone_link::linking::{companion_serial, SERIAL_PREFIX};
-use crate::phone_link::server::CameraRefusal;
+use crate::phone_link::server::VideoRefusal;
 use anyleap_proto::video::CameraWant;
 
 pub const WIN11_MIN_BUILD: u32 = 22000;
@@ -271,7 +271,7 @@ pub enum CameraSource {
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkEnd {
-    Refused(CameraRefusal),
+    Refused(VideoRefusal),
     Clean,
     Lost,
 }
@@ -280,7 +280,7 @@ pub enum LinkEnd {
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
 pub fn link_end_is_final(end: LinkEnd, had_picture: bool) -> Option<&'static str> {
     match end {
-        LinkEnd::Refused(CameraRefusal::Offline) | LinkEnd::Lost if had_picture => None,
+        LinkEnd::Refused(VideoRefusal::Offline) | LinkEnd::Lost if had_picture => None,
         LinkEnd::Refused(why) => Some(why.message()),
         LinkEnd::Clean => Some("The camera was stopped on the phone, or another app took it."),
         LinkEnd::Lost => {
@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_refusal_and_a_clean_end_are_final_and_a_lost_link_is_not() {
-        use CameraRefusal::*;
+        use VideoRefusal::*;
         for why in [TooOld, Declined, NobodyTapped, Busy, Failed] {
             for had in [false, true] {
                 assert_eq!(

@@ -1,6 +1,6 @@
 //! The camera over the real server on loopback (SPEC-42): a raw stand-in phone answers the
 //! PC's requests.
-use super::server::{CameraRefusal, CameraStream, CAMERA_TAP_WAIT};
+use super::server::{VideoRefusal, VideoStream, CAMERA_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
 use anyleap_proto::framing::write_frame;
 use anyleap_proto::transfer::{self, FromPc, TransferAnswer};
@@ -43,16 +43,13 @@ pub(super) fn video() -> TransferAnswer {
     }
 }
 
-fn open(
-    rig: &Rig,
-    device_id: &str,
-) -> tokio::task::JoinHandle<Result<CameraStream, CameraRefusal>> {
+fn open(rig: &Rig, device_id: &str) -> tokio::task::JoinHandle<Result<VideoStream, VideoRefusal>> {
     let (server, id) = (Arc::clone(&rig.server), device_id.to_string());
     tokio::spawn(async move { server.open_camera(&id, want()).await })
 }
 
 /// What the PC makes of this answer of the phone.
-async fn refused_with(answer: TransferAnswer) -> CameraRefusal {
+async fn refused_with(answer: TransferAnswer) -> VideoRefusal {
     let rig = rig().await;
     let phone = phone(&rig, CAMERA_PROTO).await;
     let opening = open(&rig, &phone.device_id);
@@ -89,23 +86,20 @@ async fn a_tap_opens_the_stream_and_the_pcs_half_stays_open() {
 async fn a_declined_camera_is_declined() {
     assert_eq!(
         refused_with(TransferAnswer::NotAllowed).await,
-        CameraRefusal::Declined
+        VideoRefusal::Declined
     );
 }
 
 #[tokio::test]
 async fn a_camera_in_use_is_busy() {
-    assert_eq!(
-        refused_with(TransferAnswer::Busy).await,
-        CameraRefusal::Busy
-    );
+    assert_eq!(refused_with(TransferAnswer::Busy).await, VideoRefusal::Busy);
 }
 
 #[tokio::test]
 async fn any_other_answer_is_failed() {
     assert_eq!(
         refused_with(TransferAnswer::Failed).await,
-        CameraRefusal::Failed
+        VideoRefusal::Failed
     );
 }
 
@@ -114,7 +108,7 @@ async fn an_older_companion_is_sent_nothing() {
     let rig = rig().await;
     let phone = phone(&rig, CAMERA_PROTO - 1).await;
     let got = rig.server.open_camera(&phone.device_id, want()).await;
-    assert_eq!(got.err(), Some(CameraRefusal::TooOld));
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
     assert!(timeout(Duration::from_millis(500), phone.conn.accept_bi())
         .await
         .is_err());
@@ -124,7 +118,7 @@ async fn an_older_companion_is_sent_nothing() {
 async fn a_phone_that_is_not_there_is_offline() {
     let rig = rig().await;
     let got = rig.server.open_camera("nobody", want()).await;
-    assert_eq!(got.err(), Some(CameraRefusal::Offline));
+    assert_eq!(got.err(), Some(VideoRefusal::Offline));
 }
 
 #[tokio::test]
@@ -135,7 +129,7 @@ async fn a_link_lost_while_waiting_is_offline() {
     let (_, _send, _recv) = asked(&phone).await;
     phone.conn.close(0u32.into(), b"gone");
     let got = timeout(WAIT, opening).await.unwrap().unwrap();
-    assert_eq!(got.err(), Some(CameraRefusal::Offline));
+    assert_eq!(got.err(), Some(VideoRefusal::Offline));
 }
 
 #[tokio::test]
@@ -150,7 +144,7 @@ async fn nobody_tapping_ends_the_wait_and_the_phone_learns_it() {
     });
     let (_, send, _recv) = asked(&phone).await;
     let got = timeout(WAIT, opening).await.unwrap().unwrap();
-    assert_eq!(got.err(), Some(CameraRefusal::NobodyTapped));
+    assert_eq!(got.err(), Some(VideoRefusal::NobodyTapped));
     // This takes the notification away.
     timeout(WAIT, send.stopped()).await.unwrap().unwrap();
 }
@@ -362,6 +356,6 @@ mod stream {
         let (_, mut send, _recv) = asked(&phone).await;
         write_frame(&mut send, &TransferAnswer::Busy).await.unwrap();
         let got = timeout(WAIT, connecting).await.unwrap().unwrap();
-        assert_eq!(got.err(), Some(LinkEnd::Refused(CameraRefusal::Busy)));
+        assert_eq!(got.err(), Some(LinkEnd::Refused(VideoRefusal::Busy)));
     }
 }

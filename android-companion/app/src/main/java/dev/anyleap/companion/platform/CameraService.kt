@@ -20,8 +20,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.R
-import dev.anyleap.companion.data.CameraEvent
-import dev.anyleap.companion.data.CameraState
+import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.ui.camera.CameraPermissionActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +71,9 @@ class CameraNotices(private val context: Context) {
             .setSmallIcon(R.drawable.ic_alert)
             .setContentTitle("Camera request from $name")
             .setContentText("Start it only if you asked on that PC.")
+            // While the screen is shared Android 15 and newer hides a private notice, its buttons
+            // too: the camera could then not be started.
+            .setVisibility(if (screenShared()) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             // Android 12 and newer: the phone has to be unlocked to start the camera.
             .addAction(NotificationCompat.Action.Builder(0, "Start camera", start).setAuthenticationRequired(true).build())
@@ -84,6 +87,9 @@ class CameraNotices(private val context: Context) {
             Log.i(CAMERA_TAG, "question not shown")
         }
     }
+
+    private fun screenShared() = (context.applicationContext as CompanionApp).screen.state.value
+        .let { it is SessionState.Running || it is SessionState.Waiting }
 
     fun cancelAsk() = manager.cancel(ASK_ID)
 
@@ -110,15 +116,15 @@ class CameraActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val camera = (context.applicationContext as CompanionApp).camera
         when (intent.action) {
-            ACTION_STOP -> camera.on(CameraEvent.Stop)
+            ACTION_STOP -> camera.on(SessionEvent.Stop)
             ACTION_DECLINE -> camera.on(
-                CameraEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
+                SessionEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )
         }
     }
 }
 
-private val CameraState.inSession get() = this is CameraState.Running || this is CameraState.Waiting
+private val SessionState<*>.inSession get() = this is SessionState.Running || this is SessionState.Waiting
 
 /**
  * Lives from the tap on **Start camera** until the session ends, waiting included: Android lets
@@ -140,7 +146,7 @@ class CameraService : Service() {
             return START_NOT_STICKY
         }
         val pc = intent?.getStringExtra(EXTRA_PC)
-        if (pc != null) camera.on(CameraEvent.Tapped(pc, intent.getIntExtra(EXTRA_TOKEN, 0)))
+        if (pc != null) camera.on(SessionEvent.Tapped(pc, intent.getIntExtra(EXTRA_TOKEN, 0)))
         if (!camera.state.value.inSession) {
             Log.i(CAMERA_TAG, "tap for nothing")
             end()
@@ -157,12 +163,12 @@ class CameraService : Service() {
     private fun notice(): Notification {
         val state = camera.state.value
         val name = when (state) {
-            is CameraState.Running -> camera.name(state.pcId)
-            is CameraState.Waiting -> camera.name(state.pcId)
-            is CameraState.Asking -> camera.name(state.pcId)
-            CameraState.Idle -> "a paired PC"
+            is SessionState.Running -> camera.name(state.pcId)
+            is SessionState.Waiting -> camera.name(state.pcId)
+            is SessionState.Asking -> camera.name(state.pcId)
+            SessionState.Idle -> "a paired PC"
         }
-        return notices.inUse(name, state is CameraState.Waiting)
+        return notices.inUse(name, state is SessionState.Waiting)
     }
 
     private fun foreground(): Boolean = try {
@@ -173,7 +179,7 @@ class CameraService : Service() {
     } catch (e: Exception) {
         // Android 14 refuses without the camera permission.
         Log.w(CAMERA_TAG, "foreground refused ${e.javaClass.simpleName}")
-        camera.on(CameraEvent.Ended(null))
+        camera.on(SessionEvent.Ended(null))
         false
     }
 
@@ -188,7 +194,7 @@ class CameraService : Service() {
     override fun onDestroy() {
         scope.cancel()
         // The system ended it: the camera goes too. A new question is left alone.
-        if (camera.state.value.inSession) camera.on(CameraEvent.Ended(null))
+        if (camera.state.value.inSession) camera.on(SessionEvent.Ended(null))
         super.onDestroy()
     }
 

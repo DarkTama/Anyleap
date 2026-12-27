@@ -29,7 +29,7 @@
 | 3 | Money on the phone and per-PC sync | shipped | v1.4.0 (#154) | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
 | 4 | Media and sharing | shipped | v1.4.0 (#154) | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
 | 5 | Cutover and final PR | shipped | v1.4.0 (#154) | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
-| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | in-progress | — | Order in `docs/QUEUE.md`, items 15–19. Money by hand (SPEC-41) and the camera (SPEC-42) implemented, not in a release |
+| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | in-progress | — | Order in `docs/QUEUE.md`, items 15–19. Money by hand (SPEC-41), the camera (SPEC-42) and the view-only mirror (SPEC-43) implemented, not in a release |
 
 ## Checklists
 
@@ -305,7 +305,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] `Camera2` / `MediaCodec` H.264 stream to the PC's virtual camera pipeline (SPEC-42, 2026-12-27, not yet released): protocol 11, the PC end, the Companion's camera. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
   - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section M
 - [x] One PC at a time: the phone holds one camera session and answers another PC `Busy` (unit tests; two PCs not walked)
-- [ ] Optional view-only `MediaProjection` mirror
+- [x] View-only `MediaProjection` mirror (SPEC-43, 2026-12-27, not yet released): protocol 12, the PC window, the Companion's screen session. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
+  - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section N
 - [x] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25), as SPEC-41 (2026-12-27, not yet released): add, edit and delete with a note, rows marked as added by hand, deletions reach the PCs. No warning about a similar row (SPEC-41 §7.3)
   - [ ] (unverified) Real phone and PC on a backed-up book; the PC page walked in the app; the screen reader on the phone's sheet
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB

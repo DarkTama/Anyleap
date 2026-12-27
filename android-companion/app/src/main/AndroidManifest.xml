@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- A PC's camera session, after the user's tap (SPEC-42). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- The screen for a PC, after the user's tap and Android's own consent (SPEC-43). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -116,6 +118,20 @@
             android:theme="@style/Theme.AnyLeap.Sheet"
             android:excludeFromRecents="true"
             android:taskAffinity="" />
+
+        <!-- The screen for a PC (SPEC-43). None is exported, for the same reason. -->
+        <service
+            android:name=".platform.ScreenService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+        <receiver android:name=".platform.ScreenActionReceiver" android:exported="false" />
+        <activity
+            android:name=".ui.screen.ScreenConsentActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AnyLeap.Sheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
 
         <!-- Not exported: only the system delivers the boot and update broadcasts here. -->
         <receiver android:name=".platform.BootReceiver" android:exported="false">

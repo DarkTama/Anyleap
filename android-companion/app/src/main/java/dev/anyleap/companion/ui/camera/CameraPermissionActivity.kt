@@ -33,8 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import dev.anyleap.companion.CompanionApp
-import dev.anyleap.companion.data.CameraEvent
-import dev.anyleap.companion.data.CameraState
+import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.platform.CameraService
 import dev.anyleap.companion.platform.EXTRA_PC
 import dev.anyleap.companion.platform.EXTRA_TOKEN
@@ -58,7 +58,7 @@ class CameraPermissionActivity : ComponentActivity() {
         if (!granted) refused = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
     }
 
-    private fun asking() = camera.state.value.let { it is CameraState.Asking && it.pcId == pcId && it.token == token }
+    private fun asking() = camera.state.value.let { it is SessionState.Asking && it.pcId == pcId && it.token == token }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -97,7 +97,7 @@ class CameraPermissionActivity : ComponentActivity() {
     }
 
     private fun decline() {
-        camera.on(CameraEvent.Declined(pcId, token))
+        camera.on(SessionEvent.Declined(pcId, token))
         finish()
     }
 

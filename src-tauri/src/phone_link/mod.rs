@@ -16,6 +16,9 @@ pub mod money;
 pub mod money_sources;
 pub mod notifs;
 pub mod pairing;
+pub mod screen;
+#[cfg(test)]
+mod screen_tests;
 pub mod server;
 pub mod settings;
 pub mod store;
@@ -42,6 +45,7 @@ use anyleap_proto::phone::{
     AdbTransport, DataRulesWire, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload,
     PHONE_LINK_PORT, PHONE_PROTO_VERSION,
 };
+use anyleap_proto::video::{CAMERA_PROTO, SCREEN_PROTO};
 use linking::{companion_serial, CompanionInfo, CompanionPhone, LinkQuestion};
 use pairing::PairingWindow;
 use serde::Serialize;
@@ -680,11 +684,11 @@ impl PhoneLink {
     pub(crate) fn companion_phones(&self) -> Vec<CompanionPhone> {
         let listed = self.phones();
         let server = self.server();
-        let camera = |id: &str| {
+        let speaks = |id: &str, since: u32| {
             server
                 .as_ref()
                 .and_then(|s| s.peer_proto(id))
-                .is_some_and(|proto| proto >= anyleap_proto::video::CAMERA_PROTO)
+                .is_some_and(|proto| proto >= since)
         };
         let live = self.live.lock().unwrap();
         listed
@@ -704,7 +708,8 @@ impl PhoneLink {
                         debug,
                         foreign_adb: debug.is_some_and(|d| d.foreign),
                         link_question: live.questions.get(&phone.device_id).cloned(),
-                        camera: connected && camera(&phone.device_id),
+                        camera: connected && speaks(&phone.device_id, CAMERA_PROTO),
+                        screen: connected && speaks(&phone.device_id, SCREEN_PROTO),
                         rules: state.and_then(|s| s.rules),
                     },
                     record: phone,

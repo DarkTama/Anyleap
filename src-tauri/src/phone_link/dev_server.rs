@@ -20,10 +20,11 @@
 //! file `ask` in the printed folder are run, one task each, against the first connected phone
 //! (`list|<known>`, `thumb|<id>|<px>`, `orig|<id>`, `icon|<package or first>|<px>`,
 //! `send|<path>|<name>|<mime>|<batch>|<index>|<count>|<cut after n bytes, or 0>`,
-//! `cams`, `camend`, `cam|<facing>|<WxH>|<fps>|<torch 0 or 1>|<seconds>|<read delay ms>`).
-//! `cam` waits for the tap, saves the video as `ask-out/<n>.h264` and counts its packets. Only
+//! `cams`, `camend`, `cam|<facing>|<WxH>|<fps>|<torch 0 or 1>|<seconds>|<read delay ms>`,
+//! `screenend`, `screen|<max side>|<fps>|<seconds>|<read delay ms>`).
+//! `cam` and `screen` wait for the tap, save the video as `ask-out/<n>.h264` and counts its packets. Only
 //! counts, sizes and answer names are printed; what came back is saved under `ask-out/`.
-use super::server::{CameraStream, ServerEvent};
+use super::server::{ServerEvent, VideoStream};
 use super::streams::PhoneStream;
 use super::PhoneLink;
 use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
@@ -32,7 +33,7 @@ use anyleap_proto::money::types::{TransactionRetention, TxClassification};
 use anyleap_proto::transfer::{
     self, Cancel, FromPc, FromPhone, MediaItemWire, TransferAnswer, TransferState,
 };
-use anyleap_proto::video::{read_packet, CameraWant, Receipts};
+use anyleap_proto::video::{read_packet, CameraWant, Receipts, ScreenWant};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -462,13 +463,30 @@ async fn ask(
             say(format!("tapped ms={}", started.elapsed().as_millis()));
             film(camera, num(5), num(6), &out.join(format!("{n}.h264")), say).await;
         }
+        "screenend" => {
+            server.end_screen(&device).await;
+            say("sent".into());
+        }
+        "screen" => {
+            let want = ScreenWant {
+                max_side: num(1) as u32,
+                fps: num(2) as u32,
+                bit_rate: super::screen::WANT.bit_rate,
+            };
+            let screen = match server.open_screen(&device, want).await {
+                Ok(screen) => screen,
+                Err(e) => return say(format!("error={e:?} ms={}", started.elapsed().as_millis())),
+            };
+            say(format!("tapped ms={}", started.elapsed().as_millis()));
+            film(screen, num(3), num(4), &out.join(format!("{n}.h264")), say).await;
+        }
         other => say(format!("unknown command {}", other.len())),
     }
 }
 
-/// Reads the camera for `seconds`, `delay` milliseconds after each packet, and saves it.
+/// Reads the camera or the screen for `seconds`, `delay` milliseconds after each packet, and saves it.
 async fn film(
-    camera: CameraStream,
+    camera: VideoStream,
     seconds: u64,
     delay: u64,
     path: &std::path::Path,

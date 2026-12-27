@@ -1,0 +1,441 @@
+//! The screen's session (SPEC-43): its states and retry times without a phone, on a paused
+//! clock, then over the real server on loopback with a stand-in phone.
+use super::camera_tests::{asked, video, WAIT};
+use super::screen::{play, session, Lookup, Played, Screens, Sink, WANT};
+use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
+use super::streams_tests::{phone, rig, Phone, Rig};
+use anyleap_proto::framing::write_frame;
+use anyleap_proto::transfer::{FromPc, TransferAnswer};
+use anyleap_proto::video::{serve_video, SCREEN_PROTO};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::ipc::InvokeResponseBody;
+use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
+use tokio::time::{timeout, Instant};
+
+const STOPPED: &str =
+    "The screen is no longer shared. It was stopped on the phone, or the phone was locked.";
+const LOST: &str = "The connection to the phone was lost. Check that it is on the same Wi-Fi as this PC, then ask again.";
+
+#[derive(Debug, PartialEq)]
+enum Out {
+    State(String, Option<String>),
+    Packet(Vec<u8>),
+}
+
+fn sink() -> (Sink, mpsc::UnboundedReceiver<Out>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let sink: Sink = Arc::new(move |body| {
+        let out = match body {
+            InvokeResponseBody::Raw(bytes) => Out::Packet(bytes),
+            InvokeResponseBody::Json(json) => {
+                let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                Out::State(
+                    v["state"].as_str().unwrap().into(),
+                    v["why"].as_str().map(Into::into),
+                )
+            }
+        };
+        let _ = tx.send(out);
+    });
+    (sink, rx)
+}
+
+fn state(name: &str) -> Out {
+    Out::State(name.into(), None)
+}
+
+fn ended(why: &str) -> Out {
+    Out::State("ended".into(), Some(why.into()))
+}
+
+fn drain(rx: &mut mpsc::UnboundedReceiver<Out>) -> Vec<Out> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// What one request to a pretend phone gives.
+#[derive(Clone, Copy)]
+enum Try {
+    Yes(Played),
+    No(VideoRefusal),
+    Silent,
+}
+
+/// Runs a session against these answers, one per request. Returns what the window was told
+/// and when each request came, from the first.
+async fn run(tries: &[Try]) -> (Vec<Out>, Vec<u64>, u64) {
+    let (sink, mut rx) = sink();
+    let left = Mutex::new(tries.iter().copied().collect::<VecDeque<_>>());
+    let at = Mutex::new(Vec::new());
+    let start = Instant::now();
+    let open = || {
+        at.lock().unwrap().push(start.elapsed().as_secs());
+        let next = left.lock().unwrap().pop_front().expect("no more requests");
+        async move {
+            match next {
+                Try::Yes(played) => Ok(played),
+                Try::No(why) => Err(why),
+                Try::Silent => std::future::pending().await,
+            }
+        }
+    };
+    session(&sink, open, |played| async move { played }).await;
+    let at = at.into_inner().unwrap();
+    (drain(&mut rx), at, start.elapsed().as_secs())
+}
+
+const LOSS: Try = Try::Yes(Played::Lost { pictures: true });
+const OFFLINE: Try = Try::No(VideoRefusal::Offline);
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_end_is_final() {
+    let (told, at, _) = run(&[Try::Yes(Played::Clean)]).await;
+    assert_eq!(told, [state("asking"), state("live"), ended(STOPPED)]);
+    assert_eq!(at, [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_refusal_says_what_happened() {
+    for (why, text) in [
+        (VideoRefusal::TooOld, "Update the Companion on the phone to see its screen."),
+        (VideoRefusal::Offline, "The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC."),
+        (VideoRefusal::Declined, "It was declined on the phone. To see the screen, ask again, tap Show screen on the phone and agree to Android's question."),
+        (VideoRefusal::NobodyTapped, "Nobody answered on the phone in time. Ask again, then tap the notification on the phone and agree to Android's question."),
+        (VideoRefusal::Busy, "Another computer is seeing this phone's screen. Stop it there, then ask again."),
+        (VideoRefusal::Failed, "The phone could not show its screen. Open AnyLeap Companion on the phone, then ask again."),
+    ] {
+        let (told, at, _) = run(&[Try::No(why)]).await;
+        assert_eq!(told, [state("asking"), ended(text)], "{why:?}");
+        assert_eq!(at, [0], "{why:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_stream_is_asked_for_again_four_times() {
+    let (told, at, _) = run(&[LOSS, OFFLINE, OFFLINE, OFFLINE, OFFLINE]).await;
+    assert_eq!(at, [0, 2, 7, 17, 37]);
+    // Never "asking" again: a retry puts no question on the phone.
+    assert_eq!(
+        told,
+        [state("asking"), state("live"), state("lost"), ended(LOST)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_ends_55_seconds_after_the_loss() {
+    // The first retry hangs: it is given up, which takes any question off the phone.
+    let (told, at, seconds) = run(&[LOSS, Try::Silent]).await;
+    assert_eq!(at, [0, 2]);
+    assert_eq!(seconds, 55);
+    assert_eq!(told.last(), Some(&ended(LOST)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_came_back_starts_the_waits_over() {
+    let (told, at, _) = run(&[LOSS, OFFLINE, LOSS, Try::Yes(Played::Clean)]).await;
+    assert_eq!(at, [0, 2, 7, 9]);
+    assert_eq!(
+        told,
+        [
+            state("asking"),
+            state("live"),
+            state("lost"),
+            state("live"),
+            state("lost"),
+            state("live"),
+            ended(STOPPED)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_came_back_without_a_picture_does_not() {
+    let empty = Try::Yes(Played::Lost { pictures: false });
+    let (_, at, _) = run(&[LOSS, empty, empty, empty, empty]).await;
+    assert_eq!(at, [0, 2, 7, 17, 37]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_is_refused_is_final() {
+    let (told, at, _) = run(&[LOSS, Try::No(VideoRefusal::Declined)]).await;
+    assert_eq!(at, [0, 2]);
+    assert!(
+        matches!(told.last(), Some(Out::State(s, Some(why))) if s == "ended" && why.starts_with("It was declined"))
+    );
+}
+
+/// One packet as the phone sends it.
+fn packet(key: bool, pts_us: u64, payload: &[u8]) -> Vec<u8> {
+    let flags = if key { 1u64 << 61 } else { 0 };
+    let mut out = (pts_us | flags).to_be_bytes().to_vec();
+    out.extend((payload.len() as u32).to_be_bytes());
+    out.extend(payload);
+    out
+}
+
+/// What the window gets of it: the same without the length.
+fn on_channel(key: bool, pts_us: u64, payload: &[u8]) -> Out {
+    let mut p = packet(key, pts_us, payload);
+    p.drain(8..12);
+    Out::Packet(p)
+}
+
+/// A phone with its screen off sends nothing, and that is no loss.
+#[tokio::test(start_paused = true)]
+async fn a_minute_of_silence_is_not_a_loss() {
+    let (sink, mut rx) = sink();
+    let (mut phone, recv) = tokio::io::duplex(1024);
+    let playing = play(recv, &sink, |_| ());
+    let app = async {
+        phone.write_all(&packet(true, 1, b"a")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        phone.write_all(&packet(false, 2, b"b")).await.unwrap();
+        drop(phone);
+    };
+    let (played, ()) = tokio::join!(playing, app);
+    assert_eq!(played, Played::Clean);
+    assert_eq!(
+        drain(&mut rx),
+        [on_channel(true, 1, b"a"), on_channel(false, 2, b"b")]
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_breaks_off_is_a_loss() {
+    let (sink, _rx) = sink();
+    let half = &packet(true, 1, b"abc")[..14];
+    assert_eq!(
+        play(half, &sink, |_| ()).await,
+        Played::Lost { pictures: false }
+    );
+    let mut one = packet(true, 1, b"a");
+    one.extend(&packet(false, 2, b"abc")[..14]);
+    assert_eq!(
+        play(&one[..], &sink, |_| ()).await,
+        Played::Lost { pictures: true }
+    );
+}
+
+// Over the real server.
+
+fn lookup(rig: &Rig) -> Lookup {
+    let server = Arc::clone(&rig.server);
+    Arc::new(move || Some(Arc::clone(&server)))
+}
+
+async fn next(rx: &mut mpsc::UnboundedReceiver<Out>) -> Out {
+    timeout(WAIT, rx.recv()).await.expect("in time").unwrap()
+}
+
+/// A session up to the phone's yes: the phone's halves of the stream.
+async fn started(
+    screens: &Screens,
+    rig: &Rig,
+    phone: &Phone,
+) -> (
+    mpsc::UnboundedReceiver<Out>,
+    quinn::SendStream,
+    quinn::RecvStream,
+) {
+    let (sink, mut rx) = sink();
+    screens.start(&phone.device_id, lookup(rig), sink);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    let (head, send, recv) = asked(phone).await;
+    assert_eq!(head, FromPc::Screen { want: WANT });
+    (rx, send, recv)
+}
+
+async fn nothing_more(phone: &Phone) {
+    assert!(timeout(Duration::from_millis(500), phone.conn.accept_bi())
+        .await
+        .is_err());
+}
+
+#[test]
+fn the_pc_asks_for_1600_at_60() {
+    assert_eq!(
+        (WANT.max_side, WANT.fps, WANT.bit_rate),
+        (1600, 60, 8_000_000)
+    );
+    assert_eq!(SCREEN_TAP_WAIT, Duration::from_secs(90));
+}
+
+#[tokio::test]
+async fn an_older_companion_is_not_asked() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO - 1).await;
+    let got = rig.server.open_screen(&phone.device_id, WANT).await;
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
+    rig.server.end_screen(&phone.device_id).await;
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn packets_reach_the_window_and_what_it_took_reaches_the_phone() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, mut recv) = started(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.write_all(&packet(true, 7, b"key")).await.unwrap();
+    assert_eq!(next(&mut rx).await, on_channel(true, 7, b"key"));
+    screens.taken(&phone.device_id, 7);
+    let mut receipt = [0u8; 8];
+    timeout(WAIT, recv.read_exact(&mut receipt))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u64::from_be_bytes(receipt), 7);
+}
+
+#[tokio::test]
+async fn closing_while_asking_only_gives_the_request_up() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (_rx, send, _recv) = started(&screens, &rig, &phone).await;
+    screens.stop(&phone.device_id);
+    // This takes the question off the phone.
+    let stopped = timeout(WAIT, send.stopped()).await.unwrap().unwrap();
+    assert!(stopped.is_some());
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn closing_while_live_tells_the_phone() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = started(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    screens.stop(&phone.device_id);
+    let (head, _send, _r) = asked(&phone).await;
+    assert_eq!(head, FromPc::ScreenEnd {});
+    assert!(timeout(WAIT, send.stopped()).await.unwrap().is_ok());
+    // A phone that does not answer costs a second.
+    timeout(Duration::from_secs(2), screens.stop_all())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_apps_exit_tells_the_phone_before_it_returns() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = started(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    let answer = async {
+        let (head, mut send, _r) = asked(&phone).await;
+        assert_eq!(head, FromPc::ScreenEnd {});
+        write_frame(&mut send, &TransferAnswer::Saved)
+            .await
+            .unwrap();
+        let _ = send.finish();
+    };
+    timeout(WAIT, async { tokio::join!(screens.stop_all(), answer) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_second_start_replaces_the_first_without_ending_the_phones_session() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = started(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    // The next request is the new stream, not "the window was closed".
+    let (_rx, _send2, _recv2) = started(&screens, &rig, &phone).await;
+    assert!(timeout(WAIT, send.stopped()).await.unwrap().is_ok());
+}
+
+/// A session with 500 ms of patience that has been given one picture.
+async fn with_a_picture(
+    rig: &Rig,
+    phone: &Phone,
+) -> (Screens, mpsc::UnboundedReceiver<Out>, quinn::SendStream) {
+    let screens = Screens::with_patience(Duration::from_millis(500));
+    let (mut rx, mut send, _recv) = started(&screens, rig, phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.write_all(&packet(true, 7, b"key")).await.unwrap();
+    assert_eq!(next(&mut rx).await, on_channel(true, 7, b"key"));
+    (screens, rx, send)
+}
+
+/// The phone keeps its screen on for a window: one that hangs must not hold it for ever.
+#[tokio::test]
+async fn a_window_that_hangs_ends_the_session_on_the_phone() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let (_screens, mut rx, _send) = with_a_picture(&rig, &phone).await;
+    let Out::State(name, Some(_)) = next(&mut rx).await else {
+        panic!("no reason")
+    };
+    assert_eq!(name, "ended");
+    assert_eq!(asked(&phone).await.0, FromPc::ScreenEnd {});
+}
+
+/// Silence is no reason: a phone with its screen off sends nothing to take.
+#[tokio::test]
+async fn a_window_that_took_everything_may_be_silent() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let (screens, mut rx, _send) = with_a_picture(&rig, &phone).await;
+    screens.taken(&phone.device_id, 7);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(drain(&mut rx), []);
+    nothing_more(&phone).await;
+}
+
+/// Ten pictures a second of real time into the phone's pipe, a key frame every second one.
+async fn record(pipe: &mut DuplexStream, from: Instant, pictures: std::ops::Range<u64>) {
+    for i in pictures {
+        tokio::time::sleep_until(from + Duration::from_millis(i * 100)).await;
+        let pts = 1_000_000 + i * 100_000;
+        pipe.write_all(&packet(i % 2 == 0, pts, &[5; 2000]))
+            .await
+            .unwrap();
+    }
+}
+
+fn pts_of(out: &Out) -> (bool, u64) {
+    let Out::Packet(p) = out else {
+        panic!("{out:?}")
+    };
+    let flags = u64::from_be_bytes(p[..8].try_into().unwrap());
+    (flags & (1 << 61) != 0, flags & !(3 << 61))
+}
+
+#[tokio::test]
+async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
+    let rig = rig().await;
+    let phone = phone(&rig, SCREEN_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, send, recv) = started(&screens, &rig, &phone).await;
+    let (mut pipe, body) = tokio::io::duplex(64 * 1024);
+    let serving = tokio::spawn(serve_video(send, recv, body));
+    assert_eq!(next(&mut rx).await, state("live"));
+    let start = Instant::now();
+    record(&mut pipe, start, 0..25).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = drain(&mut rx);
+    let (_, first) = pts_of(&waiting[0]);
+    let (_, last) = pts_of(waiting.last().unwrap());
+    assert!(last - first <= 800_000, "{}", last - first);
+    // It takes what it has: the next one is a key frame of now.
+    screens.taken(&phone.device_id, last);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = async { record(&mut pipe, start, 32..40).await };
+    let (got, ()) = tokio::join!(next(&mut rx), after);
+    let (key, pts) = pts_of(&got);
+    assert!(key && pts >= 4_200_000, "{key} {pts}");
+    serving.abort();
+}

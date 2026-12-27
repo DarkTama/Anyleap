@@ -1,6 +1,6 @@
 # SPEC-42: Camera over the Companion
 
-Status: Implemented (2026-12-27), not in a release, no test with a real phone. In v2 (QUEUE item 18, first half). Implements SPEC-35 §4.4 for the camera and extends SPEC-32. The view-only mirror gets its own spec: screen capture asks for consent at every start and ends when the phone is locked.
+Status: Implemented (2026-12-27), not in a release, no test with a real phone. In v2 (QUEUE item 18, first half). Implements SPEC-35 §4.4 for the camera and extends SPEC-32. The view-only mirror has its own spec, [SPEC-43](SPEC-43-view-only-mirror.md): screen capture asks for consent at every start and ends when the phone is locked. The session rules of §4.4 are now shared by both (`data/CameraRules.kt`).
 
 ## 1. Problem
 

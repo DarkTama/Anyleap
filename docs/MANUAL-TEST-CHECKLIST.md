@@ -187,3 +187,21 @@ Not tested with a real phone. Both sides from the same build. Phone's wireless d
 - [ ] A video call with **AnyLeap Camera**, and the phone's own camera app opened meanwhile: the PC says the phone stopped
 - [ ] **Stop** on the phone and on the PC; unpair during a stream
 - [ ] Debugging on again: Camera Studio works over `adb` as before, microphone included
+
+## N. View-only mirror over the Companion (SPEC-43) — needs the real phone
+
+Not tested with a real phone. Both sides from the same build. Phone's wireless debugging off unless said.
+
+- [ ] First of all: the PC app and the Companion together. Each was only tested against a stand-in for the other
+- [ ] Devices tab offers **Show screen**, "View only"; with debugging on it offers the normal Mirror instead
+- [ ] **Show screen** on the PC → notification names that PC; tap, then Android's question → the screen appears in its own window; note the delay by eye
+- [ ] With the phone locked: the tap asks to unlock first, and Android's question is not empty
+- [ ] **Decline**, **Cancel** in Android's question, and nobody tapping for 90 s: the PC says which; no sharing sign and no notification stays
+- [ ] **One app**: the window shows that app only; note what the PC shows while another app is in front
+- [ ] Turn the phone: the window follows, without a new question
+- [ ] A screen that does not change for a minute, on weak Wi-Fi: the last picture is the one on the phone
+- [ ] Phone screen off without a lock, then on: the pictures come back. Lock the phone: the PC says it ended
+- [ ] Wi-Fi off and on within 60 s: the picture comes back without a tap; off for longer: nothing stays on the phone
+- [ ] **Stop** on AnyLeap's notification, on Android's sharing sign, on the PC (close the window), and by unpairing
+- [ ] Camera and screen at the same time: both notifications can be read and stopped
+- [ ] Ten minutes: heat and battery

@@ -5,6 +5,8 @@
 //! `[pts_flags: u64 BE][size: u32 BE][Annex-B]`. The PC keeps its half of the stream open and
 //! writes the `pts` (u64 BE) of the newest packet it has read. Logs carry counts and result
 //! codes only.
+//!
+//! The screen (`FromPc::Screen`, SPEC-43) is the same stream from another source.
 
 use crate::framing::write_frame;
 use crate::transfer::TransferAnswer;
@@ -19,6 +21,8 @@ use tokio::time::timeout;
 
 /// The first protocol version that has the camera. An older peer is never sent its heads.
 pub const CAMERA_PROTO: u32 = 11;
+/// The first protocol version that shows the screen (SPEC-43).
+pub const SCREEN_PROTO: u32 = 12;
 /// The largest payload of one packet.
 pub const MAX_PACKET: usize = 4 * 1024 * 1024;
 const FLAG_SESSION: u64 = 1 << 63;
@@ -43,6 +47,15 @@ pub struct CameraWant {
     pub torch: bool,
 }
 
+/// How big, how often and how much a PC wants the screen (SPEC-43).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ScreenWant {
+    pub max_side: u32,
+    pub fps: u32,
+    pub bit_rate: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -60,6 +73,23 @@ pub struct Packet {
     pub key: bool,
     pub pts_us: u64,
     pub payload: Vec<u8>,
+}
+
+impl Packet {
+    /// The first eight bytes of the packet as it is sent: the timestamp with the flags.
+    pub fn pts_flags(&self) -> u64 {
+        let config = if self.config { FLAG_CONFIG } else { 0 };
+        let key = if self.key { FLAG_KEY } else { 0 };
+        self.pts_us | config | key
+    }
+}
+
+/// `None`: refuse it.
+pub fn check_screen(want: ScreenWant) -> Option<ScreenWant> {
+    let ok = (640..=1920).contains(&want.max_side)
+        && (1..=60).contains(&want.fps)
+        && (500_000..=20_000_000).contains(&want.bit_rate);
+    ok.then_some(want)
 }
 
 /// What a PC asked for, within the limits; `None`: refuse it. A bit rate it did not name is
@@ -215,7 +245,7 @@ pub enum VideoEnd {
 /// How long the end of a stream may take to reach the PC.
 const END_WAIT: Duration = Duration::from_secs(5);
 
-/// Phone side: answers `FromPc::Camera` with the packets of `body` until it ends or the PC
+/// Phone side: answers `FromPc::Camera` or `FromPc::Screen` with the packets of `body` until it ends or the PC
 /// gives up. `body` is dropped on return, which is how its writer learns of it.
 ///
 /// Reading the pipe, writing the stream and reading the receipts run side by side, so a write
@@ -263,10 +293,8 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
             };
             write_frame(&mut send, &answer).await?;
             while let Some(p) = queued.recv().await {
-                let flags =
-                    if p.config { FLAG_CONFIG } else { 0 } | if p.key { FLAG_KEY } else { 0 };
                 let mut head = [0u8; 12];
-                head[..8].copy_from_slice(&(p.pts_us | flags).to_be_bytes());
+                head[..8].copy_from_slice(&p.pts_flags().to_be_bytes());
                 head[8..].copy_from_slice(&(p.payload.len() as u32).to_be_bytes());
                 send.write_all(&head).await?;
                 send.write_all(&p.payload).await?;
@@ -330,6 +358,11 @@ impl Receipts {
 
     /// The `pts` of the newest packet read. Never waits.
     pub async fn read(&mut self, pts_us: u64) {
+        self.note(pts_us);
+    }
+
+    /// `read`, for a caller that is not async.
+    pub fn note(&self, pts_us: u64) {
         self.0.send_replace(pts_us);
     }
 }
@@ -805,5 +838,63 @@ pub(crate) mod tests {
         // Eight times as much: what was let through in 800 ms takes eight times as long.
         let worst = worst_age_ms(8 * link, link);
         assert!((5_000..8_000).contains(&worst), "{worst}");
+    }
+
+    #[test]
+    fn a_screen_wish_is_held_to_the_limits() {
+        let want = |max_side, fps, bit_rate| ScreenWant {
+            max_side,
+            fps,
+            bit_rate,
+        };
+        for ok in [
+            want(640, 1, 500_000),
+            want(1920, 60, 20_000_000),
+            want(1600, 60, 8_000_000),
+            want(641, 30, 8_000_000),
+        ] {
+            assert_eq!(check_screen(ok), Some(ok), "{ok:?}");
+        }
+        for bad in [
+            want(639, 60, 8_000_000),
+            want(1921, 60, 8_000_000),
+            want(1600, 0, 8_000_000),
+            want(1600, 61, 8_000_000),
+            want(1600, 60, 499_999),
+            want(1600, 60, 20_000_001),
+        ] {
+            assert_eq!(check_screen(bad), None, "{bad:?}");
+        }
+    }
+
+    fn picture(key: bool, pts_us: u64) -> Packet {
+        Packet {
+            config: false,
+            key,
+            pts_us,
+            payload: vec![],
+        }
+    }
+
+    /// A phone with its screen off sends nothing, for as long as it likes (SPEC-43).
+    #[test]
+    fn a_silence_after_a_picture_the_pc_has_read_drops_nothing() {
+        let mut pace = Pace::default();
+        assert!(pace.passes(&picture(true, 1_000)));
+        pace.sent(1_000);
+        pace.read(1_000);
+        assert!(pace.passes(&picture(false, 60_001_000)));
+    }
+
+    #[test]
+    fn a_picture_dropped_before_a_silence_is_made_up_by_the_next_key_frame() {
+        let mut pace = Pace::default();
+        assert!(pace.passes(&picture(true, 0)));
+        pace.sent(0);
+        // Not read yet, and more than 800 ms on: dropped.
+        assert!(!pace.passes(&picture(false, 900_000)));
+        // The receipt comes, then nothing for a minute, then the key frame the phone asks for.
+        pace.read(0);
+        assert!(pace.passes(&picture(true, 60_000_000)));
     }
 }

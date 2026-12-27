@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.core.graphics.drawable.toBitmap
-import dev.anyleap.companion.data.CameraEvent
+import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.iconPx
 import dev.anyleap.companion.data.rates
 import java.io.ByteArrayOutputStream
@@ -45,6 +45,7 @@ class PcRequests(
     /** Packages the PCs were last sent with a launcher entry: the only ones whose icon may be asked for. */
     private val launcherApp: (String) -> Boolean,
     private val camera: () -> CameraControl,
+    private val screen: () -> ScreenControl,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
@@ -61,9 +62,13 @@ class PcRequests(
 
     /** Called on a link thread: only hands over. */
     fun handle(pcId: String, request: ULong, what: FromPc) {
-        // Waits for a tap on the phone: the camera session answers it.
+        // These wait for a tap on the phone: their session answers them.
         if (what is FromPc.Camera) {
             camera().asked(pcId, request, what.want)
+            return
+        }
+        if (what is FromPc.Screen) {
+            screen().asked(pcId, request, what.want)
             return
         }
         if (what is FromPc.File) fileRequests += request
@@ -98,11 +103,15 @@ class PcRequests(
             },
         )
         is FromPc.CameraEnd -> {
-            camera().on(CameraEvent.Ended(pcId))
+            camera().on(SessionEvent.Ended(pcId))
+            Reply.Not(TransferAnswer.Saved)
+        }
+        is FromPc.ScreenEnd -> {
+            screen().on(SessionEvent.Ended(pcId))
             Reply.Not(TransferAnswer.Saved)
         }
         // Handed over in [handle].
-        is FromPc.Camera -> Reply.Not(TransferAnswer.Failed)
+        is FromPc.Camera, is FromPc.Screen -> Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -143,7 +152,8 @@ class PcRequests(
 
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {
-        camera().on(CameraEvent.Gone(request))
+        camera().on(SessionEvent.Gone(request))
+        screen().on(SessionEvent.Gone(request))
         jobs.remove(request)?.cancel()
         if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }
     }

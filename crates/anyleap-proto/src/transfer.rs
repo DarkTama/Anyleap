@@ -12,7 +12,7 @@
 //! Logs carry counts, sizes and result codes only: never names or text.
 
 use crate::framing::{read_frame_capped, write_frame};
-use crate::video::CameraWant;
+use crate::video::{CameraWant, ScreenWant};
 use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -95,6 +95,12 @@ pub enum FromPc {
         want: CameraWant,
     },
     CameraEnd {},
+    /// The screen to look at (protocol `SCREEN_PROTO`), answered like `Camera`, and that the
+    /// user closed its window on the PC.
+    Screen {
+        want: ScreenWant,
+    },
+    ScreenEnd {},
 }
 
 /// The answer frame: after a push it ends the transfer; before bytes it announces them.
@@ -1403,6 +1409,14 @@ pub(crate) mod tests {
             FromPc::Cameras {},
             FromPc::Camera { want },
             FromPc::CameraEnd {},
+            FromPc::Screen {
+                want: crate::video::ScreenWant {
+                    max_side: 1600,
+                    fps: 60,
+                    bit_rate: 8_000_000,
+                },
+            },
+            FromPc::ScreenEnd {},
         ] {
             let (mut send, mut recv) = p.client.open_bi().await.unwrap();
             write_frame(&mut send, &head).await.unwrap();

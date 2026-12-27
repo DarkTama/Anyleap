@@ -1,176 +1,177 @@
 package dev.anyleap.companion.data
 
-import uniffi.anyleap_proto.CameraWant
 import uniffi.anyleap_proto.TransferAnswer
 import kotlin.math.abs
 
 /**
- * The one camera session of the phone (SPEC-42 §4.4). No `android.*` here: the rules are
- * [CameraSession], what they cause is done by `platform/CameraControl.kt`.
+ * One session in which a PC takes video from the phone (SPEC-42 §4.4, SPEC-43 §4.2): the camera
+ * or the screen, each with its own [Session]. [W] is what the PC wished for. No `android.*` here:
+ * what the rules cause is done by `platform/CameraControl.kt` and `platform/ScreenControl.kt`.
  */
-sealed interface CameraState {
-    data object Idle : CameraState
-    data class Asking(val pcId: String, val request: ULong, val token: Int, val want: CameraWant) : CameraState
-    /** The camera is open or opening; [pending] is the request that still waits for its stream. */
-    data class Running(val pcId: String, val gen: Int, val pending: ULong?) : CameraState
-    data class Waiting(val pcId: String, val gen: Int) : CameraState
+sealed interface SessionState<out W> {
+    data object Idle : SessionState<Nothing>
+    data class Asking<W>(val pcId: String, val request: ULong, val token: Int, val want: W) : SessionState<W>
+    /** The source is open or opening; [pending] is the request that still waits for its stream. */
+    data class Running(val pcId: String, val gen: Int, val pending: ULong?) : SessionState<Nothing>
+    data class Waiting(val pcId: String, val gen: Int) : SessionState<Nothing>
 }
 
-sealed interface CameraEvent {
-    data class Asked(val pcId: String, val request: ULong, val want: CameraWant, val token: Int, val canAsk: Boolean) : CameraEvent
-    data class Tapped(val pcId: String, val token: Int) : CameraEvent
-    data class Declined(val pcId: String, val token: Int) : CameraEvent
-    data class Gone(val request: ULong) : CameraEvent
-    data class Opened(val gen: Int) : CameraEvent
-    data class OpenFailed(val gen: Int, val inUse: Boolean) : CameraEvent
-    data class Lost(val gen: Int) : CameraEvent
-    data class Broke(val gen: Int) : CameraEvent
-    data class WaitOver(val gen: Int) : CameraEvent
-    data object Stop : CameraEvent
+sealed interface SessionEvent<out W> {
+    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean) : SessionEvent<W>
+    data class Tapped(val pcId: String, val token: Int) : SessionEvent<Nothing>
+    data class Declined(val pcId: String, val token: Int) : SessionEvent<Nothing>
+    data class Gone(val request: ULong) : SessionEvent<Nothing>
+    data class Opened(val gen: Int) : SessionEvent<Nothing>
+    data class OpenFailed(val gen: Int, val inUse: Boolean) : SessionEvent<Nothing>
+    data class Lost(val gen: Int) : SessionEvent<Nothing>
+    data class Broke(val gen: Int) : SessionEvent<Nothing>
+    data class WaitOver(val gen: Int) : SessionEvent<Nothing>
+    data object Stop : SessionEvent<Nothing>
     /** The PC stopped, was unpaired or removed this phone; null: the link service ends. */
-    data class Ended(val pcId: String?) : CameraEvent
+    data class Ended(val pcId: String?) : SessionEvent<Nothing>
 }
 
-sealed interface CameraEffect {
-    data class Answer(val request: ULong, val why: TransferAnswer) : CameraEffect
-    data class Stream(val request: ULong) : CameraEffect
-    data class Notify(val pcId: String, val token: Int) : CameraEffect
-    data object CancelAsk : CameraEffect
-    data class Open(val gen: Int, val want: CameraWant) : CameraEffect
-    data object Close : CameraEffect
-    data class Wait(val gen: Int) : CameraEffect
+sealed interface SessionEffect<out W> {
+    data class Answer(val request: ULong, val why: TransferAnswer) : SessionEffect<Nothing>
+    data class Stream(val request: ULong) : SessionEffect<Nothing>
+    data class Notify(val pcId: String, val token: Int) : SessionEffect<Nothing>
+    data object CancelAsk : SessionEffect<Nothing>
+    data class Open<W>(val gen: Int, val want: W) : SessionEffect<W>
+    /** With [Wait] in the same list the session only pauses; alone it is over. */
+    data object Close : SessionEffect<Nothing>
+    data class Wait(val gen: Int) : SessionEffect<Nothing>
 }
 
 /** How long a session waits for its PC after a broken stream. */
-const val CAMERA_WAIT_MS = 60_000L
+const val SESSION_WAIT_MS = 60_000L
 
 /** [now] in milliseconds, of a clock that goes on while the phone sleeps. */
-class CameraSession(private val now: () -> Long) {
-    var state: CameraState = CameraState.Idle
+class Session<W>(private val now: () -> Long) {
+    var state: SessionState<W> = SessionState.Idle
         private set
 
-    /** One per camera opened: what a replaced camera still reports carries an old one. */
+    /** One per opening: what a replaced source still reports carries an old one. */
     private var gen = 0
     private var waitEnds = 0L
 
-    fun on(event: CameraEvent): List<CameraEffect> = when (event) {
-        is CameraEvent.Asked -> asked(event)
-        is CameraEvent.Tapped -> {
+    fun on(event: SessionEvent<W>): List<SessionEffect<W>> = when (event) {
+        is SessionEvent.Asked -> asked(event)
+        is SessionEvent.Tapped -> {
             val s = asking(event.pcId, event.token)
-            if (s == null) emptyList() else listOf(CameraEffect.CancelAsk, open(s.pcId, s.request, s.want))
+            if (s == null) emptyList() else listOf(SessionEffect.CancelAsk, open(s.pcId, s.request, s.want))
         }
-        is CameraEvent.Declined -> {
+        is SessionEvent.Declined -> {
             val s = asking(event.pcId, event.token)
             if (s == null) emptyList() else {
-                state = CameraState.Idle
-                listOf(CameraEffect.CancelAsk, CameraEffect.Answer(s.request, TransferAnswer.NotAllowed))
+                state = SessionState.Idle
+                listOf(SessionEffect.CancelAsk, SessionEffect.Answer(s.request, TransferAnswer.NotAllowed))
             }
         }
-        is CameraEvent.Gone -> gone(event.request)
-        is CameraEvent.Opened -> running(event.gen)?.let { s ->
+        is SessionEvent.Gone -> gone(event.request)
+        is SessionEvent.Opened -> running(event.gen)?.let { s ->
             state = s.copy(pending = null)
-            s.pending?.let { listOf(CameraEffect.Stream(it)) }
+            s.pending?.let { listOf(SessionEffect.Stream(it)) }
         }.orEmpty()
-        is CameraEvent.OpenFailed -> running(event.gen)?.let { failed(it, event.inUse) }.orEmpty()
-        is CameraEvent.Lost -> running(event.gen)?.let { failed(it, inUse = true) }.orEmpty()
-        is CameraEvent.Broke -> running(event.gen)?.takeIf { it.pending == null }?.let { waitFor(it) }.orEmpty()
-        is CameraEvent.WaitOver -> {
-            if ((state as? CameraState.Waiting)?.gen != event.gen) emptyList() else {
-                state = CameraState.Idle
-                listOf(CameraEffect.Close)
+        is SessionEvent.OpenFailed -> running(event.gen)?.let { failed(it, event.inUse) }.orEmpty()
+        is SessionEvent.Lost -> running(event.gen)?.let { failed(it, inUse = true) }.orEmpty()
+        is SessionEvent.Broke -> running(event.gen)?.takeIf { it.pending == null }?.let { waitFor(it) }.orEmpty()
+        is SessionEvent.WaitOver -> {
+            if ((state as? SessionState.Waiting)?.gen != event.gen) emptyList() else {
+                state = SessionState.Idle
+                listOf(SessionEffect.Close)
             }
         }
-        CameraEvent.Stop -> stop(TransferAnswer.NotAllowed)
-        is CameraEvent.Ended -> ended(event.pcId)
+        SessionEvent.Stop -> stop(TransferAnswer.NotAllowed)
+        is SessionEvent.Ended -> ended(event.pcId)
     }
 
-    private fun asked(e: CameraEvent.Asked): List<CameraEffect> {
-        val busy = listOf(CameraEffect.Answer(e.request, TransferAnswer.Busy))
-        fun ask(): List<CameraEffect> {
+    private fun asked(e: SessionEvent.Asked<W>): List<SessionEffect<W>> {
+        val busy = listOf(SessionEffect.Answer(e.request, TransferAnswer.Busy))
+        fun ask(): List<SessionEffect<W>> {
             if (!e.canAsk) {
-                state = CameraState.Idle
-                return listOf(CameraEffect.Answer(e.request, TransferAnswer.NotAllowed))
+                state = SessionState.Idle
+                return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
             }
-            state = CameraState.Asking(e.pcId, e.request, e.token, e.want)
-            return listOf(CameraEffect.Notify(e.pcId, e.token))
+            state = SessionState.Asking(e.pcId, e.request, e.token, e.want)
+            return listOf(SessionEffect.Notify(e.pcId, e.token))
         }
         return when (val s = state) {
-            CameraState.Idle -> ask()
-            is CameraState.Asking -> if (s.pcId != e.pcId) busy else {
-                listOf(CameraEffect.Answer(s.request, TransferAnswer.Failed)) + ask().let {
+            SessionState.Idle -> ask()
+            is SessionState.Asking<W> -> if (s.pcId != e.pcId) busy else {
+                listOf(SessionEffect.Answer(s.request, TransferAnswer.Failed)) + ask().let {
                     // A question that can no longer be shown is taken down.
-                    if (e.canAsk) it else listOf(CameraEffect.CancelAsk) + it
+                    if (e.canAsk) it else listOf(SessionEffect.CancelAsk) + it
                 }
             }
-            is CameraState.Running -> if (s.pcId != e.pcId) busy else {
+            is SessionState.Running -> if (s.pcId != e.pcId) busy else {
                 listOfNotNull(
-                    s.pending?.let { CameraEffect.Answer(it, TransferAnswer.Failed) },
+                    s.pending?.let { SessionEffect.Answer(it, TransferAnswer.Failed) },
                     open(e.pcId, e.request, e.want),
                 )
             }
-            is CameraState.Waiting -> when {
+            is SessionState.Waiting -> when {
                 // The timer stands still while the phone sleeps.
-                now() >= waitEnds -> on(CameraEvent.WaitOver(s.gen)) + ask()
+                now() >= waitEnds -> on(SessionEvent.WaitOver(s.gen)) + ask()
                 s.pcId != e.pcId -> busy
                 else -> listOf(open(e.pcId, e.request, e.want))
             }
         }
     }
 
-    private fun open(pcId: String, request: ULong, want: CameraWant): CameraEffect {
+    private fun open(pcId: String, request: ULong, want: W): SessionEffect<W> {
         gen += 1
-        state = CameraState.Running(pcId, gen, request)
-        return CameraEffect.Open(gen, want)
+        state = SessionState.Running(pcId, gen, request)
+        return SessionEffect.Open(gen, want)
     }
 
     private fun asking(pcId: String, token: Int) =
-        (state as? CameraState.Asking)?.takeIf { it.pcId == pcId && it.token == token }
+        (state as? SessionState.Asking<W>)?.takeIf { it.pcId == pcId && it.token == token }
 
-    private fun running(gen: Int) = (state as? CameraState.Running)?.takeIf { it.gen == gen }
+    private fun running(gen: Int) = (state as? SessionState.Running)?.takeIf { it.gen == gen }
 
-    private fun gone(request: ULong): List<CameraEffect> = when (val s = state) {
-        is CameraState.Asking -> if (s.request != request) emptyList() else {
-            state = CameraState.Idle
-            listOf(CameraEffect.CancelAsk)
+    private fun gone(request: ULong): List<SessionEffect<W>> = when (val s = state) {
+        is SessionState.Asking<W> -> if (s.request != request) emptyList() else {
+            state = SessionState.Idle
+            listOf(SessionEffect.CancelAsk)
         }
-        is CameraState.Running -> if (s.pending != request) emptyList() else waitFor(s)
+        is SessionState.Running -> if (s.pending != request) emptyList() else waitFor(s)
         else -> emptyList()
     }
 
     /** The PC tries again by itself: the camera closes, the session stays. */
-    private fun waitFor(s: CameraState.Running): List<CameraEffect> {
-        state = CameraState.Waiting(s.pcId, s.gen)
-        waitEnds = now() + CAMERA_WAIT_MS
-        return listOf(CameraEffect.Close, CameraEffect.Wait(s.gen))
+    private fun waitFor(s: SessionState.Running): List<SessionEffect<W>> {
+        state = SessionState.Waiting(s.pcId, s.gen)
+        waitEnds = now() + SESSION_WAIT_MS
+        return listOf(SessionEffect.Close, SessionEffect.Wait(s.gen))
     }
 
     /** A request still open is refused; after the stream began, closing it is the clean end. */
-    private fun failed(s: CameraState.Running, inUse: Boolean): List<CameraEffect> {
-        state = CameraState.Idle
+    private fun failed(s: SessionState.Running, inUse: Boolean): List<SessionEffect<W>> {
+        state = SessionState.Idle
         val why = if (inUse) TransferAnswer.Busy else TransferAnswer.Failed
-        return listOfNotNull(s.pending?.let { CameraEffect.Answer(it, why) }, CameraEffect.Close)
+        return listOfNotNull(s.pending?.let { SessionEffect.Answer(it, why) }, SessionEffect.Close)
     }
 
-    private fun stop(why: TransferAnswer): List<CameraEffect> {
+    private fun stop(why: TransferAnswer): List<SessionEffect<W>> {
         val s = state
-        if (s !is CameraState.Running && s !is CameraState.Waiting) return emptyList()
-        state = CameraState.Idle
-        val pending = (s as? CameraState.Running)?.pending
-        return listOfNotNull(pending?.let { CameraEffect.Answer(it, why) }, CameraEffect.Close)
+        if (s !is SessionState.Running && s !is SessionState.Waiting) return emptyList()
+        state = SessionState.Idle
+        val pending = (s as? SessionState.Running)?.pending
+        return listOfNotNull(pending?.let { SessionEffect.Answer(it, why) }, SessionEffect.Close)
     }
 
-    private fun ended(pcId: String?): List<CameraEffect> {
+    private fun ended(pcId: String?): List<SessionEffect<W>> {
         val s = state
         val owner = when (s) {
-            CameraState.Idle -> return emptyList()
-            is CameraState.Asking -> s.pcId
-            is CameraState.Running -> s.pcId
-            is CameraState.Waiting -> s.pcId
+            SessionState.Idle -> return emptyList()
+            is SessionState.Asking<W> -> s.pcId
+            is SessionState.Running -> s.pcId
+            is SessionState.Waiting -> s.pcId
         }
         if (pcId != null && pcId != owner) return emptyList()
-        if (s !is CameraState.Asking) return stop(TransferAnswer.Failed)
-        state = CameraState.Idle
-        return listOf(CameraEffect.CancelAsk, CameraEffect.Answer(s.request, TransferAnswer.Failed))
+        if (s !is SessionState.Asking<W>) return stop(TransferAnswer.Failed)
+        state = SessionState.Idle
+        return listOf(SessionEffect.CancelAsk, SessionEffect.Answer(s.request, TransferAnswer.Failed))
     }
 }
 

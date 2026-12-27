@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { ControlWindow } from "./components/ControlWindow";
 import { EmbeddedMirrorWindow } from "./components/EmbeddedMirrorWindow";
+import { ScreenWindow } from "./components/ScreenWindow";
 import { DesktopHudWindow } from "./components/desktop/DesktopHudWindow";
 import { TransferBarWindow } from "./components/desktop/TransferBarWindow";
 import type { SessionMode } from "./lib/types";
@@ -19,6 +20,8 @@ const mirrorFlex = params.get("flex") === "1";
 const rawPreset = params.get("preset");
 const presetMode: DisplayMode | undefined =
   rawPreset === "mirror" || rawPreset === "flex" || rawPreset === "hifi" ? rawPreset : undefined;
+// SPEC-43: the view-only screen of a phone, by its Companion id.
+const screenDevice = params.get("screen");
 const isHudWindow = params.get("kvm_hud") === "1";
 const isTransferBarWindow = params.get("kvm_transfer_bar") === "1";
 
@@ -34,6 +37,8 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <TransferBarWindow />
     ) : isHudWindow ? (
       <DesktopHudWindow />
+    ) : screenDevice ? (
+      <ScreenWindow deviceId={screenDevice} name={params.get("name") || "the phone"} />
     ) : mirrorSerial ? (
       <EmbeddedMirrorWindow
         serial={mirrorSerial}

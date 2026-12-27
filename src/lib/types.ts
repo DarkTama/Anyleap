@@ -45,9 +45,11 @@ export interface CompanionInfo {
   rttMs: number | null;
   debug: CompanionDebugState | null;
   foreignAdb: boolean;
-  /** adb could not tell whether this adb device is the same phone: ask once. */
   /** Connected, and it can stream the camera (SPEC-42). */
   camera?: boolean;
+  /** Connected, and it can show the screen (SPEC-43). */
+  screen?: boolean;
+  /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
   /** What the phone lets this PC have; absent while offline or not yet said. */
   rules?: {
