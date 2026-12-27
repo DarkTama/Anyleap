@@ -3785,7 +3785,9 @@ async fn connect_peer(
         loop {
             match audio_rx.recv().await {
                 Ok(dg) => super::audio::on_main_audio_datagram(dg),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    super::audio::count_lagged(&super::audio::RECV_LAGGED, n);
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

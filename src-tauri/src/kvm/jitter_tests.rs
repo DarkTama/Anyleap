@@ -1,0 +1,488 @@
+use super::*;
+use crate::kvm::audio::PauseClock;
+use std::time::Duration;
+
+const FRAME_MS: f64 = 5.0;
+const TICK_MS: f64 = 10.0;
+const NETWORK_MS: f64 = 2.0;
+
+/// The sending side and the network, all in artificial time.
+#[derive(Clone)]
+struct Scenario {
+    seconds: f64,
+    /// Error of the sender's clock against the player's.
+    ppm: f64,
+    /// `(at_ms, length_ms)` without any sound.
+    pauses: Vec<(f64, f64)>,
+    /// `(at_ms, length_ms)` in which the network holds frames back.
+    stalls: Vec<(f64, f64)>,
+    loss_percent: u32,
+    swap_every: u32,
+    seq_start: u32,
+    /// The capturing side moves `seq` on over a pause.
+    seq_counts_pauses: bool,
+    /// The sound card cannot change its speed.
+    step_mode: bool,
+}
+
+impl Default for Scenario {
+    fn default() -> Self {
+        Self {
+            seconds: 60.0,
+            ppm: 0.0,
+            pauses: Vec::new(),
+            stalls: Vec::new(),
+            loss_percent: 0,
+            swap_every: 0,
+            seq_start: 0,
+            seq_counts_pauses: true,
+            step_mode: false,
+        }
+    }
+}
+
+struct Frame {
+    at_ms: f64,
+    seq: u32,
+    id: u32,
+    /// Grows by one at every pause.
+    segment: u32,
+    lost: bool,
+}
+
+impl Scenario {
+    fn frames(&self) -> Vec<Frame> {
+        let step = FRAME_MS / (1.0 + self.ppm * 1e-6);
+        let mut frames = Vec::new();
+        let (mut t, mut seq, mut segment, mut pause) = (0.0, self.seq_start, 0, 0);
+        // What the capturing side's clock is told, and what it answers.
+        let (mut clock, start) = (PauseClock::default(), Instant::now());
+        let mut tell = |ms: f64, read_ms: f64| {
+            clock.round(
+                start + Duration::from_secs_f64(ms / 1000.0),
+                Duration::from_secs_f64(read_ms / 1000.0),
+            )
+        };
+        let mut arrives_after = 0.0f64;
+        for id in 0.. {
+            t += step;
+            if let Some(&(at, len)) = self.pauses.get(pause) {
+                if t > at {
+                    let mut idle = t;
+                    t += len;
+                    while idle < t - TICK_MS {
+                        tell(idle, 0.0);
+                        idle += TICK_MS;
+                    }
+                    pause += 1;
+                    segment += 1;
+                }
+            }
+            if t > self.seconds * 1000.0 {
+                break;
+            }
+            let jump = tell(t, FRAME_MS);
+            if self.seq_counts_pauses {
+                seq = seq.wrapping_add(jump);
+            }
+            let mut at_ms = t + NETWORK_MS;
+            for &(at, len) in &self.stalls {
+                if t >= at && t < at + len {
+                    at_ms = at + len + NETWORK_MS;
+                }
+            }
+            arrives_after = arrives_after.max(at_ms);
+            frames.push(Frame {
+                at_ms: arrives_after,
+                seq,
+                id,
+                segment,
+                lost: id.wrapping_mul(2_654_435_761) >> 8 & 0x7f < self.loss_percent * 128 / 100,
+            });
+            seq = seq.wrapping_add(1);
+        }
+        if self.swap_every > 0 {
+            for i in (self.swap_every as usize..frames.len()).step_by(self.swap_every as usize) {
+                let (a, b) = (frames[i - 1].at_ms, frames[i].at_ms);
+                frames[i - 1].at_ms = b;
+                frames[i].at_ms = a;
+                frames.swap(i - 1, i);
+            }
+        }
+        frames
+    }
+}
+
+#[derive(Debug, Default)]
+struct Outcome {
+    /// Sound that was sent and never came out.
+    unplayed_ms: u64,
+    /// Breaks inside a stretch of continuous sound.
+    gaps: u32,
+    /// Sound that lost frames account for.
+    lost_on_the_way_ms: u64,
+    /// Largest distance between fill and target, one look per second after 5 s.
+    worst_fill_off_ms: u32,
+    /// Highest target seen.
+    target_max_ms: u32,
+    target_end_ms: u32,
+    /// Times the buffer itself saw sound run out.
+    buffer_gaps: u32,
+    skipped: u32,
+}
+
+fn simulate(scenario: &Scenario) -> Outcome {
+    let frames = scenario.frames();
+    let mut buffer = JitterBuffer::new();
+    buffer.set_step_mode(scenario.step_mode);
+    // As the shipped loop: a new rate at most once a second.
+    let mut rate_hz = 48_000.0f32;
+    let start = Instant::now();
+    let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+
+    let mut out = Outcome::default();
+    let mut heard = vec![false; frames.len()];
+    let segment: Vec<u32> = {
+        let mut by_id = vec![0; frames.len()];
+        frames.iter().for_each(|f| by_id[f.id as usize] = f.segment);
+        by_id
+    };
+    let mut last_heard: Option<usize> = None;
+    let mut broken = false;
+    let (mut next_frame, mut due_samples, mut popped_samples) = (0, 0.0f64, 0.0f64);
+    let end_ms = scenario.seconds * 1000.0 + 1000.0;
+    let mut now_ms = 0.0;
+    let mut tick = 0u64;
+
+    while now_ms < end_ms {
+        tick += 1;
+        now_ms = tick as f64 * TICK_MS;
+        while next_frame < frames.len() && frames[next_frame].at_ms <= now_ms {
+            let f = &frames[next_frame];
+            if !f.lost {
+                let mut pcm = vec![1u8];
+                pcm.extend_from_slice(&f.id.to_le_bytes());
+                buffer.push(f.seq, pcm, at(f.at_ms));
+            }
+            next_frame += 1;
+        }
+        if tick.is_multiple_of(100) {
+            rate_hz = next_rate(rate_hz, buffer.speed()).unwrap_or(rate_hz);
+        }
+        due_samples += f64::from(rate_hz) / 100.0;
+        while popped_samples < due_samples {
+            popped_samples += 240.0;
+            let pcm = buffer.pop(at(now_ms));
+            let id = (pcm[0] == 1)
+                .then(|| u32::from_le_bytes(pcm[1..5].try_into().unwrap()) as usize)
+                .filter(|&id| Some(id) != last_heard);
+            let Some(id) = id else {
+                broken = last_heard.is_some();
+                continue;
+            };
+            if let Some(last) = last_heard {
+                if segment[id] == segment[last] && (broken || id != last + 1) {
+                    out.gaps += 1;
+                }
+            }
+            heard[id] = true;
+            last_heard = Some(id);
+            broken = false;
+        }
+        if tick.is_multiple_of(100) {
+            let stats = buffer.take_stats();
+            out.buffer_gaps += stats.gaps;
+            out.skipped += stats.skipped;
+            out.target_max_ms = out.target_max_ms.max(stats.target_ms);
+            out.target_end_ms = stats.target_ms;
+            if now_ms > 5000.0 && now_ms < scenario.seconds * 1000.0 && scenario.pauses.is_empty() {
+                out.worst_fill_off_ms = out
+                    .worst_fill_off_ms
+                    .max(stats.fill_ms.abs_diff(stats.target_ms));
+            }
+        }
+    }
+    out.unplayed_ms = heard.iter().filter(|h| !**h).count() as u64 * 5;
+    out.lost_on_the_way_ms = frames.iter().filter(|f| f.lost).count() as u64 * 5;
+    out
+}
+
+fn run(name: &str, scenario: Scenario) -> Outcome {
+    let out = simulate(&scenario);
+    println!("SIM {name}: {out:?}");
+    out
+}
+
+fn pauses_of(ms: f64) -> Scenario {
+    Scenario {
+        seconds: 30.0,
+        pauses: vec![(5_000.0, ms), (12_000.0, ms), (20_000.0, ms)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pauses_lose_nothing() {
+    let outs: Vec<_> = [60.0, 300.0, 2000.0]
+        .map(|ms| (ms, run(&format!("pause {ms} ms"), pauses_of(ms))))
+        .into();
+    for (ms, out) in outs {
+        assert_eq!((out.unplayed_ms, out.gaps), (0, 0), "pause of {ms} ms");
+        assert_eq!(out.target_max_ms, 40, "pause of {ms} ms");
+    }
+}
+
+#[test]
+fn a_clock_difference_over_two_hours_breaks_nothing() {
+    let outs: Vec<_> = [100.0, -100.0]
+        .map(|ppm| {
+            let scenario = Scenario {
+                seconds: 7200.0,
+                ppm,
+                ..Default::default()
+            };
+            (ppm, run(&format!("clock {ppm} ppm, 2 h"), scenario))
+        })
+        .into();
+    for (ppm, out) in outs {
+        assert_eq!((out.unplayed_ms, out.gaps), (0, 0), "{ppm} ppm");
+        assert!(out.worst_fill_off_ms <= 20, "{ppm} ppm: {out:?}");
+    }
+}
+
+#[test]
+fn without_speed_control_a_clock_difference_costs_single_frames() {
+    let outs: Vec<_> = [100.0, -100.0]
+        .map(|ppm| {
+            let scenario = Scenario {
+                seconds: 7200.0,
+                ppm,
+                step_mode: true,
+                ..Default::default()
+            };
+            (
+                ppm,
+                run(&format!("no speed control, {ppm} ppm, 2 h"), scenario),
+            )
+        })
+        .into();
+    for (ppm, out) in outs {
+        assert_eq!((out.buffer_gaps, out.target_max_ms), (0, 40), "{out:?}");
+        assert!(out.worst_fill_off_ms <= 20, "{ppm} ppm: {out:?}");
+        // 100 ppm over two hours is 720 ms: skipped when fast, repeated when slow.
+        if ppm > 0.0 {
+            assert!((660..=740).contains(&out.unplayed_ms), "{out:?}");
+            assert_eq!(u64::from(out.skipped) * 5, out.unplayed_ms, "{out:?}");
+        } else {
+            assert_eq!(out.unplayed_ms, 0, "{out:?}");
+            assert!((130..=150).contains(&out.gaps), "one repeat each: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn the_device_gets_a_new_rate_only_for_a_change_of_5_hz() {
+    assert_eq!(next_rate(48_000.0, 1.0), None);
+    assert_eq!(next_rate(48_000.0, 1.0001), None);
+    assert!(next_rate(48_000.0, 1.003).is_some_and(|hz| (hz - 48_144.0).abs() < 1.0));
+    assert!(next_rate(48_144.0, 1.0).is_some_and(|hz| (hz - 48_000.0).abs() < 1.0));
+}
+
+#[test]
+fn a_burst_of_90_ms_costs_one_gap_and_the_next_one_none() {
+    let burst = |stalls: Vec<(f64, f64)>| Scenario {
+        stalls,
+        ..Default::default()
+    };
+    let one = run("one 90 ms burst", burst(vec![(10_000.0, 90.0)]));
+    let two = run(
+        "two 90 ms bursts",
+        burst(vec![(10_000.0, 90.0), (40_000.0, 90.0)]),
+    );
+    assert!(one.gaps <= 1, "{one:?}");
+    assert_eq!(two.gaps, one.gaps, "{two:?}");
+    assert_eq!(two.unplayed_ms, 0, "late frames are played");
+    assert!(two.target_max_ms <= 150);
+}
+
+#[test]
+fn the_target_is_back_at_40_ms_after_a_calm_time() {
+    let out = run(
+        "90 ms burst, then calm",
+        Scenario {
+            seconds: 400.0,
+            stalls: vec![(10_000.0, 90.0)],
+            ..Default::default()
+        },
+    );
+    assert!(out.target_max_ms > 40, "{out:?}");
+    assert_eq!(out.target_end_ms, 40, "{out:?}");
+    assert_eq!(out.gaps, 1, "{out:?}");
+}
+
+#[test]
+fn lost_frames_cost_only_themselves() {
+    let out = run(
+        "1 % loss",
+        Scenario {
+            loss_percent: 1,
+            ..Default::default()
+        },
+    );
+    assert!(out.lost_on_the_way_ms > 0);
+    assert_eq!(out.unplayed_ms, out.lost_on_the_way_ms, "{out:?}");
+    assert_eq!(out.target_max_ms, 40, "{out:?}");
+}
+
+#[test]
+fn swapped_frames_are_put_back_in_order() {
+    let out = run(
+        "swapped frames",
+        Scenario {
+            swap_every: 50,
+            ..Default::default()
+        },
+    );
+    assert_eq!((out.unplayed_ms, out.gaps), (0, 0), "{out:?}");
+}
+
+#[test]
+fn seq_may_wrap_around_in_a_pause() {
+    let out = run(
+        "wrap-around in a pause",
+        Scenario {
+            seconds: 10.0,
+            seq_start: u32::MAX - 420,
+            pauses: vec![(2_000.0, 300.0)],
+            ..Default::default()
+        },
+    );
+    assert_eq!((out.unplayed_ms, out.gaps), (0, 0), "{out:?}");
+}
+
+#[test]
+fn an_older_linked_pc_loses_nothing_after_a_long_pause() {
+    let mut scenario = pauses_of(300.0);
+    scenario.seq_counts_pauses = false;
+    let out = run("pause 300 ms, seq stands still", scenario);
+    assert_eq!(out.unplayed_ms, 0, "{out:?}");
+}
+
+fn frame(tag: u8) -> Vec<u8> {
+    vec![tag; AUDIO_PACKET_BYTES]
+}
+
+fn ms(start: Instant, ms: u64) -> Instant {
+    start + Duration::from_millis(ms)
+}
+
+#[test]
+fn a_few_frames_below_the_target_are_still_played() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in 0..3 {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    assert_eq!(jb.pop(ms(t, 10))[0], 0, "still filling");
+    assert_eq!(jb.pop(ms(t, 40))[0], 1, "the target's time has passed");
+    assert_eq!(jb.pop(ms(t, 40))[0], 2);
+    assert_eq!(jb.pop(ms(t, 40))[0], 3);
+}
+
+#[test]
+fn a_lost_frame_repeats_the_last_one_once_then_silence() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in [0u32, 1, 4, 5, 6, 7] {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    let heard: Vec<u8> = (0..5).map(|_| jb.pop(t)[0]).collect();
+    assert_eq!(heard, [1, 2, 2, 0, 5]);
+}
+
+#[test]
+fn a_new_stream_at_seq_0_is_heard_at_once() {
+    let t = Instant::now();
+    for old in [5u32, 100_000] {
+        let mut jb = JitterBuffer::new();
+        for seq in old..old + 8 {
+            jb.push(seq, frame(1), t);
+        }
+        jb.pop(t);
+        // The bridge went off and on again, or the link came back.
+        jb.clear();
+        for seq in 0..8 {
+            jb.push(seq, frame(9), t);
+        }
+        assert_eq!(jb.pop(t)[0], 9, "after seq {old}");
+        let stats = jb.take_stats();
+        assert_eq!((stats.late, stats.target_ms), (0, 40), "after seq {old}");
+    }
+}
+
+#[test]
+fn a_far_jump_backwards_starts_anew_without_a_clear() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in 100_000..100_008 {
+        jb.push(seq, frame(1), t);
+    }
+    jb.pop(t);
+    for seq in 0..8 {
+        jb.push(seq, frame(9), t);
+    }
+    assert_eq!(jb.pop(t)[0], 9);
+    assert_eq!(jb.take_stats().late, 0);
+}
+
+#[test]
+fn a_new_playback_stream_keeps_the_target() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in 0..8 {
+        jb.push(seq, frame(1), t);
+    }
+    for _ in 0..9 {
+        jb.pop(t);
+    }
+    jb.push(8, frame(1), ms(t, 30));
+    let grown = jb.take_stats().target_ms;
+    assert_eq!(grown, 80, "40 + 30 ms empty + 10");
+    // The output device changes.
+    jb.clear();
+    for seq in 900..916 {
+        jb.push(seq, frame(2), ms(t, 500));
+    }
+    assert_eq!(jb.pop(ms(t, 500))[0], 2);
+    let stats = jb.take_stats();
+    assert_eq!((stats.target_ms, stats.gaps), (grown, 0));
+}
+
+#[test]
+fn a_late_frame_is_dropped_counted_and_raises_the_target() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in [0u32, 1, 2, 4, 5, 6, 7, 8] {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    for _ in 0..4 {
+        jb.pop(t);
+    }
+    jb.push(3, frame(4), t);
+    assert_eq!(jb.pop(t)[0], 5);
+    let stats = jb.take_stats();
+    assert_eq!((stats.lost, stats.late, stats.target_ms), (1, 1, 55));
+}
+
+#[test]
+fn far_more_than_the_target_is_skipped_once() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::new();
+    for seq in 0..29 {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    // 145 ms held, 105 over the target: only the newest 40 ms stay.
+    assert_eq!(jb.pop(t)[0], 22);
+    let stats = jb.take_stats();
+    assert_eq!(stats.skipped, 21);
+}

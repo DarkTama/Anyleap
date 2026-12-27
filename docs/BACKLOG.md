@@ -78,7 +78,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - Wi-Fi: 45 s of pings between the two PCs gave a median of 4 ms and p99 of 13 ms, but one burst of about 2 s with delays up to 90 ms.
 - The capture and playback threads ask for no audio priority (MMCSS). An effect is not proven.
 - The user suspects typing into the Linked PC as a trigger. Not proven: nothing records a drop-out today.
-- Direction: a buffer that adapts and recovers at once after a pause, clock correction, audio thread priority, and drop-out counters in the debug log. Cost: more delay on a bad network.
+- Built in SPEC-39 (the lines above describe the state before it). Open: the listening check on the two PCs with the debug log on (`AUDIO_STATS`, `AUDIO_PLAYBACK_SPEED`), which also settles the typing suspicion and whether the Main PC's sound card takes the speed control.
 
 **The cursor comes out at another height than it went in** (queue 16b). The crossing is right in pixels, as in Windows, but pixel sizes differ: a 1920x1200 laptop screen of 302x188 mm beside a 1920x1080 monitor of 530x290 mm puts y = 805 about 126 mm and 216 mm below the top edge. The canvas also draws the smaller laptop larger than the monitor.
 - Direction: each PC reports the physical size of its monitors (an optional field, so an older version ignores it); canvas and crossing work in millimetres, and the user places the screens as they stand on the desk. Where the shorter screen has no counterpart the cursor enters at its nearest end, so there is no wall. Without a known size, pixels as today.
