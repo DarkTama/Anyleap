@@ -17,7 +17,7 @@ pub use crate::device_identity::{
     DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
     HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
-use crate::phone_link::server::CameraRefusal;
+use crate::phone_link::server::VideoRefusal;
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::session_windows::{Preset, WindowSpec};
 use crate::state::{poison_error, AppState, Session};
@@ -1650,9 +1650,9 @@ fn camera_road(app: &AppHandle, serial: &str) -> CameraRoad {
 
 fn no_camera_road(old_companion: bool) -> String {
     let why = if old_companion {
-        CameraRefusal::TooOld
+        VideoRefusal::TooOld
     } else {
-        CameraRefusal::Offline
+        VideoRefusal::Offline
     };
     why.message().to_string()
 }

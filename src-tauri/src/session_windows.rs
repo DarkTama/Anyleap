@@ -133,7 +133,7 @@ fn window_for(r: &Running) -> Window {
 }
 
 /// `encodeURIComponent` of the script.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),

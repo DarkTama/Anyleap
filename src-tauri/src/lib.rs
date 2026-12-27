@@ -259,6 +259,10 @@ pub fn run() {
             phone_link::phone_link_unpair,
             phone_link::phone_link_answer,
             phone_link::phone_link_watch,
+            phone_link::screen::screen_open,
+            phone_link::screen::screen_start,
+            phone_link::screen::screen_taken,
+            phone_link::screen::screen_stop,
             phone_link::transfers::phone_link_send_files,
             phone_link::transfers::phone_link_cancel_transfer,
             phone_link::transfers::phone_link_can_send_files,
@@ -306,6 +310,7 @@ pub fn run() {
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
             // --- SPEC-35 ---
+            app.manage(phone_link::screen::Screens::default());
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
             // SPEC-38: reconnect wireless phones and watch batteries, also with no window.
@@ -430,6 +435,7 @@ pub fn run() {
                         .state::<kvm::link_engine::Engine>()
                         .set_pairing_open(false);
                 }
+                phone_link::screen::window_destroyed(window.app_handle(), label);
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app
@@ -508,6 +514,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Before the link closes, so a phone that streams its camera hears of it.
                 vcam::on_app_exit(app_handle);
+                // Before the link closes, so a phone that shows its screen hears of it.
+                phone_link::screen::on_app_exit(app_handle);
                 // Before the rest of the cleanup, so the phones hear it first.
                 phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---

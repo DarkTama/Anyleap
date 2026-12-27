@@ -20,7 +20,7 @@ use crate::transfer::{
     self, may_open, Cancel, FromPc, FromPhone, MediaItemWire, MediaMode, Slots, Space,
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
-use crate::video::{self, cap_cameras, check_want, CameraWire};
+use crate::video::{self, cap_cameras, check_screen, check_want, CameraWire};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -1223,6 +1223,10 @@ impl Dialer {
             };
             *want = checked;
         }
+        if matches!(&head, FromPc::Screen { want } if check_screen(*want).is_none()) {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         self.transfers.requests.lock().unwrap().insert(request, tx);
@@ -1245,7 +1249,7 @@ impl Dialer {
             _ => None,
         };
         let media = is_media(&head);
-        let camera = matches!(head, FromPc::Camera { .. });
+        let video = matches!(head, FromPc::Camera { .. } | FromPc::Screen { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1289,8 +1293,8 @@ impl Dialer {
                 let serving = transfer::serve(send, &answer, body, |_| {}, &cancel);
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
-            // The app's pipe: framed pictures until the camera stops.
-            Some(Reply::File { file, .. }) if camera => {
+            // The app's pipe: framed pictures until the camera or the screen stops.
+            Some(Reply::File { file, .. }) if video => {
                 video::serve_video(send, recv, file).await;
             }
             Some(Reply::File { file, size, mime }) => {
@@ -1976,7 +1980,7 @@ mod tests {
     use crate::money::wire::{MoneyRecord, MAX_BATCH_ITEMS};
     use crate::phone::{DataRulesWire, QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
-    use crate::video::CameraWant;
+    use crate::video::{CameraWant, ScreenWant};
 
     #[derive(Debug, PartialEq)]
     enum Asked {
@@ -3456,6 +3460,67 @@ mod tests {
         let mut want = crate::video::tests::want();
         want.width = 4096;
         let (_send, mut recv) = rt.block_on(ask_camera(&conn, want));
+        assert_eq!(
+            rt.block_on(transfer::read_answer(&mut recv)),
+            Some(TransferAnswer::Failed)
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    fn screen_want() -> ScreenWant {
+        ScreenWant {
+            max_side: 1600,
+            fps: 60,
+            bit_rate: 8_000_000,
+        }
+    }
+
+    #[test]
+    fn a_screen_request_answered_with_a_pipe_becomes_the_video_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let want = screen_want();
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want }));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, FromPc::Screen { want });
+        let from = scratch("screen.bin");
+        std::fs::write(
+            &from,
+            crate::video::tests::frame(false, true, 5_000, b"key"),
+        )
+        .unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264".into()
+                })
+            );
+            // Packets, not the bytes of a file.
+            let key = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(key.key && key.pts_us == 5_000 && key.payload == b"key");
+            assert!(video::read_packet(&mut recv).await.unwrap().is_none());
+        });
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_screen_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = screen_want();
+        want.max_side = 4096;
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want }));
         assert_eq!(
             rt.block_on(transfer::read_answer(&mut recv)),
             Some(TransferAnswer::Failed)

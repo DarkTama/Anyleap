@@ -1,22 +1,22 @@
 package dev.anyleap.companion.data
 
-import dev.anyleap.companion.data.CameraEffect.Answer
-import dev.anyleap.companion.data.CameraEffect.CancelAsk
-import dev.anyleap.companion.data.CameraEffect.Close
-import dev.anyleap.companion.data.CameraEffect.Notify
-import dev.anyleap.companion.data.CameraEffect.Open
-import dev.anyleap.companion.data.CameraEffect.Wait
-import dev.anyleap.companion.data.CameraEvent.Asked
-import dev.anyleap.companion.data.CameraEvent.Broke
-import dev.anyleap.companion.data.CameraEvent.Declined
-import dev.anyleap.companion.data.CameraEvent.Ended
-import dev.anyleap.companion.data.CameraEvent.Gone
-import dev.anyleap.companion.data.CameraEvent.Lost
-import dev.anyleap.companion.data.CameraEvent.OpenFailed
-import dev.anyleap.companion.data.CameraEvent.Opened
-import dev.anyleap.companion.data.CameraEvent.Stop
-import dev.anyleap.companion.data.CameraEvent.Tapped
-import dev.anyleap.companion.data.CameraEvent.WaitOver
+import dev.anyleap.companion.data.SessionEffect.Answer
+import dev.anyleap.companion.data.SessionEffect.CancelAsk
+import dev.anyleap.companion.data.SessionEffect.Close
+import dev.anyleap.companion.data.SessionEffect.Notify
+import dev.anyleap.companion.data.SessionEffect.Open
+import dev.anyleap.companion.data.SessionEffect.Wait
+import dev.anyleap.companion.data.SessionEvent.Asked
+import dev.anyleap.companion.data.SessionEvent.Broke
+import dev.anyleap.companion.data.SessionEvent.Declined
+import dev.anyleap.companion.data.SessionEvent.Ended
+import dev.anyleap.companion.data.SessionEvent.Gone
+import dev.anyleap.companion.data.SessionEvent.Lost
+import dev.anyleap.companion.data.SessionEvent.OpenFailed
+import dev.anyleap.companion.data.SessionEvent.Opened
+import dev.anyleap.companion.data.SessionEvent.Stop
+import dev.anyleap.companion.data.SessionEvent.Tapped
+import dev.anyleap.companion.data.SessionEvent.WaitOver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -25,10 +25,11 @@ import uniffi.anyleap_proto.TransferAnswer
 
 private val want = CameraWant(null, "back", 1280u, 720u, 30u, 4_000_000u, false)
 private val other = want.copy(torch = true)
+private typealias Effect = SessionEffect<CameraWant>
 
 class CameraSessionTest {
     private var now = 0L
-    private val s = CameraSession { now }
+    private val s = Session<CameraWant> { now }
 
     private fun asked(pc: String = "a", request: ULong = 1u, token: Int = 11, canAsk: Boolean = true, w: CameraWant = want) =
         s.on(Asked(pc, request, w, token, canAsk))
@@ -47,50 +48,50 @@ class CameraSessionTest {
 
     @Test fun anAskNotifiesAndOnlyTheTapOpens() {
         assertEquals(listOf(Notify("a", 11)), asked())
-        assertEquals(CameraState.Asking("a", 1u, 11, want), s.state)
+        assertEquals(SessionState.Asking("a", 1u, 11, want), s.state)
         assertEquals(listOf(CancelAsk, Open(1, want)), s.on(Tapped("a", 11)))
-        assertEquals(CameraState.Running("a", 1, 1u), s.state)
-        assertEquals(listOf(CameraEffect.Stream(1u)), s.on(Opened(1)))
-        assertEquals(CameraState.Running("a", 1, null), s.state)
+        assertEquals(SessionState.Running("a", 1, 1u), s.state)
+        assertEquals(listOf(SessionEffect.Stream(1u)), s.on(Opened(1)))
+        assertEquals(SessionState.Running("a", 1, null), s.state)
     }
 
     @Test fun blockedNotificationsDecline() {
         assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed)), asked(canAsk = false))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun declineAnswersAndEndsTheQuestion() {
         asked()
         assertEquals(listOf(CancelAsk, Answer(1u, TransferAnswer.NotAllowed)), s.on(Declined("a", 11)))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun aStaleTapOrDeclineDoesNothing() {
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("a", 11)))
+        assertEquals(emptyList<Effect>(), s.on(Tapped("a", 11)))
         asked()
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("a", 10)))
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("b", 11)))
-        assertEquals(emptyList<CameraEffect>(), s.on(Declined("a", 10)))
-        assertEquals(CameraState.Asking("a", 1u, 11, want), s.state)
+        assertEquals(emptyList<Effect>(), s.on(Tapped("a", 10)))
+        assertEquals(emptyList<Effect>(), s.on(Tapped("b", 11)))
+        assertEquals(emptyList<Effect>(), s.on(Declined("a", 10)))
+        assertEquals(SessionState.Asking("a", 1u, 11, want), s.state)
         s.on(Tapped("a", 11))
         // The second tap.
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("a", 11)))
-        assertEquals(emptyList<CameraEffect>(), s.on(Declined("a", 11)))
+        assertEquals(emptyList<Effect>(), s.on(Tapped("a", 11)))
+        assertEquals(emptyList<Effect>(), s.on(Declined("a", 11)))
     }
 
     @Test fun thePcGivingUpTakesTheQuestionAway() {
         asked()
-        assertEquals(emptyList<CameraEffect>(), s.on(Gone(7u)))
+        assertEquals(emptyList<Effect>(), s.on(Gone(7u)))
         assertEquals(listOf(CancelAsk), s.on(Gone(1u)))
-        assertEquals(CameraState.Idle, s.state)
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("a", 11)))
+        assertEquals(SessionState.Idle, s.state)
+        assertEquals(emptyList<Effect>(), s.on(Tapped("a", 11)))
     }
 
     @Test fun aSecondAskOfTheSamePcReplacesTheQuestion() {
         asked()
         assertEquals(listOf(Answer(1u, TransferAnswer.Failed), Notify("a", 12)), asked(request = 2u, token = 12))
-        assertEquals(emptyList<CameraEffect>(), s.on(Tapped("a", 11)))
-        assertEquals(CameraState.Asking("a", 2u, 12, want), s.state)
+        assertEquals(emptyList<Effect>(), s.on(Tapped("a", 11)))
+        assertEquals(SessionState.Asking("a", 2u, 12, want), s.state)
     }
 
     @Test fun anotherPcIsBusyWhileAskingStreamingAndWaiting() {
@@ -102,35 +103,35 @@ class CameraSessionTest {
         s.on(Opened(1))
         s.on(Broke(1))
         assertEquals(busy, asked(pc = "b", request = 9u))
-        assertEquals(CameraState.Waiting("a", 1), s.state)
+        assertEquals(SessionState.Waiting("a", 1), s.state)
     }
 
     @Test fun theSamePcReplacesAStreamWithoutATap() {
         running()
         assertEquals(listOf(Open(2, other)), asked(request = 2u, w = other, canAsk = false))
-        assertEquals(CameraState.Running("a", 2, 2u), s.state)
+        assertEquals(SessionState.Running("a", 2, 2u), s.state)
         // Again before the camera is open: the older request is let go.
         assertEquals(listOf(Answer(2u, TransferAnswer.Failed), Open(3, want)), asked(request = 3u))
         // What the replaced camera still reports changes nothing.
-        assertEquals(emptyList<CameraEffect>(), s.on(Opened(2)))
-        assertEquals(emptyList<CameraEffect>(), s.on(Broke(2)))
-        assertEquals(emptyList<CameraEffect>(), s.on(Lost(1)))
+        assertEquals(emptyList<Effect>(), s.on(Opened(2)))
+        assertEquals(emptyList<Effect>(), s.on(Broke(2)))
+        assertEquals(emptyList<Effect>(), s.on(Lost(1)))
     }
 
     @Test fun aBrokenStreamWaitsForThePcWhichComesBackWithoutATap() {
         running()
         assertEquals(listOf(Close, Wait(1)), s.on(Broke(1)))
-        assertEquals(CameraState.Waiting("a", 1), s.state)
+        assertEquals(SessionState.Waiting("a", 1), s.state)
         assertEquals(listOf(Open(2, want)), asked(request = 2u))
         // The old wait ends nothing.
-        assertEquals(emptyList<CameraEffect>(), s.on(WaitOver(1)))
-        assertEquals(CameraState.Running("a", 2, 2u), s.state)
+        assertEquals(emptyList<Effect>(), s.on(WaitOver(1)))
+        assertEquals(SessionState.Running("a", 2, 2u), s.state)
     }
 
     @Test fun theWaitEndsTheSessionAndTheNextAskNeedsATap() {
         waiting()
         assertEquals(listOf(Close), s.on(WaitOver(1)))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
         assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
     }
 
@@ -138,14 +139,14 @@ class CameraSessionTest {
         asked()
         s.on(Tapped("a", 11))
         assertEquals(listOf(Close, Wait(1)), s.on(Gone(1u)))
-        assertEquals(CameraState.Waiting("a", 1), s.state)
+        assertEquals(SessionState.Waiting("a", 1), s.state)
     }
 
     @Test fun aCameraThatDoesNotOpenIsRefused() {
         asked()
         s.on(Tapped("a", 11))
         assertEquals(listOf(Answer(1u, TransferAnswer.Busy), Close), s.on(OpenFailed(1, inUse = true)))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
         asked(request = 2u, token = 12)
         s.on(Tapped("a", 12))
         assertEquals(listOf(Answer(2u, TransferAnswer.Failed), Close), s.on(OpenFailed(2, inUse = false)))
@@ -154,7 +155,7 @@ class CameraSessionTest {
     @Test fun aCameraTakenAwayEndsTheSession() {
         running()
         assertEquals(listOf(Close), s.on(Lost(1)))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun aCameraTakenBeforeTheStreamBeganIsBusy() {
@@ -165,54 +166,54 @@ class CameraSessionTest {
 
     @Test fun stopEndsStreamingWaitingAndOpeningButNotAQuestion() {
         asked()
-        assertEquals(emptyList<CameraEffect>(), s.on(Stop))
+        assertEquals(emptyList<Effect>(), s.on(Stop))
         s.on(Tapped("a", 11))
         assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed), Close), s.on(Stop))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     /** The timer behind [WaitOver] stands still while the phone sleeps. */
     @Test fun afterTheWaitAnAskNeedsATapAlsoWhenTheTimerIsLate() {
         waiting()
-        now = CAMERA_WAIT_MS - 1
+        now = SESSION_WAIT_MS - 1
         assertEquals(listOf(Open(2, want)), asked(request = 2u, token = 12))
         s.on(Opened(2))
         s.on(Broke(2))
-        now += CAMERA_WAIT_MS
+        now += SESSION_WAIT_MS
         assertEquals(listOf(Close, Notify("a", 13)), asked(request = 3u, token = 13))
-        assertEquals(CameraState.Asking("a", 3u, 13, want), s.state)
-        assertEquals(emptyList<CameraEffect>(), s.on(WaitOver(2)))
+        assertEquals(SessionState.Asking("a", 3u, 13, want), s.state)
+        assertEquals(emptyList<Effect>(), s.on(WaitOver(2)))
     }
 
     @Test fun afterTheWaitAnotherPcMayAskAlsoWhenTheTimerIsLate() {
         waiting()
-        now = CAMERA_WAIT_MS
+        now = SESSION_WAIT_MS
         assertEquals(listOf(Close, Notify("b", 12)), asked(pc = "b", request = 2u, token = 12))
     }
 
     @Test fun stopWhileWaiting() {
         waiting()
         assertEquals(listOf(Close), s.on(Stop))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun theEndOfAnotherPcChangesNothing() {
         running()
-        assertEquals(emptyList<CameraEffect>(), s.on(Ended("b")))
-        assertEquals(CameraState.Running("a", 1, null), s.state)
+        assertEquals(emptyList<Effect>(), s.on(Ended("b")))
+        assertEquals(SessionState.Running("a", 1, null), s.state)
     }
 
     @Test fun theEndOfTheSessionsPcEndsIt() {
         running()
         assertEquals(listOf(Close), s.on(Ended("a")))
-        assertEquals(CameraState.Idle, s.state)
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun theLinkEndingEndsAQuestionToo() {
         asked()
         assertEquals(listOf(CancelAsk, Answer(1u, TransferAnswer.Failed)), s.on(Ended(null)))
-        assertEquals(CameraState.Idle, s.state)
-        assertEquals(emptyList<CameraEffect>(), s.on(Ended(null)))
+        assertEquals(SessionState.Idle, s.state)
+        assertEquals(emptyList<Effect>(), s.on(Ended(null)))
     }
 }
 

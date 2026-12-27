@@ -2,7 +2,7 @@ package dev.anyleap.companion
 
 import android.app.Application
 import android.util.Log
-import dev.anyleap.companion.data.CameraEvent
+import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
@@ -21,6 +21,8 @@ import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MediaAccess
 import dev.anyleap.companion.platform.MediaServer
 import dev.anyleap.companion.platform.PcRequests
+import dev.anyleap.companion.platform.ScreenControl
+import dev.anyleap.companion.platform.ScreenNotices
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
@@ -60,7 +62,10 @@ class CompanionApp : Application() {
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
-        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore) { camera.on(CameraEvent.Ended(it)) }
+        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore) {
+            camera.on(SessionEvent.Ended(it))
+            screen.on(SessionEvent.Ended(it))
+        }
     }
 
     /** The one camera session of this process. */
@@ -68,11 +73,16 @@ class CompanionApp : Application() {
         CameraControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
     }
 
+    /** The one screen session of this process. */
+    val screen: ScreenControl by lazy {
+        ScreenControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
+    }
+
     /** What the user lets the PCs see of the photos. */
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
     val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
-    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }) { camera } }
+    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }) { screen } }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
     private val startedActivities = java.util.concurrent.atomic.AtomicInteger()
@@ -138,8 +148,9 @@ class CompanionApp : Application() {
         })
         // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
         runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
-        // Likewise a camera question of a killed process: nobody waits for its answer.
+        // Likewise a camera or screen question of a killed process: nobody waits for its answer.
         runCatching { CameraNotices(this).cancelAsk() }
+        runCatching { ScreenNotices(this).cancelAsk() }
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

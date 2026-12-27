@@ -51,6 +51,8 @@ anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
 anyleap-proto = { path = "../crates/anyleap-proto" }
 
 [dev-dependencies]
+# The screen's retry times are tested on a paused clock (SPEC-43).
+tokio = { version = "1", features = ["test-util"] }
 anyleap-proto = { path = "../crates/anyleap-proto", features = ["loopback"] }
 
 [target.'cfg(windows)'.dependencies]

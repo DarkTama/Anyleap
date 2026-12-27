@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { TriangleAlert } from "lucide-react";
-import { phoneLinkAnswer, phoneLinkUnpair } from "@/lib/tauri";
+import { phoneLinkAnswer, phoneLinkUnpair, screenOpen } from "@/lib/tauri";
 import { useCompanionLatency } from "@/lib/companionLatency";
 import { MSG_DEBUGGING_OFF } from "@/lib/deviceStatus";
 import { syncDevicesAndMigrate } from "@/lib/deviceSync";
@@ -94,6 +94,13 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
   const wifiOff =
     linked && companion.connected && companion.debug !== null && !companion.debug.wifi_enabled;
   const question = companion.linkQuestion;
+  // SPEC-43: with adb there is today's Mirror; while the question is open there may be.
+  const viewOnly = companion.connected && !adb && !question;
+
+  const showScreen = () => {
+    setError(null);
+    screenOpen(companion.deviceId).catch((e) => setError(String(e)));
+  };
 
   return (
     <div className="space-y-3">
@@ -177,6 +184,27 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
         </section>
       )}
 
+      {viewOnly && (
+        <section className={CARD} aria-label="Screen">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="flex-1 text-xs font-semibold text-text-strong">Screen</h3>
+            {companion.screen && (
+              <>
+                <Chip>View only</Chip>
+                <button type="button" className={BUTTON} onClick={showScreen}>
+                  Show screen
+                </button>
+              </>
+            )}
+          </div>
+          <p className="mt-1 text-[11px] text-text-muted">
+            {companion.screen
+              ? "Opens the phone's screen in a window on this PC, after you allow it on the phone."
+              : "Update the Companion on the phone to see its screen."}
+          </p>
+        </section>
+      )}
+
       {linked && (adb || !wifiOff) && (
         <section className={CARD} aria-label="adb">
           <div className="flex flex-wrap items-center gap-2">
@@ -199,9 +227,13 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
             <Chip>Not connected</Chip>
           </div>
           <p className="mt-1 text-[11px] text-text-muted">
-            {companion.camera ? "Mirror and Flex" : "Mirror, Flex and Camera"} need this PC to
-            connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or
-            use Pair Device.
+            {companion.screen
+              ? "Mirror with control, and Flex,"
+              : companion.camera
+                ? "Mirror and Flex"
+                : "Mirror, Flex and Camera"}{" "}
+            need this PC to connect to the phone over Wireless Debugging. Connect the saved phone
+            under Devices, or use Pair Device.
           </p>
         </section>
       )}

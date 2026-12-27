@@ -69,7 +69,7 @@ class Link(
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
     private val history: HistoryStore,
-    /** A PC was unpaired here or removed this phone: its camera session ends. */
+    /** A PC was unpaired here or removed this phone: its camera and screen sessions end. */
     private val pcGone: (pcId: String) -> Unit,
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */

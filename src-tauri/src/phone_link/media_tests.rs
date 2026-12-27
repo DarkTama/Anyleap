@@ -207,7 +207,11 @@ async fn serve_one(conn: quinn::Connection, stand: Arc<Stand>, (send, mut recv):
             reply(send, recv, act, &stand).await;
         }
         // The camera is no part of these tests.
-        FromPc::Cameras {} | FromPc::Camera { .. } | FromPc::CameraEnd {} => {}
+        FromPc::Cameras {}
+        | FromPc::Camera { .. }
+        | FromPc::CameraEnd {}
+        | FromPc::Screen { .. }
+        | FromPc::ScreenEnd {} => {}
         FromPc::File { .. } => {
             answer_only(send, recv, TransferAnswer::NotAllowed).await;
         }

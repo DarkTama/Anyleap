@@ -7,18 +7,18 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import dev.anyleap.companion.data.CAMERA_WAIT_MS
-import dev.anyleap.companion.data.CameraEffect
-import dev.anyleap.companion.data.CameraEvent
-import dev.anyleap.companion.data.CameraSession
-import dev.anyleap.companion.data.CameraState
+import dev.anyleap.companion.data.SESSION_WAIT_MS
+import dev.anyleap.companion.data.SessionEffect
+import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.Session
+import dev.anyleap.companion.data.SessionState
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.anyleap_proto.CameraWant
 
 /**
- * The one camera session of the process: events go into [CameraSession] from any thread, and
+ * The one camera session of the process: events go into [Session] from any thread, and
  * what it decides is done in order on one thread of its own, off the main one.
  */
 class CameraControl(
@@ -26,9 +26,9 @@ class CameraControl(
     private val port: () -> RequestPort,
     private val pcName: (pcId: String) -> String?,
 ) {
-    private val session = CameraSession(SystemClock::elapsedRealtime)
-    private val mutableState = MutableStateFlow<CameraState>(CameraState.Idle)
-    val state: StateFlow<CameraState> = mutableState
+    private val session = Session<CameraWant>(SystemClock::elapsedRealtime)
+    private val mutableState = MutableStateFlow<SessionState<CameraWant>>(SessionState.Idle)
+    val state: StateFlow<SessionState<CameraWant>> = mutableState
 
     private val handler = Handler(HandlerThread("camera").apply { start() }.looper)
     private val notices by lazy { CameraNotices(context) }
@@ -47,7 +47,7 @@ class CameraControl(
     }
 
     @Synchronized
-    fun on(event: CameraEvent) {
+    fun on(event: SessionEvent<CameraWant>) {
         val effects = session.on(event)
         mutableState.value = session.state
         // Posted inside the lock, so effects keep the order of the events.
@@ -56,36 +56,36 @@ class CameraControl(
 
     /** A PC asks. The token tells this question's notification from an older one. */
     fun asked(pcId: String, request: ULong, want: CameraWant) =
-        on(CameraEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk()))
+        on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk()))
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 
-    private fun run(effect: CameraEffect) {
+    private fun run(effect: SessionEffect<CameraWant>) {
         try {
             when (effect) {
-                is CameraEffect.Answer -> {
+                is SessionEffect.Answer -> {
                     Log.i(CAMERA_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
-                is CameraEffect.Stream -> encoder?.takeReadEnd()?.let {
+                is SessionEffect.Stream -> encoder?.takeReadEnd()?.let {
                     Log.i(CAMERA_TAG, "stream begins")
                     port().answerFile(effect.request, it, null, "video/h264")
                 }
-                is CameraEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
-                CameraEffect.CancelAsk -> notices.cancelAsk()
-                is CameraEffect.Open -> {
+                is SessionEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
+                SessionEffect.CancelAsk -> notices.cancelAsk()
+                is SessionEffect.Open -> {
                     encoder?.close()
                     wake.acquire()
                     wifi.acquire()
                     encoder = CameraEncoder(context, effect.want, effect.gen, handler, ::on).also { it.open() }
                 }
-                CameraEffect.Close -> {
+                SessionEffect.Close -> {
                     encoder?.close()
                     encoder = null
                     if (wake.isHeld) wake.release()
                     if (wifi.isHeld) wifi.release()
                 }
-                is CameraEffect.Wait -> handler.postDelayed({ on(CameraEvent.WaitOver(effect.gen)) }, CAMERA_WAIT_MS)
+                is SessionEffect.Wait -> handler.postDelayed({ on(SessionEvent.WaitOver(effect.gen)) }, SESSION_WAIT_MS)
             }
         } catch (e: Exception) {
             Log.w(CAMERA_TAG, "effect failed ${e.javaClass.simpleName}")

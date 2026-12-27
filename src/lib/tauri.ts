@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
 import { emit, listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
@@ -552,3 +552,24 @@ export const onPhoneLinkTransfer = (cb: (e: PhoneTransferEvent) => void) =>
   listen<PhoneTransferEvent>("phone-link-transfer", (e) => cb(e.payload));
 export const onPhoneLinkReceived = (cb: (e: PhoneReceived) => void) =>
   listen<PhoneReceived>("phone-link-received", (e) => cb(e.payload));
+
+// SPEC-43: the phone's screen over the Companion.
+
+/** What Rust sends on the screen's channel: a state, or a packet (small ones as numbers). */
+export type ScreenMessage =
+  | { state: "asking" | "live" | "lost" | "ended"; why: string | null }
+  | ArrayBuffer
+  | number[];
+
+export const screenOpen = (deviceId: string) => invoke<void>("screen_open", { deviceId });
+
+export function screenStart(deviceId: string, onMessage: (message: ScreenMessage) => void) {
+  const channel = new Channel<ScreenMessage>();
+  channel.onmessage = onMessage;
+  return invoke<void>("screen_start", { deviceId, channel });
+}
+
+export const screenTaken = (deviceId: string, pts: number) =>
+  invoke<void>("screen_taken", { deviceId, pts });
+
+export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });

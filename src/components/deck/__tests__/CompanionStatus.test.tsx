@@ -5,10 +5,12 @@ import type { CompanionInfo, DeviceInfo } from "@/lib/types";
 
 const answer = vi.fn((..._args: unknown[]) => Promise.resolve());
 const unpair = vi.fn((..._args: unknown[]) => Promise.resolve());
+const show = vi.fn((..._args: unknown[]) => Promise.resolve());
 
 vi.mock("@/lib/tauri", () => ({
   phoneLinkAnswer: (...args: unknown[]) => answer(...args),
   phoneLinkUnpair: (...args: unknown[]) => unpair(...args),
+  screenOpen: (...args: unknown[]) => show(...args),
 }));
 vi.mock("@/lib/deviceSync", () => ({
   syncDevicesAndMigrate: vi.fn(() => Promise.resolve()),
@@ -143,6 +145,41 @@ describe("companion status", () => {
     expect(text).toContain("Companion link");
     expect(text).toContain("Not connected");
     expect(text).toContain("Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or use Pair Device.");
+  });
+
+  it("offers the view-only screen of a phone that adb does not reach", async () => {
+    const text = render(
+      <CompanionPanel device={device({ ...noAdb, hw_serial: null }, { screen: true, camera: true })} />,
+    );
+    expect(text).toContain("View only");
+    expect(text).toContain("Mirror with control, and Flex, need this PC to connect to the phone over Wireless Debugging.");
+    await click("Show screen");
+    expect(show).toHaveBeenCalledWith("abc");
+  });
+
+  it("says why the screen could not be opened", async () => {
+    show.mockRejectedValueOnce("This phone is not paired");
+    render(<CompanionPanel device={device(noAdb, { screen: true })} />);
+    await click("Show screen");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("This phone is not paired");
+  });
+
+  it("asks an older Companion to be updated for the screen", () => {
+    const text = render(<CompanionPanel device={device(noAdb, { screen: false })} />);
+    expect(text).toContain("Update the Companion on the phone to see its screen.");
+    expect(text).not.toContain("Show screen");
+  });
+
+  it("keeps to today's Mirror when adb reaches the phone, and offers nothing offline", () => {
+    for (const d of [
+      device({}, { screen: true }),
+      device(noAdb, { screen: false, connected: false }),
+      device(noAdb, { screen: true, linkQuestion: { hwSerial: "HW1", model: "Model" } }),
+    ]) {
+      const text = render(<CompanionPanel device={d} />);
+      expect(text).not.toContain("Show screen");
+      expect(text).not.toContain("see its screen");
+    }
   });
 
   it("asks once whether an adb device is the same phone and sends the answer", async () => {

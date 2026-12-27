@@ -18,6 +18,7 @@ Files, shared text, the photo list, thumbnails and app icons have to pass betwee
 6. **Android opens files, Rust copies them.** The app passes a file descriptor; ownership goes with it.
 
 7. **A camera stream is such a stream without an end** (protocol 11, SPEC-42): the phone's answer is a `Bytes` body with no size, holding packets `[pts_flags u64][size u32][H.264]`, at priority 0. The PC keeps its half open and writes back the time stamp of the newest picture it has read; the phone drops pictures, never the codec configuration, while the PC is too far behind. It counts as one of the 8 streams.
+8. **A screen stream is the same** (protocol 12, SPEC-43), from `FromPc::Screen`. It has no time limit on silence: a phone with its screen off sends nothing. The PC writes its receipt when the window's decoder has taken a picture, not when Rust has read it.
 
 Rejected: file bytes on the control stream (a video would hold up notifications), a separate connection for transfers (a second handshake and trust check), and paths in requests (the phone would have to judge paths).
 
