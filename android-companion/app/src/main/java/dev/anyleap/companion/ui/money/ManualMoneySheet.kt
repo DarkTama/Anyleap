@@ -35,11 +35,13 @@ import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,8 +49,10 @@ import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import dev.anyleap.companion.ui.Muted
 import dev.anyleap.companion.ui.theme.InkGold
@@ -121,10 +125,7 @@ fun ManualMoneySheet(
                     )
                 }
             }
-            Field(
-                draft.amount, { onChange(draft.copy(amount = it)) }, "Amount", errors[DraftField.Amount],
-                KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            )
+            AmountInput(draft.amount, { onChange(draft.copy(amount = it)) }, errors[DraftField.Amount])
             Field(
                 draft.currency, { onChange(draft.copy(currency = it.uppercase(Locale.ROOT).take(3))) }, "Currency",
                 errors[DraftField.Currency], KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
@@ -230,6 +231,38 @@ private fun Field(value: String, onChange: (String) -> Unit, label: String, erro
         supportingText = error?.let { { Text(it) } },
         isError = error != null,
         keyboardOptions = keyboard,
+        singleLine = true,
+    )
+}
+
+/** [Field] for the amount: it groups while it is typed in, so it has to place the cursor itself. */
+@Composable
+private fun AmountInput(text: String, onChange: (String) -> Unit, error: String?) {
+    var held by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    var focused by remember { mutableStateOf(false) }
+    val shown = if (held.text == text) held else TextFieldValue(text, TextRange(text.length))
+    OutlinedTextField(
+        shown,
+        { typed ->
+            held = if (typed.text == shown.text) {
+                typed
+            } else {
+                // The Delete key leaves the cursor where it was.
+                val forward = shown.selection.collapsed && typed.selection.end == shown.selection.end
+                val next = groupAmount(shown.text, typed.text, typed.selection.end, forward)
+                if (next.text == typed.text && next.cursor == typed.selection.end) typed
+                else TextFieldValue(next.text, TextRange(next.cursor))
+            }
+            if (held.text != text) onChange(held.text)
+        },
+        Modifier.fillMaxWidth().onFocusChanged {
+            if (focused && !it.isFocused) tidyAmount(text).let { tidy -> if (tidy != text) onChange(tidy) }
+            focused = it.isFocused
+        }.semantics { if (error != null) error(error) },
+        label = { Text("Amount") },
+        supportingText = error?.let { { Text(it) } },
+        isError = error != null,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         singleLine = true,
     )
 }

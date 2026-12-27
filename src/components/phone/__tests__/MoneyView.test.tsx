@@ -1037,7 +1037,7 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       await show();
       await click("Edit");
       expect(dialog()?.textContent).toContain("Edit transaction");
-      expect(field("Amount").value).toBe("32000");
+      expect(field("Amount").value).toBe("32,000");
       expect(field("Note").value).toBe("Lunch, cash");
       await type("Amount", "40.000");
       await submit();
@@ -1047,6 +1047,30 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
         note: "Lunch, cash",
         timestampMs: handTx().timestampMs,
       });
+    });
+
+    it("groups the amount as it is typed, keeping the cursor, and tidies it on leaving", async () => {
+      await show();
+      await click("Edit");
+      const amount = field("Amount");
+      // A "9" typed after the "4" of "4,850".
+      await type("Amount", "4,850");
+      await act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        set.call(amount, "49,850");
+        amount.setSelectionRange(2, 2);
+        amount.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect([amount.value, amount.selectionStart]).toEqual(["49,850", 2]);
+      await type("Amount", "4850000");
+      expect([amount.value, amount.selectionStart]).toEqual(["4,850,000", 9]);
+      await type("Amount", "4.850.000");
+      expect(amount.value).toBe("4.850.000");
+      await act(async () => {
+        amount.focus();
+        amount.blur();
+      });
+      expect(amount.value).toBe("4,850,000");
     });
 
     it("sends no note for a row whose note is not known here, unless one is typed", async () => {

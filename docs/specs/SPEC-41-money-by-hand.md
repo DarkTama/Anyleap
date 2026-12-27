@@ -20,6 +20,8 @@ Not a goal: accounts and balances, repeating entries, photos of receipts, import
 
 **Currency.** The one the screen shows; in an empty book `IDR`, as the page already assumes. It can be changed in the sheet. Amounts have two decimal places in the store (`scale` 2), like the rows from notifications.
 
+**The amount field**, on both. While it holds only digits and commas it is grouped as one types (`4,850,000`); the cursor stays behind the same digit, and deleting a grouping comma deletes the digit beside it. A comma the user types, followed by at most two digits, is a decimal mark and stays; the grouping commas then give way to it (`1000,50`), so that it can be read. Text with a dot or a space is left alone. On leaving the field, what can be read is shown in the app's form (`4.850.000` becomes `4,850,000`, `32,50` becomes `32.50`); what cannot stays as typed. A number starting with 0 is not grouped. An edited row opens grouped. What is read and saved is unchanged. Both sides test the same cases, `src/lib/amountCases.txt`.
+
 **Rows.** Title is the category as for all rows, the line below says "Added by hand" where others name the app, then the note. The source filter gets "Added by hand". The footer no longer says that cash is not included: "Estimate only, from your apps' notifications and what you add by hand."
 
 ## 4. Design

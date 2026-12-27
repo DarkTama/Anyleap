@@ -251,6 +251,50 @@ fun amountText(minor: Long): String {
     return if (cents == 0L) "${minor / 100}" else "${minor / 100}.${cents.toString().padStart(2, '0')}"
 }
 
+/** The amount field: its text and where the cursor is. */
+data class AmountField(val text: String, val cursor: Int)
+
+/** The amount field after an edit; [AmountField.cursor] stays behind the same digit. */
+fun groupAmount(before: String, text: String, cursor: Int, forward: Boolean = false): AmountField {
+    if (!text.all { it in '0'..'9' || it == ',' }) return AmountField(text, cursor)
+    var next = text
+    var at = cursor
+    val ours = before == grouped(noCommas(before))
+    // A grouping comma cannot be deleted alone: the digit beside it goes with it.
+    if (ours && before.getOrNull(at) == ',' && next == before.removeRange(at, at + 1)) {
+        val digit = if (forward) at else at - 1
+        if (digit >= 0 && digit < next.length) {
+            next = next.removeRange(digit, digit + 1)
+            at = digit
+        }
+    }
+    var kept = 0
+    while (kept < at && kept < before.length && before[kept] == next[kept]) kept++
+    val mark = next.lastIndexOf(',')
+    val decimal = mark >= 0 && (!ours || ',' in next.substring(kept, at)) && next.length - mark <= 3
+    val behind = noCommas(next.substring(0, at)).length
+    if (decimal) {
+        return AmountField(noCommas(next.substring(0, mark)) + next.substring(mark), behind + if (at > mark) 1 else 0)
+    }
+    val shown = grouped(noCommas(next))
+    var end = 0
+    var digits = 0
+    while (digits < behind) if (shown[end++] != ',') digits++
+    return AmountField(shown, end)
+}
+
+/** The amount field once it is left: what can be read is shown as the app writes amounts. */
+fun tidyAmount(text: String): String {
+    val parts = amountText(parseAmount(text) ?: return text).split('.')
+    return grouped(parts[0]) + if (parts.size > 1) ".${parts[1]}" else ""
+}
+
+// A number that starts with 0 is left as typed: "0,500" would not be read.
+private fun grouped(digits: String) =
+    if (digits.firstOrNull() in '1'..'9') digits.reversed().chunked(3).joinToString(",").reversed() else digits
+
+private fun noCommas(text: String) = text.replace(",", "")
+
 /** What the sheet holds. [manualClass] is how the stored row is counted, for an undo. */
 data class ManualDraft(
     val id: String,
@@ -279,7 +323,7 @@ fun newDraft(id: String, currency: String?, nowMs: Long) =
     ManualDraft(id, true, true, "", currency ?: "IDR", "", "", nowMs)
 
 fun editDraft(row: MoneyRow) = ManualDraft(
-    row.id, false, row.signedMinor < 0, amountText(kotlin.math.abs(row.signedMinor)), row.currency,
+    row.id, false, row.signedMinor < 0, tidyAmount(amountText(kotlin.math.abs(row.signedMinor))), row.currency,
     row.category, row.note.orEmpty(), row.timestampMs, row.manualClass,
 )
 

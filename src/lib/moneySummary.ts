@@ -629,6 +629,54 @@ export function amountText(amountMinor: number): string {
   return amountMinor % 100 === 0 ? String(amountMinor / 100) : (amountMinor / 100).toFixed(2);
 }
 
+// A number that starts with 0 is left as typed: "0,500" would not be read.
+const grouped = (digits: string) =>
+  /^[1-9]/.test(digits) ? digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",") : digits;
+const noCommas = (text: string) => text.replace(/,/g, "");
+
+/**
+ * The amount field after an edit: digits are grouped as they are typed, and `cursor` stays
+ * behind the same digit. A comma the user typed, with fewer than three digits after it, is a
+ * decimal mark and stays; the grouping commas then make way, so that it can be read. Text with
+ * anything but digits and commas is left alone. `forward` is the Delete key.
+ */
+export function groupAmount(before: string, text: string, cursor: number, forward = false) {
+  if (!/^[\d,]*$/.test(text)) return { text, cursor };
+  const ours = before === grouped(noCommas(before));
+  // A grouping comma cannot be deleted alone: the digit beside it goes with it.
+  if (ours && before[cursor] === "," && text === before.slice(0, cursor) + before.slice(cursor + 1)) {
+    const at = forward ? cursor : cursor - 1;
+    if (at >= 0) {
+      text = text.slice(0, at) + text.slice(at + 1);
+      cursor = at;
+    }
+  }
+  let kept = 0;
+  while (kept < cursor && kept < before.length && before[kept] === text[kept]) kept++;
+  const mark = text.lastIndexOf(",");
+  const decimal =
+    mark >= 0 && (!ours || text.slice(kept, cursor).includes(",")) && text.length - mark <= 3;
+  const behind = noCommas(text.slice(0, cursor)).length;
+  if (decimal) {
+    return {
+      text: noCommas(text.slice(0, mark)) + text.slice(mark),
+      cursor: behind + (cursor > mark ? 1 : 0),
+    };
+  }
+  const shown = grouped(noCommas(text));
+  let at = 0;
+  for (let digits = 0; digits < behind; at++) if (shown[at] !== ",") digits++;
+  return { text: shown, cursor: at };
+}
+
+/** The amount field once it is left: what can be read is shown as the app writes amounts. */
+export function tidyAmount(text: string): string {
+  const minor = parseAmount(text);
+  if (minor === null) return text;
+  const [whole, cents] = amountText(minor).split(".");
+  return grouped(whole) + (cents ? `.${cents}` : "");
+}
+
 /** A time as a `datetime-local` field takes it: local, to the minute. */
 export function localDateTime(timestampMs: number): string {
   const d = new Date(timestampMs);
