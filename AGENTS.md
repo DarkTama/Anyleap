@@ -9,6 +9,8 @@ This document outlines mandatory protocols for AI agents and automated workflows
 ### 1.1 Atomic Single-Commit Rule per Feature
 - **Always Squash Before Landing**: When completing a specification, task plan, or bounded feature branch, all intermediate/scratch commits must be squashed into a **single clean, atomic commit** before merging into `main`.
 - **No Scratch Commits**: Never leave "fix typo", "temp checkpoint", or incremental test step commits in the permanent git history.
+- **No AI Attribution**: Commit messages and PR texts name no AI tool or model: no `Co-Authored-By` line for one, no "Generated with".
+- **No Agent Files**: Personal agent settings and skills (`.claude/` and the like) stay out of the repository.
 
 ### 1.2 Conventional Commit Formatting
 All commit messages must strictly adhere to the Conventional Commits specification:
@@ -74,4 +76,3 @@ Every commit must satisfy five non-negotiable verification gates:
 1. **Specs**: All architectural changes or new capabilities must be documented in `docs/specs/SPEC-XX-<title>.md` and approved before implementation.
 2. **Plans**: Multi-step implementations must follow a written plan in `docs/superpowers/plans/YYYY-MM-DD-<title>.md`.
 3. **Domain Glossary**: Any newly introduced ubiquitous terminology must be recorded in `CONTEXT.md` and ADRs logged in `docs/adr/`.
-4. **Project skills**: before any Android Companion or `anyleap-proto` work, read `.claude/skills/anyleap-android/SKILL.md` (agents that do not load Claude skills read it as a plain file).
