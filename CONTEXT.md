@@ -198,6 +198,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 | **View-only mirror** (SPEC-43) | The phone's screen in a PC window of its own over the phone link, to look at: no input, sound or recording. Offered in the Devices tab (**Show screen**, "View only") only for a connected phone `adb` does not reach, protocol 12. |
 | **Screen request** | `FromPc::Screen`: the phone shows "Screen request from <PC>"; only the tap on **Show screen** and then Android's own consent question start the capture. The PC gives up after 90 s. |
 | **Screen session** | One per phone, separate from the camera session, with the same rules (`data/CameraRules.kt`, `Session`). One consent is one projection with one virtual display for the whole session, waiting included; it ends on Stop, `ScreenEnd`, unpairing, 60 s after a broken stream, or when Android ends the projection (such as a lock). |
+| **Phone helper** (SPEC-45, planned) | A small program of the Companion that runs with the rights of Android's `shell` user, started by the phone itself. It takes a fixed list of commands from the Companion only (`ADR-0016`). |
 | **Mixed setup** | The phone reads some Money apps and this PC others. A transfer between an app of each side cannot be matched (each side has only its own rows), so both sides count; the card says so and offers to add the PC-only apps to the phone. |
 
 ### Secure Content and Screen-Wake (`SPEC-29`)
