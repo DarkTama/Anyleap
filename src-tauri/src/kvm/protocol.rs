@@ -112,6 +112,10 @@ pub enum KvmPacket {
         #[serde(default)]
         along_px: Option<i32>,
     },
+    /// Linked PC to its controller: its monitors changed during the link.
+    MonitorsChanged {
+        monitors: Vec<MonitorDisplay>,
+    },
     Seams {
         #[serde(default)]
         seams: Vec<LinkedSeam>,
@@ -474,6 +478,44 @@ where
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
     Ok(Some(body))
+}
+
+#[cfg(test)]
+mod monitors_changed_tests {
+    use super::*;
+
+    /// A 1.4.0 peer: the same framing, without the new variant.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "type", content = "payload")]
+    enum Older {
+        SessionDisconnect,
+    }
+
+    #[tokio::test]
+    async fn it_round_trips_and_an_older_peer_reads_past_it() {
+        let packet = KvmPacket::MonitorsChanged {
+            monitors: vec![MonitorDisplay {
+                id: "a".into(),
+                device_name: "a".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            }],
+        };
+        let json = serde_json::to_string(&packet).unwrap();
+        assert_eq!(serde_json::from_str::<KvmPacket>(&json).unwrap(), packet);
+
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        write_frame(&mut a, &packet).await.unwrap();
+        write_frame(&mut a, &KvmPacket::SessionDisconnect)
+            .await
+            .unwrap();
+        drop(a);
+        let next = read_frame_skip_unknown::<_, Older>(&mut b).await.unwrap();
+        assert_eq!(next, Some(Older::SessionDisconnect));
+    }
 }
 
 /// Like `read_frame` but a well-framed body that fails to deserialize (for example a

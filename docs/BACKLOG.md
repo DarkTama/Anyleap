@@ -63,11 +63,11 @@ Items observed during M2 testing, to be sequenced into future milestones.
 
 ## KVM (from the audit, SPEC-37)
 
-- **Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.
-- **Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).
-- **UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.
-- **Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.
-- **Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.
+- ~~**Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.~~ (SPEC-38, done: the server's clipboard loop now stands down while this PC holds its own link; the single slot was not the cause).
+- ~~**Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).~~ (SPEC-38, done: one echo window per write).
+- ~~**UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.~~ (SPEC-38, done: disk clean-up runs after the lock).
+- ~~**Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.~~ (SPEC-38, done: the accepting PC refuses a third PC with `busy`).
+- ~~**Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.~~ (SPEC-38, done: new `MonitorsChanged` packet).
 - Flaky test: `allow_control_off_keeps_controller_hooks` shares the static `HOOK_ACTIVE` with other tests and can fail in a full `cargo test` run; it passes alone.
 
 ## KVM: reported by the user (verified 2026-12-26, nothing built yet)

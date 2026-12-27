@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -29,6 +29,36 @@ const MAX_HELLO: usize = 4096;
 
 /// Returns the current local monitor layout; queried on every pairing.
 pub type MonitorProvider = Arc<dyn Fn() -> Vec<MonitorDisplay> + Send + Sync>;
+
+/// Returns the id of the PC this one controls, if any.
+pub type ControlledProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The close code and reason for a PC that is turned away because of a link with another one.
+pub(crate) const BUSY_CODE: u32 = 5;
+pub(crate) const BUSY_REASON: &[u8] = b"busy";
+
+/// The PCs whose connections were let in and are still open, by `stable_id`.
+type Admitted = Arc<Mutex<HashMap<usize, String>>>;
+
+/// Held for as long as a connection is let in.
+struct Claim {
+    admitted: Admitted,
+    conn_id: usize,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.admitted.lock().unwrap().remove(&self.conn_id);
+    }
+}
+
+enum Admission {
+    /// Linked with another PC.
+    Busy,
+    /// `check` said no.
+    Rejected,
+    In(Claim),
+}
 
 #[derive(Clone)]
 struct ServerContext {
@@ -52,9 +82,32 @@ struct ServerContext {
     unlinked: Arc<Mutex<HashSet<String>>>,
     /// Newest connection of each controller, by `stable_id`.
     current: Arc<Mutex<HashMap<String, usize>>>,
+    admitted: Admitted,
+    controlled: Arc<OnceLock<ControlledProvider>>,
 }
 
 impl ServerContext {
+    /// Lets `computer_id` in unless this PC has a session from, or its own link to, another
+    /// PC. `check` runs only then, under the same lock, so that two diallers cannot both get in.
+    fn admit(&self, computer_id: &str, conn_id: usize, check: impl FnOnce() -> bool) -> Admission {
+        // Asked before the lock: the provider takes the app's KVM state.
+        let controlled = self.controlled.get().and_then(|provider| provider());
+        let mut admitted = self.admitted.lock().unwrap();
+        if controlled.is_some_and(|id| id != computer_id)
+            || admitted.values().any(|id| id != computer_id)
+        {
+            return Admission::Busy;
+        }
+        if !check() {
+            return Admission::Rejected;
+        }
+        admitted.insert(conn_id, computer_id.to_string());
+        Admission::In(Claim {
+            admitted: Arc::clone(&self.admitted),
+            conn_id,
+        })
+    }
+
     /// Makes `conn_id` the session of `computer_id`. A controller that restarted is back
     /// before its dead session times out: that one ends here, so that its late end cannot
     /// take the new session down with it.
@@ -128,6 +181,7 @@ pub struct KvmServerHandle {
     // --- /SPEC-25b ---
     /// Controllers whose last session ended because their user unlinked.
     unlinked: Arc<Mutex<HashSet<String>>>,
+    controlled: Arc<OnceLock<ControlledProvider>>,
 }
 
 /// Whether the peer's close reason says a user ended the link. Anything else (timeout,
@@ -141,6 +195,11 @@ pub(crate) fn closed_as_unlink(reason: Option<quinn::ConnectionError>) -> bool {
 }
 
 impl KvmServerHandle {
+    /// Tells the server whom this PC controls; set once, right after the start.
+    pub fn set_controlled_provider(&self, provider: ControlledProvider) {
+        let _ = self.controlled.set(provider);
+    }
+
     pub fn take_unlinked(&self, computer_id: &str) -> bool {
         self.unlinked.lock().unwrap().remove(computer_id)
     }
@@ -189,6 +248,7 @@ pub async fn start_kvm_server(
     let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
 
     let unlinked = Arc::new(Mutex::new(HashSet::new()));
+    let controlled = Arc::new(OnceLock::new());
 
     let ctx = ServerContext {
         security_pin: Arc::clone(&security_pin),
@@ -209,6 +269,8 @@ pub async fn start_kvm_server(
         // --- /SPEC-25b ---
         unlinked: Arc::clone(&unlinked),
         current: Arc::default(),
+        admitted: Arc::default(),
+        controlled: Arc::clone(&controlled),
     };
 
     let exit_endpoint = endpoint.clone();
@@ -245,6 +307,7 @@ pub async fn start_kvm_server(
         audio_out_tx,
         // --- /SPEC-25b ---
         unlinked,
+        controlled,
     })
 }
 
@@ -280,6 +343,7 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
 
     let peer_computer_id: Option<String>;
     let mut disconnected_early = false;
+    let _claim: Claim;
 
     match first {
         KvmPacket::Pair {
@@ -289,7 +353,18 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
             ..
         } => {
             let computer_id = computer_id_of(&fp);
-            let accepted = trusted || ctx.check_pin(&pin);
+            // Before the PIN: a PC turned away is not counted, trusted or given a session.
+            let claim = match ctx.admit(&computer_id, conn.stable_id(), || {
+                trusted || ctx.check_pin(&pin)
+            }) {
+                Admission::Busy => {
+                    conn.close(BUSY_CODE.into(), BUSY_REASON);
+                    return;
+                }
+                Admission::Rejected => None,
+                Admission::In(claim) => Some(claim),
+            };
+            let accepted = claim.is_some();
             let ack = KvmPacket::PairAck {
                 accepted,
                 computer_id: ctx.local_id.clone(),
@@ -297,12 +372,13 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
                 monitors: (ctx.monitor_provider)(),
             };
             let _ = write_frame(&mut send, &ack).await;
-            if !accepted {
+            let Some(claim) = claim else {
                 let _ = send.finish();
                 let _ = timeout(Duration::from_secs(2), send.stopped()).await;
                 conn.close(2u32.into(), b"pairing rejected");
                 return;
-            }
+            };
+            _claim = claim;
             peer_computer_id = Some(computer_id.clone());
             if let Some(mut entry) = trusted_entry {
                 if entry.address != remote_ip || entry.name != name {
@@ -330,7 +406,13 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
             );
         }
         other if trusted => {
-            peer_computer_id = Some(computer_id_of(&fp));
+            let id = computer_id_of(&fp);
+            let Admission::In(claim) = ctx.admit(&id, conn.stable_id(), || true) else {
+                conn.close(BUSY_CODE.into(), BUSY_REASON);
+                return;
+            };
+            _claim = claim;
+            peer_computer_id = Some(id);
             if let Some(id) = &peer_computer_id {
                 ctx.begin_session(id, conn.stable_id(), None);
             }
@@ -819,6 +901,7 @@ mod tests {
         .await
         .unwrap();
 
+        let mut rx = srv.incoming_tx.subscribe();
         let c1 = KvmClientHandle::connect(
             "127.0.0.1",
             srv.port,
@@ -833,7 +916,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(c1.peer_monitors, layout_a);
-        drop(c1);
+        c1.conn.close(0u32.into(), b"disconnect");
+        timeout(Duration::from_secs(3), async {
+            while !matches!(rx.recv().await, Ok(KvmPacket::PeerDisconnected { .. })) {}
+        })
+        .await
+        .expect("the first controller left");
 
         *current.lock().unwrap() = layout_b.clone();
 
@@ -860,7 +948,7 @@ mod tests {
         let r = rig("claimed-id").await;
         let other_id = Identity::load_or_create(&r.dir.join("other")).unwrap();
         let (a, b) = (r.cli_id.computer_id(), other_id.computer_id());
-        drop(connect(&r, Some(r.srv.pin())).await.unwrap());
+        leave(&r, connect(&r, Some(r.srv.pin())).await.unwrap()).await;
         let mut rx = r.srv.incoming_tx.subscribe();
         // Pairs with its own certificate, then comes back without a PIN, both times as `a`.
         for pin in [Some(r.srv.pin()), None] {
@@ -996,6 +1084,105 @@ mod tests {
         );
         assert_eq!(next_key(&mut rx).await, None);
         let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    const LINKED: &str = "That PC is linked with another PC. Unlink it there first.";
+
+    /// A PC with its own certificate and trust store dials the rig's server.
+    async fn dial(
+        r: &Rig,
+        who: &Identity,
+        trust: &TrustStore,
+        pin: Option<String>,
+    ) -> Result<KvmClientHandle, String> {
+        KvmClientHandle::connect(
+            "127.0.0.1",
+            r.srv.port,
+            who.computer_id(),
+            "Third".into(),
+            default_mons(),
+            pin,
+            who,
+            trust,
+            Some(r.dir.join("third-dl")),
+        )
+        .await
+    }
+
+    /// Closes a controller's connection and waits until the server has ended its session.
+    async fn leave(r: &Rig, client: KvmClientHandle) {
+        let mut rx = r.srv.incoming_tx.subscribe();
+        client.conn.close(0u32.into(), b"disconnect");
+        timeout(Duration::from_secs(3), async {
+            while !matches!(rx.recv().await, Ok(KvmPacket::PeerDisconnected { .. })) {}
+        })
+        .await
+        .expect("the session ended");
+    }
+
+    #[tokio::test]
+    async fn a_third_pc_is_refused_while_linked() {
+        let r = rig("third").await;
+        let c_id = Identity::load_or_create(&r.dir.join("third")).unwrap();
+        let c_trust = TrustStore::load(None);
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let a = connect(&r, Some(r.srv.pin())).await.unwrap();
+        let pin = r.srv.pin();
+        let known = |id: &Identity| {
+            r.srv_trust
+                .by_fingerprint(&crate::kvm::identity::fingerprint(&id.cert))
+                .is_some()
+        };
+
+        let refused = dial(&r, &c_id, &c_trust, Some(pin.clone())).await;
+        assert_eq!(refused.err().as_deref(), Some(LINKED));
+        // Refused before the PIN is looked at: wrong ones are not counted.
+        for _ in 0..6 {
+            let refused = dial(&r, &c_id, &c_trust, Some("000000".into())).await;
+            assert_eq!(refused.err().as_deref(), Some(LINKED));
+        }
+        assert!(!known(&c_id));
+        assert_eq!(r.srv.pin(), pin);
+        a.send_packet(key(7)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(7), "A's session lives on");
+
+        leave(&r, a).await;
+        dial(&r, &c_id, &c_trust, Some(pin)).await.unwrap();
+        assert!(known(&c_id));
+    }
+
+    #[tokio::test]
+    async fn a_trusted_third_pc_is_refused_and_the_linked_one_gets_back_in() {
+        let r = rig("third-trusted").await;
+        let c_id = Identity::load_or_create(&r.dir.join("third")).unwrap();
+        let c_trust = TrustStore::load(None);
+        let known = dial(&r, &c_id, &c_trust, Some(r.srv.pin())).await.unwrap();
+        leave(&r, known).await;
+
+        let a = connect(&r, Some(r.srv.pin())).await.unwrap();
+        let refused = dial(&r, &c_id, &c_trust, None).await;
+        assert_eq!(refused.err().as_deref(), Some(LINKED));
+
+        // A is back before its old session has timed out: it replaces that one.
+        let mut rx = r.srv.incoming_tx.subscribe();
+        let again = connect(&r, None).await.unwrap();
+        again.send_packet(key(8)).await.unwrap();
+        assert_eq!(next_key(&mut rx).await, Some(8));
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn only_the_controlled_pc_may_connect_back() {
+        let r = rig("third-controlled").await;
+        let c_id = Identity::load_or_create(&r.dir.join("third")).unwrap();
+        let c_trust = TrustStore::load(None);
+        let controlled = r.cli_id.computer_id();
+        r.srv
+            .set_controlled_provider(Arc::new(move || Some(controlled.clone())));
+
+        let refused = dial(&r, &c_id, &c_trust, Some(r.srv.pin())).await;
+        assert_eq!(refused.err().as_deref(), Some(LINKED));
+        connect(&r, Some(r.srv.pin())).await.unwrap();
     }
 
     #[tokio::test]
@@ -1212,35 +1399,14 @@ mod tests {
         .unwrap();
         let mut c1_in_rx = c1.incoming_tx.subscribe();
 
-        let cli2_id = Identity::load_or_create(&r.dir.join("cli2")).unwrap();
-        let cli2_trust = TrustStore::load(None);
-        let c2 = KvmClientHandle::connect(
-            "127.0.0.1",
-            r.srv.port,
-            "cli-2".into(),
-            "Client2".into(),
-            default_mons(),
-            Some(r.srv.pin()),
-            &cli2_id,
-            &cli2_trust,
-            Some(r.dir.join("cli2-dl")),
-        )
-        .await
-        .unwrap();
-
-        // Drain the two Pair notifications
-        let mut paired_ids = Vec::new();
-        for _ in 0..2 {
-            if let Ok(KvmPacket::Pair { computer_id, .. }) =
-                timeout(Duration::from_secs(3), srv_in_rx.recv())
-                    .await
-                    .unwrap()
-            {
-                paired_ids.push(computer_id);
+        let paired = loop {
+            match timeout(Duration::from_secs(3), srv_in_rx.recv()).await {
+                Ok(Ok(KvmPacket::Pair { computer_id, .. })) => break computer_id,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected Pair, got {other:?}"),
             }
-        }
-        assert!(paired_ids.contains(&r.cli_id.computer_id()));
-        assert!(paired_ids.contains(&cli2_id.computer_id()));
+        };
+        assert_eq!(paired, r.cli_id.computer_id());
 
         // Controller enters receiver from left edge
         c1.send_packet(KvmPacket::CursorEnter {
@@ -1325,7 +1491,7 @@ mod tests {
             KvmPacket::ReleaseAll
         );
 
-        // Disconnecting cli-1 emits PeerDisconnected { computer_id: "cli-1" } and leaves cli-2 intact
+        // Disconnecting cli-1 emits PeerDisconnected { computer_id: "cli-1" } and lets cli-2 in
         c1.send_packet(KvmPacket::SessionDisconnect).await.unwrap();
         drop(c1);
         let disc = loop {
@@ -1337,7 +1503,22 @@ mod tests {
         };
         assert_eq!(disc, r.cli_id.computer_id());
 
-        // cli-2 still works
+        let cli2_id = Identity::load_or_create(&r.dir.join("cli2")).unwrap();
+        let cli2_trust = TrustStore::load(None);
+        let c2 = KvmClientHandle::connect(
+            "127.0.0.1",
+            r.srv.port,
+            "cli-2".into(),
+            "Client2".into(),
+            default_mons(),
+            Some(r.srv.pin()),
+            &cli2_id,
+            &cli2_trust,
+            Some(r.dir.join("cli2-dl")),
+        )
+        .await
+        .unwrap();
+
         c2.send_packet(key(77)).await.unwrap();
         assert_eq!(next_key(&mut srv_in_rx).await, Some(77));
 

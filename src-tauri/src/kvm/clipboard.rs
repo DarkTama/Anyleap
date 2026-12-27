@@ -1,12 +1,57 @@
 use super::protocol::{KvmPacket, Outbound};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-static SUPPRESS_ECHO: AtomicBool = AtomicBool::new(false);
+static ECHO: Mutex<EchoGuard> = Mutex::new(EchoGuard::new());
 static SYNC_TEXT: AtomicBool = AtomicBool::new(true);
 static SYNC_IMAGE: AtomicBool = AtomicBool::new(true);
 static SYNC_FILES: AtomicBool = AtomicBool::new(true);
+
+const ECHO_WINDOW: Duration = Duration::from_millis(600);
+
+/// Until when the clipboard changes this PC sees are its own writes for the other PC.
+struct EchoGuard {
+    writing: u32,
+    until: Option<Instant>,
+}
+
+impl EchoGuard {
+    const fn new() -> Self {
+        Self {
+            writing: 0,
+            until: None,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.writing += 1;
+    }
+
+    fn end(&mut self, now: Instant, written: bool) {
+        self.writing -= 1;
+        if written {
+            self.until = self.until.max(Some(now + ECHO_WINDOW));
+        }
+    }
+
+    fn suppressed(&self, now: Instant) -> bool {
+        self.writing > 0 || self.until.is_some_and(|until| now < until)
+    }
+}
+
+fn echo() -> std::sync::MutexGuard<'static, EchoGuard> {
+    ECHO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs one write for the other PC, so the sync loop does not send it back.
+fn without_echo(write: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    echo().begin();
+    let written = write();
+    echo().end(Instant::now(), written.is_ok());
+    written
+}
 
 pub fn sync_text_enabled() -> bool {
     SYNC_TEXT.load(Ordering::Relaxed)
@@ -139,41 +184,39 @@ pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
     if !super::dragdrop::file_clipboard_enabled() || !sync_files_enabled() {
         return Ok(());
     }
-    SUPPRESS_ECHO.store(true, Ordering::SeqCst);
+    without_echo(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::DataExchange::*;
+            use windows::Win32::System::Memory::*;
 
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::*;
-        use windows::Win32::System::Memory::*;
-
-        let payload = build_dropfiles_bytes(paths);
-        let ok = with_clipboard_retry(|| {
-            let _ = EmptyClipboard();
-            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len()) {
-                let ptr = GlobalLock(h);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr as *mut u8, payload.len());
-                    let _ = GlobalUnlock(h);
-                    let _ = SetClipboardData(15, Some(HANDLE(h.0))); // CF_HDROP = 15
-                    return Some(());
+            let payload = build_dropfiles_bytes(paths);
+            let ok = with_clipboard_retry(|| {
+                let _ = EmptyClipboard();
+                if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len()) {
+                    let ptr = GlobalLock(h);
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            payload.as_ptr(),
+                            ptr as *mut u8,
+                            payload.len(),
+                        );
+                        let _ = GlobalUnlock(h);
+                        let _ = SetClipboardData(15, Some(HANDLE(h.0))); // CF_HDROP = 15
+                        return Some(());
+                    }
                 }
+                None
+            });
+
+            if ok.is_none() {
+                return Err("Failed to open clipboard for files".to_string());
             }
-            None
-        });
-
-        if ok.is_none() {
-            SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-            return Err("Failed to open clipboard for files".to_string());
         }
-    }
 
-    tokio::spawn(async {
-        tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-        SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn get_clipboard_files() -> Option<Vec<std::path::PathBuf>> {
@@ -227,47 +270,41 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     ) {
         return Ok(());
     }
-    SUPPRESS_ECHO.store(true, Ordering::SeqCst);
+    without_echo(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::DataExchange::*;
+            use windows::Win32::System::Memory::*;
 
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::*;
-        use windows::Win32::System::Memory::*;
+            let ok = with_clipboard_retry(|| {
+                let _ = EmptyClipboard();
+                let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes_len = utf16.len() * 2;
 
-        let ok = with_clipboard_retry(|| {
-            let _ = EmptyClipboard();
-            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes_len = utf16.len() * 2;
-
-            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
-                let ptr = GlobalLock(h);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(
-                        utf16.as_ptr() as *const u8,
-                        ptr as *mut u8,
-                        bytes_len,
-                    );
-                    let _ = GlobalUnlock(h);
-                    let _ = SetClipboardData(13, Some(HANDLE(h.0)));
-                    return Some(());
+                if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
+                    let ptr = GlobalLock(h);
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            utf16.as_ptr() as *const u8,
+                            ptr as *mut u8,
+                            bytes_len,
+                        );
+                        let _ = GlobalUnlock(h);
+                        let _ = SetClipboardData(13, Some(HANDLE(h.0)));
+                        return Some(());
+                    }
                 }
+                None
+            });
+
+            if ok.is_none() {
+                return Err("Failed to open clipboard".to_string());
             }
-            None
-        });
-
-        if ok.is_none() {
-            SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-            return Err("Failed to open clipboard".to_string());
         }
-    }
 
-    tokio::spawn(async {
-        tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-        SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The formats that ask monitors, clipboard history and the cloud clipboard to leave the
@@ -449,42 +486,36 @@ pub fn set_clipboard_image(data: &[u8]) -> Result<(), String> {
         return Err("Image too large".to_string());
     }
 
-    SUPPRESS_ECHO.store(true, Ordering::SeqCst);
+    without_echo(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::DataExchange::*;
+            use windows::Win32::System::Memory::*;
 
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::*;
-        use windows::Win32::System::Memory::*;
+            let ok = with_clipboard_retry(|| {
+                let _ = EmptyClipboard();
+                let bytes_len = data.len();
 
-        let ok = with_clipboard_retry(|| {
-            let _ = EmptyClipboard();
-            let bytes_len = data.len();
-
-            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
-                let ptr = GlobalLock(h);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes_len);
-                    let _ = GlobalUnlock(h);
-                    let _ = SetClipboardData(8, Some(HANDLE(h.0))); // CF_DIB = 8
-                    return Some(());
+                if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
+                    let ptr = GlobalLock(h);
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes_len);
+                        let _ = GlobalUnlock(h);
+                        let _ = SetClipboardData(8, Some(HANDLE(h.0))); // CF_DIB = 8
+                        return Some(());
+                    }
                 }
+                None
+            });
+
+            if ok.is_none() {
+                return Err("Failed to open clipboard for image".to_string());
             }
-            None
-        });
-
-        if ok.is_none() {
-            SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-            return Err("Failed to open clipboard for image".to_string());
         }
-    }
 
-    tokio::spawn(async {
-        tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-        SUPPRESS_ECHO.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn get_clipboard_text() -> Option<String> {
@@ -552,7 +583,7 @@ pub fn get_clipboard_image() -> Option<Vec<u8>> {
 }
 
 pub fn should_suppress_echo() -> bool {
-    SUPPRESS_ECHO.load(Ordering::Relaxed)
+    echo().suppressed(Instant::now())
 }
 
 #[cfg(windows)]
@@ -707,6 +738,40 @@ pub fn start_clipboard_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_at(guard: &mut EchoGuard, at: Instant, written: bool) {
+        guard.begin();
+        guard.end(at, written);
+    }
+
+    #[test]
+    fn a_second_write_keeps_its_own_echo_window() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut guard = EchoGuard::new();
+        write_at(&mut guard, t0, true);
+        write_at(&mut guard, ms(400), true);
+        assert!(guard.suppressed(ms(700)));
+        assert!(guard.suppressed(ms(999)));
+        assert!(!guard.suppressed(ms(1001)));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_earlier_window() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut guard = EchoGuard::new();
+        write_at(&mut guard, t0, true);
+        write_at(&mut guard, ms(100), false);
+        assert!(guard.suppressed(ms(500)));
+        assert!(!guard.suppressed(ms(601)));
+
+        let mut alone = EchoGuard::new();
+        alone.begin();
+        assert!(alone.suppressed(t0), "while the write runs");
+        alone.end(t0, false);
+        assert!(!alone.suppressed(t0));
+    }
 
     #[test]
     fn clipboard_priority_prefers_text_over_image() {

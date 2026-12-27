@@ -357,6 +357,7 @@ pub fn run() {
                     let now = kvm::monitors::get_local_monitors();
                     if kvm::monitors::layout_changed(&mut monitors, now) {
                         let _ = tick_app.emit("kvm-monitors-changed", ());
+                        kvm::commands::tell_controller_monitors(&tick_app, &monitors);
                     }
                     // Not awaited: a dial must not hold the loop. Ticks do not overlap.
                     let app = tick_app.clone();
