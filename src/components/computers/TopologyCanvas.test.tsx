@@ -6,6 +6,8 @@ import { useKvmStore } from "@/stores/kvmStore";
 import { useAppStore } from "@/store/useAppStore";
 import { DEFAULT_TRANSFER_FOLDERS } from "@/lib/transferFolders";
 import * as kvmService from "@/services/kvmService";
+import { unionRect } from "./topologyLayout";
+import type { MonitorDisplay } from "@/types/kvm";
 
 function dispatchPointer(
   target: Element,
@@ -284,5 +286,273 @@ describe("TopologyCanvas (SPEC-24)", () => {
       root.render(<TopologyCanvas />);
     });
     expect(container.textContent).not.toContain("AnyLeap_Transfers");
+  });
+});
+
+describe("TopologyCanvas at real size (SPEC-40)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  const screen = (
+    id: string,
+    px: [number, number],
+    mm?: [number, number],
+    at: [number, number] = [0, 0]
+  ): MonitorDisplay => ({
+    id,
+    device_name: id,
+    x: at[0],
+    y: at[1],
+    width: px[0],
+    height: px[1],
+    is_primary: at[0] === 0 && at[1] === 0,
+    ...(mm ? { mm } : {}),
+  });
+  const monitor = screen("M", [1920, 1080], [530, 290]);
+  const laptop = screen("L", [1920, 1200], [302, 188]);
+
+  const node = (id: string, monitors: MonitorDisplay[]) => ({
+    id,
+    name: id,
+    is_local: id === "main-pc",
+    bounds: unionRect(monitors),
+    monitors,
+  });
+
+  function link(
+    main: MonitorDisplay[],
+    linked: MonitorDisplay[] | null,
+    origin: { x: number; y: number } | null,
+    unit: "px" | "desk"
+  ) {
+    useKvmStore.setState({
+      topology: {
+        computers: [node("main-pc", main), ...(linked ? [node("peer-1", linked)] : [])],
+        links: linked
+          ? [{ from_id: "main-pc", from_edge: "right", to_id: "peer-1", to_edge: "left" }]
+          : [],
+        remote_origin: origin,
+        origin_unit: unit,
+      },
+    });
+  }
+
+  const show = () =>
+    act(async () => {
+      root.render(<TopologyCanvas />);
+    });
+  const block = () =>
+    container.querySelector('[data-testid="linked-pc-block"]') as HTMLDivElement;
+  const box = (title: string, scope: Element = container) => {
+    const el = scope.querySelector(`[title="${title}"]`) as HTMLDivElement;
+    return {
+      left: parseFloat(el.style.left),
+      top: parseFloat(el.style.top),
+      width: parseFloat(el.style.width),
+      height: parseFloat(el.style.height),
+      text: el.textContent,
+    };
+  };
+  const pointer = (type: "pointerdown" | "pointermove" | "pointerup", x: number, y: number) =>
+    act(async () => {
+      dispatchPointer(block(), type, { clientX: x, clientY: y });
+    });
+  const spyLayout = () => {
+    const { status, topology } = useKvmStore.getState();
+    vi.spyOn(kvmService, "kvmGetStatus").mockResolvedValue(status);
+    vi.spyOn(kvmService, "kvmState").mockResolvedValue({
+      prefs: null,
+      topology,
+      linking: null,
+      autoLinkBlocked: {},
+      layoutNotice: null,
+      saveError: null,
+    });
+    return vi.spyOn(kvmService, "kvmSetLayout").mockResolvedValue(undefined);
+  };
+
+  const PLACE = "Place the screens as they stand on your desk.";
+  const NO_SIZE = "One screen does not report its size, so the layout uses pixels.";
+
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    localStorage.clear();
+    useKvmStore.getState().reset();
+    vi.restoreAllMocks();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("draws the smaller screen smaller and names both sizes", async () => {
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    await show();
+
+    const big = box("M");
+    const small = box("L", block());
+    expect(small.width / big.width).toBeCloseTo(3020 / 5300);
+    expect(small.height / big.height).toBeCloseTo(1880 / 2900);
+    expect(big.text).toContain('1920×1080 · 24"');
+    expect(small.text).toContain('1920×1200 · 14"');
+    expect(container.textContent).toContain(PLACE);
+    expect(container.textContent).not.toContain(NO_SIZE);
+    expect(container.querySelectorAll('[data-testid="seam-highlight"]')).toHaveLength(1);
+  });
+
+  it("sends the unit with a dragged origin and with a preset", async () => {
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    const sent = spyLayout();
+    await show();
+    const scale = box("M").width / 5300;
+
+    await pointer("pointerdown", 200, 200);
+    await pointer("pointermove", 200, 200 + 300 * scale);
+    await pointer("pointerup", 200, 200 + 300 * scale);
+    expect(sent.mock.calls[0][0]).toMatchObject({
+      remote_origin: { x: 5300, y: 904 },
+      origin_unit: "desk",
+    });
+    // Bounds stay in pixels: they are not drawn from the desk.
+    expect(sent.mock.calls[0][0].computers[1].bounds).toEqual(unionRect([laptop]));
+
+    const left = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Left"
+    )!;
+    await act(async () => {
+      left.click();
+    });
+    expect(sent.mock.calls[1][0]).toMatchObject({
+      remote_origin: { x: -3020, y: 0 },
+      origin_unit: "desk",
+    });
+  });
+
+  it("submits nothing for a click without movement", async () => {
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    const sent = spyLayout();
+    await show();
+
+    await pointer("pointerdown", 200, 200);
+    await pointer("pointerup", 200, 200);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("submits nothing for a click whose move event carries no movement", async () => {
+    // Close enough to the aligned place that a snap would pull it there.
+    link([monitor], [laptop], { x: 5300, y: 30 }, "desk");
+    const sent = spyLayout();
+    await show();
+
+    await pointer("pointerdown", 200, 200);
+    await pointer("pointermove", 200, 200);
+    await pointer("pointerup", 200, 200);
+    expect(sent).not.toHaveBeenCalled();
+    expect(box("L", block()).top).toBeCloseTo(0);
+    expect(box("M").top + (30 * box("M").width) / 5300).toBeCloseTo(
+      parseFloat(block().style.top)
+    );
+  });
+
+  it("submits nothing for a drag that ends where it began", async () => {
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    const sent = spyLayout();
+    await show();
+
+    await pointer("pointerdown", 200, 200);
+    await pointer("pointermove", 200, 215);
+    await pointer("pointermove", 200, 200);
+    await pointer("pointerup", 200, 200);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("drops a drag when the unit changes under it", async () => {
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    const sent = spyLayout();
+    await show();
+
+    await pointer("pointerdown", 200, 200);
+    await pointer("pointermove", 200, 215);
+    await act(async () => {
+      link([monitor], [screen("L", [1920, 1200])], { x: 1920, y: 0 }, "px");
+    });
+    // Let go with no further move: what was dragged so far is in the old unit.
+    await pointer("pointerup", 200, 215);
+
+    expect(sent).not.toHaveBeenCalled();
+    const big = box("M");
+    const small = box("L", block());
+    expect(small.height / big.height).toBeCloseTo(1200 / 1080);
+    expect(parseFloat(block().style.left)).toBeCloseTo(big.left + big.width);
+  });
+
+  it("uses pixels and says why when one size is missing", async () => {
+    link([monitor], [screen("L", [1920, 1200])], { x: 1920, y: 0 }, "px");
+    const sent = spyLayout();
+    await show();
+
+    expect(container.textContent).toContain(NO_SIZE);
+    expect(container.textContent).not.toContain(PLACE);
+    expect(box("M").text).toContain('1920×1080 · 24"');
+    expect(box("L", block()).text).not.toContain('"');
+    expect(box("L", block()).height / box("M").height).toBeCloseTo(1200 / 1080);
+
+    const top = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Top"
+    )!;
+    await act(async () => {
+      top.click();
+    });
+    expect(sent.mock.calls[0][0]).toMatchObject({
+      remote_origin: { x: 0, y: -1200 },
+      origin_unit: "px",
+    });
+  });
+
+  it("has no line about a size without a Linked PC", async () => {
+    link([screen("M", [1920, 1080])], null, null, "px");
+    await show();
+    expect(container.textContent).not.toContain(NO_SIZE);
+    expect(box("M").text).toContain("1920×1080");
+  });
+
+  it("has no line about a size before the Linked PC reports its monitors", async () => {
+    link([monitor], [], { x: 5300, y: 604 }, "desk");
+    await show();
+    expect(container.textContent).not.toContain(NO_SIZE);
+    // The desk origin means nothing between pixel rectangles: the preset on the link's side.
+    const big = box("M");
+    expect(parseFloat(block().style.left)).toBeCloseTo(big.left + big.width);
+    expect(parseFloat(block().style.top)).toBeCloseTo(big.top);
+  });
+
+  it("draws a portrait monitor beside a landscape one", async () => {
+    // Its display data gives the sizes of the landscape position.
+    const portrait = screen("P", [1080, 1920], [530, 290], [1920, -420]);
+    link([monitor, portrait], [laptop], { x: -3020, y: 500 }, "desk");
+    await show();
+    const tall = box("P");
+    expect(tall.width / tall.height).toBeCloseTo(2900 / 5300);
+    expect(tall.width / box("M").width).toBeCloseTo(2900 / 5300);
+    expect(tall.text).toContain('1080×1920 · 24"');
+  });
+
+  it("marks the dead zone at the ends of the open edge", async () => {
+    // The laptop covers part of the right edge; all of that edge lets the cursor through.
+    link([monitor], [laptop], { x: 5300, y: 604 }, "desk");
+    await show();
+    const big = box("M");
+    const marks = Array.from(
+      container.querySelectorAll<HTMLDivElement>('[data-testid="deadzone-mark"]')
+    ).map((el) => ({ top: parseFloat(el.style.top), height: parseFloat(el.style.height) }));
+    expect(marks).toHaveLength(2);
+    expect(marks[0].top).toBeCloseTo(big.top);
+    expect(marks[1].top + marks[1].height).toBeCloseTo(big.top + big.height);
   });
 });

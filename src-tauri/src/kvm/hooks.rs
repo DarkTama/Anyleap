@@ -1,7 +1,7 @@
 use super::debug_log::{self, DebugEvent, HookKind, KeyDecision, KeySnapshot};
 use super::input_logic::{
-    compute_seams, detect_controller_edge, detect_controller_edge_seams, map_controller_return_pos,
-    map_leap_relative_y, resolve_remote_origin, union_rect, Edge, PressedInputTracker, Seam,
+    crossing, detect_controller_edge, detect_controller_edge_seams, map_controller_return_pos,
+    map_leap_relative_y, union_rect, Edge, PressedInputTracker, Seam,
 };
 use super::monitors::{get_local_monitors, MonitorDisplay};
 use super::protocol::{KvmPacket, Point, ScreenRect, TopologyConfig};
@@ -754,6 +754,7 @@ fn compute_return_position(
         width: TRAP_MON_W.load(Ordering::Relaxed),
         height: TRAP_MON_H.load(Ordering::Relaxed),
         is_primary: true,
+        mm: None,
     };
     let peer_union = ScreenRect {
         x: 0,
@@ -976,12 +977,11 @@ impl HookController {
             let Ok(layout) = controller_layout().lock() else {
                 return false;
             };
-            if let Some(origin) = layout.remote_origin {
+            if layout.remote_origin.is_some() {
                 detect_controller_edge_seams(
                     pt,
                     &layout.main_monitors,
                     &layout.linked_monitors,
-                    origin,
                     &layout.seams,
                     tol,
                 )
@@ -1120,6 +1120,7 @@ impl HookController {
                         width: c.bounds.width,
                         height: c.bounds.height,
                         is_primary: true,
+                        mm: None,
                     }]
                 } else {
                     Vec::new()
@@ -1140,16 +1141,11 @@ impl HookController {
                 })
         };
 
-        let remote_origin = if !linked_monitors.is_empty() {
-            resolve_remote_origin(&topology, &monitors, &linked_monitors, local_id)
+        let (remote_origin, seams) = if linked_monitors.is_empty() {
+            (topology.remote_origin, Vec::new())
         } else {
-            topology.remote_origin
-        };
-        let seams = match remote_origin {
-            Some(origin) if !linked_monitors.is_empty() => {
-                compute_seams(&monitors, &linked_monitors, origin)
-            }
-            _ => Vec::new(),
+            let c = crossing(&topology, &monitors, &linked_monitors, local_id);
+            (c.origin.map(|p| p.origin), c.seams)
         };
 
         if let Ok(mut layout) = controller_layout().lock() {
@@ -1702,12 +1698,11 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
         let Ok(layout) = controller_layout().try_lock() else {
             return None;
         };
-        if let Some(origin) = layout.remote_origin {
+        if layout.remote_origin.is_some() {
             detect_controller_edge_seams(
                 (pt.x, pt.y),
                 &layout.main_monitors,
                 &layout.linked_monitors,
-                origin,
                 &layout.seams,
                 deadzone,
             )
@@ -2675,12 +2670,11 @@ fn is_point_at_active_leap_edge(pt: (i32, i32)) -> bool {
     let Ok(layout) = controller_layout().try_lock() else {
         return false;
     };
-    if let Some(origin) = layout.remote_origin {
+    if layout.remote_origin.is_some() {
         detect_controller_edge_seams(
             pt,
             &layout.main_monitors,
             &layout.linked_monitors,
-            origin,
             &layout.seams,
             deadzone,
         )
@@ -3868,6 +3862,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: true,
+            mm: None,
         };
         let right_mon = MonitorDisplay {
             id: "mon-2".into(),
@@ -3877,6 +3872,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: false,
+            mm: None,
         };
         let bounds = collect_edge_monitor_bounds(
             &[left_mon.clone(), right_mon.clone()],
@@ -3892,6 +3888,9 @@ mod tests {
             linked_monitor_id: "LINKED1".into(),
             start: 0,
             end: 1080,
+            linked_start: 0,
+            linked_end: 1080,
+            open: None,
         };
         let seam_bounds =
             collect_edge_monitor_bounds(&[left_mon.clone(), right_mon], &[seam], true, Edge::Right);

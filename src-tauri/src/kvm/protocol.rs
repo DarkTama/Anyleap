@@ -1,3 +1,4 @@
+use super::desk::Unit;
 use super::monitors::MonitorDisplay;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,27 @@ pub struct LinkedSeam {
     pub end: i32,     // overlap span end in Linked PC coordinates
     pub main_monitor_id: String,
     pub main_offset: i32, // remote_origin_axis - main_mon_axis so along_px = linked_coord + main_offset
+    /// The seam on the main monitor, in pixels from its top or left. Desk layout only:
+    /// without it `main_offset` applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_start: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_end: Option<i32>,
+    /// Linked pixels let through, when more than `start..end`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<[i32; 2]>,
+}
+
+impl LinkedSeam {
+    /// `CursorReturn.along_px` for a crossing at `perp`.
+    pub fn along_px(&self, perp: i32) -> i32 {
+        match (self.main_start, self.main_end) {
+            (Some(start), Some(end)) => {
+                super::input_logic::carry(perp, (self.start, self.end), (start, end))
+            }
+            _ => perp + self.main_offset,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,6 +80,9 @@ pub struct TopologyConfig {
     pub links: Vec<TopologyLink>,
     #[serde(default)]
     pub remote_origin: Option<Point>,
+    /// What `remote_origin` is measured in; pixels when missing.
+    #[serde(default, skip_serializing_if = "Unit::is_px")]
+    pub origin_unit: Unit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -502,6 +527,7 @@ mod monitors_changed_tests {
                 width: 1920,
                 height: 1080,
                 is_primary: true,
+                mm: None,
             }],
         };
         let json = serde_json::to_string(&packet).unwrap();
@@ -674,6 +700,9 @@ mod tests {
                 end: 1920,
                 main_monitor_id: r"\\.\DISPLAY2".into(),
                 main_offset: -1920,
+                main_start: None,
+                main_end: None,
+                open: None,
             }],
         };
         let s_json = serde_json::to_string(&seams_pkt).expect("serialize seams");
@@ -690,6 +719,7 @@ mod tests {
             computers: vec![],
             links: vec![],
             remote_origin: Some(Point { x: 1920, y: -420 }),
+            origin_unit: Default::default(),
         };
         let t_json = serde_json::to_string(&topo_with_origin).expect("serialize topo");
         assert_eq!(
@@ -927,5 +957,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(end, None);
+    }
+}
+
+#[cfg(test)]
+mod origin_unit_tests {
+    use super::*;
+
+    #[test]
+    fn an_origin_without_a_unit_is_in_pixels() {
+        let old = r#"{"computers":[],"links":[],"remote_origin":{"x":1,"y":2}}"#;
+        let topology: TopologyConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(topology.origin_unit, Unit::Px);
+        assert!(!serde_json::to_string(&topology)
+            .unwrap()
+            .contains("origin_unit"));
+        let desk = TopologyConfig {
+            origin_unit: Unit::Desk,
+            ..topology
+        };
+        let json = serde_json::to_string(&desk).unwrap();
+        assert!(json.contains(r#""origin_unit":"desk""#));
+        assert_eq!(serde_json::from_str::<TopologyConfig>(&json).unwrap(), desk);
     }
 }

@@ -1,3 +1,4 @@
+use super::desk::{convert, layout, rects, Placed, Unit};
 use super::monitors::MonitorDisplay;
 use crate::kvm::protocol::{LinkedSeam, Point, ScreenRect, TopologyConfig};
 
@@ -591,6 +592,13 @@ pub struct Seam {
     pub start: i32,
     /// Overlap span end (exclusive) in Main PC coordinates.
     pub end: i32,
+    /// The same span in Linked PC coordinates. In pixels it has the same length; from a desk
+    /// layout it does not.
+    pub linked_start: i32,
+    pub linked_end: i32,
+    /// Main pixels let through, when more than `start..end` (desk layout only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<[i32; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -692,6 +700,9 @@ pub fn compute_seams(
                         side: Edge::Right,
                         start,
                         end,
+                        linked_start: start - remote_origin.y,
+                        linked_end: end - remote_origin.y,
+                        open: None,
                     });
                 }
             }
@@ -705,6 +716,9 @@ pub fn compute_seams(
                         side: Edge::Left,
                         start,
                         end,
+                        linked_start: start - remote_origin.y,
+                        linked_end: end - remote_origin.y,
+                        open: None,
                     });
                 }
             }
@@ -718,6 +732,9 @@ pub fn compute_seams(
                         side: Edge::Bottom,
                         start,
                         end,
+                        linked_start: start - remote_origin.x,
+                        linked_end: end - remote_origin.x,
+                        open: None,
                     });
                 }
             }
@@ -731,6 +748,9 @@ pub fn compute_seams(
                         side: Edge::Top,
                         start,
                         end,
+                        linked_start: start - remote_origin.x,
+                        linked_end: end - remote_origin.x,
+                        open: None,
                     });
                 }
             }
@@ -739,37 +759,182 @@ pub fn compute_seams(
     seams
 }
 
+/// The pixel of `to` that lies as far along it as the pixel `pos` lies along `from`: the
+/// middle of one is carried to the other. Ends are exclusive and the result stays inside
+/// `to`; with equal lengths it is a plain shift.
+pub fn carry(pos: i32, from: (i32, i32), to: (i32, i32)) -> i32 {
+    let from_len = i128::from(from.1) - i128::from(from.0);
+    let to_len = i128::from(to.1) - i128::from(to.0);
+    if from_len <= 0 || to_len <= 0 {
+        return to.0;
+    }
+    let k = (i128::from(pos) - i128::from(from.0)).clamp(0, from_len - 1);
+    to.0.saturating_add(((2 * k + 1) * to_len / (2 * from_len)) as i32)
+}
+
+/// A monitor's position and length along the edge on `side`.
+pub(crate) fn along_edge(mon: &MonitorDisplay, side: Edge) -> (i32, i32) {
+    match side {
+        Edge::Left | Edge::Right => (mon.y, mon.height),
+        Edge::Top | Edge::Bottom => (mon.x, mon.width),
+    }
+}
+
+/// The seams of an arrangement whose origin is measured in `unit`, with their ranges in the
+/// pixels of each monitor. A pixel origin lies between the pixel rectangles, whatever sizes
+/// are known. A desk origin has no seams without a desk layout.
+pub fn desk_seams(
+    main_monitors: &[MonitorDisplay],
+    linked_monitors: &[MonitorDisplay],
+    remote_origin: Point,
+    unit: Unit,
+) -> Vec<Seam> {
+    if unit == Unit::Px {
+        return compute_seams(main_monitors, linked_monitors, remote_origin);
+    }
+    let desk = layout(main_monitors, linked_monitors);
+    if desk.unit != Unit::Desk {
+        return Vec::new();
+    }
+    // A position of the layout in the pixels of the monitor it lies on. One rounding for
+    // both ends, so two seams that meet on the desk still meet.
+    let pixels =
+        |px: &[MonitorDisplay], at: &[MonitorDisplay], id: &str, side: Edge, pos: i32| -> i32 {
+            let i = at
+                .iter()
+                .position(|m| m.effective_id() == id)
+                .expect("a seam's monitor");
+            let (first, len) = along_edge(&px[i], side);
+            let (desk_first, desk_len) = along_edge(&at[i], side);
+            let part = f64::from(pos - desk_first) / f64::from(desk_len);
+            first + (part * f64::from(len)).round() as i32
+        };
+    let mut seams = compute_seams(&desk.main, &desk.linked, remote_origin);
+    for s in &mut seams {
+        let main = |pos| pixels(main_monitors, &desk.main, &s.main_monitor_id, s.side, pos);
+        let linked = |pos| {
+            pixels(
+                linked_monitors,
+                &desk.linked,
+                &s.linked_monitor_id,
+                s.side,
+                pos,
+            )
+        };
+        (s.start, s.end) = (main(s.start), main(s.end));
+        (s.linked_start, s.linked_end) = (linked(s.linked_start), linked(s.linked_end));
+    }
+    // Less than a pixel on one of the screens: nothing to cross.
+    seams.retain(|s| s.end > s.start && s.linked_end > s.linked_start);
+    let edges: Vec<_> = seams
+        .iter()
+        .map(|s| (s.main_monitor_id.as_str(), s.side, [s.start, s.end]))
+        .collect();
+    let open = open_edges(main_monitors, &edges);
+    for (seam, open) in seams.iter_mut().zip(open) {
+        seam.open = open;
+    }
+    seams
+}
+
+/// What each seam `(monitor, side, [start, end])` of one PC lets through: its share of that
+/// monitor's edge, which ends halfway to the next seam on it, without the parts where another
+/// monitor of the PC continues.
+fn open_edges(
+    monitors: &[MonitorDisplay],
+    seams: &[(&str, Edge, [i32; 2])],
+) -> Vec<Option<[i32; 2]>> {
+    seams
+        .iter()
+        .map(|&(id, side, [start, end])| {
+            let mon = monitors.iter().find(|m| m.effective_id() == id)?;
+            let (first, len) = along_edge(mon, side);
+            let same_edge = || {
+                seams
+                    .iter()
+                    .filter(move |o| o.0 == id && o.1 == side)
+                    .map(|o| o.2)
+            };
+            let low = same_edge()
+                .filter(|o| o[0] < start)
+                .map(|o| o[1])
+                .max()
+                .map_or(first, |before| (before + start).div_euclid(2));
+            let high = same_edge()
+                .filter(|o| o[0] > start)
+                .map(|o| o[0])
+                .min()
+                .map_or(first + len, |after| (end + after).div_euclid(2));
+
+            let mut closed: Vec<(i32, i32)> = monitors
+                .iter()
+                .filter(|o| match side {
+                    Edge::Left => o.x + o.width == mon.x,
+                    Edge::Right => o.x == mon.x + mon.width,
+                    Edge::Top => o.y + o.height == mon.y,
+                    Edge::Bottom => o.y == mon.y + mon.height,
+                })
+                .map(|o| {
+                    let (at, len) = along_edge(o, side);
+                    (at, at + len)
+                })
+                .collect();
+            closed.sort_unstable();
+            closed.push((high, high));
+            // The free part that holds most of the seam.
+            let mut from = low;
+            let mut best: Option<(i32, [i32; 2])> = None;
+            for (a, b) in closed {
+                let to = a.min(high);
+                let held = to.min(end) - from.max(start);
+                if held > 0 && best.is_none_or(|(most, _)| held > most) {
+                    best = Some((held, [from, to]));
+                }
+                from = from.max(b);
+            }
+            best.map(|(_, open)| open)
+        })
+        .collect()
+}
+
 /// Converts Main-PC-coordinate seams into `LinkedSeam` packets for the Linked PC receiver.
 pub fn compute_linked_seams(
     main_monitors: &[MonitorDisplay],
     linked_monitors: &[MonitorDisplay],
     remote_origin: Point,
+    unit: Unit,
 ) -> Vec<LinkedSeam> {
-    compute_seams(main_monitors, linked_monitors, remote_origin)
-        .into_iter()
-        .filter_map(|s| {
+    let seams = desk_seams(main_monitors, linked_monitors, remote_origin, unit);
+    let edges: Vec<_> = seams
+        .iter()
+        .map(|s| {
+            let range = [s.linked_start, s.linked_end];
+            (s.linked_monitor_id.as_str(), s.side.opposite(), range)
+        })
+        .collect();
+    let open = match unit {
+        Unit::Desk => open_edges(linked_monitors, &edges),
+        Unit::Px => vec![None; seams.len()],
+    };
+    seams
+        .iter()
+        .zip(open)
+        .filter_map(|(s, open)| {
             let main_mon = main_monitors
                 .iter()
                 .find(|m| m.effective_id() == s.main_monitor_id)?;
-            let (start, end, main_offset) = match s.side {
-                Edge::Left | Edge::Right => (
-                    s.start - remote_origin.y,
-                    s.end - remote_origin.y,
-                    remote_origin.y - main_mon.y,
-                ),
-                Edge::Top | Edge::Bottom => (
-                    s.start - remote_origin.x,
-                    s.end - remote_origin.x,
-                    remote_origin.x - main_mon.x,
-                ),
-            };
+            let (main_first, _) = along_edge(main_mon, s.side);
+            let desk = unit == Unit::Desk;
             Some(LinkedSeam {
-                linked_monitor_id: s.linked_monitor_id,
+                linked_monitor_id: s.linked_monitor_id.clone(),
                 side: s.side.opposite().as_str().to_string(),
-                start,
-                end,
-                main_monitor_id: s.main_monitor_id,
-                main_offset,
+                start: s.linked_start,
+                end: s.linked_end,
+                main_monitor_id: s.main_monitor_id.clone(),
+                main_offset: s.start - s.linked_start - main_first,
+                main_start: desk.then(|| s.start - main_first),
+                main_end: desk.then(|| s.end - main_first),
+                open,
             })
         })
         .collect()
@@ -894,30 +1059,65 @@ pub fn derive_remote_origin_from_link(
     }
 }
 
-/// Resolves the effective `remote_origin` from `TopologyConfig`:
-/// uses `topology.remote_origin` when present, otherwise migrates from the SPEC-23 link.
+/// Resolves the effective `remote_origin` from `TopologyConfig`, in the unit of the layout
+/// of these monitors: `topology.remote_origin` when present, otherwise migrated from the
+/// SPEC-23 link, whose offsets are pixels.
 pub fn resolve_remote_origin(
     topology: &TopologyConfig,
     main_monitors: &[MonitorDisplay],
     linked_monitors: &[MonitorDisplay],
     local_id: Option<&str>,
-) -> Option<Point> {
-    if let Some(origin) = topology.remote_origin {
-        return Some(origin);
+) -> Option<Placed> {
+    let link = match local_id {
+        Some(id) => topology.links.iter().find(|l| l.from_id == id),
+        None => topology.links.first(),
+    };
+    let edge = link
+        .and_then(|l| Edge::from_str(&l.from_edge))
+        .unwrap_or(Edge::Right);
+    let placed = match topology.remote_origin {
+        Some(origin) => Placed {
+            origin,
+            unit: topology.origin_unit,
+        },
+        None => Placed {
+            origin: derive_remote_origin_from_link(
+                main_monitors,
+                linked_monitors,
+                edge,
+                link?.offset_x.unwrap_or(0),
+                link?.offset_y.unwrap_or(0),
+            ),
+            unit: Unit::Px,
+        },
+    };
+    Some(convert(main_monitors, linked_monitors, placed, edge))
+}
+
+/// What an applied topology crosses with: the hooks' seams and the Linked PC's packet.
+#[derive(Debug, Default)]
+pub struct Crossing {
+    pub origin: Option<Placed>,
+    pub seams: Vec<Seam>,
+    pub linked: Vec<LinkedSeam>,
+}
+
+pub fn crossing(
+    topology: &TopologyConfig,
+    main_monitors: &[MonitorDisplay],
+    linked_monitors: &[MonitorDisplay],
+    local_id: Option<&str>,
+) -> Crossing {
+    let Some(placed) = resolve_remote_origin(topology, main_monitors, linked_monitors, local_id)
+    else {
+        return Crossing::default();
+    };
+    let o = placed.origin;
+    Crossing {
+        origin: Some(placed),
+        seams: desk_seams(main_monitors, linked_monitors, o, placed.unit),
+        linked: compute_linked_seams(main_monitors, linked_monitors, o, placed.unit),
     }
-    let link = if let Some(id) = local_id {
-        topology.links.iter().find(|l| l.from_id == id)
-    } else {
-        topology.links.first()
-    }?;
-    let edge = Edge::from_str(&link.from_edge).unwrap_or(Edge::Right);
-    Some(derive_remote_origin_from_link(
-        main_monitors,
-        linked_monitors,
-        edge,
-        link.offset_x.unwrap_or(0),
-        link.offset_y.unwrap_or(0),
-    ))
 }
 
 /// The window's stand-in for a PC that has not reported its monitors.
@@ -933,6 +1133,7 @@ pub fn or_full_hd(monitors: &[MonitorDisplay]) -> Vec<MonitorDisplay> {
         width: 1920,
         height: 1080,
         is_primary: true,
+        mm: None,
     }]
 }
 
@@ -1039,7 +1240,7 @@ pub fn infer_placement_side(
     }
 }
 
-/// Returns true if monitor count, device IDs, or any monitor's position/resolution changed.
+/// Returns true if monitor count, device IDs, or any monitor's position, resolution or size changed.
 pub fn monitors_changed(prev: &[MonitorDisplay], next: &[MonitorDisplay]) -> bool {
     if prev.len() != next.len() {
         return true;
@@ -1052,6 +1253,7 @@ pub fn monitors_changed(prev: &[MonitorDisplay], next: &[MonitorDisplay]) -> boo
                 && n.y == p.y
                 && n.width == p.width
                 && n.height == p.height
+                && n.mm == p.mm
         })
     })
 }
@@ -1062,9 +1264,9 @@ pub fn handle_monitor_change_fallback(
     next_main: &[MonitorDisplay],
     prev_linked: &[MonitorDisplay],
     next_linked: &[MonitorDisplay],
-    prev_origin: Point,
+    prev: Placed,
     prev_side: Option<Edge>,
-) -> Option<(Point, Edge)> {
+) -> Option<(Placed, Edge)> {
     let main_changed = !prev_main.is_empty() && monitors_changed(prev_main, next_main);
     let linked_changed = !prev_linked.is_empty() && monitors_changed(prev_linked, next_linked);
     if !main_changed && !linked_changed {
@@ -1081,10 +1283,16 @@ pub fn handle_monitor_change_fallback(
         } else {
             prev_linked
         };
-        infer_placement_side(ref_main, ref_linked, prev_origin)
+        rects(ref_main, ref_linked, prev.unit).map_or(Edge::Right, |(main, linked)| {
+            infer_placement_side(&main, &linked, prev.origin)
+        })
     });
-    let new_origin = preset_remote_origin(next_main, next_linked, side);
-    Some((new_origin, side))
+    let next = layout(next_main, next_linked);
+    let placed = Placed {
+        origin: preset_remote_origin(&next.main, &next.linked, side),
+        unit: next.unit,
+    };
+    Some((placed, side))
 }
 
 pub fn is_in_seam_deadzone(start: i32, end: i32, perp: i32, deadzone_px: i32) -> bool {
@@ -1093,13 +1301,31 @@ pub fn is_in_seam_deadzone(start: i32, end: i32, perp: i32, deadzone_px: i32) ->
     perp < start + dz || perp >= end - dz
 }
 
+/// The corner dead zone of a seam: at its ends, or, when the edge is open beyond it, at the
+/// ends of the open part that are corners of the monitor.
+fn is_in_crossing_deadzone(
+    mon: &MonitorDisplay,
+    side: Edge,
+    (start, end): (i32, i32),
+    open: Option<[i32; 2]>,
+    perp: i32,
+    deadzone_px: i32,
+) -> bool {
+    let Some([low, high]) = open else {
+        return is_in_seam_deadzone(start, end, perp, deadzone_px);
+    };
+    let (first, len) = along_edge(mon, side);
+    // Capped by the open part, so that a short one keeps a middle.
+    let dz = deadzone_px.max(0).min((high - low - 1).max(0) / 2);
+    (low == first && perp < low + dz) || (high == first + len && perp >= high - dz)
+}
+
 /// Pure controller-side per-seam edge detection.
 /// Triggers only from Main-monitor edge segments covered by a seam (and outside per-seam deadzone).
 pub fn detect_controller_edge_seams(
     pt: (i32, i32),
     main_monitors: &[MonitorDisplay],
     linked_monitors: &[MonitorDisplay],
-    remote_origin: Point,
     seams: &[Seam],
     deadzone_px: i32,
 ) -> Option<ControllerSeamHit> {
@@ -1152,10 +1378,12 @@ pub fn detect_controller_edge_seams(
         if monitor_at_point(main_monitors, neighbor.0, neighbor.1).is_some() {
             continue;
         }
-        if perp < seam.start || perp >= seam.end {
+        let range = (seam.start, seam.end);
+        let [low, high] = seam.open.unwrap_or([seam.start, seam.end]);
+        if perp < low || perp >= high {
             continue;
         }
-        if is_in_seam_deadzone(seam.start, seam.end, perp, deadzone_px) {
+        if is_in_crossing_deadzone(main_mon, seam.side, range, seam.open, perp, deadzone_px) {
             continue;
         }
         let Some(linked_mon) = linked_monitors
@@ -1165,24 +1393,15 @@ pub fn detect_controller_edge_seams(
             continue;
         };
 
-        let (along_px, relative_y) = match seam.side {
-            Edge::Left | Edge::Right => {
-                let l_top = remote_origin.y + linked_mon.y;
-                let along = (perp - l_top).clamp(0, (linked_mon.height - 1).max(0));
-                let rel = ((perp - (remote_origin.y + linked_union.y)) as f32
-                    / linked_union.height.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                (along, rel)
-            }
-            Edge::Top | Edge::Bottom => {
-                let l_left = remote_origin.x + linked_mon.x;
-                let along = (perp - l_left).clamp(0, (linked_mon.width - 1).max(0));
-                let rel = ((perp - (remote_origin.x + linked_union.x)) as f32
-                    / linked_union.width.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                (along, rel)
-            }
+        // Outside the seam but on the open edge: the seam's nearest end.
+        let there = carry(perp, range, (seam.linked_start, seam.linked_end));
+        let (mon_first, mon_len) = along_edge(linked_mon, seam.side);
+        let (union_first, union_len) = match seam.side {
+            Edge::Left | Edge::Right => (linked_union.y, linked_union.height),
+            Edge::Top | Edge::Bottom => (linked_union.x, linked_union.width),
         };
+        let along_px = (there - mon_first).clamp(0, (mon_len - 1).max(0));
+        let relative_y = ((there - union_first) as f32 / union_len.max(1) as f32).clamp(0.0, 1.0);
 
         let score = overshoot(seam.side);
         let hit = ControllerSeamHit {
@@ -1341,8 +1560,8 @@ pub fn receiver_step_with_seams(
         if let Some((idx, seam)) = seams.iter().enumerate().find(|(_, s)| {
             s.linked_monitor_id == cur_id
                 && Edge::from_str(&s.side) == Some(edge)
-                && perp >= s.start
-                && perp < s.end
+                && perp >= s.open.map_or(s.start, |open| open[0])
+                && perp < s.open.map_or(s.end, |open| open[1])
         }) {
             matched_seam = Some((idx, edge, perp, seam));
             break;
@@ -1350,7 +1569,8 @@ pub fn receiver_step_with_seams(
     }
 
     if let Some((seam_idx, edge, perp, seam)) = matched_seam {
-        if !is_in_seam_deadzone(seam.start, seam.end, perp, deadzone_px) {
+        let range = (seam.start, seam.end);
+        if !is_in_crossing_deadzone(cur_mon, edge, range, seam.open, perp, deadzone_px) {
             let ready = if dwell_ms == 0 {
                 true
             } else {
@@ -1377,7 +1597,7 @@ pub fn receiver_step_with_seams(
                     edge,
                     relative_y,
                     target_monitor: Some(seam.main_monitor_id.clone()),
-                    along_px: Some(perp + seam.main_offset),
+                    along_px: Some(seam.along_px(perp)),
                 };
             }
         } else {
@@ -1553,6 +1773,7 @@ mod tests {
             width: w,
             height: h,
             is_primary: primary,
+            mm: None,
         }
     }
 
@@ -2425,6 +2646,9 @@ mod tests {
                 side: Edge::Left,
                 start: 0,
                 end: 1080,
+                linked_start: 0,
+                linked_end: 1080,
+                open: None,
             }]
         );
 
@@ -2440,6 +2664,9 @@ mod tests {
                     side: Edge::Bottom,
                     start: 0,
                     end: 1920,
+                    linked_start: 0,
+                    linked_end: 1920,
+                    open: None,
                 },
                 Seam {
                     main_monitor_id: r"\\.\DISPLAY1".into(),
@@ -2447,6 +2674,9 @@ mod tests {
                     side: Edge::Left,
                     start: 1080,
                     end: 1500,
+                    linked_start: 0,
+                    linked_end: 420,
+                    open: None,
                 },
             ]
         );
@@ -2468,6 +2698,9 @@ mod tests {
                     side: Edge::Bottom,
                     start: 960,
                     end: 1920,
+                    linked_start: 0,
+                    linked_end: 960,
+                    open: None,
                 },
                 Seam {
                     main_monitor_id: r"\\.\DISPLAY1".into(),
@@ -2475,6 +2708,9 @@ mod tests {
                     side: Edge::Bottom,
                     start: 1920,
                     end: 2880,
+                    linked_start: 960,
+                    linked_end: 1920,
+                    open: None,
                 },
             ]
         );
@@ -2562,44 +2798,23 @@ mod tests {
 
         // 1) Non-seam edge on DISPLAY2 Bottom (y=1085) must NOT leap.
         assert_eq!(
-            detect_controller_edge_seams((500, 1085), &main_mons, &linked_mons, origin, &seams, 48),
+            detect_controller_edge_seams((500, 1085), &main_mons, &linked_mons, &seams, 48),
             None
         );
 
         // 2) Seam 1 deadzone at both ends [1920..1968) and [2872..2920).
         assert_eq!(
-            detect_controller_edge_seams(
-                (1950, 1505),
-                &main_mons,
-                &linked_mons,
-                origin,
-                &seams,
-                48
-            ),
+            detect_controller_edge_seams((1950, 1505), &main_mons, &linked_mons, &seams, 48),
             None
         );
         assert_eq!(
-            detect_controller_edge_seams(
-                (2890, 1505),
-                &main_mons,
-                &linked_mons,
-                origin,
-                &seams,
-                48
-            ),
+            detect_controller_edge_seams((2890, 1505), &main_mons, &linked_mons, &seams, 48),
             None
         );
 
         // 3) Crossing Seam 2 ([2920..3000], length=80 -> dz=39 -> active [2959..2961)) targets L2!
-        let hit = detect_controller_edge_seams(
-            (2960, 1505),
-            &main_mons,
-            &linked_mons,
-            origin,
-            &seams,
-            48,
-        )
-        .expect("should hit L2 seam");
+        let hit = detect_controller_edge_seams((2960, 1505), &main_mons, &linked_mons, &seams, 48)
+            .expect("should hit L2 seam");
         assert_eq!(hit.target_monitor, "L2");
         // In L2 coords (L2 starts at main x = 1000 + 1920 = 2920): along_px = 2960 - 2920 = 40.
         assert_eq!(hit.along_px, 40);
@@ -2627,7 +2842,7 @@ mod tests {
         // Seams:
         // - DISPLAY2 Bottom [0..1920] <-> L1 Top [0..1920]
         // - DISPLAY1 Left [1080..1500] <-> L1 Right [0..420] (in Linked coords)
-        let linked_seams = compute_linked_seams(&main_mons, &linked_mons, origin);
+        let linked_seams = compute_linked_seams(&main_mons, &linked_mons, origin, Unit::Px);
         assert_eq!(linked_seams.len(), 2);
 
         let mut dwell_seam = None;
@@ -2759,6 +2974,9 @@ mod tests {
                 side: Edge::Right,
                 start: 200,
                 end: 920,
+                linked_start: 0,
+                linked_end: 720,
+                open: None,
             }]
         );
 
@@ -2776,20 +2994,29 @@ mod tests {
                 resistance_ms: None,
             }],
             remote_origin: Some(Point { x: 0, y: 1080 }),
+            origin_unit: Default::default(),
         };
         assert_eq!(
             resolve_remote_origin(&topo, &main_mons, &linked_mons, Some("main")),
-            Some(Point { x: 0, y: 1080 })
+            Some(px(Point { x: 0, y: 1080 }))
         );
 
         let legacy_topo = TopologyConfig {
             remote_origin: None,
+            origin_unit: Default::default(),
             ..topo
         };
         assert_eq!(
             resolve_remote_origin(&legacy_topo, &main_mons, &linked_mons, Some("main")),
-            Some(Point { x: 3200, y: 200 })
+            Some(px(Point { x: 3200, y: 200 }))
         );
+    }
+
+    fn px(origin: Point) -> Placed {
+        Placed {
+            origin,
+            unit: Unit::Px,
+        }
     }
 
     #[test]
@@ -2828,7 +3055,7 @@ mod tests {
                 &prev_main,
                 &prev_linked,
                 &prev_linked,
-                prev_origin,
+                px(prev_origin),
                 None,
             ),
             None
@@ -2836,17 +3063,18 @@ mod tests {
 
         // Main disconnects DISPLAY1 -> falls back to preset on Right of remaining DISPLAY2!
         let next_main = vec![mon(r"\\.\DISPLAY2", 0, 0, 1920, 1080, true)];
-        let (new_origin, side) = handle_monitor_change_fallback(
+        let (placed, side) = handle_monitor_change_fallback(
             &prev_main,
             &next_main,
             &prev_linked,
             &prev_linked,
-            prev_origin,
+            px(prev_origin),
             None,
         )
         .expect("fallback on main monitor removal");
+        let new_origin = placed.origin;
         assert_eq!(side, Edge::Right);
-        assert_eq!(new_origin, Point { x: 1920, y: 0 });
+        assert_eq!(placed, px(Point { x: 1920, y: 0 }));
         assert!(is_valid_placement(&next_main, &prev_linked, new_origin));
 
         // Linked resolution changes from 1920x1200 to 2560x1440 while placed on Top
@@ -2857,13 +3085,17 @@ mod tests {
             &prev_main,
             &prev_linked,
             &next_linked,
-            top_origin,
+            px(top_origin),
             None,
         )
         .expect("fallback on linked resolution change");
         assert_eq!(top_side, Edge::Top);
-        assert_eq!(top_fallback, Point { x: 0, y: -1860 });
-        assert!(is_valid_placement(&prev_main, &next_linked, top_fallback));
+        assert_eq!(top_fallback, px(Point { x: 0, y: -1860 }));
+        assert!(is_valid_placement(
+            &prev_main,
+            &next_linked,
+            top_fallback.origin
+        ));
     }
 }
 
@@ -2882,6 +3114,7 @@ mod tall_neighbour_layout_tests {
             width,
             height,
             is_primary: x == 0 && y == 0,
+            mm: None,
         }
     }
 
@@ -2904,7 +3137,7 @@ mod tall_neighbour_layout_tests {
 
         // Main -> Linked.
         let seams = compute_seams(main, &linked, origin);
-        let hit = detect_controller_edge_seams((main_x, height), main, &linked, origin, &seams, 0)
+        let hit = detect_controller_edge_seams((main_x, height), main, &linked, &seams, 0)
             .unwrap_or_else(|| panic!("no seam at height {height}"));
         let entry = if left_of_main {
             Edge::Right
@@ -2925,7 +3158,7 @@ mod tall_neighbour_layout_tests {
         );
 
         // Linked -> Main.
-        let linked_seams = compute_linked_seams(main, &linked, origin);
+        let linked_seams = compute_linked_seams(main, &linked, origin, Unit::Px);
         let step = receiver_step_with_seams(
             (out_x, height - origin.y),
             (out_dx, 0),
@@ -3028,7 +3261,7 @@ mod tall_neighbour_layout_tests {
 
         // The other seam, along x, up to the corner the two share.
         for x in [0, 960, 1919] {
-            let hit = detect_controller_edge_seams((x, 0), &main, &linked, origin, &seams, 0)
+            let hit = detect_controller_edge_seams((x, 0), &main, &linked, &seams, 0)
                 .unwrap_or_else(|| panic!("no seam at x {x}"));
             let landed = map_cursor_enter_spec24(
                 &linked,
@@ -3043,7 +3276,7 @@ mod tall_neighbour_layout_tests {
                 (x, 1199),
                 (0, 10),
                 &linked,
-                &compute_linked_seams(&main, &linked, origin),
+                &compute_linked_seams(&main, &linked, origin, Unit::Px),
                 0,
                 0,
                 &mut None,
@@ -3073,5 +3306,400 @@ mod tall_neighbour_layout_tests {
             );
             assert_eq!(back, (x, 2));
         }
+    }
+}
+
+/// SPEC-40: seams with a range on each PC.
+#[cfg(test)]
+mod desk_seam_tests {
+    use super::*;
+
+    fn mon(id: &str, x: i32, y: i32, width: i32, height: i32) -> MonitorDisplay {
+        MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x,
+            y,
+            width,
+            height,
+            is_primary: x == 0 && y == 0,
+            mm: None,
+        }
+    }
+
+    fn sized(monitor: MonitorDisplay, mm: [i32; 2]) -> MonitorDisplay {
+        MonitorDisplay {
+            mm: Some(mm),
+            ..monitor
+        }
+    }
+
+    /// The screens of the spec's §5, in tenths of a millimetre: a 530x290 monitor.
+    fn monitor() -> MonitorDisplay {
+        sized(mon("M", 0, 0, 1920, 1080), [530, 290])
+    }
+
+    /// And a 302x188 laptop screen.
+    fn laptop() -> MonitorDisplay {
+        sized(mon("L", 0, 0, 1920, 1200), [302, 188])
+    }
+
+    /// The laptop left of the monitor, its top 102 mm below the monitor's.
+    const LOWER_LEFT: Point = Point { x: -3020, y: 1020 };
+
+    struct Pair {
+        main: Vec<MonitorDisplay>,
+        linked: Vec<MonitorDisplay>,
+        seams: Vec<Seam>,
+        back: Vec<LinkedSeam>,
+    }
+
+    fn pair(main: Vec<MonitorDisplay>, linked: Vec<MonitorDisplay>, origin: Point) -> Pair {
+        assert_eq!(layout(&main, &linked).unit, Unit::Desk, "desk fixture");
+        let seams = desk_seams(&main, &linked, origin, Unit::Desk);
+        let back = compute_linked_seams(&main, &linked, origin, Unit::Desk);
+        assert_eq!(back.len(), seams.len());
+        Pair {
+            main,
+            linked,
+            seams,
+            back,
+        }
+    }
+
+    impl Pair {
+        fn out(&self, pt: (i32, i32), deadzone: i32) -> Option<ControllerSeamHit> {
+            detect_controller_edge_seams(pt, &self.main, &self.linked, &self.seams, deadzone)
+        }
+
+        fn step(&self, cursor: (i32, i32), delta: (i32, i32), deadzone: i32) -> ReceiverSeamStep {
+            receiver_step_with_seams(
+                cursor,
+                delta,
+                &self.linked,
+                &self.back,
+                0,
+                deadzone,
+                &mut None,
+                &mut None,
+                0,
+            )
+        }
+
+        /// The Main pixel a return through the Linked monitor's right edge arrives at.
+        fn home_from_right(&self, y: i32) -> (String, i32) {
+            match self.step((1919, y), (10, 0), 0) {
+                ReceiverSeamStep::Return {
+                    target_monitor: Some(target),
+                    along_px: Some(along),
+                    ..
+                } => (target, along),
+                other => panic!("no return at {y}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn carry_is_proportional_and_stays_in_the_range() {
+        // Same length: a plain shift, first and last pixel.
+        for pos in [100, 101, 578, 1179] {
+            assert_eq!(carry(pos, (100, 1180), (0, 1080)), pos - 100);
+        }
+        // First and last pixel into a longer range and into a shorter one.
+        assert_eq!(carry(380, (380, 1080), (0, 1200)), 0);
+        assert_eq!(carry(1079, (380, 1080), (0, 1200)), 1199);
+        assert_eq!(carry(0, (0, 1200), (380, 1080)), 380);
+        assert_eq!(carry(1199, (0, 1200), (380, 1080)), 1079);
+        // Outside the range: its nearest end.
+        assert_eq!(carry(-50, (380, 1080), (0, 1200)), 0);
+        assert_eq!(carry(5000, (380, 1080), (0, 1200)), 1199);
+        // One pixel on either side, and nothing at all.
+        assert_eq!(carry(7, (7, 8), (0, 1200)), 600);
+        assert_eq!(carry(0, (0, 1200), (7, 8)), 7);
+        assert_eq!(carry(1199, (0, 1200), (7, 8)), 7);
+        assert_eq!(carry(3, (3, 3), (7, 7)), 7);
+    }
+
+    #[test]
+    fn the_cursor_crosses_at_the_height_on_the_desk() {
+        let p = pair(vec![monitor()], vec![laptop()], LOWER_LEFT);
+        assert_eq!(
+            p.seams,
+            vec![Seam {
+                main_monitor_id: "M".into(),
+                linked_monitor_id: "L".into(),
+                side: Edge::Left,
+                start: 380,
+                end: 1080,
+                linked_start: 0,
+                linked_end: 1200,
+                open: Some([0, 1080]),
+            }]
+        );
+        // 216 mm down the monitor is 804 px; 114 mm down the laptop is 728 px.
+        let hit = p.out((0, 804), 0).expect("out");
+        assert!((hit.along_px - 728).abs() <= 1, "{}", hit.along_px);
+        assert_eq!(hit.relative_y, hit.along_px as f32 / 1200.0);
+        // Back at 216 mm again, within one pixel.
+        let (target, along) = p.home_from_right(hit.along_px);
+        assert_eq!(target, "M");
+        assert!((along - 804).abs() <= 1, "{along}");
+    }
+
+    #[test]
+    fn there_and_back_drifts_at_most_one_pixel_of_the_coarser_screen() {
+        let p = pair(vec![monitor()], vec![laptop()], LOWER_LEFT);
+        // The laptop has 1200 px over 188 mm, the monitor 1080 px over 290 mm.
+        for y in 380..1080 {
+            let along = p.out((0, y), 0).expect("out").along_px;
+            let (_, home) = p.home_from_right(along);
+            assert!((home - y).abs() <= 1, "main {y} -> {along} -> {home}");
+        }
+        for y in 0..1200 {
+            let (_, home) = p.home_from_right(y);
+            let along = p.out((0, home), 0).expect("out").along_px;
+            assert!((along - y).abs() <= 2, "linked {y} -> {home} -> {along}");
+        }
+    }
+
+    #[test]
+    fn pixel_seams_are_those_of_the_rectangles_whatever_the_sizes() {
+        let (main, linked) = (vec![monitor()], vec![laptop()]);
+        let origin = Point { x: -1920, y: 300 };
+        let seams = compute_seams(&main, &linked, origin);
+        assert!(!seams.is_empty());
+        assert_eq!(desk_seams(&main, &linked, origin, Unit::Px), seams);
+        let packet = compute_linked_seams(&main, &linked, origin, Unit::Px);
+        assert_eq!(
+            serde_json::to_string(&packet).unwrap(),
+            r#"[{"linked_monitor_id":"L","side":"right","start":0,"end":780,"main_monitor_id":"M","main_offset":300}]"#
+        );
+        // A desk origin cannot be used without a desk layout.
+        let unsized_linked = [mon("L", 0, 0, 1920, 1200)];
+        assert!(desk_seams(&main, &unsized_linked, LOWER_LEFT, Unit::Desk).is_empty());
+        assert!(compute_linked_seams(&main, &unsized_linked, LOWER_LEFT, Unit::Desk).is_empty());
+    }
+
+    #[test]
+    fn the_whole_edge_lets_the_cursor_through() {
+        let p = pair(vec![monitor()], vec![laptop()], LOWER_LEFT);
+        // Above the laptop: in at its upper end.
+        let hit = p.out((0, 100), 48).expect("above");
+        assert_eq!(hit.along_px, 0);
+        // The dead zone is at the corners of the monitor, not at the seam's ends.
+        assert!(p.out((0, 380), 48).is_some());
+        assert!(p.out((0, 47), 48).is_none());
+        assert!(p.out((0, 48), 48).is_some());
+        assert!(p.out((0, 1031), 48).is_some());
+        assert!(p.out((0, 1032), 48).is_none());
+
+        // Below a screen that stands higher: in at its lower end.
+        let higher = pair(vec![monitor()], vec![laptop()], Point { x: -3020, y: 0 });
+        assert_eq!(higher.seams[0].open, Some([0, 1080]));
+        assert_eq!(higher.out((0, 1000), 48).expect("below").along_px, 1199);
+    }
+
+    #[test]
+    fn a_return_after_entry_at_an_end_does_not_bounce() {
+        let p = pair(vec![monitor()], vec![laptop()], LOWER_LEFT);
+        let hit = p.out((0, 100), 48).expect("above");
+        let entry = map_cursor_enter_spec24(
+            &p.linked,
+            Edge::Right,
+            hit.relative_y,
+            Some(&hit.target_monitor),
+            Some(hit.along_px),
+        );
+        assert_eq!(entry, (1917, 0));
+        // Staying, or a small move that does not pass the edge, returns nothing.
+        for delta in [(0, 0), (-3, 0), (2, 0)] {
+            assert!(matches!(
+                p.step(entry, delta, 48),
+                ReceiverSeamStep::Move(_)
+            ));
+        }
+        // Straight back at the corner: the dead zone holds.
+        assert!(matches!(
+            p.step(entry, (10, 0), 48),
+            ReceiverSeamStep::Move((1919, 0))
+        ));
+        // Below the corner the return goes to the seam's upper end, not to where the cursor left.
+        let ReceiverSeamStep::Return { along_px, .. } = p.step((1919, 48), (10, 0), 48) else {
+            panic!("no return");
+        };
+        assert!((380..=420).contains(&along_px.unwrap()), "{along_px:?}");
+    }
+
+    #[test]
+    fn two_linked_monitors_share_an_edge_between_them() {
+        // Two 300x100 screens at the left of the monitor, 40 mm apart, joined by a third
+        // farther left.
+        let linked = vec![
+            sized(mon("T", 0, 0, 1500, 500), [300, 100]),
+            sized(mon("J", -1500, 0, 1500, 1200), [300, 240]),
+            sized(mon("B", 0, 700, 1500, 500), [300, 100]),
+        ];
+        let desk = layout(&[monitor()], &linked);
+        assert_eq!(desk.unit, Unit::Desk);
+        let (t, b) = (&desk.linked[0], &desk.linked[2]);
+        assert!(b.y > t.y + t.height, "a gap on the desk");
+        // T 200..1200 and B (b.y - t.y + 200).. on the monitor, in tenths of a millimetre.
+        let p = pair(
+            vec![monitor()],
+            linked.clone(),
+            Point {
+                x: -t.x - t.width,
+                y: 200 - t.y,
+            },
+        );
+        assert_eq!(p.seams.len(), 2);
+        let (up, down) = (&p.seams[0], &p.seams[1]);
+        assert!(up.end < down.start);
+        let mid = (up.end + down.start) / 2;
+        assert_eq!(up.open, Some([0, mid]));
+        assert_eq!(down.open, Some([mid, 1080]));
+        assert_eq!(p.out((0, mid - 1), 0).unwrap().target_monitor, "T");
+        assert_eq!(p.out((0, mid - 1), 0).unwrap().along_px, 499);
+        assert_eq!(p.out((0, mid), 0).unwrap().target_monitor, "B");
+        assert_eq!(p.out((0, mid), 0).unwrap().along_px, 0);
+        // The middle between them is no corner of the monitor.
+        assert!(p.out((0, mid - 1), 48).is_some());
+        assert!(p.out((0, mid), 48).is_some());
+    }
+
+    #[test]
+    fn an_edge_stays_closed_where_another_monitor_of_the_same_pc_continues() {
+        // A second Main monitor left of the first one's lower part, the laptop left above it.
+        let main = vec![
+            monitor(),
+            sized(mon("S", -1920, 700, 1920, 1080), [530, 290]),
+        ];
+        let p = pair(main, vec![laptop()], Point { x: -3020, y: 0 });
+        assert_eq!(p.seams[0].main_monitor_id, "M");
+        assert_eq!(p.seams[0].open, Some([0, 700]));
+        assert!(p.out((0, 699), 0).is_some());
+        assert!(p.out((0, 700), 0).is_none());
+        // The end at the other monitor is no corner: no dead zone there.
+        assert!(p.out((0, 699), 48).is_some());
+
+        // The same on the Linked PC: monitor S at the right of the laptop's lower part, and
+        // the laptop above it at the left of the Main monitor.
+        let linked = vec![laptop(), sized(mon("S", 1920, 700, 1920, 1200), [302, 188])];
+        let p = pair(vec![monitor()], linked, Point { x: -3020, y: 1803 });
+        let seam = p.back.iter().find(|s| s.linked_monitor_id == "L").unwrap();
+        assert_eq!((seam.side.as_str(), seam.open), ("right", Some([0, 700])));
+    }
+
+    #[test]
+    fn a_short_open_part_at_a_corner_keeps_a_way_through() {
+        let dead = |perp| {
+            is_in_crossing_deadzone(&monitor(), Edge::Left, (0, 40), Some([0, 40]), perp, 48)
+        };
+        assert!(dead(0));
+        assert!(!dead(20));
+    }
+
+    #[test]
+    fn a_closed_part_in_the_middle_of_an_edge_leaves_the_part_that_holds_the_seam() {
+        let monitors = [mon("M", 0, 0, 1920, 1080), mon("S", -1920, 400, 1920, 200)];
+        let open = |range| open_edges(&monitors, &[("M", Edge::Left, range)])[0];
+        assert_eq!(open([100, 300]), Some([0, 400]));
+        assert_eq!(open([700, 900]), Some([600, 1080]));
+        // Over the closed part, more of it below: that part.
+        assert_eq!(open([350, 900]), Some([600, 1080]));
+        assert_eq!(open([450, 550]), None);
+    }
+
+    #[test]
+    fn a_seam_under_a_second_monitor_at_negative_coordinates() {
+        let second = sized(mon("N", -1920, 0, 1920, 1080), [530, 290]);
+        let p = pair(
+            vec![monitor(), second],
+            vec![laptop()],
+            Point { x: -4000, y: 2900 },
+        );
+        let seam = &p.seams[0];
+        assert_eq!(
+            (
+                seam.main_monitor_id.as_str(),
+                seam.side,
+                seam.start,
+                seam.end
+            ),
+            ("N", Edge::Bottom, -1449, -355)
+        );
+        assert_eq!((seam.linked_start, seam.linked_end), (0, 1920));
+        assert_eq!(seam.open, Some([-1920, 0]));
+        assert_eq!(
+            (p.back[0].main_start, p.back[0].main_end),
+            (Some(471), Some(1565))
+        );
+        assert_eq!(p.out((-100, 1079), 48).expect("beside").along_px, 1919);
+        for x in seam.start..seam.end {
+            let along = p.out((x, 1079), 0).expect("out").along_px;
+            let ReceiverSeamStep::Return {
+                along_px: Some(home),
+                ..
+            } = p.step((along, 0), (0, -10), 0)
+            else {
+                panic!("no return at {along}");
+            };
+            assert!((home - 1920 - x).abs() <= 1, "{x} -> {along} -> {home}");
+        }
+    }
+
+    #[test]
+    fn a_packet_without_the_new_fields_behaves_as_before() {
+        let seams: Vec<LinkedSeam> = serde_json::from_str(
+            r#"[{"linked_monitor_id":"L","side":"right","start":0,"end":780,"main_monitor_id":"M","main_offset":300}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (seams[0].main_start, seams[0].main_end, seams[0].open),
+            (None, None, None)
+        );
+        assert_eq!(seams[0].along_px(100), 400);
+    }
+}
+
+#[cfg(test)]
+mod origin_unit_tests {
+    use super::*;
+
+    fn screen(height: i32, mm: Option<[i32; 2]>) -> Vec<MonitorDisplay> {
+        vec![MonitorDisplay {
+            id: "A".into(),
+            device_name: "A".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height,
+            is_primary: true,
+            mm,
+        }]
+    }
+
+    #[test]
+    fn a_monitor_change_keeps_the_side_and_gives_the_preset_of_the_new_unit() {
+        let main = screen(1080, Some([530, 290]));
+        let linked = screen(1200, Some([302, 188]));
+        let below = Placed {
+            origin: Point { x: 1140, y: 2900 },
+            unit: Unit::Desk,
+        };
+        // The Linked PC changes its resolution; both still report their size.
+        let next = screen(1080, Some([302, 170]));
+        let (placed, side) =
+            handle_monitor_change_fallback(&main, &main, &linked, &next, below, None).unwrap();
+        assert_eq!(side, Edge::Bottom);
+        assert_eq!(placed.unit, Unit::Desk);
+        assert_eq!(placed.origin, Point { x: 0, y: 2900 });
+        // It stops reporting it.
+        let next = screen(1200, None);
+        let (placed, side) =
+            handle_monitor_change_fallback(&main, &main, &linked, &next, below, None).unwrap();
+        assert_eq!(side, Edge::Bottom);
+        assert_eq!(placed.unit, Unit::Px);
+        assert_eq!(placed.origin, Point { x: 0, y: 1080 });
     }
 }

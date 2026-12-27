@@ -485,6 +485,7 @@ Options:
                         width: 1920,
                         height: 1080,
                         is_primary: true,
+                        mm: None,
                     });
                 let win_w = 480;
                 let win_h = 120;

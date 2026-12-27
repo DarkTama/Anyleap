@@ -805,6 +805,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: true,
+            mm: None,
         }]
     }
 
@@ -883,6 +884,7 @@ mod tests {
             width: w,
             height: h,
             is_primary: true,
+            mm: None,
         };
         let layout_a = vec![mon(1920, 1080)];
         let layout_b = vec![mon(1920, 1080), {
@@ -1724,6 +1726,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: true,
+                mm: None,
             },
             MonitorDisplay {
                 id: "\\\\.\\DISPLAY2".into(),
@@ -1733,6 +1736,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: false,
+                mm: None,
             },
         ];
         let linked_mons = vec![
@@ -1744,6 +1748,7 @@ mod tests {
                 width: 1920,
                 height: 1200,
                 is_primary: true,
+                mm: None,
             },
             MonitorDisplay {
                 id: "\\\\.\\DISPLAY_L2".into(),
@@ -1753,6 +1758,7 @@ mod tests {
                 width: 1280,
                 height: 1080,
                 is_primary: false,
+                mm: None,
             },
         ];
         let origin = Point { x: 0, y: 1080 };
@@ -1797,7 +1803,8 @@ mod tests {
         let mut cli_in_rx = cli.incoming_tx.subscribe();
 
         // 1. Main computes seams and delivers KvmPacket::Seams to Linked.
-        let seams = compute_linked_seams(&main_mons, &linked_mons, origin);
+        let seams =
+            compute_linked_seams(&main_mons, &linked_mons, origin, crate::kvm::desk::Unit::Px);
         assert_eq!(seams.len(), 2);
         cli.send_packet(KvmPacket::Seams {
             seams: seams.clone(),
@@ -1819,15 +1826,9 @@ mod tests {
 
         // 2. Main leaps from non-primary monitor \\.\DISPLAY2 bottom edge (x=2400).
         let main_seams = crate::kvm::input_logic::compute_seams(&main_mons, &linked_mons, origin);
-        let hit = detect_controller_edge_seams(
-            (2400, 1079),
-            &main_mons,
-            &linked_mons,
-            origin,
-            &main_seams,
-            0,
-        )
-        .expect("Main non-primary bottom edge should hit seam to L2");
+        let hit =
+            detect_controller_edge_seams((2400, 1079), &main_mons, &linked_mons, &main_seams, 0)
+                .expect("Main non-primary bottom edge should hit seam to L2");
         assert_eq!(hit.target_monitor, "\\\\.\\DISPLAY_L2");
         assert_eq!(hit.along_px, 480);
 

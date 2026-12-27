@@ -16,11 +16,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   computeCanvasLayout,
   computePresetOrigin,
+  deadzoneMarks,
   hasMonitorOverlap,
   normalizeMonitors,
   oppositeEdge,
   primarySeamSide,
   resolveRemoteOrigin,
+  screenLabel,
+  screensFor,
+  sizeOf,
   snapRemoteOrigin,
   type CanvasViewport,
 } from "./topologyLayout";
@@ -108,29 +112,38 @@ export function TopologyCanvas() {
     return placement;
   }, [activeLink?.from_edge, status.controller_edge, placement]);
 
+  // SPEC-40: from here on, `view` is what is drawn: one unit for rectangles and origins.
+  const view = useMemo(
+    () =>
+      screensFor(
+        mainMonitors,
+        peerMonitors,
+        topology.remote_origin ?? null,
+        topology.origin_unit
+      ),
+    [mainMonitors, peerMonitors, topology.remote_origin, topology.origin_unit]
+  );
+  const unit = view.unit;
+
   const resolvedSavedOrigin = useMemo<Point>(
     () =>
       peer
         ? resolveRemoteOrigin({
-            mainMonitors,
-            linkedMonitors: peerMonitors,
-            remoteOrigin: topology.remote_origin ?? status.remote_origin ?? null,
-            link: activeLink ?? null,
+            mainMonitors: view.main,
+            linkedMonitors: view.linked,
+            remoteOrigin: view.origin,
+            // A link's offsets are pixels.
+            link: unit === "px" && !topology.remote_origin ? activeLink ?? null : null,
             fallbackSide,
           })
         : { x: 0, y: 0 },
-    [
-      peer,
-      mainMonitors,
-      peerMonitors,
-      topology.remote_origin,
-      status.remote_origin,
-      activeLink,
-      fallbackSide,
-    ]
+    [peer, view, unit, topology.remote_origin, activeLink, fallbackSide]
   );
 
-  const [draftOrigin, setDraftOrigin] = useState<Point>(resolvedSavedOrigin);
+  const [draft, setDraft] = useState({ origin: resolvedSavedOrigin, unit });
+  // A draft of the other unit is never drawn.
+  const draftOrigin = draft.unit === unit ? draft.origin : resolvedSavedOrigin;
+  const setDraftOrigin = (origin: Point) => setDraft({ origin, unit });
   const [isDragging, setIsDragging] = useState(false);
   const [dragState, setDragState] = useState<{
     overlaps: boolean;
@@ -145,6 +158,7 @@ export function TopologyCanvas() {
     pointerId: number;
     startClientX: number;
     startClientY: number;
+    unit: "px" | "desk";
     startOrigin: Point;
     lastValidOrigin: Point;
     viewport: CanvasViewport;
@@ -156,8 +170,16 @@ export function TopologyCanvas() {
   // Sync local draftOrigin with saved topology when not dragging
   useEffect(() => {
     if (isDragging) return;
-    setDraftOrigin(resolvedSavedOrigin);
-  }, [resolvedSavedOrigin, isDragging]);
+    setDraft({ origin: resolvedSavedOrigin, unit });
+  }, [resolvedSavedOrigin, unit, isDragging]);
+
+  // A drag cannot go on in another unit than the one it began in: drop it.
+  useEffect(() => {
+    if (!activeDragRef.current || activeDragRef.current.unit === unit) return;
+    activeDragRef.current = null;
+    setIsDragging(false);
+    setDragState({ overlaps: false, hasSeam: true });
+  }, [unit]);
 
   // Measure canvas container for accurate to-scale rendering
   useEffect(() => {
@@ -211,9 +233,9 @@ export function TopologyCanvas() {
   const localNodeForLayout = useMemo(
     () => ({
       bounds: primary?.bounds ?? { x: 0, y: 0, width: 1920, height: 1080 },
-      monitors: mainMonitors,
+      monitors: view.main,
     }),
-    [primary?.bounds, mainMonitors]
+    [primary?.bounds, view.main]
   );
 
   const peerNodeForLayout = useMemo(
@@ -221,10 +243,10 @@ export function TopologyCanvas() {
       peer
         ? {
             bounds: peer.bounds,
-            monitors: peerMonitors,
+            monitors: view.linked,
           }
         : null,
-    [peer, peerMonitors]
+    [peer, view.linked]
   );
 
   const layout = useMemo(
@@ -236,7 +258,10 @@ export function TopologyCanvas() {
         canvasWidth: canvasSize.width,
         canvasHeight: canvasSize.height,
         padding: 36,
-        frozenViewport: isDragging ? activeDragRef.current?.viewport ?? null : null,
+        frozenViewport:
+          isDragging && activeDragRef.current?.unit === unit
+            ? activeDragRef.current.viewport
+            : null,
       }),
     [
       localNodeForLayout,
@@ -245,6 +270,7 @@ export function TopologyCanvas() {
       canvasSize.width,
       canvasSize.height,
       isDragging,
+      unit,
     ]
   );
 
@@ -267,12 +293,16 @@ export function TopologyCanvas() {
         primary,
         {
           ...peer,
-          bounds: {
-            x: nextLayout.peerUnionPhysical.x,
-            y: nextLayout.peerUnionPhysical.y,
-            width: nextLayout.peerUnionPhysical.width,
-            height: nextLayout.peerUnionPhysical.height,
-          },
+          // Bounds are pixels, which a desk layout does not have.
+          bounds:
+            unit === "px"
+              ? {
+                  x: nextLayout.peerUnionPhysical.x,
+                  y: nextLayout.peerUnionPhysical.y,
+                  width: nextLayout.peerUnionPhysical.width,
+                  height: nextLayout.peerUnionPhysical.height,
+                }
+              : peer.bounds,
         },
       ],
       links: [
@@ -288,13 +318,14 @@ export function TopologyCanvas() {
         },
       ],
       remote_origin: roundedOrigin,
+      origin_unit: unit,
     };
     void setTopology(nextTopology, { userChoice: true });
   };
 
   const handlePresetSide = (side: EdgeSide) => {
     if (!peer) return;
-    const presetOrigin = computePresetOrigin(mainMonitors, peerMonitors, side);
+    const presetOrigin = computePresetOrigin(view.main, view.linked, side);
     setDraftOrigin(presetOrigin);
     submitTopology(presetOrigin, side);
   };
@@ -313,13 +344,14 @@ export function TopologyCanvas() {
 
     const startOrigin = draftOrigin;
     const initialValid =
-      !hasMonitorOverlap(mainMonitors, peerMonitors, startOrigin) &&
+      !hasMonitorOverlap(view.main, view.linked, startOrigin) &&
       layout.seams.length > 0;
 
     activeDragRef.current = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
+      unit,
       startOrigin,
       lastValidOrigin: initialValid ? startOrigin : resolvedSavedOrigin,
       viewport: layout.viewport,
@@ -335,6 +367,15 @@ export function TopologyCanvas() {
     const drag = activeDragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
 
+    // Where the pointer began, nothing moves: a click may come with a move event of its
+    // own, and snapping must not act on it.
+    if (e.clientX === drag.startClientX && e.clientY === drag.startClientY) {
+      drag.latestOrigin = drag.startOrigin;
+      setDragState({ overlaps: false, hasSeam: true });
+      setDraftOrigin(drag.startOrigin);
+      return;
+    }
+
     const scale = Math.max(1e-6, drag.viewport.scale);
     const dxPhys = Math.round((e.clientX - drag.startClientX) / scale);
     const dyPhys = Math.round((e.clientY - drag.startClientY) / scale);
@@ -344,8 +385,8 @@ export function TopologyCanvas() {
     };
 
     const snap = snapRemoteOrigin({
-      mainMonitors,
-      linkedMonitors: peerMonitors,
+      mainMonitors: view.main,
+      linkedMonitors: view.linked,
       candidateOrigin,
       scale,
       maxSnapScreenPx: 24,
@@ -374,6 +415,9 @@ export function TopologyCanvas() {
     setIsDragging(false);
     setDragState({ overlaps: false, hasSeam: true });
 
+    const { latestOrigin: to, startOrigin: from } = drag;
+    if (to.x === from.x && to.y === from.y) return; // a click places nothing
+
     if (drag.latestValid && drag.latestSeams.length > 0) {
       const side = primarySeamSide(drag.latestSeams, fallbackSide);
       setDraftOrigin(drag.latestOrigin);
@@ -389,10 +433,12 @@ export function TopologyCanvas() {
   const isCursorLocal = !status.is_input_trapped;
   const deadzonePx = settings.cornerDeadzonePx;
 
-  const deadzoneCanvasPx =
-    deadzonePx <= 0
-      ? 0
-      : Math.min(24, Math.max(4, Math.round(deadzonePx * layout.scale)));
+  const marks = peer
+    ? deadzoneMarks({ layout, pixels: mainMonitors, unit, deadzonePx })
+    : [];
+  // Only a size that is missing is worth a word, and only once the Linked PC has reported.
+  const sizeMissing =
+    !!peer?.monitors?.length && [...mainMonitors, ...peerMonitors].some((m) => !sizeOf(m));
 
   const snapTransitionClass = isDragging ? "" : "canvas-snap-transition";
 
@@ -431,6 +477,12 @@ export function TopologyCanvas() {
           </div>
         </div>
       </div>
+
+      <p className="text-[11px] text-text-muted">
+        {sizeMissing
+          ? "One screen does not report its size, so the layout uses pixels."
+          : "Place the screens as they stand on your desk."}
+      </p>
 
       {monitorChangeNotice && (
         <div
@@ -524,7 +576,7 @@ export function TopologyCanvas() {
               {shortMonitorLabel(mon.deviceName, mon.isPrimary, idx)}
             </span>
             <span className="font-mono text-[8px] text-mist-300 truncate max-w-full px-1">
-              {mon.physical.width}×{mon.physical.height}
+              {screenLabel(mainMonitors[idx])}
             </span>
           </div>
         ))}
@@ -602,7 +654,7 @@ export function TopologyCanvas() {
                         : "text-status-success"
                     }`}
                   >
-                    {mon.physical.width}×{mon.physical.height}
+                    {screenLabel(peerMonitors[idx])}
                   </span>
                 </div>
               );
@@ -623,50 +675,35 @@ export function TopologyCanvas() {
 
         {/* Per-Monitor Gold Seam Highlights + Corner Deadzones */}
         {peer &&
-          layout.seamRects.map((item, idx) => {
-            const isVertical = item.orientation === "vertical";
-            const spanLen = isVertical ? item.canvas.height : item.canvas.width;
-            const dzPx =
-              deadzoneCanvasPx <= 0
-                ? 0
-                : Math.min(spanLen / 2, deadzoneCanvasPx);
-            return (
-              <div
-                key={`${item.seam.main_monitor_id}-${item.seam.linked_monitor_id}-${item.seam.side}-${idx}`}
-                data-testid="seam-highlight"
-                data-seam-side={item.seam.side}
-                data-main-monitor={item.seam.main_monitor_id}
-                data-linked-monitor={item.seam.linked_monitor_id}
-                style={{
-                  left: `${item.canvas.left}px`,
-                  top: `${item.canvas.top}px`,
-                  width: `${item.canvas.width}px`,
-                  height: `${item.canvas.height}px`,
-                }}
-                className={`absolute flex ${
-                  isVertical ? "flex-col" : "flex-row"
-                } justify-between pointer-events-none z-30 ${snapTransitionClass}`}
-              >
-                {dzPx > 0 && (
-                  <div
-                    style={isVertical ? { height: `${dzPx}px` } : { width: `${dzPx}px` }}
-                    className={`${
-                      isVertical ? "w-full" : "h-full"
-                    } rounded-sm bg-status-warning/85 shrink-0`}
-                  />
-                )}
-                <div className="flex-1 bg-gold-400" />
-                {dzPx > 0 && (
-                  <div
-                    style={isVertical ? { height: `${dzPx}px` } : { width: `${dzPx}px` }}
-                    className={`${
-                      isVertical ? "w-full" : "h-full"
-                    } rounded-sm bg-status-warning/85 shrink-0`}
-                  />
-                )}
-              </div>
-            );
-          })}
+          layout.seamRects.map((item, idx) => (
+            <div
+              key={`${item.seam.main_monitor_id}-${item.seam.linked_monitor_id}-${item.seam.side}-${idx}`}
+              data-testid="seam-highlight"
+              data-seam-side={item.seam.side}
+              data-main-monitor={item.seam.main_monitor_id}
+              data-linked-monitor={item.seam.linked_monitor_id}
+              style={{
+                left: `${item.canvas.left}px`,
+                top: `${item.canvas.top}px`,
+                width: `${item.canvas.width}px`,
+                height: `${item.canvas.height}px`,
+              }}
+              className={`absolute bg-gold-400 pointer-events-none z-30 ${snapTransitionClass}`}
+            />
+          ))}
+        {marks.map((mark, idx) => (
+          <div
+            key={idx}
+            data-testid="deadzone-mark"
+            style={{
+              left: `${mark.left}px`,
+              top: `${mark.top}px`,
+              width: `${mark.width}px`,
+              height: `${mark.height}px`,
+            }}
+            className={`absolute rounded-sm bg-status-warning/85 pointer-events-none z-30 ${snapTransitionClass}`}
+          />
+        ))}
 
         {peer && (
           <div className="absolute bottom-2 right-3 z-30 flex items-center gap-1.5 text-[10px] font-mono pointer-events-none">
@@ -688,7 +725,8 @@ export function TopologyCanvas() {
             ) : (
               <span className="text-text-muted">
                 Drag {peer.name} around monitors • {layout.seams.length} seam
-                {layout.seams.length === 1 ? "" : "s"} ({draftOrigin.x}, {draftOrigin.y})
+                {layout.seams.length === 1 ? "" : "s"}
+                {unit === "px" && ` (${draftOrigin.x}, ${draftOrigin.y})`}
               </span>
             )}
           </div>
