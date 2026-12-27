@@ -128,7 +128,7 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
     });
 
     expect(container.textContent).toContain("44%");
-    expect(container.textContent).toContain("Wireless");
+    expect(container.querySelector('[aria-label="Debugging"]')?.textContent).toContain("Wireless");
 
     await act(async () => {
       overviewEventCallback?.({
@@ -157,14 +157,14 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
     expect(usePhoneHubStore.getState().overviewsBySerial["192.168.1.24:5555"]?.battery?.level).toBe(89);
   });
 
-  it("navigates to Phone -> Overview when clicking View phone details", async () => {
+  it("navigates to Phone -> Overview when clicking Open Phone", async () => {
     const onViewPhoneDetails = vi.fn();
     await act(async () => {
       root.render(<StudioDeck onViewPhoneDetails={onViewPhoneDetails} />);
     });
 
     const btn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("View phone details"),
+      b.textContent?.includes("Open Phone"),
     );
     expect(btn).toBeDefined();
 
@@ -205,50 +205,9 @@ describe("StudioDeck (SPEC-27c Devices tab)", () => {
     expect(container.textContent).not.toContain("Phone details need a connection");
     act(() => {
       Array.from(container.querySelectorAll("button"))
-        .find((b) => b.textContent?.includes("View phone details"))
+        .find((b) => b.textContent?.includes("Open Phone"))
         ?.click();
     });
     expect(onViewPhoneDetails).toHaveBeenCalledWith("companion-abc");
-  });
-
-  it("shows Activity as a tab with red failed count and switches tabpanel", async () => {
-    useActivityStore.setState({
-      activities: [
-        {
-          id: "1",
-          kind: "camera",
-          title: "Failed to start camera",
-          detail: "Camera busy",
-          at: Date.now() - 60_000,
-        },
-        {
-          id: "2",
-          kind: "device",
-          title: "Connected Pixel 8",
-          detail: "192.168.1.24:5555",
-          at: Date.now() - 120_000,
-        },
-      ],
-      loaded: true,
-    });
-
-    await act(async () => {
-      root.render(<StudioDeck />);
-    });
-
-    const activityTab = Array.from(container.querySelectorAll('[role="tab"]')).find((t) =>
-      t.textContent?.includes("Activity"),
-    ) as HTMLElement | undefined;
-    expect(activityTab).toBeDefined();
-    expect(activityTab?.textContent).toContain("2");
-    expect(activityTab?.textContent).toContain("1 failed");
-
-    act(() => {
-      activityTab?.click();
-    });
-
-    expect(container.textContent).toContain("Failed to start camera");
-    expect(container.textContent).toContain("Camera busy");
-    expect(container.textContent).toContain("Connected Pixel 8");
   });
 });

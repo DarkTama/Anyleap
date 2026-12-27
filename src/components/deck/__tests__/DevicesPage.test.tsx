@@ -1,0 +1,407 @@
+/** SPEC-44: the page by what works now. Commands go to a fake `invoke`. */
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+const answers: Record<string, unknown> = {};
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    calls.push([cmd, args]);
+    if (cmd in answers) return answers[cmd];
+    throw new Error(`no answer for ${cmd}`);
+  }),
+  convertFileSrc: (p: string) => p,
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  emit: vi.fn(async () => {}),
+  listen: vi.fn(async () => () => {}),
+}));
+
+import { StudioDeck } from "@/components/deck/StudioDeck";
+import { useAppStore } from "@/store/useAppStore";
+import { usePhoneHubStore } from "@/stores/phoneHubStore";
+import { useActivityStore } from "@/stores/activityStore";
+import { defaultModeDefaults } from "@/lib/modeSettings";
+import type { CompanionInfo, DeviceInfo, SavedDevice } from "@/lib/types";
+
+const companion: CompanionInfo = {
+  deviceId: "abc",
+  name: "Test Phone",
+  connected: true,
+  rttMs: 5,
+  debug: null,
+  foreignAdb: false,
+  linkQuestion: null,
+  camera: true,
+  screen: true,
+};
+const USB: DeviceInfo = {
+  serial: "USB1",
+  hw_serial: "HW1",
+  state: "device",
+  model: "Model A",
+  product: null,
+  transports: { usb: "USB1", wifi: null },
+};
+const overLink = (patch: Partial<CompanionInfo> = {}, over: Partial<DeviceInfo> = {}): DeviceInfo => ({
+  serial: "companion-abc",
+  hw_serial: "HW1",
+  state: "companion",
+  model: "Model A",
+  product: null,
+  transports: { usb: null, wifi: null },
+  companion: { ...companion, ...patch },
+  ...over,
+});
+const savedPhone: SavedDevice = {
+  id: "HW1",
+  hw_serial: "HW1",
+  label: "Saved Phone",
+  host: "192.0.2.10",
+  port: 5555,
+  lastSerial: "192.0.2.10:5555",
+};
+
+let container: HTMLDivElement;
+let root: Root;
+const onOpenPair = vi.fn();
+const onOpenPhone = vi.fn();
+
+beforeEach(() => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  calls.length = 0;
+  for (const key of Object.keys(answers)) delete answers[key];
+  onOpenPair.mockClear();
+  onOpenPhone.mockClear();
+  useActivityStore.setState({ activities: [], loaded: true });
+  usePhoneHubStore.getState().reset();
+  useAppStore.setState({
+    devices: [],
+    savedDevices: [],
+    sessions: [],
+    sessionModes: {},
+    nicknames: {},
+    selectedSerial: null,
+    currentMode: "flex",
+    openPanel: null,
+    modeDefaults: defaultModeDefaults(),
+    repairNeeded: {},
+    reconnecting: {},
+    error: null,
+    timelineOpen: false,
+  });
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+const page = async (state: Partial<ReturnType<typeof useAppStore.getState>> = {}) => {
+  useAppStore.setState(state);
+  await act(async () =>
+    root.render(<StudioDeck onOpenPair={onOpenPair} onViewPhoneDetails={onOpenPhone} />),
+  );
+};
+/** The main pane; the list on the left is asked on its own. */
+const main = () => container.querySelector("main")!;
+const list = () => container.querySelector("aside")!;
+const region = (name: string) => main().querySelector<HTMLElement>(`[aria-label="${name}"]`);
+const buttons = (scope: Element = main()) =>
+  Array.from(scope.querySelectorAll("button")).map((b) => b.getAttribute("aria-label") ?? b.textContent);
+const press = async (name: string, scope: Element = main()) => {
+  const button = Array.from(scope.querySelectorAll("button")).find(
+    (b) => (b.getAttribute("aria-label") ?? b.textContent) === name,
+  );
+  expect(button, `${name} in ${buttons(scope).join(" | ")}`).toBeTruthy();
+  await act(async () => button!.click());
+};
+const cards = () =>
+  Array.from(region("Ready to use")?.querySelectorAll("article") ?? []).map((a) =>
+    a.getAttribute("aria-label"),
+  );
+
+describe("the four states", () => {
+  it("both paths", async () => {
+    await page({ devices: [{ ...USB, companion }] });
+    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity", "Camera", "Audio only"]);
+    expect(region("Companion")!.textContent).toContain("Connected");
+    expect(region("Companion")!.textContent).toContain("5 ms · Good");
+    expect(region("Debugging")!.textContent).toContain("USB");
+    expect(main().textContent).not.toMatch(/Needs debugging|Needs the Companion|Try now/);
+    await press("Open Phone");
+    expect(onOpenPhone).toHaveBeenCalledWith("USB1");
+  });
+
+  it("debugging only", async () => {
+    answers.phone_link_install_state = { state: "missing", installed: null, bundled: "1.0" };
+    await page({ devices: [USB] });
+    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity", "Camera", "Audio only"]);
+    expect(main().textContent).toContain("Needs the Companion");
+    expect(main().textContent).toContain("Messages, notifications, Money, gallery");
+    expect(buttons()).toContain("Install Companion");
+  });
+
+  it("debugging only with the Companion installed", async () => {
+    answers.phone_link_install_state = { state: "current", installed: "1.0", bundled: "1.0" };
+    await page({ devices: [USB] });
+    expect(main().textContent).toContain("Open the Companion on the phone");
+    expect(buttons()).not.toContain("Install Companion");
+  });
+
+  it("Companion only", async () => {
+    await page({ devices: [overLink()] });
+    expect(cards()).toEqual(["Show screen", "Camera"]);
+    expect(main().textContent).toContain("Needs debugging");
+    expect(main().textContent).toContain("Mirror with control, Flex, High fidelity, Audio only");
+    expect(main().textContent).not.toContain("companion-abc");
+    await press("Show screen");
+    expect(calls).toContainEqual(["screen_open", { deviceId: "abc" }]);
+    await press("Show how");
+    expect(main().textContent).toContain("Developer options");
+    expect(onOpenPair).not.toHaveBeenCalled();
+    await press("Open Phone");
+    expect(onOpenPhone).toHaveBeenCalledWith("companion-abc");
+  });
+
+  it("never paired for debugging: Show how opens the pairing dialog", async () => {
+    await page({ devices: [overLink({}, { hw_serial: null })] });
+    await press("Show how");
+    expect(onOpenPair).toHaveBeenCalled();
+  });
+
+  it("no path", async () => {
+    answers.reconnect_wireless = { status: "unreachable" };
+    await page({ savedDevices: [savedPhone] });
+    expect(region("Ready to use")).toBeNull();
+    expect(main().textContent).toContain("Not connected");
+    expect(main().querySelector("h2")!.textContent).toBe("Saved Phone");
+    expect(buttons()).not.toContain("Open Phone");
+    expect(buttons(list())).toEqual(["Saved Phone", "Rename Saved Phone", "Add a phone"]);
+    await press("Try now");
+    expect(calls.map(([c]) => c)).toContain("reconnect_wireless");
+  });
+
+  it("a refusal over USB is answered on the phone, one over Wi-Fi by pairing again", async () => {
+    await page({ devices: [{ ...USB, state: "unauthorized" }] });
+    expect(main().textContent).toContain("The phone waits for your answer");
+    expect(main().textContent).not.toContain("out of reach");
+    const address = "192.0.2.10:5555";
+    const refused = { ...USB, serial: address, state: "unauthorized" as const, transports: { usb: null, wifi: address } };
+    await page({ devices: [refused], selectedSerial: address });
+    expect(main().textContent).not.toContain("Allow USB debugging");
+    expect(buttons()).toContain("Pair wireless debugging");
+  });
+
+  it("the list names the mode its button starts", async () => {
+    await page({ devices: [USB], currentMode: "hifi" });
+    expect(buttons(list())).toContain("Start High fidelity");
+  });
+
+  it("says when the phone was last heard from", async () => {
+    usePhoneHubStore.setState({
+      overviewsBySerial: { "companion-abc": { updatedAtMs: Date.now(), androidVersion: "16" } as never },
+    });
+    await page({ devices: [overLink({ connected: false })] });
+    expect(main().textContent).toMatch(/Android 16.*Last seen \d/);
+  });
+});
+
+describe("questions and warnings", () => {
+  it("asks whether it is the same phone, above the paths, with no view-only card", async () => {
+    answers.phone_link_answer = null;
+    await page({ devices: [overLink({ linkQuestion: { hwSerial: "HW2", model: "Model B" } })] });
+    expect(main().textContent).toContain("Is Test Phone the same phone as Model B?");
+    expect(cards()).toEqual(["Camera"]);
+    expect(main().textContent).not.toContain("Needs debugging");
+    await press("Same phone");
+    expect(calls).toContainEqual([
+      "phone_link_answer",
+      { deviceId: "abc", hwSerial: "HW2", same: true },
+    ]);
+  });
+
+  it("warns about an unknown debugger, on the page and in the list", async () => {
+    await page({ devices: [overLink({ foreignAdb: true })] });
+    expect(main().querySelector('[role="alert"]')!.textContent).toContain(
+      "Another device is connected to this phone over debugging",
+    );
+    expect(list().textContent).toContain("Unknown debugger");
+  });
+
+  it("asks to pair again", async () => {
+    await page({ savedDevices: [savedPhone], repairNeeded: { HW1: "Wireless debugging needs to be paired again" } });
+    expect(list().textContent).toContain("Pair again");
+    await press("Pair wireless debugging");
+    expect(onOpenPair).toHaveBeenCalled();
+  });
+
+  it("asks for a newer Companion instead of starting screen and camera", async () => {
+    await page({ devices: [overLink({ camera: false, screen: false })] });
+    expect(cards()).toEqual(["Show screen", "Camera"]);
+    expect(region("Ready to use")!.querySelectorAll("button")).toHaveLength(0);
+    expect(region("Ready to use")!.textContent).toContain("Update the Companion on the phone");
+  });
+});
+
+describe("starting and stopping", () => {
+  it("starting a card makes it the chosen mode and leaves every mode's settings", async () => {
+    answers.start_mirror = { id: "s1", serial: "USB1", mode: "display" };
+    await page({ devices: [USB] });
+    const before = useAppStore.getState().modeDefaults;
+    await press("Start Mirror");
+    expect(useAppStore.getState().currentMode).toBe("mirror");
+    expect(calls.map(([c]) => c)).toContain("start_mirror");
+    await press("Camera settings and preview");
+    await press("Flex settings");
+    expect(useAppStore.getState().currentMode).toBe("flex");
+    expect(useAppStore.getState().modeDefaults).toBe(before);
+  });
+
+  it("opens the settings of Mirror and Flex in place", async () => {
+    await page({ devices: [USB] });
+    expect(main().textContent).not.toContain("Show touches");
+    await press("Mirror settings");
+    expect(main().textContent).toContain("Show touches");
+    await press("Flex settings");
+    expect(main().textContent).toContain("Hide Android taskbar");
+    expect(buttons()).toContain("Match PC Resolution");
+    expect(buttons()).toContain("Reset Density");
+    await press("Flex settings");
+    expect(main().textContent).not.toContain("Hide Android taskbar");
+  });
+
+  it("brings each panel a card opens into view", async () => {
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    await page({ devices: [USB] });
+    await press("Mirror settings");
+    await press("Flex settings");
+    expect(scrolled).toHaveBeenCalledTimes(2);
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  });
+
+  it("stops a camera session from the list and forgets it", async () => {
+    answers.stop_mirror = null;
+    await page({
+      devices: [USB],
+      sessions: [{ id: "c1", serial: "USB1", mode: "camera", pid: 1, started_at: 0 }],
+    });
+    await press("Stop", list());
+    expect(calls).toContainEqual(["stop_mirror", { sessionId: "c1" }]);
+    expect(useAppStore.getState().sessions).toEqual([]);
+    expect(buttons(list())).not.toContain("Stop");
+  });
+
+  it("shows a running session in the header and on its card, with Stop", async () => {
+    answers.stop_mirror = null;
+    await page({
+      devices: [USB],
+      sessions: [{ id: "s1", serial: "USB1", mode: "display", pid: 1, started_at: 0 }],
+      sessionModes: { s1: "flex" },
+    });
+    expect(main().querySelector("header")!.textContent).toContain("Flex running");
+    expect(buttons(region("Ready to use")!)).toContain("Stop Flex");
+    expect(buttons(list())).toContain("Stop");
+    await press("Stop Flex", main().querySelector("header")!);
+    expect(calls).toContainEqual(["stop_mirror", { sessionId: "s1" }]);
+  });
+
+  it("keeps the card and its Stop when the path drops", async () => {
+    await page({
+      savedDevices: [savedPhone],
+      sessions: [{ id: "s1", serial: "192.0.2.10:5555", mode: "display", pid: 1, started_at: 0 }],
+    });
+    expect(cards()).toEqual(["Mirror"]);
+    expect(buttons(region("Ready to use")!)).toContain("Stop Mirror");
+  });
+
+  it("starts and stops Audio only", async () => {
+    answers.phone_audio_start = null;
+    answers.phone_audio_stop = null;
+    await page({ devices: [USB] });
+    await press("Start Audio");
+    expect(calls).toContainEqual(["phone_audio_start", { serial: "USB1" }]);
+    await press("Stop Audio only", region("Ready to use")!);
+    expect(calls).toContainEqual(["phone_audio_stop", { serial: "USB1" }]);
+  });
+});
+
+describe("camera start from the list", () => {
+  it("asks once, and not again for the next phone selected", async () => {
+    const other: DeviceInfo = { ...USB, serial: "USB2", hw_serial: "HW2", model: "Model B",
+      transports: { usb: "USB2", wifi: null } };
+    answers.list_device_cameras = [];
+    answers.start_camera_mirror = { id: "c1", serial: "USB1", mode: "camera" };
+    const starts = () => calls.filter(([c]) => c === "start_camera_mirror").length;
+    await page({ devices: [USB, other], currentMode: "camera", selectedSerial: "USB1" });
+    await press("Start camera", list());
+    expect(starts()).toBe(1);
+    await press("Model B", list());
+    expect(starts()).toBe(1);
+  });
+});
+
+describe("Debugging > More", () => {
+  const wireless: DeviceInfo = {
+    ...USB,
+    serial: "192.0.2.10:5555",
+    transports: { usb: null, wifi: "192.0.2.10:5555" },
+  };
+
+  it("holds the address and every debugging action", async () => {
+    await page({ devices: [wireless], savedDevices: [savedPhone] });
+    expect(main().textContent).not.toContain("192.0.2.10");
+    expect(list().textContent).not.toContain("192.0.2.10");
+    await press("More");
+    expect(region("Debugging")!.textContent).toContain("192.0.2.10:5555");
+    for (const name of [
+      "Reconnect",
+      "Disconnect",
+      "Open link",
+      "Call",
+      "Troubleshoot",
+      "Rescan devices",
+      "Forget",
+    ]) {
+      expect(buttons(region("Debugging")!)).toContain(name);
+    }
+    await press("Troubleshoot");
+    expect(useAppStore.getState().doctorOpen).toBe(true);
+  });
+});
+
+describe("recent activity", () => {
+  it("shows the last three entries of this phone and marks failures", async () => {
+    const at = (n: number, title: string, deviceId: string) => ({
+      id: String(n),
+      kind: "mirror" as const,
+      title,
+      deviceId,
+      at: 1_000 - n,
+    });
+    useActivityStore.setState({
+      activities: [
+        at(1, "Other phone", "HW9"),
+        at(2, "Failed to start mirror", "HW1"),
+        at(3, "Mirrored", "companion-abc"),
+        at(4, "Sent a file", "abc"),
+        at(5, "Too old", "HW1"),
+      ],
+    });
+    await page({ devices: [overLink()] });
+    const recent = region("Recent activity")!;
+    expect(Array.from(recent.querySelectorAll("li")).map((li) => li.textContent)).toHaveLength(3);
+    expect(recent.textContent).toContain("Sent a file");
+    expect(recent.textContent).not.toMatch(/Other phone|Too old/);
+    expect(recent.querySelector('[aria-label="Failed"]')).not.toBeNull();
+    expect(recent.textContent).toContain("1 failed");
+    await press("See all");
+    expect(useAppStore.getState().timelineOpen).toBe(true);
+  });
+});

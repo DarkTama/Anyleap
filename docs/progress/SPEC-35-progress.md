@@ -309,6 +309,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [x] View-only `MediaProjection` mirror (SPEC-43, 2026-12-27, not yet released): protocol 12, the PC window, the Companion's screen session. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
   - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section N
 - [x] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25), as SPEC-41 (2026-12-27, not yet released): add, edit and delete with a note, rows marked as added by hand, deletions reach the PCs. No warning about a similar row (SPEC-41 §7.3). The typed amount is grouped on both (2026-12-27)
+- [x] The Devices page by what works now (asked for by the maintainer), as SPEC-44 (2026-12-27, not yet released): desktop UI only. Walked with made-up data in a browser; not tried with a real phone.
   - [ ] (unverified) Real phone and PC on a backed-up book; the PC page walked in the app; the screen reader on the phone's sheet
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
   - [x] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measured 2026-12-26 on one PC, one run each, WebView2 processes together:

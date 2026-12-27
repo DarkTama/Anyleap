@@ -45,6 +45,8 @@ interface CameraStudioPanelProps {
   serial: string | null;
   deviceName: string | null;
   autoStartSignal?: number;
+  /** Written with its activity entries, so the phone's page shows them. */
+  deviceId?: string;
 }
 
 const RESOLUTIONS = [
@@ -90,6 +92,7 @@ export function CameraStudioPanel({
   serial,
   deviceName,
   autoStartSignal = 0,
+  deviceId,
 }: CameraStudioPanelProps) {
   const camera = useAppStore((s) => s.modeDefaults.camera);
   const sessions = useAppStore((s) => s.sessions);
@@ -243,13 +246,14 @@ export function CameraStudioPanel({
       logActivity({
         kind: "camera",
         title: `Started Camera Studio on ${deviceName ?? serial}`,
+        deviceId,
       });
     } catch (e) {
       setError(adbActionMessage(e, serial));
     } finally {
       setBusy(false);
     }
-  }, [serial, busy, camera, upsertSession, removeSession, refreshStatus, deviceName]);
+  }, [serial, busy, camera, upsertSession, removeSession, refreshStatus, deviceName, deviceId]);
 
   const handleStop = useCallback(async () => {
     if (busy) return;
@@ -412,6 +416,7 @@ export function CameraStudioPanel({
         kind: "camera",
         title: "Captured Camera Studio photo",
         detail: savedPath,
+        deviceId,
       });
     } catch (e) {
       setError(String(e));

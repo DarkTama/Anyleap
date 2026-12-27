@@ -40,6 +40,7 @@ import { surfaceAdbError } from "@/lib/adbError";
 import { applyPhoneReconnect, refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
 import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
+import { usePhoneAudioListener } from "@/components/phone/useAudioOnly";
 import { listSaved } from "@/lib/savedDevices";
 import { loadControlConfig } from "@/lib/controlConfig";
 import {
@@ -77,7 +78,6 @@ import { kvmPrefsLoaded } from "@/stores/kvmPrefs";
 import { kvmOpenUrlOnLinked } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
 import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
-import type { StudioMode } from "@/components/deck/LaunchMatrix";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -105,7 +105,7 @@ function sendSessionLabel(serial: string) {
     device?.model ||
     device?.product ||
     serial;
-  void invoke("session_label", { serial, label, deviceId: resolved.hwSerial })?.catch(() => {});
+  void invoke("session_label", { serial, label, deviceId: resolved.hwSerial ?? serial })?.catch(() => {});
 }
 
 function App() {
@@ -193,6 +193,7 @@ function App() {
   }, [applyNotifications]);
 
   usePhoneOverviewListener();
+  usePhoneAudioListener();
 
   // SPEC-35: Companion phones repeat their Overview only while a view shows it.
   useCompanionEvents(
@@ -519,9 +520,10 @@ function App() {
       kvmRunning,
       kvmHasPeers,
       switchTab: setActiveTab,
-      startMode: (mode: StudioMode) => {
+      startMode: (mode: MirrorMode) => {
         const store = useAppStore.getState();
         store.setCurrentMode(mode);
+        if (mode === "camera") store.openModePanel("camera");
         setActiveTab("devices");
         if (!selectedSerial) return;
         if (mode !== "camera") {

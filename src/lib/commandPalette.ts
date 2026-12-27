@@ -1,7 +1,7 @@
 import { resolveDeviceTarget } from "./deviceStatus";
 import type { DeviceInfo, SavedDevice } from "./types";
 import type { ShellTab } from "@/components/shell/AppHeader";
-import type { StudioMode } from "@/components/deck/LaunchMatrix";
+import type { MirrorMode } from "./modeSettings";
 
 export interface PaletteCommandPrompt {
   placeholder: string;
@@ -80,7 +80,7 @@ export interface CommandPaletteContext {
   kvmRunning: boolean;
   kvmHasPeers: boolean;
   switchTab: (tab: ShellTab) => void;
-  startMode: (mode: StudioMode) => void;
+  startMode: (mode: MirrorMode) => void;
   stopMirroring: () => void;
   toggleRecording: () => void;
   openLinkOnPhone: (url?: string) => void | Promise<void>;

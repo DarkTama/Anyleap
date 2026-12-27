@@ -45,6 +45,7 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 17 | v2: Money added by hand | `docs/specs/SPEC-41-money-by-hand.md` | implemented | Open: a test with a real phone and a PC on a backed-up book, the walk through the PC page in the app, and the choices in SPEC-41 §7. |
 | 18 | v2: camera without `adb`, then the view-only mirror | `docs/specs/SPEC-42-camera-over-the-companion.md`, `docs/specs/SPEC-43-view-only-mirror.md` | implemented | Neither is in a release. Open: tests with the real phone and both PCs (checklist sections M and N). |
 | 19 | v2: Flex without `adb` | research done, no spec | queued | One experiment on the real phone decides whether it is possible. |
+| 20 | v2: the Devices page by what works now | `docs/specs/SPEC-44-devices-page-by-path.md` | implemented | Not in a release. Open: the walk with the real phone (checklist section O). |
 
 ## Out of scope (requires an Android companion app)
 

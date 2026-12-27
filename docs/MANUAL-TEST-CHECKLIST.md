@@ -214,3 +214,19 @@ Not tested with a real phone. Both sides from the same build. Phone's wireless d
 - [ ] **Stop** on AnyLeap's notification, on Android's sharing sign, on the PC (close the window), and by unpairing
 - [ ] Camera and screen at the same time: both notifications can be read and stopped
 - [ ] Ten minutes: heat and battery
+
+## O. Devices page by what works now (SPEC-44) — needs the real phone
+
+Not tested with a real phone.
+
+- [ ] Both paths on: five cards; **Start Mirror**, **Start Flex**, **Start** (High fidelity), **Start Audio** and **Open Camera** each work, and Stop shows in the header, on the card and in the list
+- [ ] Flex and Mirror **Settings**: size, DPI, taskbar, screen off, touches; a change applies to the next start of that mode only
+- [ ] Wireless debugging off on the phone: the Debugging card says "Off", only **Show screen** and **Camera** remain, **Show how** shows the steps
+- [ ] Companion closed, debugging on: "Needs the Companion"; **Install Companion**, or "Open the Companion on the phone" when it is installed
+- [ ] Phone off: "Offline" in the list, "Last seen", **Try now**; a saved phone comes back by itself
+- [ ] USB and wireless together: the card says "USB and wireless"
+- [ ] **More**: Reconnect, Disconnect, Open link, Call, Troubleshoot, Rescan devices, Forget
+- [ ] Start the camera from the list (Camera chosen) and from Ctrl+K; then select another phone: no camera starts there
+- [ ] **Audio only** started on the Devices page shows as running on the Phone tab, and the other way round
+- [ ] Recent activity shows this phone's entries, also for a phone never paired for debugging
+- [ ] Keyboard only through the list and the page; Windows text size 150 %; narrowest window

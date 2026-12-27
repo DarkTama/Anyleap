@@ -19,12 +19,11 @@ describe("RackHeader", () => {
     container.remove();
   });
 
-  it("renders title, count, and transport label", () => {
+  it("renders title and count", () => {
     act(() => {
       root.render(<RackHeader deviceCount={3} />);
     });
-    expect(container.textContent).toContain("Device Rack");
+    expect(container.textContent).toContain("Phones");
     expect(container.textContent).toContain("3");
-    expect(container.textContent).toContain("USB / WI-FI");
   });
 });
