@@ -1,6 +1,6 @@
 # SPEC-38: Background work in Rust
 
-Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items implemented (two-PC check open), Part B implemented (check with the real phone open), Part C open
+Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items implemented (two-PC check open), Part B implemented (check with the real phone open), Part C implemented (walk through the running app open)
 
 ## 1. Problem
 
@@ -26,9 +26,11 @@ Not a goal: destroying the main window in the tray. That is a later step (tracke
 | 8 | Activity log, for sessions, links and received files | `activityStore.ts`, called from many places | C |
 | 9 | Reconnecting wireless `adb` phones (health check) | `deviceHealth.ts` | C |
 | 10 | Windows for mirror and controls, session clean-up | `App.tsx` | C |
-| 11 | Low and full battery alerts | `useBatteryPolling.ts` | C |
+| 11 | Low and full battery alerts (the window's poll stays, only to draw the levels) | `useBatteryPolling.ts`, now `battery_alert.rs` | C |
 
 Rows 9 and 10 and the HUD and transfer bar in row 7 were missing from the tracker's list.
+
+"Where" names the place before this spec. Measured 2026-12-27: the hidden window's timers go on in the tray. Open: whether `document.hidden` is ever true there. The window's health check (row 9) did nothing while it was, and the Rust check has no such rule.
 
 ## 4. Design
 
@@ -73,6 +75,24 @@ All of them ship in one release. Each is complete by itself, so `main` stays usa
 1. **Going back to v1.4.0** after the update keeps the old settings, but changes made after the update are not in them. Proposed: accept.
 2. **Administrator notice** stays a small window (§4 C). Proposed: yes.
 3. **Destroying the window in the tray** is decided after PR 4, with a new measurement. Proposed: yes.
+
+### 6.3 What still needs the main window after Part C
+
+Found by searching the window code for listeners, timers and store writes. Step 3 has to answer each of these before the window can be destroyed.
+
+| Need | Where |
+|---|---|
+| Closing the main window hides it instead (the "minimize to tray" switch) | `App.tsx`, `onCloseRequested` |
+| At start, hands Rust the transfer folders and the notification storage settings (and repairs invalid per-app entries) | `App.tsx` |
+| At start, runs the carry-overs and migrations: old settings, file copy-paste switch, PC link values (Part A) | `settingsStore.ts`, `App.tsx`, `kvmStore` |
+| At start, lists, migrates and reconnects the saved phones once, and checks for updates | `App.tsx` |
+| Writes `savedDevices` and `nicknames`: migration on each relist (`phone-link-changed`), and the new address after a reconnect (`phone-reconnect`) | `deviceSync.ts`, `companionEvents.ts` |
+| At each session start, sets the scroll feel, the swipe and screen-off toggles, and the name the log uses (without it the serial) | `App.tsx` |
+| Notices drawn inside the window: administrator window, mirror notice, received files, a session's last error | `App.tsx` |
+| The first-Flex warning: after a start the user made, the window marks it as shown and sends the notice to the Transfer Bar | `lib/tauri.ts`, `flexWarning.ts` |
+| Keeps what views show: sessions, phone notifications, transfer progress, the log, KVM state, and whether the Overview is visible | stores, `companionEvents.ts` |
+
+Without the window a reconnect still happens; its new address is saved after a later reconnect or relist, and until then the phone is found by its hardware serial.
 
 ## 7. Risks
 

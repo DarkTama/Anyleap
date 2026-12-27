@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
-import { useActivityStore } from "@/stores/activityStore";
+import { invoke } from "@tauri-apps/api/core";
 import type { PhoneTransferEvent } from "@/lib/tauri";
 import {
   applyTransfer,
@@ -26,6 +26,15 @@ const ev = (over: Partial<PhoneTransferEvent>): PhoneTransferEvent => ({
   why: null,
   ...over,
 });
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => {}) }));
+
+/** The entries the window sent to the Activity log. */
+const logged = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([cmd]) => cmd === "activity_add")
+    .map(([, args]) => (args as { activity: { title: string; detail?: string } }).activity);
 
 describe("send rows", () => {
   const files = [
@@ -77,27 +86,27 @@ describe("send rows", () => {
 describe("sends kept by device in the store", () => {
   beforeEach(() => {
     useCompanionSendStore.setState({ rows: [], expected: {}, logged: [], errors: {} });
-    useActivityStore.setState({ activities: [] });
+    vi.mocked(invoke).mockClear();
   });
 
   it("keeps rows and writes one Activity entry with counts when the batch is over", () => {
     const store = useCompanionSendStore.getState();
     // The first file is over before the answer comes.
     store.apply(ev({ id: 1, batch: 5, count: 2, state: "saved" }));
-    expect(useActivityStore.getState().activities).toHaveLength(0);
+    expect(logged()).toHaveLength(0);
     useCompanionSendStore.getState().answered("d", [
       { id: 1, batch: 5, name: "a.txt", refused: null },
       { id: 2, batch: 5, name: "b.txt", refused: null },
     ]);
     expect(useCompanionSendStore.getState().rows).toHaveLength(2);
     useCompanionSendStore.getState().apply(ev({ id: 2, batch: 5, count: 2, state: "failed", why: "failed" }));
-    const entries = useActivityStore.getState().activities;
+    const entries = logged();
     expect(entries).toHaveLength(1);
     expect(entries[0].title).toBe("Sent 1 of 2 file(s) to phone");
     expect(entries[0].detail).toBe("1 not sent");
     // A late event of an over batch writes nothing more.
     useCompanionSendStore.getState().apply(ev({ id: 2, batch: 5, count: 2, state: "failed" }));
-    expect(useActivityStore.getState().activities).toHaveLength(1);
+    expect(logged()).toHaveLength(1);
   });
 
   it("keeps the rows of each phone apart and drops only what is over", () => {
@@ -115,11 +124,9 @@ describe("receivedNotice", () => {
   it("counts what was really saved", () => {
     const n = receivedNotice({ ...base, kind: "files", saved: 2, total: 3 });
     expect(n.title).toBe("2 of 3 files from Phone");
-    expect(n.kind).toBe("files");
   });
   it("never carries the text", () => {
     const n = receivedNotice({ ...base, kind: "text", saved: 1, total: 1 });
-    expect(n.kind).toBe("clipboard");
     expect(n.toast).toContain("clipboard");
   });
 });
@@ -135,19 +142,17 @@ describe("announceReceived", () => {
     first: "C:/in/x.txt",
     fallback: null,
   };
-  const io = () => ({ toast: vi.fn(), log: vi.fn() });
+  const io = () => ({ toast: vi.fn() });
 
-  it("toasts and logs the count, and offers the first file", () => {
+  it("toasts the count, and offers the first file", () => {
     const x = io();
     announceReceived({ ...e, saved: 1, total: 3 }, x);
-    expect(x.log).toHaveBeenCalledWith("files", "1 of 3 files from Phone");
     expect(x.toast).toHaveBeenCalledWith("1 of 3 files from Phone. Saved in C:/in", "C:/in/x.txt");
   });
 
   it("offers nothing to open for text", () => {
     const x = io();
     announceReceived({ ...e, kind: "text", saved: 1, total: 1 }, x);
-    expect(x.log).toHaveBeenCalledWith("clipboard", "Text from Phone copied");
     expect(x.toast).toHaveBeenCalledWith(
       "Text from Phone copied. It is on this PC's clipboard.",
       undefined,

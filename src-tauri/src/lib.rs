@@ -1,4 +1,6 @@
+mod activity;
 mod autostart;
+mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
@@ -6,10 +8,13 @@ mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
 mod mirror_keep_alive;
+mod overlay;
 mod phone_files;
+mod phone_reconnect;
 mod proc_util;
 mod safe_file;
 pub mod secure_watch;
+mod session_windows;
 #[cfg(test)]
 mod test_dir;
 // --- SPEC-27a ---
@@ -111,6 +116,9 @@ pub fn run() {
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
         .invoke_handler(guard_companion_serials(tauri::generate_handler![
+            activity::activity_add,
+            activity::activity_clear,
+            activity::session_label,
             commands::list_devices,
             commands::start_mirror,
             commands::stop_mirror,
@@ -119,6 +127,7 @@ pub fn run() {
             commands::pair_device,
             commands::connect_device,
             commands::reconnect_wireless,
+            phone_reconnect::report_device_error,
             commands::disconnect_device,
             commands::send_keyevent,
             commands::open_notifications,
@@ -179,7 +188,9 @@ pub fn run() {
             kvm::commands::kvm_open_debug_log_folder,
             kvm::commands::kvm_delete_debug_logs,
             kvm::commands::open_app_data_folder,
-            kvm::commands::kvm_debug_note,
+            overlay::overlay_bar_state,
+            overlay::overlay_bar_dismiss_notice,
+            overlay::overlay_bar_dismiss_transfer,
             // --- SPEC-25c ---
             kvm::commands::kvm_open_url_on_linked,
             kvm::commands::kvm_open_file_on_linked,
@@ -295,6 +306,11 @@ pub fn run() {
             // --- SPEC-35 ---
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
+            // SPEC-38: reconnect wireless phones and watch batteries, also with no window.
+            phone_reconnect::start(app.handle());
+            // SPEC-38: the cursor badge, the administrator notice and the transfer bar.
+            overlay::start(app.handle());
+            session_windows::start(app.handle());
             // Staged files live 24 h at most, also when no link is made this run.
             kvm::staging::cleanup_expired_staging(
                 &kvm::staging::default_staging_root(),
@@ -445,6 +461,8 @@ pub fn run() {
                             });
                         }
                     }
+                    // A start may have found this window still there and kept it.
+                    session_windows::changed(app);
                     return;
                 }
                 if label != "main" {

@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
+use crate::activity::End;
 #[cfg(test)]
 pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
@@ -17,6 +18,7 @@ pub use crate::device_identity::{
     HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
 use crate::secure_watch::{SessionWake, WakeOpts};
+use crate::session_windows::{Preset, WindowSpec};
 use crate::state::{poison_error, AppState, Session};
 
 /// Filename of the bundled adb sidecar (target-triple suffixed by Tauri).
@@ -118,7 +120,7 @@ pub(crate) fn mirror_label_for_serial(serial: &str) -> String {
     )
 }
 
-fn has_active_or_restarting_session_for_serial(app: &AppHandle, serial: &str) -> bool {
+pub(crate) fn has_active_or_restarting_session_for_serial(app: &AppHandle, serial: &str) -> bool {
     app.try_state::<AppState>()
         .map(|st| {
             let active = st
@@ -263,7 +265,7 @@ pub struct CoreSettings {
     pub keep_mirror_on_power_press: bool,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1187,6 +1189,7 @@ async fn spawn_session(
     retried: bool,
     mode: &str,
     opts: WakeOpts,
+    window: WindowSpec,
 ) -> Result<SessionInfo, String> {
     let new_is_flex = args_is_flex(&args);
     if stop_stale_sessions_for_serial(app, &serial, new_is_flex).await {
@@ -1200,7 +1203,7 @@ async fn spawn_session(
         crate::phone_hub::audio_only::stop_for_serial(app, &serial);
     }
     // --- end SPEC-27a ---
-    spawn_session_inner(app, serial, args, retried, mode, true, opts).await
+    spawn_session_inner(app, serial, args, retried, mode, true, opts, window).await
 }
 
 fn recording_path_from_args(args: &[String]) -> Option<String> {
@@ -1212,6 +1215,7 @@ pub(crate) fn turn_screen_off_from_args(args: &[String]) -> bool {
     args.iter().any(|a| a == "--turn-screen-off")
 }
 
+#[allow(clippy::too_many_arguments)] // What one spawn needs; the retry and restart paths pass it on as it is.
 pub(crate) fn spawn_session_inner<'a>(
     app: &'a AppHandle,
     serial: String,
@@ -1220,6 +1224,7 @@ pub(crate) fn spawn_session_inner<'a>(
     mode: &'a str,
     destroy_mirror_window: bool,
     opts: WakeOpts,
+    window: WindowSpec,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
         if destroy_mirror_window {
@@ -1278,6 +1283,7 @@ pub(crate) fn spawn_session_inner<'a>(
                 display_id: None,
                 virtual_size: None,
                 mode: mode.to_string(),
+                window,
                 display_lookup_done: false,
                 input_block_notified: false,
                 wake: SessionWake::new(
@@ -1321,6 +1327,7 @@ pub(crate) fn spawn_session_inner<'a>(
         }
 
         let _ = app.emit("session-started", info.clone());
+        let started = info.clone();
 
         // Drain the child's event stream; accumulate stderr, clean up + notify on exit.
         let app2 = app.clone();
@@ -1394,6 +1401,7 @@ pub(crate) fn spawn_session_inner<'a>(
                             }
                             crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial2, pid);
                             let _ = app2.emit("session-replaced", &id2);
+                            crate::activity::session_ended(&app2, &started, End::Replaced);
                             break;
                         }
                         let user_stopped = app2
@@ -1498,6 +1506,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                 &mode2,
                                 false,
                                 opts,
+                                window,
                             )
                             .await
                             {
@@ -1523,6 +1532,8 @@ pub(crate) fn spawn_session_inner<'a>(
                                         stderr: tech,
                                     },
                                 );
+                                let end = End::RestartFailed;
+                                crate::activity::session_ended(&app2, &started, end);
                             }
                             break;
                         }
@@ -1538,6 +1549,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                     stderr: String::new(),
                                 },
                             );
+                            crate::activity::session_ended(&app2, &started, End::Stopped);
                             break;
                         }
                         let (lines_50, last_5) = stderr_tail2
@@ -1567,6 +1579,7 @@ pub(crate) fn spawn_session_inner<'a>(
                             command_error.as_deref(),
                         );
                         let summary = unexpected_exit_summary(&lines_50, command_error.as_deref());
+                        crate::activity::session_ended(&app2, &started, End::Died(&summary));
                         let _ = app2.emit(
                             "session-exited",
                             SessionExited {
@@ -1605,6 +1618,7 @@ pub async fn start_mirror(
     settings: CoreSettings,
     wake_on_secure: Option<bool>,
     secure_detection: Option<bool>,
+    preset: Option<String>,
 ) -> Result<SessionInfo, String> {
     let app_state = app.state::<AppState>();
     app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
@@ -1616,7 +1630,11 @@ pub async fn start_mirror(
         wake_on_secure: wake_on_secure.unwrap_or(true),
         secure_detection: secure_detection.unwrap_or(true),
     };
-    spawn_session(&app, serial, args, false, "display", opts).await
+    let window = WindowSpec {
+        preset: Preset::of(preset.as_deref(), settings.flex_display),
+        embedded: settings.embedded,
+    };
+    spawn_session(&app, serial, args, false, "display", opts, window).await
 }
 
 /// Query cameras and supported sizes available on a device via scrcpy --list-camera-sizes.
@@ -1667,7 +1685,12 @@ pub async fn start_camera_mirror(
             .start_live_camera(&app, &serial, &settings);
     }
     let args = build_scrcpy_camera_args(&serial, &settings);
-    spawn_session(&app, serial, args, false, "camera", WakeOpts::default()).await
+    let window = WindowSpec {
+        preset: Preset::Mirror,
+        embedded: settings.embedded,
+    };
+    let opts = WakeOpts::default();
+    spawn_session(&app, serial, args, false, "camera", opts, window).await
 }
 
 #[cfg(windows)]
@@ -2004,6 +2027,8 @@ impl Drop for SerialRestartGuard {
         if let Some(st) = self.app.try_state::<AppState>() {
             st.finish_serial_restart(&self.serial);
         }
+        // A restart that failed leaves no session, and its windows have to go.
+        crate::session_windows::changed(&self.app);
     }
 }
 
@@ -2053,6 +2078,7 @@ where
     let old_id = old.id.clone();
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
+    let old_window = old.window;
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
         secure_detection: old.wake.secure_detection,
@@ -2095,6 +2121,7 @@ where
         &old_mode,
         false,
         opts,
+        old_window,
     )
     .await
     {
@@ -2105,6 +2132,7 @@ where
                 format!("SCRCPY_RESTART_FAILED serial={serial} id={old_id} reason={reason} err={clean_err}")
             });
             let tech = format_scrcpy_technical_log(None, None, &[clean_err], Some(&err));
+            // Nothing is logged for it: the session was being replaced.
             let _ = app.emit(
                 "session-exited",
                 SessionExited {
@@ -2820,6 +2848,20 @@ pub async fn connect_device(app: AppHandle, host: String, port: u16) -> Result<S
 /// when nothing answers.
 #[tauri::command]
 pub async fn reconnect_wireless(
+    app: AppHandle,
+    target: ReconnectTarget,
+) -> Result<ReconnectResult, String> {
+    let _one = crate::phone_reconnect::ONE_AT_A_TIME.lock().await;
+    // An adb that never answers must not keep the lock.
+    tokio::time::timeout(RECONNECT_LIMIT, reconnect_wireless_now(app, target))
+        .await
+        .unwrap_or_else(|_| Err("adb did not answer".to_string()))
+}
+
+/// Longer than every wait inside a reconnect that works.
+const RECONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn reconnect_wireless_now(
     app: AppHandle,
     target: ReconnectTarget,
 ) -> Result<ReconnectResult, String> {
@@ -5394,9 +5436,10 @@ pub async fn launch_app_window(
     serial: String,
     package: String,
     settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<crate::phone_hub::apps::OpenAppResult, String> {
     validate_package_name(&package)?;
-    crate::phone_hub::apps::open_app(&app, serial, package, settings).await
+    crate::phone_hub::apps::open_app(&app, serial, package, settings, preset).await
 }
 
 pub(crate) async fn spawn_app_window(
@@ -5404,7 +5447,13 @@ pub(crate) async fn spawn_app_window(
     serial: String,
     package: &str,
     mut settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    // The window of the session still follows the settings as they came.
+    let window = WindowSpec {
+        preset: Preset::of(preset.as_deref(), settings.flex_display),
+        embedded: settings.embedded,
+    };
     // A per-app window is never an embedded host pane.
     settings.embedded = false;
     let device_label = query_device_model(app, &serial).await;
@@ -5423,6 +5472,7 @@ pub(crate) async fn spawn_app_window(
         "display",
         false,
         WakeOpts::default(),
+        window,
     )
     .await
 }

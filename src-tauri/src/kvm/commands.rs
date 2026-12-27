@@ -1779,6 +1779,29 @@ fn linked_peer_of(kvm: &KvmState) -> Option<LinkedPeerInfo> {
     })
 }
 
+/// SPEC-38: what the cursor badge and the administrator notice need to know.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CursorFacts {
+    pub linked: bool,
+    pub controller: bool,
+    pub trapped: bool,
+    pub receiver_entered: bool,
+    pub peer_name: Option<String>,
+}
+
+pub(crate) fn cursor_facts(kvm: &KvmState) -> CursorFacts {
+    let node = kvm.topology.computers.iter().find(|c| !c.is_local);
+    CursorFacts {
+        linked: !kvm.connected_peers.is_empty() || node.is_some(),
+        controller: kvm.hooks.active_link_edge().is_some(),
+        trapped: kvm.hooks.is_trapped(),
+        receiver_entered: RECEIVER_ENTERED.load(std::sync::atomic::Ordering::Relaxed),
+        peer_name: linked_peer_of(kvm)
+            .map(|p| p.name)
+            .or_else(|| node.map(|c| c.name.clone())),
+    }
+}
+
 fn build_status(
     id: String,
     name: String,
@@ -3283,10 +3306,8 @@ impl Host for AppHost {
     }
 
     fn linked(&self, name: &str, address: &str) {
-        let _ = self.0.emit(
-            "kvm-linked",
-            serde_json::json!({ "name": name, "address": address }),
-        );
+        let entry = crate::activity::linked_entry(name, address);
+        crate::activity::add(&self.0, entry);
     }
 
     fn changed(&self) {
@@ -4324,19 +4345,6 @@ pub async fn open_app_data_folder(app_handle: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn kvm_debug_note(text: String) -> Result<(), String> {
-    if !debug_log::is_enabled() {
-        return Ok(());
-    }
-    debug_log::record_event(debug_log::DebugEvent::Note {
-        ts_us: debug_log::now_us(),
-        hwnd: debug_log::foreground_hwnd_raw(),
-        text: debug_log::redact_paths_in_text(&text),
-    });
-    Ok(())
-}
-
 // --- SPEC-25c ---
 #[tauri::command]
 pub async fn kvm_open_url_on_linked(url: String, state: State<'_, AppState>) -> Result<(), String> {
@@ -4760,6 +4768,23 @@ mod tests {
         let (_srv, client) = outgoing_link(tmp.path()).await;
         kvm.client = Some(client);
         assert!(pairing_refusal(&kvm).is_some(), "this PC controls another");
+    }
+
+    #[test]
+    fn a_pc_on_either_side_counts_as_linked_for_the_cursor_badge() {
+        let mut kvm = KvmState::default();
+        let alone = cursor_facts(&kvm);
+        assert_eq!((alone.linked, alone.peer_name), (false, None));
+        kvm.connected_peers.push("Remote".into());
+        assert!(cursor_facts(&kvm).linked);
+        kvm.connected_peers.clear();
+        let mut node = remote_node("abc");
+        node.name = "Laptop".into();
+        kvm.topology.computers.push(node);
+        let facts = cursor_facts(&kvm);
+        assert!(facts.linked);
+        assert_eq!(facts.peer_name.as_deref(), Some("Laptop"));
+        assert!(!facts.controller && !facts.trapped);
     }
 
     #[tokio::test]

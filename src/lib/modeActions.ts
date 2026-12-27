@@ -85,6 +85,11 @@ export function launchMode(mode: MirrorMode): DisplayMode {
   return mode === "camera" ? "mirror" : mode;
 }
 
+/** The preset Rust opens a session's window with (SPEC-38). */
+export function selectedPreset(): DisplayMode {
+  return launchMode(useAppStore.getState().currentMode);
+}
+
 /** Resolved launch settings for the currently selected mode (Devices, palette, Phone Hub). */
 export function resolveSelectedLaunchSettings(): CoreSettings {
   const { currentMode, modeDefaults } = useAppStore.getState();

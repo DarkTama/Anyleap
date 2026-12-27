@@ -2,9 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   isNativeVcamSession,
   isStaleSessionExit,
-  mirrorLabelForSerial,
-  shouldCloseMirrorWindowOnExit,
-  shouldKeepMirrorWindowOpen,
+  lastWindowedSessionEnded,
 } from "./mirrorWindowPlan";
 import type { SessionInfo } from "./types";
 
@@ -18,16 +16,11 @@ const makeSession = (id: string, serial: string): SessionInfo => ({
 });
 
 describe("mirrorWindowPlan", () => {
-  it("sanitizes wireless serials identically to the Rust backend", () => {
-    expect(mirrorLabelForSerial("192.168.1.24:36431")).toBe("mirror-192_168_1_24_36431");
-    expect(mirrorLabelForSerial("ABC-123_xyz")).toBe("mirror-ABC-123_xyz");
-  });
-
-  it("does not close the mirror window when a replacement session is already active or restarting", () => {
+  it("does not report the last session ended when a replacement session is already active or restarting", () => {
     const newSession = makeSession("s2", "192.168.1.24:36431");
 
     expect(
-      shouldCloseMirrorWindowOnExit({
+      lastWindowedSessionEnded({
         exitedSerial: "192.168.1.24:36431",
         activeSessions: [newSession],
         restartingSerials: new Set(),
@@ -35,7 +28,7 @@ describe("mirrorWindowPlan", () => {
     ).toBe(false);
 
     expect(
-      shouldCloseMirrorWindowOnExit({
+      lastWindowedSessionEnded({
         exitedSerial: "192.168.1.24:36431",
         activeSessions: [],
         restartingSerials: new Set(["192.168.1.24:36431"]),
@@ -43,19 +36,12 @@ describe("mirrorWindowPlan", () => {
     ).toBe(false);
 
     expect(
-      shouldCloseMirrorWindowOnExit({
+      lastWindowedSessionEnded({
         exitedSerial: "192.168.1.24:36431",
         activeSessions: [],
         restartingSerials: new Set(),
       }),
     ).toBe(true);
-  });
-
-  it("keeps mirror windows open during active sessions and in-place restarts", () => {
-    const label = mirrorLabelForSerial("192.168.1.24:36431");
-    expect(shouldKeepMirrorWindowOpen(label, [makeSession("s1", "192.168.1.24:36431")], new Set())).toBe(true);
-    expect(shouldKeepMirrorWindowOpen(label, [], new Set(["192.168.1.24:36431"]))).toBe(true);
-    expect(shouldKeepMirrorWindowOpen(label, [], new Set())).toBe(false);
   });
 
   it("treats delayed session-exited from an older spawn as stale when a newer session is active or restarting", () => {
@@ -88,15 +74,12 @@ describe("mirrorWindowPlan", () => {
     ).toBe(false);
   });
 
-  it("treats native vcam-* sessions as headless so no MirrorWindow is kept open", () => {
+  it("treats native vcam-* sessions as headless, not as a windowed session", () => {
     const vcamSession = { ...makeSession("vcam-1234", "SER1"), mode: "camera" as const };
     expect(isNativeVcamSession(vcamSession)).toBe(true);
     expect(isNativeVcamSession(makeSession("s-1", "SER1"))).toBe(false);
     expect(
-      shouldKeepMirrorWindowOpen("mirror-SER1", [vcamSession], new Set()),
-    ).toBe(false);
-    expect(
-      shouldCloseMirrorWindowOnExit({
+      lastWindowedSessionEnded({
         exitedSerial: "SER1",
         activeSessions: [vcamSession],
         restartingSerials: new Set(),

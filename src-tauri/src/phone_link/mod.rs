@@ -22,7 +22,7 @@ pub mod streams;
 mod streams_tests;
 #[cfg(test)]
 mod tests;
-mod toasts;
+pub(crate) mod toasts;
 mod transfer_names;
 pub mod transfers;
 #[cfg(test)]
@@ -854,6 +854,11 @@ impl PhoneLink {
 
     /// The device list entry a paired phone currently belongs to.
     pub(crate) fn entry_serial(&self, device_id: &str) -> Option<String> {
+        self.entry(device_id).map(|d| d.serial)
+    }
+
+    /// The device list's entry for this Companion.
+    pub(crate) fn entry(&self, device_id: &str) -> Option<DeviceInfo> {
         let adb = self.live.lock().unwrap().adb.clone();
         linking::merge_companions(adb, &self.companion_phones())
             .into_iter()
@@ -862,7 +867,6 @@ impl PhoneLink {
                     .as_ref()
                     .is_some_and(|c| c.device_id == device_id)
             })
-            .map(|d| d.serial)
     }
 
     /// The Companion's Overview for the phone known by `serial` (an entry, adb or hardware
@@ -1050,8 +1054,18 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
             hw_serial,
         } => notifs::linked(app, &device_id, &hw_serial),
         ServerEvent::Overview { device_id, ov } => {
-            if let Some(serial) = state(app).ok().and_then(|l| l.entry_serial(&device_id)) {
+            if let Some(entry) = state(app).ok().and_then(|l| l.entry(&device_id)) {
                 let overview = linking::overview_from_wire(&ov, now_ms());
+                if let Some(battery) = &overview.battery {
+                    if let Some(level) = battery.level {
+                        let info = crate::commands::BatteryInfo {
+                            level: Some(level),
+                            charging: battery.charging == Some(true),
+                        };
+                        crate::battery_alert::reading(app, &entry, info);
+                    }
+                }
+                let serial = entry.serial;
                 let _ = app.emit("phone-overview", PhoneOverviewEvent { serial, overview });
             }
         }
@@ -1151,6 +1165,13 @@ pub(crate) fn with_companions(
         }
     });
     merged
+}
+
+/// The device list as adb last gave it, with the Companions as they are now.
+pub(crate) fn known_devices(app: &AppHandle) -> Option<Vec<DeviceInfo>> {
+    let link = state(app).ok()?;
+    let adb = link.live.lock().unwrap().adb.clone();
+    Some(linking::merge_companions(adb, &link.companion_phones()))
 }
 
 /// Called once when the app exits.

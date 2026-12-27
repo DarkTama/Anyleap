@@ -125,7 +125,7 @@ fn toasts(fresh: &[&ParsedNotificationRecord], prefs: &Prefs) -> Vec<Toast> {
 }
 
 /// The words for what a phone sent. Counts only, never names of files or the text.
-fn received_toast(r: &Received) -> Toast {
+pub(crate) fn received_toast(r: &Received) -> Toast {
     if r.kind == "text" {
         return Toast {
             title: format!("Text from {} copied", r.phone_name),
