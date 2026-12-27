@@ -21,6 +21,7 @@ import {
   moneyPendingLine,
   moneyStatusLine,
   needsMoneySetup,
+  notAcceptedLine,
   pickPrimaryCurrency,
   type MoneyDirectionFilter,
   type MoneyPeriod,
@@ -32,15 +33,24 @@ import {
   phoneApplyTransactionCorrection,
   phoneGetTransactions,
   phoneLinkMoneyAdd,
+  phoneLinkMoneyPut,
+  phoneLinkMoneyRemove,
   phoneLinkMoneyStatus,
   phoneResolveLiabilityEvent,
   type PhoneMoneyStatus,
 } from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
-import type { MoneyVaultSnapshot, TxClassification } from "@/types/phone";
+import type {
+  MoneyVaultSnapshot,
+  StoredTransaction,
+  TxClassification,
+} from "@/types/phone";
 import { AppAvatar } from "./AppAvatar";
+import { ManualMoneyDialog } from "./ManualMoneyDialog";
 import { OlderMoneyCard } from "./OlderMoneyCard";
 
+/** The package of a row added by hand (SPEC-41). */
+const MANUAL_PACKAGE = "anyleap.manual";
 const INITIAL_VISIBLE_ROWS = 50;
 const REFRESH_INTERVAL_MS = 15_000;
 
@@ -107,6 +117,10 @@ export function MoneyView({
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_ROWS);
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
+
+  // The dialog for a transaction by hand: `row` is null for a new one.
+  const [editing, setEditing] = useState<{ row: StoredTransaction | null } | null>(null);
+  useEffect(() => setEditing(null), [hwSerial]);
 
   // What the phone's Companion says about its Money. Rows from the phone are shown whether or
   // not this PC has Money sources of its own.
@@ -205,6 +219,15 @@ export function MoneyView({
       link?.phoneHasSources ?? false,
     );
   const linkLine = link ? moneyStatusLine(link) : null;
+  const notAccepted = notAcceptedLine(link?.notAccepted);
+  // Only a phone with a paired Companion takes rows by hand.
+  const paired = !!hwSerial && !!link?.phoneName;
+  const canAdd = paired && link?.canAdd === true;
+  const cannotAdd = !paired || canAdd
+    ? null
+    : link?.state === "notSent"
+      ? "Money is turned off for this PC on the phone."
+      : "Update the Companion on the phone to add transactions here.";
   const pendingLine = moneyPendingLine(link?.pending);
 
   useEffect(() => {
@@ -295,6 +318,18 @@ export function MoneyView({
     [snapshot, activeCurrency, period, directionFilter, sourceFilter, nowMs],
   );
 
+  const categoryNames = useMemo(
+    () =>
+      Array.from(
+        new Set(snapshot.transactions.map((t) => t.manualCategory || t.category)),
+      )
+        .filter(Boolean)
+        .sort(),
+    [snapshot.transactions],
+  );
+
+  const changed = () => void Promise.all([loadLink(), loadSnapshot()]);
+
   const visibleRows = feedRows.slice(0, visibleCount);
   const hasMoreRows = feedRows.length > visibleRows.length;
 
@@ -336,10 +371,45 @@ export function MoneyView({
     }
   };
 
+  const addButton = paired && (
+    <>
+      {cannotAdd && (
+        <span id="money-cannot-add" className="text-xs text-text-muted">
+          {cannotAdd}
+        </span>
+      )}
+      <button
+        type="button"
+        disabled={!canAdd}
+        aria-describedby={cannotAdd ? "money-cannot-add" : undefined}
+        onClick={() => setEditing({ row: null })}
+        className="btn-tactile rounded-lg border border-gold-400 bg-gold-400 px-3.5 py-1.5 text-xs font-semibold text-ink-950 hover:bg-gold-600 cursor-pointer disabled:cursor-default disabled:opacity-60"
+      >
+        Add
+      </button>
+    </>
+  );
+
+  const manualDialog = editing && hwSerial && (
+    <ManualMoneyDialog
+      row={editing.row}
+      currency={activeCurrency ?? "IDR"}
+      categories={categoryNames}
+      onSave={async (tx) => {
+        await phoneLinkMoneyPut(hwSerial, tx);
+        changed();
+      }}
+      onDelete={async () => {
+        await phoneLinkMoneyRemove(hwSerial, editing.row!.id);
+        changed();
+      }}
+      onClose={() => setEditing(null)}
+    />
+  );
+
   const disclaimerFooter = (
     <footer className="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-[11px] text-text-muted">
-      Estimate only — calculated from captured phone notifications while connected. Cash, missed
-      notifications, and unrecognized formats are excluded.
+      Estimate only, from your apps' notifications and what you add by hand.
     </footer>
   );
 
@@ -370,8 +440,15 @@ export function MoneyView({
               Open Settings → General
             </button>
           )}
+          {paired && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <span className="w-full text-xs text-text-muted">Or add a transaction by hand.</span>
+              {addButton}
+            </div>
+          )}
         </div>
         {disclaimerFooter}
+        {manualDialog}
       </div>
     );
   }
@@ -446,8 +523,19 @@ export function MoneyView({
               );
             })}
           </div>
+          {addButton}
         </div>
       </div>
+
+      {notAccepted && (
+        <p
+          role="status"
+          data-testid="money-not-accepted"
+          className="rounded-lg border border-status-warning/50 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
+        >
+          {notAccepted}
+        </p>
+      )}
 
       {(vaultError || error) && (
         <div
@@ -736,7 +824,9 @@ export function MoneyView({
                   value={opt.compositeId}
                   className={optionClass}
                 >
-                  {opt.label} · {sourceTypeLabel(opt.sourceType)}
+                  {opt.packageName === MANUAL_PACKAGE
+                    ? opt.label
+                    : `${opt.label} · ${sourceTypeLabel(opt.sourceType)}`}
                 </option>
               ))}
             </select>
@@ -823,6 +913,7 @@ export function MoneyView({
               const classBadge = CLASSIFICATION_LABELS[tx.classification];
               const isLarge = largeIncomeIds.has(tx.id);
               const busy = busyRowId === tx.id;
+              const byHand = tx.package === MANUAL_PACKAGE;
               const displayCategory =
                 tx.manualCategory || tx.category || "Uncategorized";
 
@@ -862,9 +953,20 @@ export function MoneyView({
                         <span>{formatMoneyTimestamp(tx.timestampMs, nowMs)}</span>
                         <span>·</span>
                         <span>{tx.appLabel || tx.package}</span>
-                        <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 text-[10px] text-text">
-                          {sourceTypeLabel(tx.sourceType)}
-                        </span>
+                        {byHand ? (
+                          tx.note && (
+                            <>
+                              <span>·</span>
+                              <span className="max-w-64 truncate" title={tx.note}>
+                                {tx.note}
+                              </span>
+                            </>
+                          )
+                        ) : (
+                          <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 text-[10px] text-text">
+                            {sourceTypeLabel(tx.sourceType)}
+                          </span>
+                        )}
                         {subLabel && (
                           <span className="rounded border border-ink-700 bg-ink-800 px-1.5 py-0.5 text-[10px] text-text">
                             {subLabel}
@@ -893,6 +995,18 @@ export function MoneyView({
                         tx.direction,
                       )}
                     </span>
+
+                    {byHand && paired && (
+                      <button
+                        type="button"
+                        disabled={!canAdd}
+                        aria-label={`Edit ${displayCategory}, ${formatMoneyTimestamp(tx.timestampMs, nowMs)}`}
+                        onClick={() => setEditing({ row: tx })}
+                        className="btn-tactile rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] font-medium text-text hover:border-gold-400 hover:text-text-strong disabled:opacity-50 cursor-pointer disabled:cursor-default"
+                      >
+                        Edit
+                      </button>
+                    )}
 
                     {tx.classification === "possible_transfer" && (
                       <div className="flex flex-wrap items-center gap-1">
@@ -943,6 +1057,7 @@ export function MoneyView({
       </section>
 
       {disclaimerFooter}
+      {manualDialog}
     </div>
   );
 }

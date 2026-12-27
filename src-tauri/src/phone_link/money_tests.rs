@@ -4,6 +4,7 @@ use crate::phone_files::parse_dumpsys_notifications_rich;
 use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::money::{load_rules_for_dir, parse_notification_for_sources};
 use anyleap_proto::money::book::MoneyBook;
+use anyleap_proto::money::manual::{put_row, ManualTx};
 use anyleap_proto::money::parse::ParsedMoneyOutcome;
 use anyleap_proto::money::types::{
     AppNotificationPolicy, LiabilityEventType, MoneySourceConfig, MoneySourceType, RetentionPolicy,
@@ -49,6 +50,7 @@ fn tx(id: &str, dedupe: &str, amount: i64) -> StoredTransaction {
         statement_due_unix: None,
         timestamp_ms: (T0 + 5) * 1000,
         rule_id: "r1".into(),
+        note: None,
     }
 }
 
@@ -89,6 +91,7 @@ fn batch(epoch: &str, up_to: u64, more: bool, records: Vec<MoneyRecord>) -> Mone
             .collect(),
         up_to,
         more,
+        removed: Vec::new(),
     }
 }
 
@@ -507,13 +510,14 @@ fn gone_ends_a_pending_correction_and_failed_keeps_it() {
         class: None,
     };
     let mut sync = PhoneMoneySync::default();
+    let mut vault = TransactionsVault::default();
     queue(&mut sync, op.clone());
     for kept in [
         ActionResult::Failed,
         ActionResult::NotAllowed,
         ActionResult::NeedsUser,
     ] {
-        finish(&mut sync, &op, ends(kept));
+        finish(&mut vault, &mut sync, &op, kept);
         assert_eq!(sync.pending.len(), 1, "{kept:?} keeps it");
     }
     // A newer correction of the same row is not ended by the answer to the old one.
@@ -522,9 +526,9 @@ fn gone_ends_a_pending_correction_and_failed_keeps_it() {
         class: Some(TxClassification::Ignored),
     };
     queue(&mut sync, newer.clone());
-    finish(&mut sync, &op, ends(ActionResult::Ok));
+    finish(&mut vault, &mut sync, &op, ActionResult::Ok);
     assert_eq!(sync.pending, vec![newer.clone()]);
-    finish(&mut sync, &newer, ends(ActionResult::Gone));
+    finish(&mut vault, &mut sync, &newer, ActionResult::Gone);
     assert!(sync.pending.is_empty());
 }
 
@@ -617,6 +621,455 @@ fn the_phones_sources_decide_which_apps_it_covers() {
         ..cfg
     };
     assert!(covered_packages(&off).is_empty());
+}
+
+// --- Rows added by hand (SPEC-41) ---
+
+fn hand(n: u8, amount: i64, note: Option<&str>) -> ManualTx {
+    ManualTx {
+        id: format!("manual-{n:032x}"),
+        direction: TxDirection::Out,
+        amount_minor: amount,
+        currency: "IDR".into(),
+        category: "Food".into(),
+        note: note.map(str::to_string),
+        timestamp_ms: T0 * 1000,
+    }
+}
+
+fn put_op(tx: ManualTx) -> MoneyOp {
+    MoneyOp::Put { tx }
+}
+
+fn remove_op(n: u8) -> MoneyOp {
+    MoneyOp::Remove {
+        tx: hand(n, 1, None).id,
+    }
+}
+
+/// A row added here, as `VaultStore::put_manual` leaves it.
+fn add_here(vault: &mut TransactionsVault, sync: &mut PhoneMoneySync, tx: ManualTx) {
+    sync.from_phone.insert(tx.id.clone());
+    let op = put_op(tx);
+    overlay(vault, TO, &op);
+    queue(sync, op);
+}
+
+/// The row as the phone's book sends it back.
+fn phone_copy(tx: &ManualTx) -> StoredTransaction {
+    let mut v = TransactionsVault::default();
+    assert!(put_row(&mut v, FROM, tx));
+    v.transactions.remove(0)
+}
+
+fn classify(id: &str, class: TxClassification) -> MoneyOp {
+    MoneyOp::Classify {
+        tx: id.into(),
+        class: Some(class),
+    }
+}
+
+#[test]
+fn rows_wait_apart_from_corrections_and_an_edit_keeps_one() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let id = hand(1, 1, None).id;
+    add_here(&mut vault, &mut sync, hand(1, 500, Some("lunch")));
+    add_here(&mut vault, &mut sync, hand(2, 600, None));
+    // The note was not sent with the edit: the waiting one keeps it.
+    add_here(&mut vault, &mut sync, hand(1, 700, None));
+    assert_eq!(sync.pending_rows.len(), 2);
+    assert_eq!(sync.pending_rows[0], put_op(hand(1, 700, Some("lunch"))));
+    assert!(sync.pending.is_empty());
+    let row = vault.transactions.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(
+        (row.amount_minor, row.note.as_deref()),
+        (700, Some("lunch"))
+    );
+}
+
+#[test]
+fn a_correction_of_a_row_waits_until_the_phone_has_answered_for_the_row() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, None);
+    add_here(&mut vault, &mut sync, tx.clone());
+    queue(&mut sync, classify(&tx.id, TxClassification::Ignored));
+    assert!(sendable(&sync).is_empty(), "the row goes first");
+    assert!(!finish(
+        &mut vault,
+        &mut sync,
+        &put_op(tx.clone()),
+        ActionResult::Failed
+    ));
+    assert!(sendable(&sync).is_empty() && sync.pending_rows.len() == 1);
+    finish(&mut vault, &mut sync, &put_op(tx), ActionResult::Ok);
+    assert!(sync.pending_rows.is_empty());
+    assert_eq!(sendable(&sync).len(), 1);
+}
+
+#[test]
+fn removing_a_row_the_phone_never_got_leaves_nothing_waiting() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, None);
+    add_here(&mut vault, &mut sync, tx.clone());
+    queue(&mut sync, classify(&tx.id, TxClassification::Ignored));
+    remove_row(&mut vault, &mut sync, &tx.id, true);
+    assert!(sync.pending_rows.is_empty() && sync.pending.is_empty());
+    assert!(vault.transactions.is_empty() && sync.from_phone.is_empty());
+}
+
+#[test]
+fn removing_a_row_the_phone_may_have_waits_for_it() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, None);
+    add_here(&mut vault, &mut sync, tx.clone());
+    remove_row(&mut vault, &mut sync, &tx.id, false);
+    assert_eq!(sync.pending_rows, vec![remove_op(1)]);
+    assert!(vault.transactions.is_empty());
+    // The answer to the `Put` that was on its way does not end the delete.
+    assert!(!finish(
+        &mut vault,
+        &mut sync,
+        &put_op(tx),
+        ActionResult::Gone
+    ));
+    assert_eq!(sync.pending_rows, vec![remove_op(1)]);
+    // A batch built before the phone deleted it brings it back; the delete is laid over.
+    let copy = phone_copy(&hand(1, 500, None));
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, false, vec![MoneyRecord::Tx(copy)]),
+    );
+    assert!(vault.transactions.is_empty());
+    finish(&mut vault, &mut sync, &remove_op(1), ActionResult::Gone);
+    assert!(sync.pending_rows.is_empty());
+}
+
+#[test]
+fn gone_removes_the_row_it_refused_and_ok_does_not() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let (a, b) = (hand(1, 500, None), hand(2, 600, None));
+    add_here(&mut vault, &mut sync, a.clone());
+    add_here(&mut vault, &mut sync, b.clone());
+    queue(&mut sync, classify(&a.id, TxClassification::Ignored));
+    assert!(finish(
+        &mut vault,
+        &mut sync,
+        &put_op(a.clone()),
+        ActionResult::Gone
+    ));
+    assert!(!finish(&mut vault, &mut sync, &put_op(b), ActionResult::Ok));
+    assert_eq!(vault.transactions.len(), 1);
+    assert!(!sync.from_phone.contains(&a.id));
+    assert!(sync.pending.is_empty() && sync.pending_rows.is_empty());
+    // Said once: a second answer for it counts nothing.
+    assert!(!finish(
+        &mut vault,
+        &mut sync,
+        &put_op(a),
+        ActionResult::Gone
+    ));
+}
+
+#[test]
+fn a_newer_edit_is_not_ended_by_the_answer_to_the_old_one() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    add_here(&mut vault, &mut sync, hand(1, 500, None));
+    add_here(&mut vault, &mut sync, hand(1, 900, None));
+    for answer in [ActionResult::Ok, ActionResult::Gone] {
+        assert!(!finish(
+            &mut vault,
+            &mut sync,
+            &put_op(hand(1, 500, None)),
+            answer
+        ));
+        assert_eq!(sync.pending_rows, vec![put_op(hand(1, 900, None))]);
+        assert_eq!(vault.transactions.len(), 1);
+    }
+}
+
+#[test]
+fn the_rows_own_echo_is_one_row_with_its_note_and_no_correction() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, Some("lunch"));
+    add_here(&mut vault, &mut sync, tx.clone());
+    finish(&mut vault, &mut sync, &put_op(tx.clone()), ActionResult::Ok);
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, false, vec![MoneyRecord::Tx(phone_copy(&tx))]),
+    );
+    assert_eq!(vault.transactions.len(), 1);
+    let row = &vault.transactions[0];
+    assert_eq!(
+        (row.note.as_deref(), row.hw_serial.as_str()),
+        (Some("lunch"), TO)
+    );
+    assert!(sync.pending.is_empty() && sync.pending_rows.is_empty());
+}
+
+#[test]
+fn a_batch_lays_what_waits_over_what_it_brought() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let old = hand(1, 500, Some("as the phone has it"));
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, true, vec![MoneyRecord::Tx(phone_copy(&old))]),
+    );
+    add_here(&mut vault, &mut sync, hand(1, 800, None));
+    remove_row(&mut vault, &mut sync, &hand(2, 1, None).id, false);
+    // The exchange comes in several messages; each one is laid over again.
+    for (up_to, more) in [(2, true), (3, false)] {
+        let rows = vec![
+            MoneyRecord::Tx(phone_copy(&old)),
+            MoneyRecord::Tx(phone_copy(&hand(2, 100, None))),
+        ];
+        store(
+            &mut vault,
+            &mut sync,
+            built_from(1, batch("e", up_to, more, rows)),
+        );
+        assert_eq!(vault.transactions.len(), 1);
+        let row = &vault.transactions[0];
+        assert_eq!(row.amount_minor, 800);
+        assert_eq!(row.note.as_deref(), Some("as the phone has it"));
+    }
+}
+
+#[test]
+fn deleted_ids_drop_rows_and_what_waits_for_them() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, None);
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, false, vec![MoneyRecord::Tx(phone_copy(&tx))]),
+    );
+    // A row from a notification; a peer's list cannot take it.
+    vault.transactions.push(self::tx("bank1", "HW1::k::9", 100));
+    add_here(&mut vault, &mut sync, hand(1, 900, None));
+    queue(&mut sync, classify(&tx.id, TxClassification::Ignored));
+    let mut gone = batch("e", 1, false, Vec::new());
+    gone.removed = vec![tx.id.clone(), "bank1".into()];
+    let stored = store_batch(
+        &mut vault,
+        &mut sync,
+        built_from(1, gone.clone()),
+        &names(),
+        NOW_MS,
+    );
+    assert!(stored.changed, "a list alone changes the vault");
+    assert_eq!(stored.refused, 1, "a waiting edit was refused");
+    let ids: Vec<&str> = vault.transactions.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["bank1"]);
+    assert!(!sync.from_phone.contains(&tx.id));
+    assert!(sync.pending.is_empty() && sync.pending_rows.is_empty());
+    // The answer to the edit that was on its way says nothing a second time.
+    assert!(!finish(
+        &mut vault,
+        &mut sync,
+        &put_op(hand(1, 900, None)),
+        ActionResult::Gone
+    ));
+    // The phone repeats the list with every sync.
+    let again = store_batch(&mut vault, &mut sync, built_from(1, gone), &names(), NOW_MS);
+    assert_eq!((again.refused, again.changed), (0, false));
+}
+
+#[test]
+fn a_phones_list_takes_no_row_kept_for_another_phone() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    let tx = hand(1, 500, None);
+    assert!(put_row(&mut vault, "HW2", &tx));
+    let mut gone = batch("e", 1, false, Vec::new());
+    gone.removed = vec![tx.id];
+    store(&mut vault, &mut sync, gone);
+    assert_eq!(vault.transactions.len(), 1);
+}
+
+/// What the dialog sends, as it sends it.
+#[test]
+fn the_screens_values_are_read_as_a_row() {
+    let read: ManualTx = serde_json::from_str(
+        r#"{"id":"","direction":"in","amountMinor":3200000,"currency":"IDR",
+            "category":"Food","note":null,"timestampMs":1700000000000}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            read.direction,
+            read.amount_minor,
+            read.note,
+            read.timestamp_ms
+        ),
+        (TxDirection::In, 3_200_000, None, 1_700_000_000_000)
+    );
+}
+
+#[test]
+fn a_waiting_delete_that_the_phone_already_made_counts_nothing() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    remove_row(&mut vault, &mut sync, &hand(1, 1, None).id, false);
+    let mut gone = batch("e", 1, false, Vec::new());
+    gone.removed = vec![hand(1, 1, None).id];
+    let stored = store_batch(&mut vault, &mut sync, gone, &names(), NOW_MS);
+    assert_eq!(stored.refused, 0);
+    assert!(sync.pending_rows.is_empty());
+}
+
+#[test]
+fn automatic_on_a_row_added_by_hand_is_normal_here_too() {
+    let mut vault = TransactionsVault::default();
+    let tx = hand(1, 500, None);
+    overlay(&mut vault, TO, &put_op(tx.clone()));
+    overlay(&mut vault, TO, &classify(&tx.id, TxClassification::Ignored));
+    overlay(
+        &mut vault,
+        TO,
+        &MoneyOp::Classify {
+            tx: tx.id,
+            class: None,
+        },
+    );
+    let row = &vault.transactions[0];
+    assert_eq!(row.classification, TxClassification::Normal);
+    assert_eq!(row.manual_classification, Some(TxClassification::Normal));
+}
+
+#[test]
+fn deleting_on_this_pc_keeps_a_delete_that_waits() {
+    let mut syncs = PhoneSyncs::new();
+    let mut sync = PhoneMoneySync::default();
+    let mut vault = TransactionsVault::default();
+    add_here(&mut vault, &mut sync, hand(1, 500, None));
+    remove_row(&mut vault, &mut sync, &hand(2, 1, None).id, false);
+    syncs.insert("dev1".into(), sync);
+    forget_rows(&mut syncs, |_| true);
+    assert_eq!(syncs["dev1"].pending_rows, vec![remove_op(2)]);
+}
+
+fn settings(retention: TransactionRetention) -> MoneyConfigWire {
+    MoneyConfigWire {
+        retention,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn older_rows_offer_hand_rows_with_their_ids_from_protocol_10() {
+    // Added with an earlier pairing: this one knows nothing of it.
+    let mut vault = TransactionsVault::default();
+    assert!(put_row(&mut vault, TO, &hand(1, 500, Some("kept"))));
+    // As 1.4.0 stored one: without the note.
+    assert!(put_row(&mut vault, TO, &hand(2, 600, None)));
+    let sync = PhoneMoneySync {
+        config: Some(settings(TransactionRetention::Forever)),
+        ..Default::default()
+    };
+    let older = older_rows(&vault, &sync, TO, FROM, T0 + 600, true);
+    assert_eq!((older.rows.len(), older.refused), (2, 0));
+    let notes: Vec<_> = older
+        .rows
+        .iter()
+        .map(|r| match &r.record {
+            MoneyRecord::Tx(t) => (t.id.clone(), t.note.clone()),
+            _ => panic!("a transaction"),
+        })
+        .collect();
+    assert_eq!(notes[0], (hand(1, 1, None).id, Some("kept".into())));
+    assert_eq!(notes[1], (hand(2, 1, None).id, None));
+    // To an older phone they are neither offered nor counted as refused.
+    let older = older_rows(&vault, &sync, TO, FROM, T0 + 600, false);
+    assert_eq!((older.rows.len(), older.refused), (0, 0));
+}
+
+#[test]
+fn a_hand_row_added_to_a_new_phone_carries_no_normal_over() {
+    let mut vault = TransactionsVault::default();
+    let tx = hand(1, 500, None);
+    assert!(put_row(&mut vault, TO, &tx));
+    let mut sync = PhoneMoneySync::default();
+    store(
+        &mut vault,
+        &mut sync,
+        batch("e", 1, false, vec![MoneyRecord::Tx(phone_copy(&tx))]),
+    );
+    assert_eq!(vault.transactions.len(), 1);
+    // It would undo a class chosen on the phone since.
+    assert!(sync.pending.is_empty(), "{:?}", sync.pending);
+}
+
+/// What 1.4.0 knows of a phone's Money and of a waiting change (copied from tag v1.4.0).
+mod v1_4_0 {
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    pub enum MoneyOp {
+        Classify {
+            tx: String,
+            class: Option<TxClassification>,
+        },
+        Resolve {
+            event: String,
+            tx: Option<String>,
+            ignore: bool,
+        },
+        Nickname {
+            sub_account: String,
+            name: Option<String>,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    pub struct PhoneMoneySync {
+        #[serde(default)]
+        pub epoch: Option<String>,
+        #[serde(default)]
+        pub seq: u64,
+        #[serde(default)]
+        pub last_batch_ms: i64,
+        #[serde(default)]
+        pub config: Option<MoneyConfigWire>,
+        #[serde(default)]
+        pub pending: Vec<MoneyOp>,
+        #[serde(default)]
+        pub from_phone: BTreeSet<String>,
+        #[serde(default)]
+        pub sent: BTreeSet<String>,
+        #[serde(default)]
+        pub complete: bool,
+    }
+}
+
+#[test]
+fn a_store_with_rows_waiting_is_read_by_1_4_0() {
+    let mut vault = TransactionsVault::default();
+    let mut sync = PhoneMoneySync::default();
+    add_here(&mut vault, &mut sync, hand(1, 500, Some("x")));
+    remove_row(&mut vault, &mut sync, &hand(2, 1, None).id, false);
+    queue(&mut sync, classify("bank1", TxClassification::Ignored));
+    let text = serde_json::to_string(&sync).unwrap();
+    let old: v1_4_0::PhoneMoneySync = serde_json::from_str(&text).unwrap();
+    assert_eq!((old.pending.len(), old.from_phone.len()), (1, 1));
+    // And nothing new is written while no row waits.
+    let plain = serde_json::to_string(&PhoneMoneySync::default()).unwrap();
+    assert!(!plain.contains("pendingRows"), "{plain}");
 }
 
 /// The vault file: encrypted with the user's key, so these run on Windows. A temporary folder
@@ -1479,6 +1932,224 @@ mod on_disk {
         time("twins", twins, 2000);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn hand_at(n: u8, note: Option<&str>) -> ManualTx {
+        hand(n, 500, note)
+    }
+
+    fn edit(store: &mut VaultStore, tx: ManualTx) -> Result<(), String> {
+        store.put_manual("dev1", TO, tx, T0 + 600)
+    }
+
+    #[test]
+    fn a_new_row_is_there_at_once_belongs_to_its_phone_and_waits() {
+        let dir = folder("hand_new");
+        let mut store = off_store(&dir);
+        let mut tx = hand_at(1, Some("lunch"));
+        tx.id.clear();
+        store.put_manual("dev1", TO, tx, T0 + 600).unwrap();
+        let mut again = off_store(&dir);
+        let sync = again.money_sync_of("dev1").unwrap();
+        let rows = &again.transactions_vault().transactions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hw_serial, TO);
+        assert!(rows[0].id.starts_with("manual-") && rows[0].id.len() == 39);
+        assert!(sync.from_phone.contains(&rows[0].id));
+        assert_eq!(sync.pending_rows.len(), 1);
+        assert_eq!(again.money_overview_of("dev1").unwrap().2, 1);
+        assert_eq!(shown(&mut again).transactions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_taken_changes_nothing_and_says_no_values() {
+        let dir = folder("hand_bad");
+        let mut store = off_store(&dir);
+        put(&mut store, one_row("n1", 1));
+        let mut zero = hand_at(1, Some("secret"));
+        zero.amount_minor = 0;
+        zero.id.clear();
+        let said = store.put_manual("dev1", TO, zero, T0 + 600).unwrap_err();
+        assert!(!said.contains("secret") && !said.contains("Food"), "{said}");
+        // An edit of a row that is not there, or that no one typed.
+        assert!(edit(&mut store, hand_at(1, None)).is_err());
+        let mut bank = hand_at(1, None);
+        bank.id = "n1".into();
+        assert!(edit(&mut store, bank).is_err());
+        assert!(store.remove_manual("dev1", "n1").is_err());
+        assert_eq!(store.transactions_vault().transactions.len(), 1);
+        assert!(store.money_rows_waiting("dev1").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_adds_nothing() {
+        let dir = folder("hand_failed");
+        let mut store = off_store(&dir);
+        put(&mut store, one_row("n1", 1));
+        let file = dir.join(TRANSACTIONS_VAULT_FILENAME);
+        let good = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut tx = hand_at(1, None);
+        tx.id.clear();
+        assert!(store.put_manual("dev1", TO, tx, T0 + 600).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, good).unwrap();
+        store.ensure_loaded().unwrap();
+        assert_eq!(store.transactions_vault().transactions.len(), 1);
+        assert!(store.money_rows_waiting("dev1").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn new_row(store: &mut VaultStore) -> (String, MoneyOp) {
+        let mut tx = hand_at(1, None);
+        tx.id.clear();
+        store.put_manual("dev1", TO, tx, T0 + 600).unwrap();
+        let op = store.money_rows_waiting("dev1").pop().unwrap();
+        let MoneyOp::Put { tx } = &op else {
+            panic!("a put")
+        };
+        (tx.id.clone(), op)
+    }
+
+    #[test]
+    fn a_row_removed_before_it_went_out_is_not_sent_at_all() {
+        let dir = folder("hand_unsent");
+        let mut store = off_store(&dir);
+        let (id, op) = new_row(&mut store);
+        store.remove_manual("dev1", &id).unwrap();
+        assert!(store.money_rows_waiting("dev1").is_empty());
+        // A send that listed it before does not send it now.
+        assert!(!store.money_row_goes("dev1", &op));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_removed_while_it_is_on_its_way_is_deleted_on_the_phone_too() {
+        let dir = folder("hand_on_its_way");
+        let mut store = off_store(&dir);
+        let (id, op) = new_row(&mut store);
+        assert!(store.money_row_goes("dev1", &op));
+        store.remove_manual("dev1", &id).unwrap();
+        assert_eq!(
+            store.money_rows_waiting("dev1"),
+            vec![MoneyOp::Remove { tx: id }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_row_is_counted_once() {
+        let dir = folder("hand_refused");
+        let mut store = off_store(&dir);
+        let (_, op) = new_row(&mut store);
+        assert_eq!(store.money_refused("dev1"), 0);
+        for _ in 0..2 {
+            store
+                .finish_money_correction("dev1", &op, ActionResult::Gone)
+                .unwrap();
+        }
+        assert_eq!(store.money_refused("dev1"), 1);
+        assert!(off_store(&dir)
+            .money_sync_of("dev1")
+            .unwrap()
+            .pending_rows
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_store_refuses_a_new_row_and_pushes_none_out() {
+        use anyleap_proto::money::retention::TRANSACTIONS_CAPACITY;
+        let dir = folder("hand_full");
+        let mut store = off_store(&dir);
+        store.ensure_loaded().unwrap();
+        let rows = &mut store.transactions_vault_mut().transactions;
+        rows.extend((0..TRANSACTIONS_CAPACITY).map(|i| super::tx(&format!("n{i}"), "d", 1)));
+        let mut new = hand_at(1, None);
+        new.id.clear();
+        assert!(store.put_manual("dev1", TO, new, T0 + 600).is_err());
+        let rows = &store.transactions_vault().transactions;
+        assert_eq!(rows.len(), TRANSACTIONS_CAPACITY);
+        assert!(rows.iter().all(|t| !t.id.starts_with("manual-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row as 1.4.0 wrote it: every field, and no `note`.
+    fn row_of_1_4_0(id: &str, package: &str, source: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "dedupeId": format!("HW1::{id}::1700000000"), "hwSerial": "HW1",
+            "package": package, "sourceId": source, "appLabel": "Made up",
+            "sourceType": "ewallet", "subAccount": null, "direction": "out",
+            "amountMinor": 500, "scale": 2, "currency": "IDR", "category": "Food",
+            "classification": "normal", "manualClassification": "normal",
+            "manualCategory": null, "transferPairId": null, "linkedLiabilityEventId": null,
+            "linkedLiabilitySourceId": null, "linkedSubAccount": null, "transferHint": null,
+            "similarityHash": null, "statementDueMinor": null, "statementDueUnix": null,
+            "timestampMs": 1_700_000_000_000_i64, "ruleId": "",
+        })
+    }
+
+    #[test]
+    fn a_store_as_1_4_0_wrote_it_keeps_every_row_and_knows_the_hand_row() {
+        use crate::phone_hub::vault::{atomic_write_bytes, dpapi_protect, dpapi_unprotect};
+        let dir = folder("hand_1_4_0");
+        let file = dir.join(TRANSACTIONS_VAULT_FILENAME);
+        let id = hand(1, 1, None).id;
+        let rows = [
+            row_of_1_4_0(&id, "anyleap.manual", "hand"),
+            row_of_1_4_0("n1", BANK, "bank_1"),
+        ];
+        let mut old = serde_json::to_value(TransactionsVault::default()).unwrap();
+        old["transactions"] = serde_json::json!(rows);
+        old["phoneSync"] = serde_json::json!({ "dev1": {
+            "epoch": "e", "seq": 1, "lastBatchMs": 1, "config": null,
+            "pending": [{ "op": "classify", "tx": "n1", "class": "ignored" }],
+            "fromPhone": [id, "n1"], "sent": [], "complete": true,
+        }});
+        let bytes = dpapi_protect(&serde_json::to_vec(&old).unwrap()).unwrap();
+        atomic_write_bytes(&file, &bytes).unwrap();
+
+        let mut store = off_store(&dir);
+        store.ensure_loaded().unwrap();
+        store.save_transactions_vault().unwrap();
+        let plain = dpapi_unprotect(&std::fs::read(&file).unwrap()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(saved["transactions"], serde_json::json!(rows));
+        assert_eq!(
+            saved["phoneSync"]["dev1"]["pending"],
+            old["phoneSync"]["dev1"]["pending"]
+        );
+        assert!(anyleap_proto::money::manual::is_by_hand(
+            &store.transactions_vault().transactions[0]
+        ));
+
+        let mut gone = batch("e", 1, false, Vec::new());
+        gone.removed = vec![id];
+        put(&mut store, built_from(1, gone));
+        let left = &store.transactions_vault().transactions;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "n1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_another_apps_data_keeps_the_rows_and_deletes_that_wait() {
+        let dir = folder("hand_delete_app");
+        let mut store = store_in(&dir, true);
+        put(&mut store, one_row("n1", 1));
+        let (id, op) = new_row(&mut store);
+        assert!(store.money_row_goes("dev1", &op));
+        store.remove_manual("dev1", &id).unwrap();
+        store.delete_for_package(BANK, None, false).unwrap();
+        assert_eq!(store.money_rows_waiting("dev1").len(), 1);
+        // "Delete all" empties the queue with everything else.
+        new_row(&mut store);
+        store.delete_all().unwrap();
+        assert!(store.money_rows_waiting("dev1").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -1594,7 +2265,7 @@ fn synced(retention: TransactionRetention) -> PhoneMoneySync {
 }
 
 fn older(vault: &TransactionsVault, sync: &PhoneMoneySync) -> Older {
-    older_rows(vault, sync, TO, FROM, T0 + 600)
+    older_rows(vault, sync, TO, FROM, T0 + 600, true)
 }
 
 fn ids(o: &Older) -> Vec<&str> {
@@ -1727,7 +2398,7 @@ fn dry_run_of_a_transactions_file_copy() {
         .expect("no row came from the phone");
     let phone = crate::phone_link::linking::companion_serial(device);
     let now = now_ms() / 1000;
-    let older = older_rows(&vault, sync, serial, &phone, now);
+    let older = older_rows(&vault, sync, serial, &phone, now, true);
     let book = MoneyBook::open(None, phone.clone()).unwrap();
     let retention = sync.config.as_ref().map(|c| c.retention);
     book.set_config(MoneyConfigWire {

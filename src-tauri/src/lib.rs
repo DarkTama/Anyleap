@@ -271,6 +271,8 @@ pub fn run() {
             phone_link::install::phone_link_open_companion,
             phone_link::money::phone_link_money_status,
             phone_link::money::phone_link_money_add,
+            phone_link::money::phone_link_money_put,
+            phone_link::money::phone_link_money_remove,
             phone_link::money_sources::phone_link_money_sources,
             phone_link::money_sources::phone_link_set_money_sources,
             phone_link::money_sources::phone_link_copy_money_sources,

@@ -11,6 +11,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::phone_hub::feed::PhoneHubNotification;
 use crate::phone_hub::PhoneHubState;
 use crate::phone_link::money::{self as phone_money, PhoneSyncs};
+use anyleap_proto::money::manual::{check_manual, is_by_hand, new_manual_id, ManualTx};
 
 pub use anyleap_proto::money::types::{
     make_dedupe_id, AppNotificationPolicy, CorrectionRule, LiabilityEvent, LiabilityEventStatus,
@@ -18,6 +19,10 @@ pub use anyleap_proto::money::types::{
     TransactionRetention, TransactionsVault, TransferHint, TxClassification, TxDirection,
     VAULT_VERSION,
 };
+
+/// Said for a row by hand that fails `check_manual`; it names no value.
+const BAD_MANUAL: &str =
+    "The phone would not take this. Check the amount, currency, category, note and date.";
 
 pub const HISTORY_VAULT_FILENAME: &str = "phone_hub_history.v1.dpapi";
 pub const TRANSACTIONS_VAULT_FILENAME: &str = "phone_hub_transactions.v1.dpapi";
@@ -469,6 +474,11 @@ pub struct VaultStore {
     money_blocked: HashSet<String>,
     /// Phones with a correction to send, collected until a command hands them to the link.
     to_send: HashSet<String>,
+    /// Rows added by hand in this run that never went out. Memory only: not knowing is safe,
+    /// the phone is then told to delete a row it does not have.
+    unsent: HashSet<String>,
+    /// Rows added here that a phone refused, since the app started, by device id.
+    money_refused: HashMap<String, u32>,
     seen_dedupe_ids: HashSet<String>,
 }
 
@@ -567,6 +577,7 @@ impl VaultStore {
         self.ensure_loaded()?;
         let sync = self.phone_sync.entry(device_id.to_string()).or_default();
         let stored = phone_money::store_batch(&mut self.transactions, sync, batch, names, now_ms);
+        let refused = stored.refused;
         let pruned = self.prune_rows(self.config.transaction_retention, now_ms);
         if stored.changed || pruned {
             // ponytail: the whole file is encrypted and rewritten per batch, with the vault lock
@@ -574,6 +585,9 @@ impl VaultStore {
             // 210 ms each), a 500-row batch into 50,000 rows ~1.75 s, most of it DPAPI. Split
             // the file or save once per exchange if a batch has to stay under a second there.
             self.save_or_reload()?;
+        }
+        if refused > 0 {
+            *self.money_refused.entry(device_id.to_string()).or_default() += refused;
         }
         Ok(stored.ask)
     }
@@ -598,7 +612,7 @@ impl VaultStore {
         phone_money::prune_by_owner(&mut self.transactions, &mut self.phone_sync, pc, now_ms)
     }
 
-    /// The corrections this phone has not confirmed yet.
+    /// The corrections this phone can be told about now.
     pub fn money_pending(&mut self, device_id: &str) -> Vec<anyleap_proto::money::wire::MoneyOp> {
         if self.ensure_loaded().is_err() {
             return Vec::new();
@@ -617,6 +631,7 @@ impl VaultStore {
         serial: &str,
         phone: &str,
         now_unix: i64,
+        by_hand: bool,
     ) -> Option<phone_money::Older> {
         if !self.config.history_enabled {
             return None;
@@ -629,6 +644,7 @@ impl VaultStore {
             serial,
             phone,
             now_unix,
+            by_hand,
         ))
     }
 
@@ -651,17 +667,21 @@ impl VaultStore {
         &mut self,
         device_id: &str,
         op: &anyleap_proto::money::wire::MoneyOp,
-        ended: bool,
+        result: anyleap_proto::notif::ActionResult,
     ) -> Result<(), String> {
         let Some(sync) = self.phone_sync.get_mut(device_id) else {
             return Ok(());
         };
-        let before = sync.pending.len();
-        phone_money::finish(sync, op, ended);
-        if sync.pending.len() == before {
+        let waiting = sync.pending.len() + sync.pending_rows.len();
+        let refused = phone_money::finish(&mut self.transactions, sync, op, result);
+        if sync.pending.len() + sync.pending_rows.len() == waiting {
             return Ok(());
         }
-        self.save_or_reload()
+        self.save_or_reload()?;
+        if refused {
+            *self.money_refused.entry(device_id.to_string()).or_default() += 1;
+        }
+        Ok(())
     }
 
     /// A correction of a row that came from a phone: applied here at once and kept for that
@@ -676,13 +696,108 @@ impl VaultStore {
             return Ok(None);
         };
         let op = make(id);
-        phone_money::overlay(&mut self.transactions, &op);
+        phone_money::overlay(&mut self.transactions, "", &op);
         if let Some(sync) = self.phone_sync.get_mut(&device) {
             phone_money::queue(sync, op.clone());
         }
         self.save_or_reload()?;
         self.to_send.insert(device.clone());
         Ok(Some((device, op)))
+    }
+
+    /// Add (empty id) or change a row by hand of the phone `device_id`, whose rows are kept
+    /// under `serial`: here at once, and waiting for the phone. Errors name no value.
+    pub fn put_manual(
+        &mut self,
+        device_id: &str,
+        serial: &str,
+        mut tx: ManualTx,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        self.ensure_loaded()?;
+        let new = tx.id.is_empty();
+        if new {
+            // Trimming to make room would push out a row that stays gone if the phone refuses.
+            if self.transactions.transactions.len() >= TRANSACTIONS_CAPACITY {
+                return Err("This PC's Money is full. The transaction was not added.".into());
+            }
+            tx.id = new_manual_id();
+        } else {
+            self.manual_row(&tx.id)?;
+        }
+        let retention = self
+            .phone_sync
+            .get(device_id)
+            .and_then(|s| s.config.as_ref())
+            .map_or(TransactionRetention::Forever, |c| c.retention);
+        if !check_manual(&tx, retention, now_unix) {
+            return Err(BAD_MANUAL.into());
+        }
+        let sync = self.phone_sync.entry(device_id.to_string()).or_default();
+        let id = tx.id.clone();
+        let op = anyleap_proto::money::wire::MoneyOp::Put { tx };
+        phone_money::overlay(&mut self.transactions, serial, &op);
+        sync.from_phone.insert(id.clone());
+        phone_money::queue(sync, op);
+        self.save_or_reload()?;
+        if new {
+            self.unsent.insert(id);
+        }
+        Ok(())
+    }
+
+    /// The row with `id`, which must be one added by hand.
+    fn manual_row(&self, id: &str) -> Result<(), String> {
+        self.transactions
+            .transactions
+            .iter()
+            .any(|t| t.id == id && is_by_hand(t))
+            .then_some(())
+            .ok_or_else(|| "This transaction is no longer there.".to_string())
+    }
+
+    /// Delete a row added by hand, here at once and on the phone once it is there.
+    pub fn remove_manual(&mut self, device_id: &str, id: &str) -> Result<(), String> {
+        self.ensure_loaded()?;
+        self.manual_row(id)?;
+        let never_sent = self.unsent.contains(id);
+        let sync = self.phone_sync.entry(device_id.to_string()).or_default();
+        phone_money::remove_row(&mut self.transactions, sync, id, never_sent);
+        self.save_or_reload()?;
+        self.unsent.remove(id);
+        Ok(())
+    }
+
+    /// The rows added, edited or deleted by hand that wait for this phone, oldest first.
+    pub fn money_rows_waiting(
+        &mut self,
+        device_id: &str,
+    ) -> Vec<anyleap_proto::money::wire::MoneyOp> {
+        if self.ensure_loaded().is_err() {
+            return Vec::new();
+        }
+        self.phone_sync
+            .get(device_id)
+            .map(|s| s.pending_rows.clone())
+            .unwrap_or_default()
+    }
+
+    /// Asked right before `op` goes out. `false`: it no longer waits, so it is not sent.
+    pub fn money_row_goes(
+        &mut self,
+        device_id: &str,
+        op: &anyleap_proto::money::wire::MoneyOp,
+    ) -> bool {
+        let waits = self.money_rows_waiting(device_id).contains(op);
+        if let (true, anyleap_proto::money::wire::MoneyOp::Put { tx }) = (waits, op) {
+            self.unsent.remove(&tx.id);
+        }
+        waits
+    }
+
+    /// Rows added here that the phone refused, since the app started.
+    pub fn money_refused(&self, device_id: &str) -> u32 {
+        self.money_refused.get(device_id).copied().unwrap_or(0)
     }
 
     /// The phones that now have a correction waiting.
@@ -728,7 +843,11 @@ impl VaultStore {
                 .filter(|a| a.sources.iter().any(|s| s.enabled))
                 .count()
         });
-        Some((sync.last_batch_ms, apps, sync.pending.len()))
+        Some((
+            sync.last_batch_ms,
+            apps,
+            sync.pending.len() + sync.pending_rows.len(),
+        ))
     }
 
     /// The apps a connected phone reads for Money, under the name its history is kept under;
@@ -1555,6 +1674,10 @@ impl VaultStore {
         self.history.phones = phones;
         self.transactions = TransactionsVault::default();
         phone_money::forget_rows(&mut self.phone_sync, |_| true);
+        for sync in self.phone_sync.values_mut() {
+            sync.pending_rows.clear();
+        }
+        self.unsent.clear();
         self.seen_dedupe_ids.clear();
         self.vault_error = None;
         self.loaded = true;
@@ -1937,6 +2060,7 @@ mod tests {
             statement_due_unix: None,
             timestamp_ms: ts_ms,
             rule_id: "r1".to_string(),
+            note: None,
         }
     }
 

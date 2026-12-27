@@ -72,12 +72,12 @@ jobs:
               MoneyBook MoneyError MoneyBatch MoneyItem MoneyRecord MoneyOp MoneyNoticeWire MoneyConfigWire \
               MoneyAppSources LargeIncomeLimit SubAccountNickname MoneyPeriod MoneyFilter MoneyDirectionFilter \
               MoneyRow MoneyRowKind MoneySummary DayTotals CategoryShare StoredTransaction LiabilityEvent \
-              MoneySourceConfig TransactionRetention TxClassification \
+              MoneySourceConfig TransactionRetention TxClassification ManualTx newManualId \
               onMoneySince onSetMoneySources onCorrectMoney onAddMoney addOlder sendMoneyBatch setMoneyConfig \
               sendFile sendText cancelTransfer answerFile answerBytes answerList answerNot acceptFile confirmFile \
               setMediaAccess canTransfer onAddress onNote onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
               TransferState MediaItemWire MediaMode \
-              ingest toBytes since summary rows correct config setConfig setSources LEFT_OUT; do
+              ingest toBytes since summary rows categories correct config setConfig setSources LEFT_OUT; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }
           done
 

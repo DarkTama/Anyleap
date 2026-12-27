@@ -42,7 +42,7 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 16 | v2: background work from the main window into Rust (automatic link and saved layout, toasts, administrator notice, session clean-up, activity log) | SPEC-38 | implemented | After 15. All parts implemented; the checks with two PCs, the real phone and a walk through the windows are open. What still needs the main window: SPEC-38 §6.3. |
 | 16a | v2: Audio bridge between PCs without drop-outs | SPEC-39; extends SPEC-25b | implemented | Listening check on two PCs with the debug log on is open. |
 | 16b | v2: the cursor crosses at the same physical height, screens drawn at real size | SPEC-40, ADR-0015 | implemented | The checks on two PCs are open. |
-| 17 | v2: Money added by hand | own spec needed; extends ADR-0010 | queued | The sync needs a message for removed rows first. |
+| 17 | v2: Money added by hand | `docs/specs/SPEC-41-money-by-hand.md` | implemented | Open: a test with a real phone and a PC on a backed-up book, the walk through the PC page in the app, and the choices in SPEC-41 §7. |
 | 18 | v2: camera without `adb`, then the view-only mirror | SPEC-35 §4.4 | queued | Needs the real phone. |
 | 19 | v2: Flex without `adb` | research done, no spec | queued | One experiment on the real phone decides whether it is possible. |
 

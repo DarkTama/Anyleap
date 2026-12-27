@@ -1,5 +1,6 @@
 //! Transfer, repayment and bill matching over a transactions vault, and manual corrections.
 
+use super::manual::is_by_hand;
 use std::collections::{HashMap, HashSet};
 
 use super::sha256_hex_parts;
@@ -91,6 +92,10 @@ pub fn recompute_matches(vault: &mut TransactionsVault, window_minutes: u32) -> 
     }
 
     for tx in &mut vault.transactions {
+        // "Automatic" on a row added by hand means "normal": it is never paired (SPEC-41).
+        if tx.manual_classification.is_none() && is_by_hand(tx) {
+            tx.manual_classification = Some(TxClassification::Normal);
+        }
         if is_statement_due_record(tx) {
             tx.classification = TxClassification::Ignored;
             locked_tx_ids.insert(tx.id.clone());

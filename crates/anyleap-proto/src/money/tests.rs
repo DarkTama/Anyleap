@@ -114,6 +114,7 @@ fn make_tx(
         statement_due_unix: None,
         timestamp_ms,
         rule_id: "r_test".to_string(),
+        note: None,
     }
 }
 

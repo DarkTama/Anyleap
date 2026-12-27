@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::manual::{ManualTx, MAX_NOTE_CHARS};
 use super::types::{
     LiabilityEvent, MoneySourceConfig, MoneySourceType, StoredTransaction, TransactionRetention,
     TxClassification, TxDirection,
@@ -25,6 +26,8 @@ pub const MAX_SUB_ACCOUNT_BYTES: usize = 128;
 pub const MAX_LARGE_INCOME_LIMITS: usize = 20;
 pub const MAX_CURRENCY_BYTES: usize = 8;
 pub const MAX_PACKAGE_BYTES: usize = crate::settings::MAX_PACKAGE_BYTES;
+/// How many ids of deleted rows a book keeps and sends (SPEC-41).
+pub const MAX_REMOVED: usize = 500;
 
 /// One record on the wire. Stored types as they are, except that `similarity_hash` is never
 /// sent: it is salted per book and means nothing on another device.
@@ -55,6 +58,11 @@ pub struct MoneyBatch {
     pub items: Vec<MoneyItem>,
     pub up_to: u64,
     pub more: bool,
+    /// Ids of rows added by hand that were deleted, oldest first. Only on a batch with
+    /// `more == false`, then always the whole list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub removed: Vec<String>,
 }
 
 /// A change a PC asks the phone to make. Ids are the phone's own.
@@ -75,6 +83,10 @@ pub enum MoneyOp {
         sub_account: String,
         name: Option<String>,
     },
+    /// Adds a row by hand, or replaces the one with this id (SPEC-41, protocol 10).
+    Put { tx: ManualTx },
+    /// Deletes a row added by hand.
+    Remove { tx: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -244,6 +256,11 @@ pub struct MoneyRow {
     pub manual_class: Option<TxClassification>,
     /// Set on a statement-due record, which has no amount of its own.
     pub statement_due_minor: Option<i64>,
+    /// The user added this row themselves: it can be edited and deleted.
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub by_hand: bool,
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +336,9 @@ pub fn cap_op(mut op: MoneyOp) -> Option<MoneyOp> {
             }
             !sub_account.is_empty() && sub_account.len() <= MAX_SUB_ACCOUNT_BYTES
         }
+        // Their text is not cut: the book refuses what is too long, so nothing changes unseen.
+        MoneyOp::Put { tx } => ok(&tx.id),
+        MoneyOp::Remove { tx } => ok(tx),
     }
     .then_some(op)
 }
@@ -362,7 +382,17 @@ pub fn cap_batch(mut batch: MoneyBatch) -> MoneyBatch {
             batch.more = true;
         }
     }
+    for item in &mut batch.items {
+        if let MoneyRecord::Tx(StoredTransaction { note: Some(n), .. }) = &mut item.record {
+            truncate_chars(n, MAX_NOTE_CHARS);
+        }
+    }
     truncate_chars(&mut batch.epoch, MAX_TITLE_CHARS);
+    batch
+        .removed
+        .retain(|id| !id.is_empty() && id.len() <= MAX_KEY_BYTES);
+    let extra = batch.removed.len().saturating_sub(MAX_REMOVED);
+    batch.removed.drain(..extra);
     batch
 }
 

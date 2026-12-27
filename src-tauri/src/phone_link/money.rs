@@ -12,6 +12,7 @@ use super::store::now_ms;
 use super::{PhoneLink, PhoneStatus};
 use crate::phone_hub::vault::VaultStore;
 use anyleap_proto::money::import::{identity_of, importable};
+use anyleap_proto::money::manual::{is_by_hand, put_row, unlink_bills, ManualTx};
 use anyleap_proto::money::matching::recompute_matches;
 use anyleap_proto::money::retention::{enforce_transactions_capacity, prune_expired_transactions};
 use anyleap_proto::money::types::{
@@ -23,7 +24,9 @@ use anyleap_proto::money::wire::{
     MoneyRecord, MAX_BATCH_BYTES, MAX_BATCH_ITEMS,
 };
 use anyleap_proto::notif::ActionResult;
-use anyleap_proto::phone::{DataRulesWire, PhoneMsg, ADD_MONEY_PROTO, DATA_RULES_PROTO};
+use anyleap_proto::phone::{
+    DataRulesWire, PhoneMsg, ADD_MONEY_PROTO, DATA_RULES_PROTO, MANUAL_MONEY_PROTO,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -57,6 +60,10 @@ pub struct PhoneMoneySync {
     /// This book's changes have all arrived once: what is not from the phone by now is only here.
     #[serde(default)]
     pub complete: bool,
+    /// Rows added, edited or deleted by hand that the phone has not answered for, sent before
+    /// `pending`. Apart from it because 1.4.0 cannot read an unknown change there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_rows: Vec<MoneyOp>,
 }
 
 /// Per phone (by device id), as saved next to the rows.
@@ -119,51 +126,161 @@ fn same_target(a: &MoneyOp, b: &MoneyOp) -> bool {
     }
 }
 
+/// A correction or a row by hand, waiting for the phone in the list it belongs to.
+pub fn queue(sync: &mut PhoneMoneySync, mut op: MoneyOp) {
+    match &mut op {
+        MoneyOp::Put { tx } => {
+            // An edit takes the place of the waiting one, and keeps its note if it has none.
+            for waiting in &mut sync.pending_rows {
+                if let MoneyOp::Put { tx: old } = waiting {
+                    if old.id == tx.id {
+                        tx.note = tx.note.take().or_else(|| old.note.take());
+                        *waiting = op;
+                        return;
+                    }
+                }
+            }
+            sync.pending_rows.push(op);
+        }
+        MoneyOp::Remove { tx } => {
+            forget_waiting(sync, tx);
+            sync.pending_rows.push(op);
+        }
+        _ => {
+            sync.pending.retain(|p| !same_target(p, &op));
+            sync.pending.push(op);
+        }
+    }
+}
+
+/// The id of the row by hand a change in `pending_rows` is about.
+fn row_of(op: &MoneyOp) -> Option<&str> {
+    match op {
+        MoneyOp::Put { tx } => Some(&tx.id),
+        MoneyOp::Remove { tx } => Some(tx),
+        _ => None,
+    }
+}
+
+/// Whether a correction is of the row `id`.
+fn names_row(op: &MoneyOp, id: &str) -> bool {
+    match op {
+        MoneyOp::Classify { tx, .. } => tx == id,
+        MoneyOp::Resolve { tx, .. } => tx.as_deref() == Some(id),
+        _ => false,
+    }
+}
+
+/// Everything waiting about a row that is gone.
+fn forget_waiting(sync: &mut PhoneMoneySync, id: &str) {
+    sync.pending_rows.retain(|op| row_of(op) != Some(id));
+    sync.pending.retain(|op| !names_row(op, id));
+}
+
+/// Take a row added by hand off this PC; a row from a notification stays.
+fn drop_row(vault: &mut TransactionsVault, id: &str) -> bool {
+    if !vault
+        .transactions
+        .iter()
+        .any(|t| t.id == id && is_by_hand(t))
+    {
+        return false;
+    }
+    unlink_bills(vault, id);
+    vault.transactions.retain(|t| t.id != id);
+    true
+}
+
+/// The user deleted a row added by hand. `never_sent`: it was added here and never went out,
+/// so the phone has nothing to delete. When in doubt the phone is told.
+pub fn remove_row(
+    vault: &mut TransactionsVault,
+    sync: &mut PhoneMoneySync,
+    id: &str,
+    never_sent: bool,
+) {
+    drop_row(vault, id);
+    sync.from_phone.remove(id);
+    if never_sent {
+        forget_waiting(sync, id);
+    } else {
+        queue(sync, MoneyOp::Remove { tx: id.to_string() });
+    }
+}
+
 /// `Ok` and `Gone` end a correction; the rest keep it for the next connection.
 pub fn ends(result: ActionResult) -> bool {
     matches!(result, ActionResult::Ok | ActionResult::Gone)
 }
 
-/// The corrections the phone can be told about: every id in them is one it knows. A bill
+/// The phone answered a correction. A newer one for the same record is not ended by the
+/// answer to an older one. `true`: it refused a waiting row, which is now gone here too.
+pub fn finish(
+    vault: &mut TransactionsVault,
+    sync: &mut PhoneMoneySync,
+    op: &MoneyOp,
+    result: ActionResult,
+) -> bool {
+    if !ends(result) {
+        return false;
+    }
+    if row_of(op).is_none() {
+        sync.pending.retain(|p| p != op);
+        return false;
+    }
+    let waiting = sync.pending_rows.len();
+    sync.pending_rows.retain(|p| p != op);
+    let (MoneyOp::Put { tx }, ActionResult::Gone) = (op, result) else {
+        return false;
+    };
+    if sync.pending_rows.len() == waiting {
+        return false;
+    }
+    drop_row(vault, &tx.id);
+    sync.from_phone.remove(&tx.id);
+    forget_waiting(sync, &tx.id);
+    true
+}
+
+/// The corrections the phone can be told about now: every id in them is one it knows. A bill
 /// linked to a transaction that is still only this PC's stays here, laid over the phone's
-/// versions of the bill, until that transaction has come from the phone too.
+/// versions of the bill, until that transaction has come from the phone too. A correction of
+/// a row by hand waits until the phone has answered for the row itself.
 pub fn sendable(sync: &PhoneMoneySync) -> Vec<MoneyOp> {
     let known = |id: &String| sync.from_phone.contains(id);
     sync.pending
         .iter()
+        .filter(|op| {
+            !sync
+                .pending_rows
+                .iter()
+                .any(|row| row_of(row).is_some_and(|id| names_row(op, id)))
+        })
         .filter(|op| match op {
             MoneyOp::Classify { tx, .. } => known(tx),
             MoneyOp::Resolve { event, tx, ignore } => {
                 known(event) && (*ignore || tx.as_ref().is_none_or(known))
             }
             MoneyOp::Nickname { .. } => true,
+            // They wait in `pending_rows`.
+            MoneyOp::Put { .. } | MoneyOp::Remove { .. } => false,
         })
         .cloned()
         .collect()
 }
 
-pub fn queue(sync: &mut PhoneMoneySync, op: MoneyOp) {
-    sync.pending.retain(|p| !same_target(p, &op));
-    sync.pending.push(op);
-}
-
-/// The phone answered a correction: `Ok` and `Gone` end it, anything else keeps it. A newer
-/// correction of the same record is not ended by the answer to an older one.
-pub fn finish(sync: &mut PhoneMoneySync, op: &MoneyOp, ended: bool) {
-    if ended {
-        sync.pending.retain(|p| p != op);
-    }
-}
-
 /// Lay one correction over the rows, as the phone will once it has applied it. No matching
-/// runs: the phone sends its own version of everything the change touches.
-pub fn overlay(vault: &mut TransactionsVault, op: &MoneyOp) {
+/// runs: the phone sends its own version of everything the change touches. `device` is what
+/// a new row by hand is kept under.
+pub fn overlay(vault: &mut TransactionsVault, device: &str, op: &MoneyOp) {
     match op {
         MoneyOp::Classify { tx, class } => {
             if let Some(row) = vault.transactions.iter_mut().find(|t| &t.id == tx) {
-                row.manual_classification = *class;
+                // "Automatic" would let a row by hand into the pairing.
+                let class = class.or_else(|| is_by_hand(row).then_some(TxClassification::Normal));
+                row.manual_classification = class;
                 if let Some(c) = class {
-                    row.classification = *c;
+                    row.classification = c;
                 }
             }
         }
@@ -228,6 +345,12 @@ pub fn overlay(vault: &mut TransactionsVault, op: &MoneyOp) {
                 vault.sub_account_nicknames.remove(sub_account);
             }
         },
+        MoneyOp::Put { tx } => {
+            put_row(vault, device, tx);
+        }
+        MoneyOp::Remove { tx } => {
+            drop_row(vault, tx);
+        }
     }
 }
 
@@ -237,7 +360,9 @@ fn carried_tx(old: &StoredTransaction, new_id: &str) -> Option<MoneyOp> {
     // Classifying it on the phone as well would take the link off again.
     let by_a_link = old.manual_classification == Some(TxClassification::DebtPayment)
         && old.linked_liability_event_id.is_some();
-    (old.manual_classification.is_some() && !by_a_link).then(|| MoneyOp::Classify {
+    // Every row by hand says `Normal`: carrying that would undo a class chosen on the phone.
+    let by_itself = is_by_hand(old) && old.manual_classification == Some(TxClassification::Normal);
+    (old.manual_classification.is_some() && !by_a_link && !by_itself).then(|| MoneyOp::Classify {
         tx: new_id.to_string(),
         class: old.manual_classification,
     })
@@ -512,6 +637,8 @@ pub struct Stored {
     pub ask: Option<Ask>,
     /// Rows or the cursor changed: the vault must be saved.
     pub changed: bool,
+    /// Waiting rows by hand the batch's list of deleted ids refused.
+    pub refused: u32,
 }
 
 /// A batch is taken only if it was built from a place this PC has: another epoch starts at 0,
@@ -541,6 +668,7 @@ pub fn store_batch(
         return Stored {
             ask: Some((sync.epoch.clone(), sync.seq)),
             changed: false,
+            refused: 0,
         };
     }
     let went_down = sync.epoch.as_deref() == Some(batch.epoch.as_str()) && batch.up_to < sync.seq;
@@ -555,16 +683,45 @@ pub fn store_batch(
     let moved = new_book || sync.seq != batch.up_to || completed;
     let records = batch.items.into_iter().map(|i| i.record).collect();
     merge_records(vault, sync, records, names);
+    // Before what waits is laid over, or a waiting `Put` would bring a deleted row back.
+    let mut refused = 0;
+    let mut dropped = false;
+    for id in &batch.removed {
+        let waiting = sync.pending_rows.len();
+        refused += u32::from(
+            sync.pending_rows
+                .iter()
+                .any(|op| matches!(op, MoneyOp::Put { tx } if &tx.id == id)),
+        );
+        // The list is a peer's: it names only rows added by hand, and only this phone's.
+        let ours = vault
+            .transactions
+            .iter()
+            .any(|t| &t.id == id && t.hw_serial == names.to);
+        if ours && drop_row(vault, id) {
+            dropped = true;
+            sync.from_phone.remove(id);
+        }
+        forget_waiting(sync, id);
+        dropped |= sync.pending_rows.len() != waiting;
+    }
     sync.epoch = Some(batch.epoch);
     sync.seq = batch.up_to;
     sync.last_batch_ms = now_ms;
-    for op in sync.pending.clone() {
-        overlay(vault, &op);
+    for op in sync
+        .pending_rows
+        .iter()
+        .chain(&sync.pending)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        overlay(vault, names.to, &op);
     }
     let trimmed = trim(vault, sync);
     Stored {
         ask: (batch.more || had_rows || went_down).then(|| (sync.epoch.clone(), sync.seq)),
-        changed: had_rows || moved || trimmed,
+        changed: had_rows || moved || trimmed || dropped,
+        refused,
     }
 }
 
@@ -593,7 +750,7 @@ pub fn store_config(
     }
     for op in &sync.pending {
         if matches!(op, MoneyOp::Nickname { .. }) {
-            overlay(vault, op);
+            overlay(vault, "", op);
         }
     }
     sync.config = Some(cfg);
@@ -672,7 +829,12 @@ pub fn forget_rows(syncs: &mut PhoneSyncs, gone: impl Fn(&str) -> bool) {
             MoneyOp::Classify { tx, .. } => !gone(tx),
             MoneyOp::Resolve { event, .. } => !gone(event),
             MoneyOp::Nickname { .. } => true,
+            // Not in this list.
+            MoneyOp::Put { .. } | MoneyOp::Remove { .. } => true,
         });
+        // A waiting delete names a row that is gone already, and still has to reach the phone.
+        sync.pending_rows
+            .retain(|op| !matches!(op, MoneyOp::Put { tx } if gone(&tx.id)));
     }
 }
 
@@ -694,12 +856,14 @@ pub struct Older {
 
 /// The rows kept under `serial` that did not come from this pairing of the phone and have not
 /// been sent to it. `phone` is the phone's own name for itself (`companion-<device id>`).
+/// `by_hand`: the phone knows rows added by hand; an older one would take them as ordinary.
 pub fn older_rows(
     vault: &TransactionsVault,
     sync: &PhoneMoneySync,
     serial: &str,
     phone: &str,
     now_unix: i64,
+    by_hand: bool,
 ) -> Older {
     let Some(retention) = sync.config.as_ref().map(|c| c.retention) else {
         return Older::default();
@@ -714,7 +878,7 @@ pub fn older_rows(
     let txs = vault
         .transactions
         .iter()
-        .filter(|t| mine(&t.hw_serial, &t.id))
+        .filter(|t| mine(&t.hw_serial, &t.id) && (by_hand || !is_by_hand(t)))
         .map(|t| {
             let record = MoneyRecord::Tx(StoredTransaction {
                 dedupe_id: back.dedupe(identity_of(&t.dedupe_id)),
@@ -807,6 +971,8 @@ pub fn sent_rows(vault: &TransactionsVault, sync: &mut PhoneMoneySync, rows: &[O
 /// The first protocol version that has Money.
 const MONEY_PROTO: u32 = 6;
 
+const MONEY_OFF: &str = "Money is turned off for this PC on the phone.";
+
 /// How long the phone has to take one message of older rows and save its book.
 const ADD_MONEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -844,6 +1010,8 @@ pub(super) struct MoneyLink {
     sent: Mutex<HashMap<String, Vec<MoneyOp>>>,
     /// The phones older rows are being sent to: a second click does not run it again.
     adding: Mutex<HashSet<String>>,
+    /// The protocol each phone spoke when last seen, for a row added while it is away.
+    spoke: Mutex<HashMap<String, u32>>,
 }
 
 /// What `MoneyView` says about the phone behind a serial.
@@ -867,6 +1035,11 @@ pub struct PhoneMoneyStatus {
     pub older_refused: usize,
     /// They are being sent.
     pub adding: bool,
+    /// A row can be added, edited or deleted by hand: the phone's Companion knows such rows
+    /// (or has not been seen since the app started) and this PC may have its Money.
+    pub can_add: bool,
+    /// Rows added here that the phone refused, since the app started.
+    pub not_accepted: u32,
 }
 
 impl PhoneMoneyStatus {
@@ -881,6 +1054,8 @@ impl PhoneMoneyStatus {
             older: 0,
             older_refused: 0,
             adding: false,
+            can_add: false,
+            not_accepted: 0,
         }
     }
 }
@@ -962,6 +1137,10 @@ impl PhoneLink {
     }
 
     pub(super) fn forward_money_connected(&self, device_id: &str) {
+        if let Some(proto) = self.server().and_then(|s| s.peer_proto(device_id)) {
+            let mut spoke = self.money.spoke.lock().unwrap();
+            spoke.insert(device_id.to_string(), proto);
+        }
         self.push_job(Job::Connected(device_id.to_string()));
     }
 
@@ -1021,6 +1200,27 @@ impl PhoneLink {
         self.server()
             .and_then(|s| s.peer_proto(device_id))
             .is_some_and(|v| v >= DATA_RULES_PROTO)
+    }
+
+    /// The connected phone knows rows added by hand, so it can be sent them.
+    fn takes_rows(&self, device_id: &str) -> bool {
+        self.server()
+            .and_then(|s| s.peer_proto(device_id))
+            .is_some_and(|v| v >= MANUAL_MONEY_PROTO)
+    }
+
+    /// The Companion is known to be too old for rows by hand. One not seen since the app
+    /// started is not: a row for it waits, and is held if it turns out to be old.
+    fn too_old_for_rows(&self, device_id: &str) -> bool {
+        self.server()
+            .and_then(|s| s.peer_proto(device_id))
+            .or_else(|| self.money.spoke.lock().unwrap().get(device_id).copied())
+            .is_some_and(|v| v < MANUAL_MONEY_PROTO)
+    }
+
+    /// The phone keeps its Money from this PC.
+    fn money_off(&self, device_id: &str) -> bool {
+        self.data_rules(device_id).is_some_and(|r| !r.money)
     }
 
     /// A version 8 phone is left alone until it says this PC may have its Money; what was
@@ -1210,10 +1410,15 @@ impl PhoneLink {
             loop {
                 let Some(me) = link.upgrade() else { return };
                 let d = device_id.clone();
+                // Rows an old Companion cannot take are nothing to try again for.
+                let rows_go = me.takes_rows(&device_id);
                 let waiting = me
-                    .vault_blocking(move |v| v.money_pending(&d))
+                    .vault_blocking(move |v| {
+                        !v.money_pending(&d).is_empty()
+                            || (rows_go && !v.money_rows_waiting(&d).is_empty())
+                    })
                     .await
-                    .is_some_and(|p| !p.is_empty());
+                    .unwrap_or(false);
                 let wait = me.money.retry_after.lock().unwrap().unwrap_or(MONEY_RETRY);
                 if !waiting || !me.has_money(&device_id) || me.money_held(&device_id) {
                     me.money.retrying.lock().unwrap().remove(&device_id);
@@ -1234,20 +1439,53 @@ impl PhoneLink {
         if !self.has_money(device_id) || self.money_held(device_id) {
             return;
         }
+        // Rows by hand first: a correction of one only counts once the phone has the row.
+        if self.takes_rows(device_id) {
+            let d = device_id.to_string();
+            let rows = self
+                .vault_blocking(move |v| v.money_rows_waiting(&d))
+                .await
+                .unwrap_or_default();
+            if !self.send_ops(device_id, rows, true).await {
+                return;
+            }
+        }
+        // Read after the rows: what waited for one of them can go now.
         let d = device_id.to_string();
         let pending = self
             .vault_blocking(move |v| v.money_pending(&d))
             .await
             .unwrap_or_default();
-        for op in pending {
-            {
-                let mut sent = self.money.sent.lock().unwrap();
-                let mine = sent.entry(device_id.to_string()).or_default();
-                if mine.contains(&op) {
+        self.send_ops(device_id, pending, false).await;
+    }
+
+    /// `false`: the phone did not answer, and nothing more goes out now.
+    async fn send_ops(self: &Arc<Self>, device_id: &str, ops: Vec<MoneyOp>, rows: bool) -> bool {
+        for op in ops {
+            let went_out = |link: &Self| {
+                let sent = link.money.sent.lock().unwrap();
+                sent.get(device_id).is_some_and(|mine| mine.contains(&op))
+            };
+            if went_out(self) {
+                continue;
+            }
+            // A row may have been deleted or edited since the list was read.
+            if rows {
+                let (d, row) = (device_id.to_string(), op.clone());
+                let goes = self
+                    .vault_blocking(move |v| v.money_row_goes(&d, &row))
+                    .await;
+                if goes != Some(true) {
                     continue;
                 }
-                mine.push(op.clone());
             }
+            self.money
+                .sent
+                .lock()
+                .unwrap()
+                .entry(device_id.to_string())
+                .or_default()
+                .push(op.clone());
             let sent = op.clone();
             let answer = self
                 .ask_answered(
@@ -1266,19 +1504,18 @@ impl PhoneLink {
                         }
                     }
                     let d = device_id.to_string();
-                    self.vault_blocking(move |v| {
-                        v.finish_money_correction(&d, &op, ends(result)).ok()
-                    })
-                    .await;
+                    self.vault_blocking(move |v| v.finish_money_correction(&d, &op, result).ok())
+                        .await;
                     (self.notify)(ServerEvent::MoneyStored {
                         device_id: device_id.to_string(),
                     });
                 }
                 // No answer: the phone is busy or gone. The ones behind it wait for the next
                 // connection, in their order.
-                Ok(None) | Err(_) => break,
+                Ok(None) | Err(_) => return false,
             }
         }
+        true
     }
 
     /// The phone can be sent this PC's older rows now.
@@ -1291,7 +1528,8 @@ impl PhoneLink {
 
     fn older_of(&self, device_id: &str) -> Option<Older> {
         let (serial, phone) = (self.identity_for(device_id), companion_serial(device_id));
-        self.with_vault(|v| v.money_older(device_id, &serial, &phone, now_ms() / 1000))
+        let by_hand = self.takes_rows(device_id);
+        self.with_vault(|v| v.money_older(device_id, &serial, &phone, now_ms() / 1000, by_hand))
             .flatten()
     }
 
@@ -1316,7 +1554,6 @@ impl PhoneLink {
 
     async fn send_older(self: &Arc<Self>, device_id: &str) -> Result<(), String> {
         const NOT_TAKEN: &str = "The phone did not take them. Try again.";
-        const OFF: &str = "Money is turned off for this PC on the phone.";
         let (link, d) = (Arc::clone(self), device_id.to_string());
         let older = tokio::task::spawn_blocking(move || link.older_of(&d))
             .await
@@ -1340,7 +1577,7 @@ impl PhoneLink {
                 .await;
             match answer {
                 Ok(Some(ActionResult::Ok)) => {}
-                Ok(Some(ActionResult::NotAllowed)) => return Err(OFF.into()),
+                Ok(Some(ActionResult::NotAllowed)) => return Err(MONEY_OFF.into()),
                 _ => return Err(NOT_TAKEN.into()),
             }
             let d = device_id.to_string();
@@ -1376,6 +1613,9 @@ impl PhoneLink {
             .with_vault(|v| v.money_overview_of(&phone.device_id))
             .flatten()
             .unwrap_or((0, None, 0));
+        let not_accepted = self
+            .with_vault(|v| v.money_refused(&phone.device_id))
+            .unwrap_or(0);
         let has_sources = source_apps.is_some_and(|n| n > 0);
         let synced_at = Some(last_batch).filter(|&t| t > 0);
         let state = if connected && !self.has_money(&phone.device_id) {
@@ -1404,8 +1644,68 @@ impl PhoneLink {
             pending,
             older: older.rows.len(),
             older_refused: older.refused,
+            can_add: !self.money_off(&device_id) && !self.too_old_for_rows(&device_id),
+            not_accepted,
             adding: self.money.adding.lock().unwrap().contains(&device_id),
         }
+    }
+
+    /// The phone behind `serial` a row can be added, edited or deleted for now.
+    fn manual_device(&self, serial: &str) -> Result<String, String> {
+        let device_id = self
+            .phone_for(serial)
+            .ok_or("This phone has no paired Companion.")?
+            .device_id;
+        if self.money_off(&device_id) {
+            return Err(MONEY_OFF.into());
+        }
+        if self.too_old_for_rows(&device_id) {
+            return Err("Update the Companion on the phone to add transactions here.".into());
+        }
+        Ok(device_id)
+    }
+
+    /// Save a change by hand, then tell the page and the phone.
+    async fn change_by_hand(
+        self: &Arc<Self>,
+        device_id: String,
+        change: impl FnOnce(&mut VaultStore, &str) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let d = device_id.clone();
+        self.vault_blocking(move |v| change(v, &d))
+            .await
+            .ok_or("This PC could not save its Money. Try again.")??;
+        (self.notify)(ServerEvent::MoneyStored {
+            device_id: device_id.clone(),
+        });
+        self.send_later(&device_id);
+        Ok(())
+    }
+
+    /// Add (empty id) or change a transaction by hand.
+    pub(crate) async fn money_put(
+        self: &Arc<Self>,
+        serial: &str,
+        tx: ManualTx,
+    ) -> Result<(), String> {
+        let device_id = self.manual_device(serial)?;
+        let key = self.identity_for(&device_id);
+        self.change_by_hand(device_id, move |v, device| {
+            v.put_manual(device, &key, tx, now_ms() / 1000)
+        })
+        .await
+    }
+
+    /// Delete a transaction added by hand.
+    pub(crate) async fn money_remove(
+        self: &Arc<Self>,
+        serial: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let device_id = self.manual_device(serial)?;
+        let id = id.to_string();
+        self.change_by_hand(device_id, move |v, device| v.remove_manual(device, &id))
+            .await
     }
 
     /// Ask every connected phone again, e.g. once the app's settings are in.
@@ -1422,6 +1722,25 @@ pub async fn phone_link_money_status(app: tauri::AppHandle, serial: String) -> P
     })
     .await
     .unwrap_or_else(|_| PhoneMoneyStatus::none())
+}
+
+/// Add a transaction by hand (empty id), or change one.
+#[tauri::command]
+pub async fn phone_link_money_put(
+    app: tauri::AppHandle,
+    serial: String,
+    tx: ManualTx,
+) -> Result<(), String> {
+    super::state(&app)?.money_put(&serial, tx).await
+}
+
+#[tauri::command]
+pub async fn phone_link_money_remove(
+    app: tauri::AppHandle,
+    serial: String,
+    id: String,
+) -> Result<(), String> {
+    super::state(&app)?.money_remove(&serial, &id).await
 }
 
 /// The card's button: add this PC's older rows to the phone.

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::manual::is_by_hand;
 use super::matching::is_statement_due_record;
 use super::types::{
     LiabilityEvent, LiabilityEventStatus, StoredTransaction, TransactionsVault, TxClassification,
@@ -198,6 +199,11 @@ impl<'a> RowContext<'a> {
             .as_deref()
             .filter(|c| !c.is_empty())
             .unwrap_or(&tx.category);
+        let by_hand = is_by_hand(tx);
+        // "Normal" is where a row added by hand starts, not a correction.
+        let chosen = tx
+            .manual_classification
+            .is_some_and(|c| !(by_hand && c == TxClassification::Normal));
         MoneyRow {
             id: tx.id.clone(),
             kind: MoneyRowKind::Transaction,
@@ -215,9 +221,11 @@ impl<'a> RowContext<'a> {
             category: category.to_string(),
             classification: tx.classification,
             needs_review: tx.classification == TxClassification::PossibleTransfer,
-            corrected: tx.manual_classification.is_some() || tx.manual_category.is_some(),
+            corrected: chosen || tx.manual_category.is_some(),
             manual_class: tx.manual_classification,
             statement_due_minor: tx.statement_due_minor,
+            by_hand,
+            note: tx.note.clone(),
         }
     }
 
@@ -243,6 +251,8 @@ impl<'a> RowContext<'a> {
             corrected: ev.manual_locked,
             manual_class: None,
             statement_due_minor: None,
+            by_hand: false,
+            note: None,
         }
     }
 }

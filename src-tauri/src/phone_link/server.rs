@@ -586,6 +586,7 @@ impl LinkServer {
                         items,
                         up_to,
                         more,
+                        removed,
                     } => ServerEvent::MoneyBatch {
                         device_id: device_id.clone(),
                         batch: Box::new(cap_batch(MoneyBatch {
@@ -594,6 +595,7 @@ impl LinkServer {
                             items,
                             up_to,
                             more,
+                            removed,
                         })),
                     },
                     PhoneMsg::DataRules(mut rules) => {

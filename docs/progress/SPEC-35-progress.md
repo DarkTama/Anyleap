@@ -305,7 +305,8 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (SPEC-35 §4.4; nothing is reserved in code yet)
 - [ ] `in_use_by` lock so one PC consumes the sensor at a time
 - [ ] Optional view-only `MediaProjection` mirror
-- [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
+- [x] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25), as SPEC-41 (2026-12-27, not yet released): add, edit and delete with a note, rows marked as added by hand, deletions reach the PCs. No warning about a similar row (SPEC-41 §7.3)
+  - [ ] (unverified) Real phone and PC on a backed-up book; the PC page walked in the app; the screen reader on the phone's sheet
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
   - [x] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measured 2026-12-26 on one PC, one run each, WebView2 processes together:
 

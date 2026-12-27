@@ -23,6 +23,8 @@ const mockPhoneResolveLiabilityEvent = vi.fn<
 >();
 const mockPhoneLinkMoneyStatus = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockPhoneLinkMoneyAdd = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockPhoneLinkMoneyPut = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockPhoneLinkMoneyRemove = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockOnPhoneNotifications = vi.fn<
   (...args: unknown[]) => Promise<() => void>
 >(() => Promise.resolve(() => {}));
@@ -37,6 +39,8 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneLinkMoneyStatus: (...args: unknown[]) => mockPhoneLinkMoneyStatus(...args),
   onPhoneLinkMoney: () => Promise.resolve(() => {}),
   phoneLinkMoneyAdd: (...args: unknown[]) => mockPhoneLinkMoneyAdd(...args),
+  phoneLinkMoneyPut: (...args: unknown[]) => mockPhoneLinkMoneyPut(...args),
+  phoneLinkMoneyRemove: (...args: unknown[]) => mockPhoneLinkMoneyRemove(...args),
 }));
 
 import { MoneyView } from "../MoneyView";
@@ -286,7 +290,9 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
     expect(catSection).toBeTruthy();
 
     // Disclaimer present, no Export CSV button or Cash-flow toggle
-    expect(container.textContent).toContain("Estimate only — calculated from captured phone notifications");
+    expect(container.textContent).toContain(
+      "Estimate only, from your apps' notifications and what you add by hand.",
+    );
     expect(container.textContent).not.toContain("Export CSV");
     expect(container.textContent).not.toContain("Cash flow");
 
@@ -877,6 +883,273 @@ describe("MoneyView (SPEC-33 Phase 3)", () => {
       mockPhoneGetTransactions.mockResolvedValue(EMPTY);
       await show();
       expect(container.textContent).toContain("Set up Money tracking");
+    });
+  });
+  describe("rows added by hand (SPEC-41)", () => {
+    const paired = {
+      state: "synced",
+      phoneName: "Stand-in",
+      lastBatchMs: 1,
+      phoneHasSources: true,
+      pending: 0,
+      canAdd: true,
+      notAccepted: 0,
+    };
+
+    function handTx(overrides: Partial<StoredTransaction> = {}): StoredTransaction {
+      return makeTx({
+        id: "manual-0123456789abcdef0123456789abcdef",
+        package: "anyleap.manual",
+        sourceId: "hand",
+        appLabel: "Added by hand",
+        sourceType: "ewallet",
+        amountMinor: 3_200_000,
+        category: "Food",
+        note: "Lunch, cash",
+        timestampMs: new Date(2026, 5, 15, 9, 30, 42, 500).getTime(),
+        ...overrides,
+      });
+    }
+
+    beforeEach(() => {
+      mockPhoneLinkMoneyPut.mockReset();
+      mockPhoneLinkMoneyPut.mockResolvedValue(undefined);
+      mockPhoneLinkMoneyRemove.mockReset();
+      mockPhoneLinkMoneyRemove.mockResolvedValue(undefined);
+      mockPhoneLinkMoneyStatus.mockResolvedValue(paired);
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [handTx(), makeTx({ category: "Transport" })],
+        currencies: ["IDR"],
+      });
+    });
+
+    async function show() {
+      await act(async () => {
+        root.render(<MoneyView hwSerial="HW1" />);
+      });
+      await flush();
+    }
+
+    // Within the dialog while it is open: the page has its own "In" and "Out".
+    const button = (name: string) =>
+      Array.from((dialog() ?? container).querySelectorAll("button")).find(
+        (b) => (b.getAttribute("aria-label") ?? b.textContent ?? "").trim().startsWith(name),
+      );
+    const dialog = () => container.querySelector("dialog");
+    const field = (label: string) => {
+      const found = Array.from(container.querySelectorAll("label")).find((l) =>
+        l.textContent?.startsWith(label),
+      );
+      return document.getElementById(found!.htmlFor) as HTMLInputElement;
+    };
+    async function type(label: string, value: string) {
+      const input = field(label);
+      await act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        set.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    async function click(name: string) {
+      await act(async () => {
+        button(name)!.click();
+      });
+      await flush();
+    }
+    const submit = async () => {
+      await act(async () => {
+        dialog()!.querySelector("form")!.requestSubmit();
+      });
+      await flush();
+    };
+    const sent = () => mockPhoneLinkMoneyPut.mock.calls[0] as [string, Record<string, unknown>];
+
+    it("shows the note, says Added by hand, and offers Edit for such rows only", async () => {
+      await show();
+      expect(container.textContent).toContain("Lunch, cash");
+      expect(container.textContent).not.toContain("E-wallet");
+      expect(
+        Array.from(container.querySelectorAll("option")).map((o) => o.textContent),
+      ).toContain("Added by hand");
+      expect(
+        Array.from(container.querySelectorAll("button")).filter((b) => b.textContent === "Edit"),
+      ).toHaveLength(1);
+    });
+
+    it("sends a new transaction with the values as typed", async () => {
+      await show();
+      await click("Add");
+      expect(dialog()?.textContent).toContain("Add transaction");
+      expect(field("Currency").value).toBe("IDR");
+      expect(field("Date and time").value).toBe("2026-06-15T12:00");
+      await type("Amount", "32.000");
+      await type("Category", " Food ");
+      await type("Date and time", "2026-06-14T18:05");
+      await submit();
+      expect(sent()).toEqual([
+        "HW1",
+        {
+          id: "",
+          direction: "out",
+          amountMinor: 3_200_000,
+          currency: "IDR",
+          category: "Food",
+          note: "",
+          timestampMs: new Date(2026, 5, 14, 18, 5).getTime(),
+        },
+      ]);
+      expect(dialog()).toBeNull();
+      expect(mockPhoneGetTransactions.mock.calls.length).toBeGreaterThan(1);
+    });
+
+    it("sends money in with decimals and the time it was opened", async () => {
+      await show();
+      await click("Add");
+      await click("In");
+      await type("Amount", "32,5");
+      await type("Category", "Gift");
+      await type("Note", "cash");
+      await submit();
+      expect(sent()[1]).toMatchObject({
+        direction: "in",
+        amountMinor: 3_250,
+        note: "cash",
+        timestampMs: new Date(2026, 5, 15, 12, 0).getTime(),
+      });
+    });
+
+    it("says what is wrong beside the field and sends nothing", async () => {
+      await show();
+      await click("Add");
+      await type("Amount", "3.2000");
+      await submit();
+      expect(mockPhoneLinkMoneyPut).not.toHaveBeenCalled();
+      const amount = field("Amount");
+      expect(amount.getAttribute("aria-invalid")).toBe("true");
+      const said = document.getElementById(amount.getAttribute("aria-describedby")!);
+      expect(said?.textContent).toContain("amount");
+      expect(field("Category").getAttribute("aria-invalid")).toBe("true");
+      expect(document.activeElement).toBe(amount);
+    });
+
+    it("edits a row, keeping its id and the time to the millisecond", async () => {
+      await show();
+      await click("Edit");
+      expect(dialog()?.textContent).toContain("Edit transaction");
+      expect(field("Amount").value).toBe("32000");
+      expect(field("Note").value).toBe("Lunch, cash");
+      await type("Amount", "40.000");
+      await submit();
+      expect(sent()[1]).toMatchObject({
+        id: handTx().id,
+        amountMinor: 4_000_000,
+        note: "Lunch, cash",
+        timestampMs: handTx().timestampMs,
+      });
+    });
+
+    it("sends no note for a row whose note is not known here, unless one is typed", async () => {
+      mockPhoneGetTransactions.mockResolvedValue({
+        ...EMPTY,
+        transactions: [handTx({ note: undefined })],
+        currencies: ["IDR"],
+      });
+      await show();
+      await click("Edit");
+      await submit();
+      expect(sent()[1].note).toBeNull();
+      mockPhoneLinkMoneyPut.mockClear();
+      await click("Edit");
+      await type("Note", "new");
+      await submit();
+      expect(sent()[1].note).toBe("new");
+    });
+
+    it("clears a note the row has when the field is emptied", async () => {
+      await show();
+      await click("Edit");
+      await type("Note", "");
+      await submit();
+      expect(sent()[1].note).toBe("");
+    });
+
+    it("deletes only on the second click", async () => {
+      await show();
+      await click("Edit");
+      await click("Delete");
+      expect(mockPhoneLinkMoneyRemove).not.toHaveBeenCalled();
+      await click("Click again to delete");
+      expect(mockPhoneLinkMoneyRemove).toHaveBeenCalledWith("HW1", handTx().id);
+      expect(dialog()).toBeNull();
+    });
+
+    it("starts on the amount, and Escape closes it and returns the focus", async () => {
+      await show();
+      const opener = button("Add")!;
+      opener.focus();
+      await click("Add");
+      expect(document.activeElement).toBe(field("Amount"));
+      await act(async () => {
+        dialog()!.dispatchEvent(new Event("cancel", { cancelable: true }));
+      });
+      expect(dialog()).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      expect(mockPhoneLinkMoneyPut).not.toHaveBeenCalled();
+    });
+
+    it("keeps the dialog open and says why when the change is not taken", async () => {
+      mockPhoneLinkMoneyPut.mockRejectedValue("Money is turned off for this PC on the phone.");
+      await show();
+      await click("Add");
+      await type("Amount", "5");
+      await type("Category", "Food");
+      await submit();
+      expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain("turned off");
+    });
+
+    it("is disabled with the reason for an old Companion, and for Money that is off", async () => {
+      mockPhoneLinkMoneyStatus.mockResolvedValue({ ...paired, canAdd: false });
+      await show();
+      expect(button("Add")!.disabled).toBe(true);
+      expect(button("Edit")!.disabled).toBe(true);
+      expect(container.textContent).toContain(
+        "Update the Companion on the phone to add transactions here.",
+      );
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({ ...paired, state: "notSent", canAdd: false });
+      await show();
+      expect(button("Add")!.disabled).toBe(true);
+      expect(container.textContent).toContain("Money is turned off for this PC on the phone.");
+      expect(container.textContent).not.toContain("Update the Companion");
+    });
+
+    it("has no Add without a paired Companion", async () => {
+      mockPhoneLinkMoneyStatus.mockResolvedValue({ ...paired, state: "none", phoneName: null });
+      await show();
+      expect(button("Add")).toBeUndefined();
+      expect(button("Edit")).toBeUndefined();
+    });
+
+    it("offers Add on the page that asks for setup too", async () => {
+      mockPhoneGetTransactions.mockResolvedValue(EMPTY);
+      mockPhoneLinkMoneyStatus.mockResolvedValue({ ...paired, phoneHasSources: false });
+      await show();
+      expect(container.textContent).toContain("Set up Money tracking");
+      await click("Add");
+      expect(field("Currency").value).toBe("IDR");
+    });
+
+    it("says how many added rows the phone did not accept, and nothing typed", async () => {
+      mockPhoneLinkMoneyStatus.mockResolvedValue({ ...paired, notAccepted: 1 });
+      mockPhoneGetTransactions.mockResolvedValue({ ...EMPTY, transactions: [makeTx()] });
+      await show();
+      expect(
+        container.querySelector('[data-testid="money-not-accepted"]')?.textContent,
+      ).toBe("The phone did not accept a transaction you added.");
     });
   });
 });

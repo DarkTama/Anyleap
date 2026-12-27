@@ -15,7 +15,8 @@ export function useAppIcon(serial: string | undefined, pkg: string, retry = 0) {
   const [, setArrived] = useState(0);
   const src = serial ? appIcons.cached(serial, pkg) : undefined;
   useEffect(() => {
-    if (!serial || src) return;
+    // Rows added by hand name no installed app.
+    if (!serial || src || pkg === "anyleap.manual") return;
     let gone = false;
     const ask = () =>
       void appIcons.load(serial, pkg).then((i) => !gone && i && setArrived((n) => n + 1));
