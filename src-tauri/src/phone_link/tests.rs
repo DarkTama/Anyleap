@@ -529,6 +529,28 @@ async fn the_companion_version_is_kept_per_connection() {
     d.conn.close(0u32.into(), b"gone");
 }
 
+/// SPEC-42: only a connected Companion of protocol 11 is offered the camera.
+#[tokio::test]
+async fn the_camera_is_offered_from_protocol_11() {
+    for (proto, camera) in [(10, false), (11, true)] {
+        let desk = desk();
+        let (_, t, _) = desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let mut first = hello(&id, token(&t));
+        let PhoneMsg::Hello { proto: said, .. } = &mut first else {
+            panic!("hello")
+        };
+        *said = proto;
+        let (r, _phone) = dial(desk.addr.port(), &id, first).await;
+        assert!(welcomed(r));
+        assert_eq!(
+            desk.link.companion_phones()[0].info.camera,
+            camera,
+            "{proto}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn taken_port_is_a_readable_error() {
     let desk = desk();

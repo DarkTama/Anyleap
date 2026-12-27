@@ -82,9 +82,9 @@ Proposed: Apple Silicon support lands in five phases — **0** build / packaging
 
 ## Optional Android Companion (SPEC-35)
 
-Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection.
+Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection. Since SPEC-42 (not yet released) Camera Studio also takes the camera from the Companion when `adb` does not reach the phone.
 
-Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented; v2 (camera and view-only mirror without `adb`) is open. Money added by hand, on the phone and on a PC (SPEC-41, v2), is implemented and not yet released.
+Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented. The camera without `adb` (SPEC-42, v2) is implemented, not yet released and not tried on a real phone; the view-only mirror without `adb` is open. Money added by hand, on the phone and on a PC (SPEC-41, v2), is implemented and not yet released.
 
 ### Background work in Rust (SPEC-38)
 

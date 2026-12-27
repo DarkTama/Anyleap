@@ -43,7 +43,7 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 16a | v2: Audio bridge between PCs without drop-outs | SPEC-39; extends SPEC-25b | implemented | Listening check on two PCs with the debug log on is open. |
 | 16b | v2: the cursor crosses at the same physical height, screens drawn at real size | SPEC-40, ADR-0015 | implemented | The checks on two PCs are open. |
 | 17 | v2: Money added by hand | `docs/specs/SPEC-41-money-by-hand.md` | implemented | Open: a test with a real phone and a PC on a backed-up book, the walk through the PC page in the app, and the choices in SPEC-41 §7. |
-| 18 | v2: camera without `adb`, then the view-only mirror | SPEC-35 §4.4 | queued | Needs the real phone. |
+| 18 | v2: camera without `adb`, then the view-only mirror | `docs/specs/SPEC-42-camera-over-the-companion.md` | camera implemented, mirror queued | Camera: not in a release, open: a test with the real phone and both PCs. The view-only mirror needs its own spec. |
 | 19 | v2: Flex without `adb` | research done, no spec | queued | One experiment on the real phone decides whether it is possible. |
 
 ## Out of scope (requires an Android companion app)

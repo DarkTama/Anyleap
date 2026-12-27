@@ -30,7 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use crate::commands::{CameraSettings, SessionInfo};
 
 use super::pipeline::LiveVcamSession;
-use super::{build_register_ps_script, build_unregister_ps_script, is_build_supported, VcamStatus};
+use super::{
+    build_register_ps_script, build_unregister_ps_script, is_build_supported, CameraSource,
+    VcamStatus,
+};
 
 #[repr(C)]
 struct OsVersionInfoExW {
@@ -298,12 +301,14 @@ unsafe impl Sync for SendVirtualCamera {}
 
 enum ActiveVcamKind {
     Test(ActiveTestSession),
-    Live(LiveVcamSession),
+    Live(Box<LiveVcamSession>),
 }
 
 #[derive(Default)]
 pub struct VcamState {
     session: Mutex<Option<ActiveVcamKind>>,
+    /// Why the last session ended by itself, until the next start or stop.
+    ended: Mutex<Option<String>>,
 }
 
 impl VcamState {
@@ -360,7 +365,7 @@ impl VcamState {
                 paused: false,
                 consumer_count: 0,
                 state: if supported { "stopped" } else { "unsupported" }.to_string(),
-                last_error: None,
+                last_error: self.ended.lock().unwrap().clone(),
                 dll_path,
             },
         }
@@ -369,6 +374,7 @@ impl VcamState {
     pub fn start_live_camera(
         &self,
         app: &AppHandle,
+        source: CameraSource,
         serial: &str,
         settings: &CameraSettings,
     ) -> Result<SessionInfo, String> {
@@ -376,14 +382,29 @@ impl VcamState {
             return Err("Windows 11 (build 22000+) is required".to_string());
         }
         if !is_vcam_registered() {
-            return Err("Virtual camera is not registered yet".to_string());
+            return Err(match source {
+                CameraSource::Adb => "Virtual camera is not registered yet".to_string(),
+                CameraSource::Link { .. } => {
+                    "Set up the virtual camera in Camera Studio first, then press Start Camera."
+                        .to_string()
+                }
+            });
         }
-        self.stop();
+        let old = self.session.lock().unwrap().take();
+        if let Some(ActiveVcamKind::Live(ref live)) = old {
+            live.replaced_by(&source);
+        }
+        // Joined with the lock free.
+        shut_down(old);
+        *self.ended.lock().unwrap() = None;
 
         let session_id = format!("vcam-{}", uuid::Uuid::new_v4());
-        let live = LiveVcamSession::start(app, serial, settings, session_id.clone())?;
+        // Held until the session is in place, so that one that ends at once is found.
+        // Nothing in `start` waits for a phone.
+        let mut guard = self.session.lock().unwrap();
+        let live = LiveVcamSession::start(app, source, serial, settings, session_id.clone())?;
         let started_at = live.started_at;
-        *self.session.lock().unwrap() = Some(ActiveVcamKind::Live(live));
+        let raced = guard.replace(ActiveVcamKind::Live(Box::new(live)));
 
         let info = SessionInfo {
             id: session_id,
@@ -395,6 +416,8 @@ impl VcamState {
             turn_screen_off: false,
         };
         let _ = app.emit("session-started", &info);
+        drop(guard);
+        shut_down(raced);
         Ok(info)
     }
 
@@ -413,6 +436,45 @@ impl VcamState {
         } else {
             None
         }
+    }
+
+    /// A link session that is over by itself: refused, or stopped on the phone.
+    pub(super) fn finish(&self, app: &AppHandle, session_id: &str, why: &str) {
+        let mut guard = self.session.lock().unwrap();
+        let mine = matches!(
+            *guard,
+            Some(ActiveVcamKind::Live(ref live)) if live.session_id == session_id
+        );
+        let Some(ActiveVcamKind::Live(live)) = mine.then(|| guard.take()).flatten() else {
+            return;
+        };
+        *self.ended.lock().unwrap() = Some(why.to_string());
+        drop(guard);
+        let info = SessionInfo {
+            id: live.session_id.clone(),
+            serial: live.serial.clone(),
+            pid: std::process::id(),
+            started_at: live.started_at,
+            mode: "camera".to_string(),
+            recording_path: None,
+            turn_screen_off: false,
+        };
+        // This thread has no COM of its own yet, and stopping leaves it.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        drop(live);
+        let _ = app.emit(
+            "session-exited",
+            serde_json::json!({
+                "id": info.id,
+                "serial": info.serial,
+                "code": 1,
+                "signal": null,
+                "last_error": why
+            }),
+        );
+        crate::activity::session_ended(app, &info, crate::activity::End::Died(why));
     }
 
     pub fn stop_if_session(&self, app: &AppHandle, session_id: &str) -> bool {
@@ -635,24 +697,30 @@ impl VcamState {
 
     pub fn stop(&self) {
         let active = self.session.lock().unwrap().take();
-        match active {
-            Some(ActiveVcamKind::Test(mut session)) => {
-                session.stop_flag.store(true, Ordering::Release);
-                if let Some(handle) = session.feeder.take() {
-                    let _ = handle.join();
-                }
-                unsafe {
-                    let _ = session.vcam.0.Stop();
-                    let _ = session.vcam.0.Shutdown();
-                    drop(session.vcam);
-                    let _ = MFShutdown();
-                    CoUninitialize();
-                }
+        *self.ended.lock().unwrap() = None;
+        shut_down(active);
+    }
+}
+
+/// Stops a session taken out of the state; never with the state's lock held.
+fn shut_down(active: Option<ActiveVcamKind>) {
+    match active {
+        Some(ActiveVcamKind::Test(mut session)) => {
+            session.stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = session.feeder.take() {
+                let _ = handle.join();
             }
-            Some(ActiveVcamKind::Live(mut live)) => {
-                live.stop();
+            unsafe {
+                let _ = session.vcam.0.Stop();
+                let _ = session.vcam.0.Shutdown();
+                drop(session.vcam);
+                let _ = MFShutdown();
+                CoUninitialize();
             }
-            None => {}
         }
+        Some(ActiveVcamKind::Live(mut live)) => {
+            live.stop();
+        }
+        None => {}
     }
 }

@@ -15,6 +15,7 @@ use anyleap_proto::phone::{
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
+use anyleap_proto::video::{cap_cameras, CameraWant, CameraWire, CAMERA_PROTO};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -123,6 +124,46 @@ pub enum ServerEvent {
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the user has to tap "Start camera" on the phone.
+pub const CAMERA_TAP_WAIT: Duration = Duration::from_secs(60);
+/// How long telling the phone that the camera was stopped may hold things up.
+const CAMERA_END_WAIT: Duration = Duration::from_secs(1);
+const MAX_CAMERA_LIST: usize = 256 * 1024;
+
+/// The camera's stream after the phone said yes. The video comes on `recv`; receipts go on
+/// `send`, which stays open. The permit is the stream's slot.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+pub struct CameraStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+/// Why the phone's camera did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyTapped,
+    Busy,
+    Failed,
+}
+
+impl CameraRefusal {
+    /// What happened and what to do, for the user.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooOld => "Update the Companion on the phone to use its camera.",
+            Self::Offline => "The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.",
+            Self::Declined => "The camera was declined on the phone. Press Start Camera again and tap Start camera on the phone.",
+            Self::NobodyTapped => "Nobody tapped Start camera on the phone in time. Press Start Camera to ask again.",
+            Self::Busy => "Another computer or app is using the phone's camera. Stop it there, then press Start Camera.",
+            Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
+        }
+    }
+}
 
 /// Device id, name, protocol and Companion version of an admitted phone.
 type Admitted = (String, String, u32, Option<(u32, String)>);
@@ -259,6 +300,88 @@ impl LinkServer {
             Ok(Some(answer)) => Ok((answer, recv, permit)),
             _ => Err("The phone did not answer".to_string()),
         }
+    }
+
+    /// Asks the phone for its camera and waits for the tap. Dropping the future while it
+    /// waits gives the request up, which the phone learns.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub async fn open_camera(
+        &self,
+        device_id: &str,
+        want: CameraWant,
+    ) -> Result<CameraStream, CameraRefusal> {
+        self.open_camera_within(device_id, want, CAMERA_TAP_WAIT)
+            .await
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub(crate) async fn open_camera_within(
+        &self,
+        device_id: &str,
+        want: CameraWant,
+        wait: Duration,
+    ) -> Result<CameraStream, CameraRefusal> {
+        self.speaks_camera(device_id)?;
+        let lost = |_| CameraRefusal::Offline;
+        // Both halves stay as they are: the PC's carries the receipts.
+        let (permit, mut send, mut recv) = self.open_stream(device_id).await.map_err(lost)?;
+        write_frame(&mut send, &FromPc::Camera { want })
+            .await
+            .map_err(|_| CameraRefusal::Offline)?;
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(CameraRefusal::NobodyTapped);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(CameraStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(CameraRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(CameraRefusal::Busy),
+            None if !self.is_live(device_id) => Err(CameraRefusal::Offline),
+            _ => Err(CameraRefusal::Failed),
+        }
+    }
+
+    /// The phone's cameras, for a phone whose Companion can stream one.
+    pub async fn camera_list(&self, device_id: &str) -> Result<Vec<CameraWire>, CameraRefusal> {
+        self.speaks_camera(device_id)?;
+        let (answer, mut recv, _permit) = self
+            .request(device_id, FromPc::Cameras {})
+            .await
+            .map_err(|_| CameraRefusal::Offline)?;
+        let TransferAnswer::Bytes { .. } = answer else {
+            return Err(CameraRefusal::Failed);
+        };
+        let bytes = timeout(REQUEST_WAIT, recv.read_to_end(MAX_CAMERA_LIST))
+            .await
+            .map_err(|_| CameraRefusal::Failed)?
+            .map_err(|_| CameraRefusal::Failed)?;
+        serde_json::from_slice(&bytes)
+            .map(cap_cameras)
+            .map_err(|_| CameraRefusal::Failed)
+    }
+
+    /// The user stopped the camera on this PC. Best effort: a phone that does not answer
+    /// ends its service by itself.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub async fn end_camera(&self, device_id: &str) {
+        if self.speaks_camera(device_id).is_ok() {
+            let end = self.request(device_id, FromPc::CameraEnd {});
+            let _ = timeout(CAMERA_END_WAIT, end).await;
+        }
+    }
+
+    fn speaks_camera(&self, device_id: &str) -> Result<(), CameraRefusal> {
+        match self.peer_proto(device_id) {
+            None => Err(CameraRefusal::Offline),
+            Some(proto) if proto < CAMERA_PROTO => Err(CameraRefusal::TooOld),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn is_live(&self, device_id: &str) -> bool {
+        let connected = self.connected.lock().unwrap();
+        connected
+            .get(device_id)
+            .is_some_and(|p| p.conn.close_reason().is_none())
     }
 
     pub fn local_port(&self) -> u16 {

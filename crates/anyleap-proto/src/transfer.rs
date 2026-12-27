@@ -12,6 +12,7 @@
 //! Logs carry counts, sizes and result codes only: never names or text.
 
 use crate::framing::{read_frame_capped, write_frame};
+use crate::video::CameraWant;
 use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -87,6 +88,13 @@ pub enum FromPc {
         mime: String,
         size: Option<u64>,
     },
+    /// The camera (`video.rs`, protocol `CAMERA_PROTO`): the list of them, one of them as a
+    /// video stream, and that the user stopped it on the PC.
+    Cameras {},
+    Camera {
+        want: CameraWant,
+    },
+    CameraEnd {},
 }
 
 /// The answer frame: after a push it ends the transfer; before bytes it announces them.
@@ -95,13 +103,21 @@ pub enum FromPc {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum TransferAnswer {
     Saved,
-    Bytes { size: Option<u64>, mime: String },
+    Bytes {
+        size: Option<u64>,
+        mime: String,
+    },
     Unchanged,
-    List { version: String, total: u32 },
+    List {
+        version: String,
+        total: u32,
+    },
     NotAllowed,
     Gone,
     NoSpace,
     Failed,
+    /// Another PC or another app has the camera. Only for a peer of `CAMERA_PROTO`.
+    Busy,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -518,7 +534,7 @@ pub async fn read_items(recv: &mut RecvStream, total: u32) -> Option<Vec<MediaIt
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tls::{client_config, server_config, Identity};
     use std::future::Future;
@@ -528,13 +544,13 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(60);
 
     /// A real loopback connection; the endpoints live as long as this does.
-    struct Pair {
-        client: quinn::Connection,
-        server: quinn::Connection,
+    pub(crate) struct Pair {
+        pub(crate) client: quinn::Connection,
+        pub(crate) server: quinn::Connection,
         _ends: [quinn::Endpoint; 2],
     }
 
-    async fn pair() -> Pair {
+    pub(crate) async fn pair() -> Pair {
         let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let server_end =
             quinn::Endpoint::server(server_config(&a).unwrap(), "127.0.0.1:0".parse().unwrap())
@@ -1348,5 +1364,61 @@ mod tests {
         assert_eq!(MAX_TEXT_BYTES, 1024 * 1024);
         assert_eq!(LIST_CHUNK, 500);
         assert_eq!(MAX_PC_REQUESTS, 8);
+    }
+
+    /// `FromPc` as v1.4.0 has it.
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum FromPc140 {
+        MediaList {
+            known: Option<String>,
+        },
+        MediaThumb {
+            id: String,
+            max_px: u32,
+        },
+        MediaOriginal {
+            id: String,
+        },
+        AppIcon {
+            package: String,
+            max_px: u32,
+        },
+        File {
+            batch: u64,
+            index: u32,
+            count: u32,
+            name: String,
+            mime: String,
+            size: Option<u64>,
+        },
+    }
+
+    #[tokio::test]
+    async fn an_older_phone_refuses_the_camera_heads_and_stays_connected() {
+        let p = pair().await;
+        let want = crate::video::tests::want();
+        for head in [
+            FromPc::Cameras {},
+            FromPc::Camera { want },
+            FromPc::CameraEnd {},
+        ] {
+            let (mut send, mut recv) = p.client.open_bi().await.unwrap();
+            write_frame(&mut send, &head).await.unwrap();
+            let (mut s, mut r) = p.server.accept_bi().await.unwrap();
+            assert!(read_head::<FromPc140>(&mut r).await.is_none());
+            reject_head(&mut s, &mut r);
+            assert!(timeout(WAIT, read_answer(&mut recv))
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let (mut send, _recv) = p.client.open_bi().await.unwrap();
+        write_frame(&mut send, &FromPc::MediaList { known: None })
+            .await
+            .unwrap();
+        let (_s, mut r) = p.server.accept_bi().await.unwrap();
+        assert!(read_head::<FromPc140>(&mut r).await.is_some());
     }
 }

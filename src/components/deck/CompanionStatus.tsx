@@ -184,7 +184,9 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
             <Chip>{adb ? `${adb} debugging` : "Not connected from this PC"}</Chip>
           </div>
           <p className="mt-1 text-[11px] text-text-muted">
-            Used for Mirror, Flex, Audio and Camera.
+            {companion.camera
+              ? "Used for Mirror, Flex and Audio."
+              : "Used for Mirror, Flex, Audio and Camera."}
           </p>
         </section>
       )}
@@ -197,8 +199,9 @@ export function CompanionPanel({ device }: { device: DeviceInfo }) {
             <Chip>Not connected</Chip>
           </div>
           <p className="mt-1 text-[11px] text-text-muted">
-            Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging.
-            Connect the saved phone under Devices, or use Pair Device.
+            {companion.camera ? "Mirror and Flex" : "Mirror, Flex and Camera"} need this PC to
+            connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or
+            use Pair Device.
           </p>
         </section>
       )}

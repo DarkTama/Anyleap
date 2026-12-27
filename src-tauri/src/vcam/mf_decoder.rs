@@ -312,4 +312,57 @@ mod tests {
             }
         }
     }
+
+    /// Splits a saved Annex-B stream of one slice a picture: what precedes a picture (SPS,
+    /// PPS) goes with it.
+    fn access_units(data: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> = (0..data.len().saturating_sub(3))
+            .filter(|&i| data[i..i + 3] == [0, 0, 1])
+            .collect();
+        let mut units = Vec::new();
+        let mut from = 0;
+        for (n, &at) in starts.iter().enumerate() {
+            if matches!(data[at + 3] & 0x1f, 1 | 5) {
+                let next = starts.get(n + 1).copied().unwrap_or(data.len());
+                // The leading zero of a four-byte start code belongs to the next unit.
+                let end = next - usize::from(next < data.len() && data[next - 1] == 0);
+                units.push(&data[from..end]);
+                from = end;
+            }
+        }
+        units
+    }
+
+    /// `ANYLEAP_H264=<file saved by the stand-in PC> cargo test ... -- --ignored --nocapture`
+    #[test]
+    #[ignore = "decodes a stream saved by hand"]
+    fn counts_the_pictures_of_a_saved_stream() {
+        let path = std::env::var("ANYLEAP_H264").expect("ANYLEAP_H264");
+        let data = std::fs::read(path).unwrap();
+        let units = access_units(&data);
+        unsafe {
+            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).expect("MFStartup should succeed");
+            let mut decoder = MfH264Decoder::new(1280, 720).unwrap();
+            let (mut frames, mut size) = (0, (0, 0));
+            for (n, unit) in units.iter().enumerate() {
+                for frame in decoder.push_packet(false, unit, n as u64 * 33_333).unwrap() {
+                    frames += 1;
+                    size = (frame.width, frame.height);
+                }
+            }
+            println!(
+                "pictures={} decoded={frames} size={}x{}",
+                units.len(),
+                size.0,
+                size.1
+            );
+            assert!(frames > 0);
+            drop(decoder);
+            let _ = MFShutdown();
+            if co_ok {
+                CoUninitialize();
+            }
+        }
+    }
 }

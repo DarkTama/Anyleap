@@ -81,7 +81,7 @@ A touch-grid interface (phone, tablet, or secondary window) presenting interacti
 The capture, encoding, and transmission pipeline:
 - **Android Display**: `scrcpy` video stream over local ADB forward socket.
 - **PC Display**: DXGI Desktop Duplication API + Windows Media Foundation hardware encoder.
-- **Camera Studio**: Camera sensor capture (`scrcpy --video-source=camera`) routed to the native Windows 11 Media Foundation virtual camera (`SPEC-32`, `ADR-0006`) or an external virtual-camera app fallback on Windows 10.
+- **Camera Studio**: Camera sensor capture routed to the native Windows 11 Media Foundation virtual camera (`SPEC-32`, `ADR-0006`). The pictures come from `scrcpy` over `adb` when `adb` reaches the phone (with an external virtual-camera app fallback on Windows 10), else from the Companion over the phone link (`SPEC-42`, Windows 11 only, no microphone).
 
 ### Studio Deck Diagnostics & Navigation
 - **Device Hero Card**: Top-of-deck summary showing the selected device's identity, Android version, connection type (`usb`/`wifi`), battery telemetry, live state, and primary actions.
@@ -164,7 +164,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 ### Android Companion (`SPEC-35`, `ADR-0008`, `ADR-0009`)
 | Term | Meaning |
 |---|---|
-| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio, installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
+| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror, Flex, Audio only, Camera Studio on a phone `adb` reaches (or with the microphone, or on Windows 10), installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
 | **Short code** | The first 20 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX-XXXX-XXXX`), compared on both screens when pairing. The phone sends a PIN only from the button "Codes match, pair", and asks the same after a QR scan before it connects. |
 | **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a QR token and a 6-digit PIN, both valid 120 s; one pairing per window (the first successful pairing closes it). |
@@ -189,6 +189,10 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 | **Deleted ids** (`removed`) | The ids of deleted rows added by hand, at most 500, kept in the phone's book and sent with the last message of every sync, because a row that is gone is otherwise never sent. |
 | **Waiting rows** (`pending_rows`) | Rows added, changed or deleted by hand on a PC that the phone has not answered yet; sent before the pending corrections. |
 | **Older rows / Add to the phone** | Rows a PC read over `adb` that the phone's Money book does not have. A click on that PC's Money page sends them once (`AddMoney`, protocol 9); the phone checks each one (`importable`) and hands them to every PC through Money sync (ADR-0010 item 6). |
+| **Camera road** (SPEC-42) | Decided at each start: `adb` when it reaches the phone, else the phone link when the Companion is connected and speaks protocol 11, else nothing, with the reason. |
+| **Camera request** | `FromPc::Camera`: the phone shows "Camera request from <PC>" and only the tap on **Start camera** opens the camera. The PC gives up after 60 s. |
+| **Camera session** | One per phone, from the tap until Stop, `CameraEnd`, unpairing, or 60 s after a broken stream. While it lasts the same PC replaces the stream without a tap and every other PC gets `Busy`. |
+| **Receipt** | The time stamp of the newest picture the PC has read, written back on the camera stream; the phone drops pictures while it is too far ahead. |
 | **Mixed setup** | The phone reads some Money apps and this PC others. A transfer between an app of each side cannot be matched (each side has only its own rows), so both sides count; the card says so and offers to add the PC-only apps to the phone. |
 
 ### Secure Content and Screen-Wake (`SPEC-29`)
@@ -204,6 +208,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 Windows 11 software webcam subsystem exposing `"AnyLeap Camera"` directly to video-call and browser apps via Media Foundation (`MFCreateVirtualCamera`, build 22000+), with no kernel driver and no DirectShow filter:
 - **Media Source DLL (`anyleap_vcam.dll`, `crates/anyleap-vcam`)**: Standalone `cdylib` COM server implementing `IMFActivate` (whose `ActivateObject` instantiates `IMFMediaSourceEx` / `IMFMediaSource` and `IMFMediaStream2`, `MFVideoFormat_NV12`), registered under `HKLM\SOFTWARE\Classes\CLSID\{...}\InprocServer32` and loaded in-process by the Windows Camera **Frame Server** (`FrameServer`, `svchost.exe` running as `NT AUTHORITY\LOCAL SERVICE` in Session 0).
 - **Direct Stream Client (`scrcpy_stream.rs`)**: Rust socket client connecting directly to bundled `scrcpy-server` over `adb forward` (`--video-source=camera`, forced `video_codec=h264`) and feeding raw H.264 packets into a Windows Media Foundation hardware decoder MFT (`CLSID_CMSH264DecoderMFT`) to produce `NV12` frames without spawning a `scrcpy.exe` video window or muxing containers; when `playAudio` is enabled, a lightweight audio-only `scrcpy --no-video --no-window` sidecar handles phone microphone playback.
+- **Link Stream (`link_stream.rs`, `SPEC-42`)**: The second source of the same pipeline, for a phone `adb` does not reach: H.264 packets the Companion sends over the phone link feed the same decoder; no sidecar, no microphone.
 - **Shared Frame Buffer (`frames.shm`) & Telemetry Buffer (`telemetry.shm`, `crates/anyleap-vcam-ipc`)**: Cross-session triple-buffered `NV12` ring buffer (`frames.shm`) with explicit ACLs (`CurrentUser` read/write, `LOCAL SERVICE` read-only `FILE_MAP_READ`) plus a separate 1-page `telemetry.shm` (`CurrentUser` and `LOCAL SERVICE` read/write) bridging `anyleap.exe` (Session 1+) and `anyleap_vcam.dll` (Session 0).
 - **Camera In-Use Indicator**: Live consumer state driven by `consumer_count` in `telemetry.shm` (incremented on `IMFMediaSource::Start`, decremented on `Stop`/`Shutdown`).
 - **Disconnect Placeholder Frame**: Branded `NV12` status card rendered immediately when the phone disconnects or times out so downstream apps never freeze on the last video frame or output black frames.

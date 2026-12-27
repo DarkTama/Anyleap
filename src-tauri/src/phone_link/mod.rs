@@ -2,6 +2,8 @@
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
 #[cfg(test)]
+pub(crate) mod camera_tests;
+#[cfg(test)]
 mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
@@ -338,7 +340,7 @@ impl PhoneLink {
         )
     }
 
-    fn server(&self) -> Option<Arc<LinkServer>> {
+    pub(crate) fn server(&self) -> Option<Arc<LinkServer>> {
         self.server.lock().unwrap().clone()
     }
 
@@ -677,6 +679,13 @@ impl PhoneLink {
 
     pub(crate) fn companion_phones(&self) -> Vec<CompanionPhone> {
         let listed = self.phones();
+        let server = self.server();
+        let camera = |id: &str| {
+            server
+                .as_ref()
+                .and_then(|s| s.peer_proto(id))
+                .is_some_and(|proto| proto >= anyleap_proto::video::CAMERA_PROTO)
+        };
         let live = self.live.lock().unwrap();
         listed
             .into_iter()
@@ -695,6 +704,7 @@ impl PhoneLink {
                         debug,
                         foreign_adb: debug.is_some_and(|d| d.foreign),
                         link_question: live.questions.get(&phone.device_id).cloned(),
+                        camera: connected && camera(&phone.device_id),
                         rules: state.and_then(|s| s.rules),
                     },
                     record: phone,
@@ -1218,7 +1228,7 @@ pub fn init(app: &AppHandle) {
     });
 }
 
-fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
+pub(crate) fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
     app.try_state::<Arc<PhoneLink>>()
         .map(|s| s.inner().clone())
         .ok_or_else(|| "Phone link is unavailable".to_string())

@@ -31,7 +31,7 @@ import {
   stopVcam,
   updateVcamSettings,
 } from "@/lib/tauri";
-import { adbActionMessage } from "@/lib/deviceStatus";
+import { adbActionMessage, isCompanionSerial } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, VcamStatus } from "@/lib/types";
 import { editMode } from "@/lib/modeActions";
 import { toCameraSettings, type CameraBitrate } from "@/lib/modeSettings";
@@ -112,11 +112,17 @@ export function CameraStudioPanel({
     h: number;
   } | null>(null);
 
+  // There is one virtual camera, so a session of it is this panel's to stop also after the
+  // phone's serial changed (adb came back, or the link took over).
   const activeCameraSession = serial
-    ? sessions.find((s) => s.serial === serial && s.mode === "camera")
+    ? (sessions.find((s) => s.serial === serial && s.mode === "camera") ??
+      sessions.find((s) => s.mode === "camera" && s.id.startsWith("vcam-")))
     : undefined;
   const isStreaming = Boolean(activeCameraSession || (vcamStatus?.active && vcamStatus.state !== "test"));
   const isTesting = Boolean(vcamStatus?.active && vcamStatus.state === "test");
+  // Only the Companion reaches this phone: no adb, so no microphone either.
+  const overLink = Boolean(serial && isCompanionSerial(serial));
+  const waiting = vcamStatus?.state === "waiting_for_phone";
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -210,6 +216,12 @@ export function CameraStudioPanel({
       const settings = toCameraSettings(camera);
       const session = await startCameraMirror(serial, settings);
       upsertSession(session);
+      // A refusal can end the session before its id is known here.
+      if (session.id.startsWith("vcam-")) {
+        const status = await getVcamStatus();
+        setVcamStatus(status);
+        if (!status.active && status.lastError) removeSession(session.id);
+      }
       refreshStatus();
       logActivity({
         kind: "camera",
@@ -220,7 +232,7 @@ export function CameraStudioPanel({
     } finally {
       setBusy(false);
     }
-  }, [serial, busy, camera, upsertSession, refreshStatus, deviceName]);
+  }, [serial, busy, camera, upsertSession, removeSession, refreshStatus, deviceName]);
 
   const handleStop = useCallback(async () => {
     if (busy) return;
@@ -242,10 +254,13 @@ export function CameraStudioPanel({
     }
   }, [busy, activeCameraSession, removeSession, refreshStatus]);
 
+  // One start for each signal: a session that ends by itself (declined, stopped on the
+  // phone) must not ask the phone again.
+  const handledSignal = useRef(0);
   useEffect(() => {
-    if (autoStartSignal > 0 && serial && !isStreaming) {
-      void handleStart();
-    }
+    if (autoStartSignal === 0 || autoStartSignal === handledSignal.current || !serial) return;
+    handledSignal.current = autoStartSignal;
+    if (!isStreaming) void handleStart();
   }, [autoStartSignal, serial, isStreaming, handleStart]);
 
   const handleTogglePause = async () => {
@@ -262,7 +277,8 @@ export function CameraStudioPanel({
     const next = !camera.torch;
     editMode("camera", { torch: next });
     if (serial && isStreaming) {
-      void sendCameraShortcut(serial, next ? "torch_on" : "torch_off").catch((e) =>
+      const target = activeCameraSession?.serial ?? serial;
+      void sendCameraShortcut(target, next ? "torch_on" : "torch_off").catch((e) =>
         setError(String(e)),
       );
     }
@@ -439,7 +455,25 @@ export function CameraStudioPanel({
             canDragPan ? "cursor-grab active:cursor-grabbing" : ""
           }`}
         >
-          {previewSrc ? (
+          {waiting ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-gold-400" aria-hidden="true" />
+              <p role="status" className="text-xs font-medium text-text-strong">
+                Tap <strong>Start camera</strong> in the notification on {deviceName ?? "the phone"}
+              </p>
+              <p className="text-[11px] text-text-muted">The phone waits one minute for the tap.</p>
+              <button
+                type="button"
+                disabled={busy}
+                // The stage drags to pan; this button must not start a drag.
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => void handleStop()}
+                className="btn-tactile min-h-9 cursor-pointer rounded-lg border border-ink-700 bg-ink-900 px-4 text-xs font-medium text-text-strong hover:border-text-muted disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : previewSrc ? (
             <img
               src={previewSrc}
               alt="AnyLeap Camera live preview"
@@ -493,7 +527,9 @@ export function CameraStudioPanel({
                           : "bg-ink-600"
                   }`}
                 />
-                {vcamStatus?.paused
+                {waiting
+                  ? "WAITING"
+                  : vcamStatus?.paused
                   ? "PAUSED"
                   : isStreaming
                     ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${camera.fps}`
@@ -579,7 +615,7 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming || capturing}
+            disabled={!isStreaming || waiting || capturing}
             onClick={() => void handleCapture()}
             className="btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-950 px-3 text-xs font-medium text-text transition-colors duration-150 hover:text-text-strong disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -589,7 +625,7 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming}
+            disabled={!isStreaming || waiting}
             aria-pressed={!!vcamStatus?.paused}
             onClick={() => void handleTogglePause()}
             className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -616,23 +652,25 @@ export function CameraStudioPanel({
             <span>Torch</span>
           </button>
 
-          <button
-            type="button"
-            aria-pressed={camera.playAudio}
-            onClick={() => applyStreamSetting({ playAudio: !camera.playAudio })}
-            className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
-              camera.playAudio
-                ? "border-gold-400 bg-gold-400/15 text-gold-400"
-                : "border-ink-700 bg-ink-950 text-text hover:text-text-strong"
-            }`}
-          >
-            {camera.playAudio ? (
-              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Mic</span>
-          </button>
+          {!overLink && (
+            <button
+              type="button"
+              aria-pressed={camera.playAudio}
+              onClick={() => applyStreamSetting({ playAudio: !camera.playAudio })}
+              className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
+                camera.playAudio
+                  ? "border-gold-400 bg-gold-400/15 text-gold-400"
+                  : "border-ink-700 bg-ink-950 text-text hover:text-text-strong"
+              }`}
+            >
+              {camera.playAudio ? (
+                <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>Mic</span>
+            </button>
+          )}
         </div>
 
         {/* Virtual Camera Readiness & Verification Strip */}
@@ -641,7 +679,9 @@ export function CameraStudioPanel({
             <span className="text-text-muted">Checking virtual camera status...</span>
           ) : !vcamStatus.supported ? (
             <span className="text-text-muted">
-              Windows 10 mode: uses preview window + external virtual-camera app.
+              {overLink
+                ? "The camera of a phone without Wireless Debugging needs Windows 11."
+                : "Windows 10 mode: uses preview window + external virtual-camera app."}
             </span>
           ) : vcamStatus.registered ? (
             <>

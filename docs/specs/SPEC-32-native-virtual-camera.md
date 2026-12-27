@@ -4,6 +4,7 @@
 > **Scope:** Windows 11 native virtual webcam (`MFCreateVirtualCamera` + out-of-process COM `IMFMediaSource` DLL), direct `scrcpy-server` video decode pipeline, Camera Studio UI/settings integration (`src-tauri/`, `src/components/`, `src/lib/modeSettings.ts`), and NSIS installer/updater hooks (`src-tauri/nsis/hooks.nsh`).
 > **Related:** ADR-0006 (Media Foundation virtual camera architecture), SPEC-28 (Settings redesign & single-home rule), SPEC-26 (Ink & Gold tokens), SPEC-15 (superseded draft).
 > **Plan:** `docs/superpowers/plans/2026-11-24-spec32-virtual-camera.md`
+> **Later:** [SPEC-42](SPEC-42-camera-over-the-companion.md) adds a second source for the same virtual camera, the Companion over the phone link, for a phone `adb` does not reach (not in a release). The `adb`-only statements below (G3, the non-goal of a companion app) describe this spec alone.
 
 ---
 

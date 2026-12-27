@@ -90,6 +90,7 @@ vi.mock("@/lib/tauri", () => ({
 import { CameraStudioPanel, clearCameraListCache } from "./CameraStudioPanel";
 import { defaultModeDefaults } from "@/lib/modeSettings";
 import { useAppStore } from "@/store/useAppStore";
+import type { SessionInfo, VcamStatus } from "@/lib/types";
 import {
   captureVcamPhoto,
   getVcamStatus,
@@ -97,6 +98,7 @@ import {
   setVcamFraming,
   setVcamPaused,
   startCameraMirror,
+  stopMirror,
   updateVcamSettings,
 } from "@/lib/tauri";
 
@@ -324,5 +326,89 @@ describe("CameraStudioPanel", () => {
     expect(updateVcamSettings).toHaveBeenCalledWith(
       expect.objectContaining({ size: "1920x1080" }),
     );
+  });
+});
+
+describe("CameraStudioPanel over the Companion", () => {
+  const SERIAL = "companion-abc";
+  const status = (over: Partial<VcamStatus> = {}): VcamStatus => ({
+    supported: true,
+    registered: true,
+    enumerable: false,
+    active: true,
+    inUse: false,
+    paused: false,
+    consumerCount: 0,
+    state: "streaming",
+    dllPath: null,
+    lastError: null,
+    ...over,
+  });
+  const session = {
+    id: "vcam-1",
+    serial: SERIAL,
+    mode: "camera",
+    pid: 0,
+    started_at: 0,
+  } as SessionInfo;
+  const button = (name: string) =>
+    Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.trim() === name);
+  const panel = (tick = 0) => (
+    <CameraStudioPanel serial={SERIAL} deviceName="My phone" autoStartSignal={tick} />
+  );
+  const render = async (tick = 0) => {
+    await act(async () => {
+      root.render(panel(tick));
+    });
+  };
+
+  it("asks for the tap by the phone's name, and Cancel stops", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ state: "waiting_for_phone" }));
+    useAppStore.setState({ sessions: [session] });
+    await render();
+    expect(el.textContent).toContain("Tap Start camera in the notification on My phone");
+    expect(el.textContent).not.toContain("LIVE");
+    expect(button("Capture")?.disabled).toBe(true);
+    expect(button("Pause")?.disabled).toBe(true);
+    await act(async () => button("Cancel")!.click());
+    expect(stopMirror).toHaveBeenCalledWith("vcam-1");
+  });
+
+  it("has no microphone control, only over the link", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ active: false, state: "stopped" }));
+    await render();
+    expect(button("Mic")).toBeUndefined();
+    await act(async () => {
+      root.render(<CameraStudioPanel serial="SER123" deviceName="Cable phone" />);
+    });
+    expect(button("Mic")).toBeTruthy();
+  });
+
+  it("stops the one camera session even when the phone's serial has changed", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status());
+    useAppStore.setState({ sessions: [{ ...session, serial: "companion-other" }] });
+    await render();
+    await act(async () => button("Stop Camera")!.click());
+    expect(stopMirror).toHaveBeenCalledWith("vcam-1");
+  });
+
+  it("shows why the camera ended and does not ask again by itself", async () => {
+    const why = "The camera was declined on the phone.";
+    vi.mocked(getVcamStatus).mockResolvedValue(
+      status({ active: false, state: "stopped", lastError: why }),
+    );
+    await render(1);
+    expect(startCameraMirror).toHaveBeenCalledTimes(1);
+    // The session that start returned is over already: nothing is left behind.
+    expect(useAppStore.getState().sessions).toEqual([]);
+    // A setting changes, which makes a new start function: still one request.
+    await act(async () => {
+      useAppStore.getState().updateMode("camera", { fps: 60 });
+    });
+    expect(startCameraMirror).toHaveBeenCalledTimes(1);
+    expect(el.textContent).toContain(why);
+    // The next click of the quick action starts again.
+    await render(2);
+    expect(startCameraMirror).toHaveBeenCalledTimes(2);
   });
 });
