@@ -588,15 +588,6 @@ impl VcamState {
         }
     }
 
-    pub fn preview_jpeg_base64(&self) -> Option<String> {
-        let guard = self.session.lock().unwrap();
-        if let Some(ActiveVcamKind::Live(ref live)) = *guard {
-            live.snapshot_preview_jpeg_base64()
-        } else {
-            None
-        }
-    }
-
     pub fn update_stream_settings(&self, settings: CameraSettings) -> Result<(), String> {
         let guard = self.session.lock().unwrap();
         if let Some(ActiveVcamKind::Live(ref live)) = *guard {

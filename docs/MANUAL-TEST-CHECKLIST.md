@@ -178,7 +178,7 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 
 ## M. Camera over the Companion (SPEC-42) — needs the real phone and Windows 11
 
-Not tested with a real phone. Both sides from the same build. Phone's wireless debugging off unless said.
+A first test with a real phone led to the preview, taken-camera and lens-log changes (SPEC-42), not tried on one yet. Both sides from the same build. Phone's wireless debugging off unless said.
 
 - [ ] Devices tab shows Camera Studio; the lens list matches the phone, front camera included
 - [ ] Start on the PC → notification on the phone names that PC; **Start camera** → picture in the Windows Camera app as **AnyLeap Camera**
@@ -189,7 +189,11 @@ Not tested with a real phone. Both sides from the same build. Phone's wireless d
 - [ ] Weak Wi-Fi: the picture gets jerky but the delay stays short; note the delay
 - [ ] Wi-Fi off and on within 60 s: the picture comes back without a tap
 - [ ] Both PCs: the second one is told the camera is busy
-- [ ] A video call with **AnyLeap Camera**, and the phone's own camera app opened meanwhile: the PC says the phone stopped
+- [ ] During a stream, lock and unlock the phone, or open its camera app for a few seconds: the PC says "The phone is using its camera. The picture comes back by itself." and the picture returns without a tap
+- [ ] The phone's camera app kept open for more than a minute: the PC says the camera is in use, nothing stays on the phone, and the next Start asks for a tap
+- [ ] **Stop** on the phone's "Waiting for NAME" notification: no new question comes up
+- [ ] The preview in Camera Studio moves smoothly at 720p and 1080p; minimising the window and coming back shows the live picture at once
+- [ ] Lens list opened once: note the `unlisted lens` lines of the phone's log (tag `AnyLeapCamera`)
 - [ ] **Stop** on the phone and on the PC; unpair during a stream
 - [ ] Debugging on again: Camera Studio works over `adb` as before, microphone included
 

@@ -303,6 +303,7 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 
 ### v2
 - [x] `Camera2` / `MediaCodec` H.264 stream to the PC's virtual camera pipeline (SPEC-42, 2026-12-27, not yet released): protocol 11, the PC end, the Companion's camera. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
+  - [x] After the first test with a real phone (2026-12-27): the preview is pushed at up to 30 a second, a camera the phone takes for a moment is waited for, unlisted lenses are logged
   - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section M
 - [x] One PC at a time: the phone holds one camera session and answers another PC `Busy` (unit tests; two PCs not walked)
 - [x] View-only `MediaProjection` mirror (SPEC-43, 2026-12-27, not yet released): protocol 12, the PC window, the Companion's screen session. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder

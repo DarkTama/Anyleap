@@ -13,6 +13,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -21,14 +22,52 @@ import android.view.Surface
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.Lens
 import dev.anyleap.companion.data.PacketWriter
+import dev.anyleap.companion.data.UnlistedLens
 import dev.anyleap.companion.data.chooseFps
 import dev.anyleap.companion.data.chooseLens
 import dev.anyleap.companion.data.chooseSize
+import dev.anyleap.companion.data.unlistedIds
+import dev.anyleap.companion.data.unlistedLine
 import dev.anyleap.companion.data.usableSizes
+import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.anyleap_proto.CameraWant
 
 private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
 internal const val CAMERA_TAG = "AnyLeapCamera"
+
+private fun facing(c: CameraCharacteristics) = when (c.get(CameraCharacteristics.LENS_FACING)) {
+    CameraMetadata.LENS_FACING_FRONT -> "front"
+    CameraMetadata.LENS_FACING_BACK -> "back"
+    else -> "external"
+}
+
+private val unlistedLogged = AtomicBoolean()
+
+/**
+ * Once per start of the app: what can be read of the lenses the list leaves out. Only their
+ * characteristics are asked for; none is opened.
+ */
+fun logUnlistedLenses(context: Context) {
+    if (unlistedLogged.getAndSet(true)) return
+    val manager = context.getSystemService(CameraManager::class.java)
+    val listed = runCatching { manager.cameraIdList.toList() }.getOrElse { return }
+    for (id in unlistedIds(listed)) {
+        val lens = runCatching {
+            val c = manager.getCameraCharacteristics(id)
+            UnlistedLens(
+                facing = facing(c),
+                minZoom = if (Build.VERSION.SDK_INT >= 30) {
+                    c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
+                } else {
+                    null
+                },
+                focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty(),
+                sensorWidth = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width,
+            )
+        }.getOrNull()
+        Log.i(CAMERA_TAG, unlistedLine(id, lens))
+    }
+}
 
 /** The phone's cameras. Reading this needs no permission. */
 fun lenses(context: Context): List<Lens> {
@@ -40,11 +79,7 @@ fun lenses(context: Context): List<Lens> {
                 ?.getOutputSizes(MediaCodec::class.java).orEmpty()
             Lens(
                 id = id,
-                facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
-                    CameraMetadata.LENS_FACING_FRONT -> "front"
-                    CameraMetadata.LENS_FACING_BACK -> "back"
-                    else -> "external"
-                },
+                facing = facing(c),
                 sizes = usableSizes(sizes.map { it.width to it.height }),
                 fps = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
                     .map { it.lower..it.upper },
@@ -82,9 +117,7 @@ class CameraEncoder(
         } catch (e: Exception) {
             // A missing permission, a camera in use, or an encoder that refuses.
             Log.i(CAMERA_TAG, "open failed ${e.javaClass.simpleName}")
-            val inUse = e is CameraAccessException && (e.reason == CameraAccessException.CAMERA_IN_USE ||
-                e.reason == CameraAccessException.MAX_CAMERAS_IN_USE)
-            on(SessionEvent.OpenFailed(gen, inUse))
+            on(SessionEvent.OpenFailed(gen, inUse(e)))
         }
     }
 
@@ -168,9 +201,16 @@ class CameraEncoder(
             block()
         } catch (e: Exception) {
             Log.i(CAMERA_TAG, "setup failed ${e.javaClass.simpleName}")
-            if (!closed) on(SessionEvent.OpenFailed(gen, false))
+            // The camera can be taken while it is being set up.
+            if (!closed) on(SessionEvent.OpenFailed(gen, inUse(e)))
         }
     }
+
+    private fun inUse(e: Exception) = e is CameraAccessException && e.reason in intArrayOf(
+        CameraAccessException.CAMERA_IN_USE,
+        CameraAccessException.MAX_CAMERAS_IN_USE,
+        CameraAccessException.CAMERA_DISCONNECTED,
+    )
 
     private val output = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
@@ -203,11 +243,14 @@ class CameraEncoder(
         }
     }
 
-    /** Never waits for the pipe: the writer closes it after the packet it is writing. */
-    fun close() {
+    /**
+     * Never waits for the pipe: the writer closes it after the packet it is writing, or with
+     * [broken] inside the next one.
+     */
+    fun close(broken: Boolean = false) {
         if (closed) return
         closed = true
-        writer?.finish()
+        if (broken) writer?.abort() else writer?.finish()
         runCatching { camera?.close() }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }

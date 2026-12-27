@@ -81,7 +81,9 @@ vi.mock("@/lib/tauri", () => ({
     dllPath: null,
     lastError: null,
   })),
-  getVcamPreviewFrame: vi.fn(async () => null),
+  vcamPreviewWatch: vi.fn(async () => 7),
+  vcamPreviewUnwatch: vi.fn(async () => {}),
+  vcamPreviewDrawn: vi.fn(async () => {}),
   captureVcamPhoto: vi.fn(async () => "C:/Users/Test/Downloads/AnyLeap/AnyLeap_Camera_1700000000.jpg"),
   updateVcamSettings: vi.fn(async () => {}),
   sendCameraShortcut: vi.fn(async () => {}),
@@ -100,6 +102,9 @@ import {
   startCameraMirror,
   stopMirror,
   updateVcamSettings,
+  vcamPreviewDrawn,
+  vcamPreviewUnwatch,
+  vcamPreviewWatch,
 } from "@/lib/tauri";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -127,6 +132,93 @@ afterEach(() => {
 });
 
 describe("CameraStudioPanel", () => {
+  it("says that the phone is using its camera while the PC asks again", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValueOnce({
+      supported: true,
+      registered: true,
+      enumerable: true,
+      active: true,
+      inUse: true,
+      paused: false,
+      consumerCount: 1,
+      state: "phone_camera_busy",
+      dllPath: null,
+      lastError: null,
+    });
+
+    await act(async () => {
+      root.render(<CameraStudioPanel serial="companion-abc" deviceName="Phone" />);
+    });
+
+    expect(el.querySelector('[role="status"]')?.textContent).toBeTruthy();
+    expect(el.textContent).toContain(
+      "The phone is using its camera. The picture comes back by itself.",
+    );
+    expect(el.querySelector("canvas")?.classList.contains("hidden")).toBe(true);
+  });
+
+  it("draws the pushed preview pictures, reports each, and stops watching when it goes", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValueOnce({
+      supported: true,
+      registered: true,
+      enumerable: true,
+      active: true,
+      inUse: true,
+      paused: false,
+      consumerCount: 1,
+      state: "streaming",
+      dllPath: null,
+      lastError: null,
+    });
+    const close = vi.fn();
+    const made = vi.fn();
+    vi.stubGlobal(
+      "VideoFrame",
+      class {
+        constructor(data: Uint8Array, init: VideoFrameBufferInit) {
+          made(data.length, init.format, init.codedWidth, init.codedHeight, init.colorSpace?.matrix);
+        }
+        close = close;
+      },
+    );
+    // Width 4, height 2, then its twelve bytes of NV12.
+    const picture = [4, 0, 0, 0, 2, 0, 0, 0, ...new Array<number>(12).fill(128)];
+    const drawImage = vi.fn();
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+
+    await act(async () => {
+      root.render(<CameraStudioPanel serial="SER123" deviceName="Phone" />);
+    });
+    const push = vi.mocked(vcamPreviewWatch).mock.calls[0][0];
+    const canvas = () => el.querySelector("canvas");
+    expect(canvas()?.classList.contains("hidden")).toBe(true);
+    await act(async () => {
+      push(new Uint8Array(picture).buffer);
+      push(picture);
+      // One that is no picture is still reported, or no other would come.
+      push([1, 2, 3]);
+    });
+
+    expect(made.mock.calls).toEqual([
+      [12, "NV12", 4, 2, "bt709"],
+      [12, "NV12", 4, 2, "bt709"],
+    ]);
+    expect(drawImage).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect([canvas()?.width, canvas()?.height]).toEqual([4, 2]);
+    expect(canvas()?.classList.contains("hidden")).toBe(false);
+    expect(vi.mocked(vcamPreviewDrawn).mock.calls).toEqual([[1], [2], [3]]);
+
+    await act(async () => {
+      root.render(<div />);
+    });
+    expect(vcamPreviewUnwatch).toHaveBeenCalledWith(7);
+    context.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
   it("renders consistent <select> Camera Lens and status pills", async () => {
     await act(async () => {
       root.render(<CameraStudioPanel serial="SER123" deviceName="ACME X1" />);
