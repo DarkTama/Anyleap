@@ -135,30 +135,22 @@ describe("announceReceived", () => {
     first: "C:/in/x.txt",
     fallback: null,
   };
-  const io = (inSight: boolean) => ({
-    windowInSight: vi.fn(async () => inSight),
-    notify: vi.fn(async () => {}),
-    toast: vi.fn(),
-    log: vi.fn(),
+  const io = () => ({ toast: vi.fn(), log: vi.fn() });
+
+  it("toasts and logs the count, and offers the first file", () => {
+    const x = io();
+    announceReceived({ ...e, saved: 1, total: 3 }, x);
+    expect(x.log).toHaveBeenCalledWith("files", "1 of 3 files from Phone");
+    expect(x.toast).toHaveBeenCalledWith("1 of 3 files from Phone. Saved in C:/in", "C:/in/x.txt");
   });
 
-  it("only toasts when the window is in sight", async () => {
-    const x = io(true);
-    await announceReceived(e, x);
-    expect(x.toast).toHaveBeenCalledOnce();
-    expect(x.notify).not.toHaveBeenCalled();
-  });
-
-  it("also notifies, with counts and no names, when the window is hidden", async () => {
-    const x = io(false);
-    await announceReceived({ ...e, saved: 1, total: 3 }, x);
-    expect(x.notify).toHaveBeenCalledWith("1 of 3 files from Phone", "Saved in C:/in");
-    expect(JSON.stringify(x.notify.mock.calls)).not.toContain("x.txt");
-  });
-
-  it("says text is on the clipboard without showing it", async () => {
-    const x = io(false);
-    await announceReceived({ ...e, kind: "text", saved: 1, total: 1 }, x);
-    expect(x.notify).toHaveBeenCalledWith("Text from Phone copied", "It is on this PC's clipboard.");
+  it("offers nothing to open for text", () => {
+    const x = io();
+    announceReceived({ ...e, kind: "text", saved: 1, total: 1 }, x);
+    expect(x.log).toHaveBeenCalledWith("clipboard", "Text from Phone copied");
+    expect(x.toast).toHaveBeenCalledWith(
+      "Text from Phone copied. It is on this PC's clipboard.",
+      undefined,
+    );
   });
 });

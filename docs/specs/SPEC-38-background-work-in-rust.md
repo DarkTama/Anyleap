@@ -1,6 +1,6 @@
 # SPEC-38: Background work in Rust
 
-Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items implemented (two-PC check open), Parts B and C open
+Status: Approved (2026-12-26). Part A implemented, two-PC check passed 2026-12-26; audit items implemented (two-PC check open), Part B implemented (check with the real phone open), Part C open
 
 ## 1. Problem
 
@@ -26,6 +26,7 @@ Not a goal: destroying the main window in the tray. That is a later step (tracke
 | 8 | Activity log, for sessions, links and received files | `activityStore.ts`, called from many places | C |
 | 9 | Reconnecting wireless `adb` phones (health check) | `deviceHealth.ts` | C |
 | 10 | Windows for mirror and controls, session clean-up | `App.tsx` | C |
+| 11 | Low and full battery alerts | `useBatteryPolling.ts` | C |
 
 Rows 9 and 10 and the HUD and transfer bar in row 7 were missing from the tracker's list.
 
@@ -47,12 +48,13 @@ Rows 9 and 10 and the HUD and transfer bar in row 7 were missing from the tracke
 
 ### Part B: notifications
 
-Rust shows the toast when a Companion pushes notifications: toasts on or off, muted apps, sensitive apps without content, no repeat for one already seen, the first list after a connection is silent. The lists are read from the store file they are in today. Received files and links work the same way; the notice inside the window stays when the window is in front.
+Rust shows the toast when a Companion pushes notifications: toasts on or off, muted apps, sensitive apps without content, no repeat for one already seen, the first list of a phone after the app starts is silent (what arrived while its link was lost is announced when the link is back, as in 1.4.0). The lists are read from the store file they are in today. Received files and links work the same way; the notice inside the window stays when the window is in front.
 
 ### Part C: windows, log, reconnect
 
 - HUD, administrator notice and transfer bar are opened from Rust. They stay small windows made on demand: a Windows notification can be held back by Do Not Disturb.
 - The activity log gets one Rust writer with the same store file and limit (200). The window sends its own entries there.
+- Battery alerts are shown from Rust, with the same switch and thresholds.
 - Phone reconnect and session clean-up move as they are; mirror and control windows are opened from Rust when a session starts.
 
 ## 5. Order

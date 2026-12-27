@@ -22,6 +22,7 @@ pub mod streams;
 mod streams_tests;
 #[cfg(test)]
 mod tests;
+mod toasts;
 mod transfer_names;
 pub mod transfers;
 #[cfg(test)]
@@ -243,6 +244,8 @@ pub struct PhoneLink {
     notify: Notify,
     live: Mutex<Live>,
     next_action: AtomicU32,
+    /// Which notifications were already there, per phone, for the app's run.
+    notif_seen: Mutex<toasts::Seen>,
     /// Unset (no beacon) unless the app, or a test, provides it.
     beacon_routes: Mutex<Option<BeaconRoutes>>,
     /// Where phones' Money is kept; unset until the app, or a test, provides it.
@@ -275,6 +278,7 @@ impl PhoneLink {
             notify: Arc::new(notify),
             live: Mutex::default(),
             next_action: AtomicU32::new(1),
+            notif_seen: Mutex::default(),
             beacon_routes: Mutex::default(),
             money: money::MoneyLink::default(),
             streams: streams::StreamHook::default(),

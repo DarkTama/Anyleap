@@ -165,24 +165,14 @@ export function receivedNotice(e: {
 
 /** What `announceReceived` needs from the app, so it can be tried without a window. */
 export interface AnnounceIo {
-  windowInSight: () => Promise<boolean>;
-  notify: (title: string, body: string) => Promise<void>;
   toast: (text: string, open?: string) => void;
   log: (kind: "files" | "clipboard", title: string) => void;
 }
 
-/** Tells the user what a phone sent: the toast and the Activity entry always; a system
- * notification too when the window is hidden or not in front. Counts only, never names. */
-export async function announceReceived(e: PhoneReceived, io: AnnounceIo) {
+/** Tells the user in the window what a phone sent: the toast and the Activity entry. Rust shows
+ * the system notification when the window is out of sight (SPEC-38). Counts only, never names. */
+export function announceReceived(e: PhoneReceived, io: AnnounceIo) {
   const note = receivedNotice(e);
   io.log(note.kind, note.title);
   io.toast(note.toast, e.kind === "files" ? (e.first ?? e.folder ?? undefined) : undefined);
-  const inSight = await io.windowInSight().catch(() => true);
-  if (!inSight) {
-    const body =
-      e.kind === "text"
-        ? "It is on this PC's clipboard."
-        : [e.folder ? `Saved in ${e.folder}` : "", e.fallback ?? ""].join(" ").trim();
-    await io.notify(note.title, body).catch(() => {});
-  }
 }
