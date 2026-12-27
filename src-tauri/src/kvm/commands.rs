@@ -454,6 +454,15 @@ static PENDING_TARGET_DRAG: std::sync::OnceLock<Mutex<Option<PendingTargetDrag>>
 static PENDING_OUTBOUND_DRAG: std::sync::OnceLock<Mutex<Option<PendingOutboundDrag>>> =
     std::sync::OnceLock::new();
 
+/// Whether an incoming drag still relies on the button held on this PC: it waits
+/// for its files, or its drop runs.
+pub(super) fn incoming_drag_waiting() -> bool {
+    super::dragdrop::is_local_drag_source_active()
+        || pending_target_drag().try_lock().map_or(true, |g| {
+            g.as_ref().is_some_and(|p| p.forwarded_button_inject)
+        })
+}
+
 fn pending_target_drag() -> &'static Mutex<Option<PendingTargetDrag>> {
     PENDING_TARGET_DRAG.get_or_init(|| Mutex::new(None))
 }

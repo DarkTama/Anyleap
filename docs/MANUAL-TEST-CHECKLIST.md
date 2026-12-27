@@ -42,6 +42,11 @@ Equipment: 2 Windows PCs on the same LAN (ideally one with 2 monitors of differe
 - [ ] Send a large file (≥ 500 MB) → arrives intact in the configured receive folder (default `Downloads\AnyLeap`); mouse/keyboard stay smooth during transfer
 - [ ] Turn off file sync on the receiver → incoming file is rejected, no `.part` leftovers
 - [ ] Sending a file whose name already exists → saved as `name (1).ext`
+- [ ] Drag and drop on: right after linking, drag a file from the main PC over the edge → the drag starts (no repeated `show_rejected` in the log)
+- [ ] Press on the linked PC, drag back to the main PC and keep holding → the drop happens, also for a folder that takes more than 2 s to arrive; letting go early still cancels
+- [ ] Drop a folder of a few small files into a file manager other than the system's → all files arrive (the staged copy stays 10 minutes)
+- [ ] After an incoming drag, the cursor still leaps at the next try
+- [ ] Money, Add on PC and phone: `4850000` shows `4,850,000` while typing, editing in the middle and Backspace after a comma keep the cursor in place, `32,50` stays and shows `32.50` after leaving the field
 
 ### Sessions
 - [ ] Unplug network / close app on B while cursor is on B → A gets its cursor back automatically within ~10 s

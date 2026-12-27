@@ -184,6 +184,43 @@ pub fn should_show_edge_catcher(
         && !local_drag_source_active
 }
 
+/// What the edge-catcher thread knows: its copy of the seam strips and whether
+/// its windows are up. `wanted` is the flag the drag probe asks through.
+#[derive(Debug, Default)]
+struct CatcherState {
+    strips: Vec<SeamStrip>,
+    shown: bool,
+}
+
+impl CatcherState {
+    fn reload(&mut self, config: &[SeamStrip], enabled: bool, wanted: &AtomicBool) {
+        self.strips = config.to_vec();
+        if enabled && !self.strips.is_empty() {
+            self.shown |= wanted.load(Ordering::Acquire);
+        } else if self.shown {
+            self.shown = false;
+            wanted.store(false, Ordering::Release);
+        }
+    }
+
+    /// A request to show. `false` means it was refused. The request then stays
+    /// standing, so the probe does not ask again on every mouse move; the next
+    /// reload serves it, or the probe withdraws it.
+    fn show(&mut self, config: &[SeamStrip], enabled: bool) -> bool {
+        self.strips = config.to_vec();
+        self.shown = enabled && !self.strips.is_empty();
+        self.shown
+    }
+}
+
+/// Publishes the new thread's message queue to the threads that post to it. A
+/// reload asked for before this was dropped, so the thread queues one for itself,
+/// ahead of anything another thread can post.
+fn publish_catcher_queue(post_self: impl FnOnce(u32), publish: impl FnOnce()) {
+    post_self(WM_EC_RELOAD_STRIPS);
+    publish();
+}
+
 pub fn button_from_grf_key_state(grf_key_state: u32) -> u8 {
     if (grf_key_state & 0x0002) != 0 {
         2 // MK_RBUTTON
@@ -1102,6 +1139,7 @@ pub fn clear_edge_catcher() {
     }
     EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
     post_edge_catcher_msg(WM_EC_HIDE);
+    post_edge_catcher_msg(WM_EC_RELOAD_STRIPS);
 }
 
 pub fn set_edge_catcher_poll_state(poll: bool, receiver_entered: bool) {
@@ -1163,7 +1201,14 @@ const WM_EC_SHOW: u32 = 0x8000 + 11;
 const WM_EC_HIDE: u32 = 0x8000 + 12;
 const WM_EC_RELOAD_STRIPS: u32 = 0x8000 + 13;
 
+#[cfg(test)]
+thread_local! {
+    static POSTED_CATCHER_MSGS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn post_edge_catcher_msg(msg: u32) {
+    #[cfg(test)]
+    POSTED_CATCHER_MSGS.with(|p| p.borrow_mut().push(msg));
     #[cfg(windows)]
     unsafe {
         let tid = EDGE_CATCHER_TID.load(Ordering::Acquire);
@@ -1404,7 +1449,19 @@ mod win_ole {
             let _ = OleInitialize(None);
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-            EDGE_CATCHER_TID.store(GetCurrentThreadId(), Ordering::Release);
+            let tid = GetCurrentThreadId();
+            publish_catcher_queue(
+                |m| {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        m,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
+                || EDGE_CATCHER_TID.store(tid, Ordering::Release),
+            );
 
             let class_name = w!("AnyLeapEdgeCatcher");
             register_catcher_class(class_name);
@@ -1419,8 +1476,13 @@ mod win_ole {
             let mut registered = vec![false; windows_pool.len()];
             let mut visible = vec![false; windows_pool.len()];
 
-            let mut active_strips: Vec<SeamStrip> = Vec::new();
-            let mut shown = false;
+            let mut state = CatcherState::default();
+            let config_strips = || {
+                edge_config()
+                    .lock()
+                    .map(|g| g.strips.clone())
+                    .unwrap_or_default()
+            };
             let mut poll_timer_armed = false;
 
             let apply_visibility = |strips: &[SeamStrip],
@@ -1507,12 +1569,10 @@ mod win_ole {
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match msg.message {
                     WM_EC_RELOAD_STRIPS => {
-                        if let Ok(g) = edge_config().lock() {
-                            active_strips = g.strips.clone();
-                        }
                         let enabled = drag_drop_enabled();
+                        state.reload(&config_strips(), enabled, &EDGE_CATCHER_VISIBLE);
                         let want_timer = enabled
-                            && !active_strips.is_empty()
+                            && !state.strips.is_empty()
                             && EDGE_POLL_ENABLED.load(Ordering::Acquire);
                         if want_timer && !poll_timer_armed {
                             let _ = SetTimer(None, 1, 24, None);
@@ -1521,13 +1581,9 @@ mod win_ole {
                             let _ = KillTimer(None, 1);
                             poll_timer_armed = false;
                         }
-                        if (!enabled || active_strips.is_empty()) && shown {
-                            shown = false;
-                            EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
-                        }
                         apply_visibility(
-                            &active_strips,
-                            shown,
+                            &state.strips,
+                            state.shown,
                             &windows_pool,
                             &mut registered,
                             &mut visible,
@@ -1537,7 +1593,7 @@ mod win_ole {
                         if EDGE_POLL_ENABLED.load(Ordering::Acquire)
                             && !EDGE_POLL_RECEIVER_ENTERED.load(Ordering::Acquire)
                             && drag_drop_enabled()
-                            && !active_strips.is_empty()
+                            && !state.strips.is_empty()
                         {
                             use windows::Win32::UI::Input::KeyboardAndMouse::{
                                 GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -1561,11 +1617,11 @@ mod win_ole {
                             if mask == 0 {
                                 DRAG_LEAP_IN_PROGRESS.store(false, Ordering::Release);
                             }
-                        } else if shown && (!drag_drop_enabled() || active_strips.is_empty()) {
-                            shown = false;
+                        } else if state.shown && (!drag_drop_enabled() || state.strips.is_empty()) {
+                            state.shown = false;
                             EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
                             apply_visibility(
-                                &active_strips,
+                                &state.strips,
                                 false,
                                 &windows_pool,
                                 &mut registered,
@@ -1574,48 +1630,38 @@ mod win_ole {
                         }
                     }
                     WM_EC_SHOW => {
-                        if active_strips.is_empty() || !drag_drop_enabled() {
-                            crate::kvm::debug_log::note(|| {
-                                format!(
-                                    "DRAG_CATCHER_ANOMALY op=show_rejected strips={} enabled={}",
-                                    active_strips.len(),
-                                    drag_drop_enabled()
-                                )
-                            });
-                            shown = false;
-                            EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
-                            apply_visibility(
-                                &active_strips,
-                                false,
-                                &windows_pool,
-                                &mut registered,
-                                &mut visible,
-                            );
-                        } else {
-                            shown = true;
+                        let enabled = drag_drop_enabled();
+                        if state.show(&config_strips(), enabled) {
                             crate::kvm::debug_log::note(|| {
                                 format!(
                                     "DRAG_CATCHER_SHOW strips={} first={:?}",
-                                    active_strips.len(),
-                                    active_strips.first()
+                                    state.strips.len(),
+                                    state.strips.first()
                                 )
                             });
-                            apply_visibility(
-                                &active_strips,
-                                true,
-                                &windows_pool,
-                                &mut registered,
-                                &mut visible,
-                            );
+                        } else {
+                            crate::kvm::debug_log::note(|| {
+                                format!(
+                                    "DRAG_CATCHER_ANOMALY op=show_rejected strips={} enabled={enabled}",
+                                    state.strips.len(),
+                                )
+                            });
                         }
+                        apply_visibility(
+                            &state.strips,
+                            state.shown,
+                            &windows_pool,
+                            &mut registered,
+                            &mut visible,
+                        );
                     }
                     WM_EC_HIDE => {
-                        if shown {
+                        if state.shown {
                             crate::kvm::debug_log::note(|| "DRAG_CATCHER_HIDE".to_string());
                         }
-                        shown = false;
+                        state.shown = false;
                         apply_visibility(
-                            &active_strips,
+                            &state.strips,
                             false,
                             &windows_pool,
                             &mut registered,
@@ -2135,9 +2181,10 @@ mod win_ole {
                 }
                 self.ctrl.mark_finished();
 
-                super::super::staging::cleanup_staging_entry(
+                super::super::staging::finish_drag_staging(
                     &self.staging_root,
                     &self.ctrl.drag_id,
+                    self.dropped,
                 );
                 crate::kvm::debug_log::note(|| {
                     format!(
@@ -2637,6 +2684,49 @@ pub fn start_target_drag_drop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STRIP: SeamStrip = SeamStrip {
+        x: 1919,
+        y: 0,
+        width: 2,
+        height: 1080,
+        side: Edge::Right,
+    };
+
+    #[test]
+    fn a_thread_starting_after_configure_still_gets_the_strips() {
+        // Configure found no thread id, so its reload was dropped.
+        let config = [STRIP];
+        let mut queue = Vec::new();
+        publish_catcher_queue(|msg| queue.push(msg), || {});
+        let wanted = AtomicBool::new(false);
+        let mut state = CatcherState::default();
+        for msg in queue {
+            if msg == WM_EC_RELOAD_STRIPS {
+                state.reload(&config, true, &wanted);
+            }
+        }
+        assert_eq!(state.strips, config);
+    }
+
+    #[test]
+    fn clearing_the_catcher_reloads_the_thread() {
+        POSTED_CATCHER_MSGS.with(|p| p.borrow_mut().clear());
+        clear_edge_catcher();
+        assert!(POSTED_CATCHER_MSGS.with(|p| p.borrow().contains(&WM_EC_RELOAD_STRIPS)));
+    }
+
+    #[test]
+    fn a_refused_show_is_not_asked_again() {
+        // The probe swapped the flag to true and posted the request.
+        let wanted = AtomicBool::new(true);
+        let mut state = CatcherState::default();
+        assert!(!state.show(&[], true));
+        // The probe posts again only when the flag differs from what it wants.
+        assert!(wanted.load(Ordering::Acquire));
+        state.reload(&[STRIP], true, &wanted);
+        assert!(state.shown, "the standing request is served by the reload");
+    }
 
     #[test]
     fn edge_catcher_trigger_decision_respects_all_guards() {

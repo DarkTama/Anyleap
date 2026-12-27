@@ -420,6 +420,9 @@ static LINK_OFFSET_X: AtomicI32 = AtomicI32::new(0);
 static LINK_OFFSET_Y: AtomicI32 = AtomicI32::new(0);
 
 static MOUSE_BUTTONS_DOWN: AtomicU8 = AtomicU8::new(0);
+/// The presses among them that the hook kept from Windows.
+static SWALLOWED_BUTTONS: AtomicU8 = AtomicU8::new(0);
+static RETURNED_AT_MS: AtomicU64 = AtomicU64::new(0);
 // --- SPEC-25a ---
 static DRAG_MODE_ENGAGE: AtomicBool = AtomicBool::new(false);
 static DRAG_MODE_BUTTON: AtomicU8 = AtomicU8::new(1);
@@ -597,6 +600,74 @@ fn refresh_e2e_accept_injected() {
 
 pub fn is_hook_active() -> bool {
     HOOK_ACTIVE.load(Ordering::Acquire)
+}
+
+/// One physical button event the hook saw. Returns the new `(down, swallowed)` masks;
+/// `swallowed` marks presses the hook kept from Windows.
+fn track_button(down: u8, swallowed: u8, bit: u8, is_down: bool, hook_keeps_it: bool) -> (u8, u8) {
+    match (is_down, hook_keeps_it) {
+        (true, true) => (down | bit, swallowed | bit),
+        (true, false) => (down | bit, swallowed & !bit),
+        (false, _) => (down & !bit, swallowed & !bit),
+    }
+}
+
+/// How long after a return Windows' "up" is not believed for a swallowed press.
+const SWALLOWED_HOLD_MS: u64 = 2_000;
+
+/// The watchdog's answer for the held-button mask, given that Windows may report
+/// every button as up. Windows never saw a swallowed press, so it cannot tell
+/// whether that one is still held; a release the hook sees ends it at once. The
+/// limits keep a release that got lost from blocking leaps for good.
+fn reconcile_buttons(down: u8, swallowed: u8, os_down: bool, wait: ReturnWait) -> u8 {
+    let limit_ms = if wait.drag_waiting {
+        super::dragdrop::TARGET_DRAG_MAX_DURATION_MS
+    } else {
+        SWALLOWED_HOLD_MS
+    };
+    if os_down {
+        down
+    } else if wait.since_return_ms < limit_ms {
+        down & swallowed
+    } else {
+        0
+    }
+}
+
+/// What may still need a swallowed press.
+#[derive(Debug, Clone, Copy)]
+struct ReturnWait {
+    since_return_ms: u64,
+    drag_waiting: bool,
+}
+
+fn clear_buttons_down() {
+    MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+    SWALLOWED_BUTTONS.store(0, Ordering::Relaxed);
+}
+
+/// The watchdog's part: forgets buttons whose release never reached the hook.
+#[cfg(windows)]
+unsafe fn reconcile_held_buttons() {
+    let down = MOUSE_BUTTONS_DOWN.load(Ordering::Acquire);
+    if down == 0 {
+        return;
+    }
+    let keep = reconcile_buttons(
+        down,
+        SWALLOWED_BUTTONS.load(Ordering::Acquire),
+        any_async_mouse_button_down(),
+        ReturnWait {
+            since_return_ms: now_millis().saturating_sub(RETURNED_AT_MS.load(Ordering::Acquire)),
+            drag_waiting: super::commands::incoming_drag_waiting(),
+        },
+    );
+    if keep != down {
+        // Not a `store`: a press the hook adds meanwhile stays.
+        MOUSE_BUTTONS_DOWN.fetch_and(keep | !down, Ordering::Relaxed);
+        SWALLOWED_BUTTONS.fetch_and(keep | !down, Ordering::Relaxed);
+        debug_log::note(|| "MOUSE_BUTTONS_RECONCILED cleared=1".to_string());
+    }
 }
 
 pub fn is_physical_button_down(button: u8) -> bool {
@@ -858,6 +929,8 @@ impl HookController {
     ) {
         let (main_leap_edge, (rx, ry)) =
             compute_return_position(edge, relative_y, target_monitor, along_px);
+        // Before the phase changes: the watchdog reconciles in every other phase.
+        RETURNED_AT_MS.store(now_millis(), Ordering::Release);
         PENDING_RETURN_POS.store(pack_pos(rx, ry), Ordering::Release);
         RETURN_MAIN_EDGE.store(main_leap_edge as u8, Ordering::Release);
 
@@ -922,7 +995,7 @@ impl HookController {
         apply_trap_event(TrapEvent::ForceRelease);
         reset_dwell_and_drag_state();
         clear_post_return_hysteresis();
-        MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+        clear_buttons_down();
         KEY_CTRL_DOWN.store(false, Ordering::Relaxed);
         KEY_ALT_DOWN.store(false, Ordering::Relaxed);
         if let Ok(mut tracker) = controller_tracker().try_lock() {
@@ -1330,14 +1403,7 @@ impl HookController {
                             run_capture_watchdog(our_pid);
                         } else if HAS_ACTIVE_LINK.load(Ordering::Acquire) {
                             refresh_cached_overlay_suppression(our_pid);
-                            if MOUSE_BUTTONS_DOWN.load(Ordering::Acquire) != 0
-                                && !any_async_mouse_button_down()
-                            {
-                                MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
-                                debug_log::note(|| {
-                                    "MOUSE_BUTTONS_RECONCILED cleared=1".to_string()
-                                });
-                            }
+                            reconcile_held_buttons();
                             check_timer_elevated_leap_block(our_pid);
                         }
                         continue;
@@ -1416,7 +1482,7 @@ fn reset_trapped_runtime_state() {
 #[cfg(windows)]
 fn disarm_trapped_in_callback() {
     reset_trapped_runtime_state();
-    MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+    clear_buttons_down();
 }
 
 #[cfg(windows)]
@@ -1526,36 +1592,34 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
     }
 
     if is_physical {
-        match msg {
-            WM_LBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(1, Ordering::Relaxed);
-            }
-            WM_LBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!1, Ordering::Relaxed);
-            }
-            WM_RBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(2, Ordering::Relaxed);
-            }
-            WM_RBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!2, Ordering::Relaxed);
-            }
-            WM_MBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(4, Ordering::Relaxed);
-            }
-            WM_MBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!4, Ordering::Relaxed);
-            }
-            WM_XBUTTONDOWN => {
-                let xbtn = ((hook_struct.mouseData >> 16) & 0xFFFF) as u16;
-                let bit = if xbtn == 2 { 16 } else { 8 };
-                MOUSE_BUTTONS_DOWN.fetch_or(bit, Ordering::Relaxed);
-            }
-            WM_XBUTTONUP => {
-                let xbtn = ((hook_struct.mouseData >> 16) & 0xFFFF) as u16;
-                let bit = if xbtn == 2 { 16 } else { 8 };
-                MOUSE_BUTTONS_DOWN.fetch_and(!bit, Ordering::Relaxed);
-            }
-            _ => {}
+        let xbit = if (hook_struct.mouseData >> 16) & 0xFFFF == 2 {
+            16
+        } else {
+            8
+        };
+        let event = match msg {
+            WM_LBUTTONDOWN => Some((1, true)),
+            WM_LBUTTONUP => Some((1, false)),
+            WM_RBUTTONDOWN => Some((2, true)),
+            WM_RBUTTONUP => Some((2, false)),
+            WM_MBUTTONDOWN => Some((4, true)),
+            WM_MBUTTONUP => Some((4, false)),
+            WM_XBUTTONDOWN => Some((xbit, true)),
+            WM_XBUTTONUP => Some((xbit, false)),
+            _ => None,
+        };
+        if let Some((bit, is_down)) = event {
+            // The trapped branch below returns 1 for every button.
+            let kept = trap_state.phase != TrapPhase::Returning && is_trapped_now;
+            let (down, swallowed) = track_button(
+                MOUSE_BUTTONS_DOWN.load(Ordering::Relaxed),
+                SWALLOWED_BUTTONS.load(Ordering::Relaxed),
+                bit,
+                is_down,
+                kept,
+            );
+            SWALLOWED_BUTTONS.store(swallowed, Ordering::Relaxed);
+            MOUSE_BUTTONS_DOWN.store(down, Ordering::Relaxed);
         }
     }
 
@@ -2601,7 +2665,7 @@ unsafe fn abort_engage_perform(expected_gen: u32) -> bool {
     let accepted = try_apply_trap_event(TrapEvent::AbortEngage { expected_gen });
     if accepted {
         reset_dwell_and_drag_state();
-        MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+        clear_buttons_down();
         KEY_CTRL_DOWN.store(false, Ordering::Relaxed);
         KEY_ALT_DOWN.store(false, Ordering::Relaxed);
     }
@@ -3388,6 +3452,44 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait(since_return_ms: u64, drag_waiting: bool) -> ReturnWait {
+        ReturnWait {
+            since_return_ms,
+            drag_waiting,
+        }
+    }
+
+    #[test]
+    fn the_watchdog_keeps_a_swallowed_press_right_after_the_return() {
+        let (down, swallowed) = track_button(0, 0, 1, true, true);
+        // Windows never saw the press, so it reports the button as up.
+        assert_eq!(reconcile_buttons(down, swallowed, false, wait(0, false)), 1);
+        assert_eq!(
+            reconcile_buttons(down, swallowed, false, wait(1_999, false)),
+            1
+        );
+        // A lost release cannot block leaps for good.
+        assert_eq!(
+            reconcile_buttons(down, swallowed, false, wait(2_000, false)),
+            0
+        );
+    }
+
+    #[test]
+    fn a_drag_waiting_for_its_files_holds_the_press_for_up_to_a_minute() {
+        assert_eq!(reconcile_buttons(1, 1, false, wait(30_000, true)), 1);
+        assert_eq!(reconcile_buttons(1, 1, false, wait(60_000, true)), 0);
+    }
+
+    #[test]
+    fn a_seen_release_or_a_press_windows_saw_is_not_held() {
+        let (down, swallowed) = track_button(0, 0, 1, true, true);
+        assert_eq!(track_button(down, swallowed, 1, false, false), (0, 0));
+        // A press that reached Windows and reads as up is stale, as before.
+        let (down, swallowed) = track_button(down, swallowed, 1, true, false);
+        assert_eq!(reconcile_buttons(down, swallowed, false, wait(0, false)), 0);
+    }
 
     #[cfg(windows)]
     #[test]
