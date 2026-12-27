@@ -11,11 +11,11 @@ use crate::activity::End;
 #[cfg(test)]
 pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
-    decide_reconnect, finalize_reconnect_result, find_mdns_connect_match, is_auth_connect_error,
+    connect_candidates, decide_reconnect, finalize_reconnect_result, is_auth_connect_error,
     is_wifi_serial, mdns_connect_instance, merge_devices, parse_adb_devices,
-    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, wireless_endpoint,
-    DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
-    HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
+    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, stale_address,
+    wireless_endpoint, ConnectCandidate, DeviceInfo, MdnsService, ReconnectDecision,
+    ReconnectResult, ReconnectTarget, HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
 use crate::phone_link::server::VideoRefusal;
 use crate::secure_watch::{SessionWake, WakeOpts};
@@ -2961,10 +2961,85 @@ pub async fn reconnect_wireless(
 /// Longer than every wait inside a reconnect that works.
 const RECONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// No further address is tried this close to `RECONNECT_LIMIT`: running into it would lose
+/// what the earlier ones answered.
+const LAST_ATTEMPT_ROOM: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Tries the candidates until one works. `connect` is one attempt, `Ok` only when the address
+/// is connected and authorized. `rediscover` is asked once, when nothing was advertised.
+async fn connect_phone<C, CF, D, DF, R, RF>(
+    target: &ReconnectTarget,
+    candidates: Vec<ConnectCandidate>,
+    until: tokio::time::Instant,
+    connect: C,
+    disconnect: D,
+    rediscover: R,
+) -> ReconnectResult
+where
+    C: Fn(String, u16) -> CF,
+    CF: std::future::Future<Output = Result<(), String>>,
+    D: Fn(String) -> DF,
+    DF: std::future::Future<Output = ()>,
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = Vec<MdnsService>>,
+{
+    let mut queue = candidates;
+    let mut rediscover = (!queue.iter().any(|c| c.listed)).then_some(rediscover);
+    let mut tried: Vec<String> = Vec::new();
+    let mut disconnected = false;
+    // What to report when none works: a refusal before anything else.
+    let mut failed: Option<(ConnectCandidate, String)> = None;
+    loop {
+        let stale = stale_address(target, &queue);
+        for c in queue {
+            let address = c.address();
+            if tried.contains(&address) {
+                continue;
+            }
+            if !tried.is_empty() && tokio::time::Instant::now() >= until {
+                break;
+            }
+            if let Some(stale) = stale.as_ref().filter(|s| **s != address && !disconnected) {
+                disconnect(stale.clone()).await;
+                disconnected = true;
+            }
+            tried.push(address);
+            match connect(c.host.clone(), c.port).await {
+                Ok(()) => {
+                    return finalize_reconnect_result(Ok(()), c.host, c.port, c.hw_serial);
+                }
+                Err(err) => {
+                    let refused_before = failed
+                        .as_ref()
+                        .is_some_and(|(_, e)| is_auth_connect_error(e));
+                    if failed.is_none() || (!refused_before && is_auth_connect_error(&err)) {
+                        failed = Some((c, err));
+                    }
+                }
+            }
+        }
+        match rediscover.take() {
+            Some(ask) => queue = connect_candidates(target, &ask().await),
+            None => break,
+        }
+    }
+    match failed {
+        Some((c, err)) => finalize_reconnect_result(Err(err), c.host, c.port, c.hw_serial),
+        // Not reached: a decision to connect always has a candidate.
+        None => finalize_reconnect_result(
+            Err(String::new()),
+            target.host.clone(),
+            target.port,
+            target.hw_serial.clone(),
+        ),
+    }
+}
+
 async fn reconnect_wireless_now(
     app: AppHandle,
     target: ReconnectTarget,
 ) -> Result<ReconnectResult, String> {
+    let started = tokio::time::Instant::now();
     let (live_devices, mdns) = list_devices_with_mdns(&app).await?;
     match decide_reconnect(&target, &live_devices, &mdns) {
         ReconnectDecision::AlreadyConnected {
@@ -2980,106 +3055,48 @@ async fn reconnect_wireless_now(
             port,
             message: None,
         }),
-        ReconnectDecision::ConnectMdns {
-            host,
-            port,
-            mut hw_serial,
-            stale_serial,
-        } => {
-            if let Some(stale) = stale_serial {
-                if let Ok(cmd) = adb_cmd(&app).await {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        cmd.args(["disconnect", &stale]).output(),
-                    )
-                    .await;
-                }
-            }
-            let outcome = try_adb_connect(&app, &host, port).await.map(|_| ());
-            if outcome.is_ok() {
-                let endpoint = format!("{host}:{port}");
-                if is_endpoint_unauthorized(&app, &endpoint).await {
-                    return Ok(finalize_reconnect_result(
-                        Err("unauthorized".to_string()),
-                        host,
-                        port,
-                        hw_serial,
-                    ));
-                }
-                if hw_serial.is_none() {
-                    hw_serial = query_hw_serial_for_device(&app, &endpoint).await;
-                }
-            }
-            Ok(finalize_reconnect_result(outcome, host, port, hw_serial))
-        }
-        ReconnectDecision::TryStored { host, port } => {
-            let outcome = try_adb_connect(&app, &host, port).await.map(|_| ());
-            match outcome {
-                Ok(()) => {
-                    let endpoint = format!("{host}:{port}");
-                    if is_endpoint_unauthorized(&app, &endpoint).await {
-                        return Ok(finalize_reconnect_result(
-                            Err("unauthorized".to_string()),
-                            host,
-                            port,
-                            target.hw_serial,
-                        ));
+        ReconnectDecision::Connect { candidates } => {
+            let connect = |host: String, port: u16| {
+                let app = app.clone();
+                async move {
+                    try_adb_connect(&app, &host, port).await?;
+                    if is_endpoint_unauthorized(&app, &format!("{host}:{port}")).await {
+                        return Err("unauthorized".to_string());
                     }
-                    let hw = match target.hw_serial {
-                        Some(h) => Some(h),
-                        None => query_hw_serial_for_device(&app, &endpoint).await,
-                    };
-                    Ok(finalize_reconnect_result(Ok(()), host, port, hw))
+                    Ok(())
                 }
-                Err(err) => {
-                    if !is_auth_connect_error(&err) {
-                        if let Ok(fresh_mdns) = discover_wireless(app.clone()).await {
-                            if let Some(svc) = find_mdns_connect_match(&target, &fresh_mdns) {
-                                if svc.host != host || svc.port != port {
-                                    let stale = format!("{host}:{port}");
-                                    if let Ok(cmd) = adb_cmd(&app).await {
-                                        let _ = tokio::time::timeout(
-                                            std::time::Duration::from_secs(1),
-                                            cmd.args(["disconnect", &stale]).output(),
-                                        )
-                                        .await;
-                                    }
-                                    let retry = try_adb_connect(&app, &svc.host, svc.port)
-                                        .await
-                                        .map(|_| ());
-                                    let mut hw = svc.hw_serial.clone().or(target.hw_serial);
-                                    if retry.is_ok() {
-                                        let ep = format!("{}:{}", svc.host, svc.port);
-                                        if is_endpoint_unauthorized(&app, &ep).await {
-                                            return Ok(finalize_reconnect_result(
-                                                Err("unauthorized".to_string()),
-                                                svc.host.clone(),
-                                                svc.port,
-                                                hw,
-                                            ));
-                                        }
-                                        if hw.is_none() {
-                                            hw = query_hw_serial_for_device(&app, &ep).await;
-                                        }
-                                    }
-                                    return Ok(finalize_reconnect_result(
-                                        retry,
-                                        svc.host.clone(),
-                                        svc.port,
-                                        hw,
-                                    ));
-                                }
-                            }
-                        }
+            };
+            let disconnect = |stale: String| {
+                let app = app.clone();
+                async move {
+                    if let Ok(cmd) = adb_cmd(&app).await {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            cmd.args(["disconnect", &stale]).output(),
+                        )
+                        .await;
                     }
-                    Ok(finalize_reconnect_result(
-                        Err(err),
-                        host,
-                        port,
-                        target.hw_serial,
-                    ))
+                }
+            };
+            let rediscover = || async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    discover_wireless(app.clone()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+            };
+            let until = started + RECONNECT_LIMIT - LAST_ATTEMPT_ROOM;
+            let mut result =
+                connect_phone(&target, candidates, until, connect, disconnect, rediscover).await;
+            if result.hw_serial.is_none() {
+                if let Some(ref serial) = result.serial {
+                    result.hw_serial = query_hw_serial_for_device(&app, serial).await;
                 }
             }
+            Ok(result)
         }
         decision @ (ReconnectDecision::NeedsRepair { .. } | ReconnectDecision::Unreachable) => {
             let (status, message) = match decision {
@@ -6589,5 +6606,172 @@ com.example.launcher/com.example.launcher.HomeActivity
             unexpected_exit_summary(&blocked, None),
             INPUT_BLOCKED_GUIDANCE
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_loop_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const REFUSED: &str = "failed to authenticate";
+    const DEAD: &str = "cannot connect";
+
+    fn saved(port: u16) -> ReconnectTarget {
+        ReconnectTarget {
+            hw_serial: Some("HW1".into()),
+            host: "192.0.2.10".into(),
+            port,
+        }
+    }
+
+    fn listed(ports: &[u16]) -> Vec<MdnsService> {
+        let lines: String = ports
+            .iter()
+            .enumerate()
+            .map(|(i, port)| {
+                format!("adb-HW1-abc12{i}\t_adb-tls-connect._tcp\t192.0.2.10:{port}\n")
+            })
+            .collect();
+        parse_mdns_services(&lines)
+    }
+
+    /// The result, and every adb step taken. Ports not in `answers` are dead.
+    async fn run(
+        saved_port: u16,
+        first: &[u16],
+        later: &[u16],
+        answers: &[(u16, Result<(), &str>)],
+        room: Duration,
+    ) -> (ReconnectResult, Vec<String>) {
+        let target = saved(saved_port);
+        let steps = Mutex::new(Vec::new());
+        let note = |step: String| steps.lock().unwrap().push(step);
+        let result = connect_phone(
+            &target,
+            connect_candidates(&target, &listed(first)),
+            tokio::time::Instant::now() + room,
+            |_, port| {
+                note(format!("connect {port}"));
+                let answer = answers
+                    .iter()
+                    .find(|(p, _)| *p == port)
+                    .map_or(Err(DEAD), |(_, a)| *a);
+                std::future::ready(answer.map_err(String::from))
+            },
+            |stale| {
+                note(format!("disconnect {stale}"));
+                std::future::ready(())
+            },
+            || std::future::ready(listed(later)),
+        )
+        .await;
+        (result, steps.into_inner().unwrap())
+    }
+
+    const ROOM: Duration = Duration::from_secs(30);
+
+    #[tokio::test]
+    async fn a_dead_entry_first_does_not_hide_the_working_one() {
+        // Saved is the working one.
+        let (result, steps) = run(2, &[1, 2], &[], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.status, "reconnected");
+        assert_eq!(result.serial.as_deref(), Some("192.0.2.10:2"));
+        assert_eq!(steps, ["connect 2"]);
+        // Saved is neither.
+        let (result, steps) = run(7, &[1, 2], &[], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("reconnected", Some(2))
+        );
+        assert_eq!(result.hw_serial.as_deref(), Some("HW1"));
+        assert_eq!(steps, ["disconnect 192.0.2.10:7", "connect 1", "connect 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_dead_entry_second_is_never_tried() {
+        let (result, steps) = run(7, &[1, 2], &[], &[(1, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(1));
+        assert_eq!(steps, ["disconnect 192.0.2.10:7", "connect 1"]);
+    }
+
+    #[tokio::test]
+    async fn all_dead_is_unreachable_after_trying_the_saved_address_too() {
+        let (result, steps) = run(7, &[1, 2], &[], &[], ROOM).await;
+        assert_eq!(result.status, "unreachable");
+        assert_eq!(result.serial, None);
+        assert_eq!(
+            steps,
+            [
+                "disconnect 192.0.2.10:7",
+                "connect 1",
+                "connect 2",
+                "connect 7"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_saved_address_is_never_disconnected() {
+        let (_, steps) = run(2, &[1, 2], &[], &[], ROOM).await;
+        assert_eq!(steps, ["connect 2", "connect 1"]);
+    }
+
+    #[tokio::test]
+    async fn one_refused_and_one_working_reconnects() {
+        let answers = [(1, Err(REFUSED)), (2, Ok(()))];
+        let (result, _) = run(1, &[1, 2], &[], &answers, ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("reconnected", Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn one_refused_and_one_dead_needs_repair() {
+        for (port, other) in [(1, 2), (2, 1)] {
+            let (result, steps) = run(other, &[1, 2], &[], &[(port, Err(REFUSED))], ROOM).await;
+            assert_eq!(result.status, "needs_repair");
+            assert_eq!(result.port, Some(port));
+            assert_eq!(steps.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_saved_address_is_looked_up_again() {
+        let (result, steps) = run(7, &[], &[7, 2], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(2));
+        // The saved address is listed by now: tried once, and not disconnected.
+        assert_eq!(steps, ["connect 7", "connect 2"]);
+
+        let (result, steps) = run(7, &[], &[1, 2], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(2));
+        assert_eq!(
+            steps,
+            [
+                "connect 7",
+                "disconnect 192.0.2.10:7",
+                "connect 1",
+                "connect 2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stands_after_the_second_discovery() {
+        let (result, _) = run(7, &[], &[2], &[(7, Err(REFUSED))], ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("needs_repair", Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_new_address_is_tried_when_time_is_up() {
+        let answers = [(1, Err(REFUSED)), (2, Ok(()))];
+        let (result, steps) = run(1, &[1, 2], &[], &answers, Duration::ZERO).await;
+        assert_eq!(result.status, "needs_repair");
+        assert_eq!(steps, ["connect 1"]);
     }
 }

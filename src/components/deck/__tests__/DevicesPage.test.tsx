@@ -169,6 +169,23 @@ describe("the four states", () => {
     expect(onOpenPhone).toHaveBeenCalledWith("companion-abc");
   });
 
+  it("a dead adb entry does not hide the Companion, whichever address is selected", async () => {
+    const address = "192.0.2.10:5555";
+    const dead: DeviceInfo = {
+      serial: address,
+      hw_serial: null,
+      state: "offline",
+      model: null,
+      product: null,
+      transports: { usb: null, wifi: address },
+    };
+    for (const selectedSerial of [address, "companion-abc", "HW1"]) {
+      await page({ devices: [dead, overLink()], savedDevices: [savedPhone], selectedSerial });
+      expect(cards(), selectedSerial).toEqual(["Show screen", "Camera"]);
+      expect(region("Companion")!.textContent).toContain("Connected");
+    }
+  });
+
   it("never paired for debugging: Show how opens the pairing dialog", async () => {
     await page({ devices: [overLink({}, { hw_serial: null })] });
     await press("Show how");

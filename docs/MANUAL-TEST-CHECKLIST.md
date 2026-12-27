@@ -230,3 +230,4 @@ Not tested with a real phone.
 - [ ] **Audio only** started on the Devices page shows as running on the Phone tab, and the other way round
 - [ ] Recent activity shows this phone's entries, also for a phone never paired for debugging
 - [ ] Keyboard only through the list and the page; Windows text size 150 %; narrowest window
+- [ ] After Wireless debugging was off and on again, the phone is back by itself within about a minute (an old address in adb's list does not appear every time; the unit tests cover it)

@@ -69,21 +69,31 @@ pub enum ReconnectDecision {
         host: Option<String>,
         port: Option<u16>,
     },
-    ConnectMdns {
-        host: String,
-        port: u16,
-        hw_serial: Option<String>,
-        stale_serial: Option<String>,
-    },
-    TryStored {
-        host: String,
-        port: u16,
+    /// Addresses to try in order until one works; never empty.
+    Connect {
+        candidates: Vec<ConnectCandidate>,
     },
     /// Nothing to try: no live transport, no advertised service, no stored endpoint.
     Unreachable,
     NeedsRepair {
         message: String,
     },
+}
+
+/// One address that may be the target phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectCandidate {
+    pub host: String,
+    pub port: u16,
+    pub hw_serial: Option<String>,
+    /// Advertised now; otherwise only the saved address.
+    pub listed: bool,
+}
+
+impl ConnectCandidate {
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,11 +221,17 @@ pub fn parse_adb_devices(text: &str) -> Vec<DeviceInfo> {
         {
             continue;
         }
-        let mut it = line.split_whitespace();
-        let serial = match it.next() {
-            Some(s) => s.to_string(),
-            None => continue,
+        // A service name can hold a space, as in "adb-X-y (2)._adb-tls-connect._tcp".
+        let named = line.find(SVC_CONNECT).map(|at| {
+            let end = at + SVC_CONNECT.len();
+            end + usize::from(line[end..].starts_with('.'))
+        });
+        let (serial, tail) = match named {
+            Some(end) => line.split_at(end),
+            None => line.split_once(char::is_whitespace).unwrap_or((line, "")),
         };
+        let serial = serial.to_string();
+        let mut it = tail.split_whitespace();
         let mut state = match it.next() {
             Some(s) => s.to_string(),
             None => continue,
@@ -511,28 +527,54 @@ pub fn is_auth_connect_error(msg: &str) -> bool {
         || low.contains("rejected")
 }
 
-/// Find the best `_adb-tls-connect._tcp` mDNS entry matching a target device.
-pub fn find_mdns_connect_match<'a>(
-    target: &ReconnectTarget,
-    mdns: &'a [MdnsService],
-) -> Option<&'a MdnsService> {
-    if let Some(ref hw) = target.hw_serial {
-        if let Some(svc) = mdns
-            .iter()
-            .find(|s| s.service_type == SVC_CONNECT && s.hw_serial.as_deref() == Some(hw.as_str()))
-        {
-            return Some(svc);
+/// Every address that may be the target phone, in the order to try them: the advertised ones
+/// (the saved one first), then the saved one. One phone can be advertised more than once, with
+/// only one of its ports open, and nothing but connecting tells which.
+pub fn connect_candidates(target: &ReconnectTarget, mdns: &[MdnsService]) -> Vec<ConnectCandidate> {
+    let saved = (!target.host.is_empty() && target.port > 0).then(|| ConnectCandidate {
+        host: target.host.clone(),
+        port: target.port,
+        hw_serial: target.hw_serial.clone(),
+        listed: false,
+    });
+    let mut found: Vec<ConnectCandidate> = Vec::new();
+    for s in mdns {
+        let same_phone = match target.hw_serial {
+            Some(_) => s.hw_serial == target.hw_serial,
+            None => !target.host.is_empty() && s.host == target.host,
+        };
+        if s.service_type != SVC_CONNECT || !same_phone {
+            continue;
+        }
+        if found.iter().any(|c| c.host == s.host && c.port == s.port) {
+            continue;
+        }
+        found.push(ConnectCandidate {
+            host: s.host.clone(),
+            port: s.port,
+            hw_serial: s.hw_serial.clone().or_else(|| target.hw_serial.clone()),
+            listed: true,
+        });
+    }
+    if let Some(saved) = saved {
+        match found.iter().position(|c| c.address() == saved.address()) {
+            Some(at) => found[..=at].rotate_right(1),
+            None => found.push(saved),
         }
     }
-    if target.hw_serial.is_none() && !target.host.is_empty() {
-        if let Some(svc) = mdns
-            .iter()
-            .find(|s| s.service_type == SVC_CONNECT && s.host == target.host)
-        {
-            return Some(svc);
-        }
+    found
+}
+
+/// The saved address, when nothing advertises it: it may be disconnected while another one is
+/// connected.
+pub fn stale_address(target: &ReconnectTarget, candidates: &[ConnectCandidate]) -> Option<String> {
+    if target.host.is_empty() || target.port == 0 {
+        return None;
     }
-    None
+    let saved = format!("{}:{}", target.host, target.port);
+    let listed = |c: &ConnectCandidate| c.listed && c.address() == saved;
+    let other = candidates.iter().any(|c| c.listed);
+    (other && !candidates.iter().any(listed)).then_some(saved)
 }
 
 /// Decide how to reconnect a saved Wi-Fi device given current live devices and mDNS.
@@ -574,7 +616,23 @@ pub fn decide_reconnect(
         if dev.state == "device" {
             // Live under any name: connecting again would only add a second transport.
             if let Some(ref wifi) = dev.transports.wifi {
-                let (host, port) = wireless_endpoint(wifi, mdns).unzip();
+                // A phone can be advertised at two ports: the saved one stays when it is one.
+                // Only for a name that is not advertised itself: its own entry says its port.
+                let unlisted_name = mdns_connect_instance(wifi).is_some_and(|instance| {
+                    !mdns
+                        .iter()
+                        .any(|s| s.service_type == SVC_CONNECT && s.name == instance)
+                });
+                let kept = unlisted_name
+                    && connect_candidates(target, mdns)
+                        .iter()
+                        .any(|c| c.listed && c.host == target.host && c.port == target.port);
+                let (host, port) = if kept {
+                    Some((target.host.clone(), target.port))
+                } else {
+                    wireless_endpoint(wifi, mdns)
+                }
+                .unzip();
                 return ReconnectDecision::AlreadyConnected {
                     serial: dev.serial.clone(),
                     hw_serial: dev.hw_serial.clone(),
@@ -589,25 +647,12 @@ pub fn decide_reconnect(
         }
     }
 
-    if let Some(svc) = find_mdns_connect_match(target, mdns) {
-        let new_ep = format!("{}:{}", svc.host, svc.port);
-        let stale_serial = stored_serial.filter(|s| s != &new_ep);
-        return ReconnectDecision::ConnectMdns {
-            host: svc.host.clone(),
-            port: svc.port,
-            hw_serial: svc.hw_serial.clone().or_else(|| target.hw_serial.clone()),
-            stale_serial,
-        };
+    let candidates = connect_candidates(target, mdns);
+    if candidates.is_empty() {
+        ReconnectDecision::Unreachable
+    } else {
+        ReconnectDecision::Connect { candidates }
     }
-
-    if !target.host.is_empty() && target.port > 0 {
-        return ReconnectDecision::TryStored {
-            host: target.host.clone(),
-            port: target.port,
-        };
-    }
-
-    ReconnectDecision::Unreachable
 }
 
 /// Convert a connect attempt outcome into the IPC `ReconnectResult`.
@@ -870,11 +915,11 @@ USBONLY999             unauthorized transport_id:4
         let decision = decide_reconnect(&target, &[], &mdns);
         assert_eq!(
             decision,
-            ReconnectDecision::ConnectMdns {
-                host: "192.168.1.175".into(),
-                port: 46391,
-                hw_serial: Some("100000000A000001".into()),
-                stale_serial: Some("192.168.1.175:40921".into()),
+            ReconnectDecision::Connect {
+                candidates: vec![
+                    candidate("192.168.1.175", 46391, "100000000A000001", true),
+                    candidate("192.168.1.175", 40921, "100000000A000001", false),
+                ]
             }
         );
 
@@ -902,11 +947,11 @@ USBONLY999             unauthorized transport_id:4
         let decision = decide_reconnect(&target, &[], &mdns);
         assert_eq!(
             decision,
-            ReconnectDecision::ConnectMdns {
-                host: "192.168.1.88".into(),
-                port: 41234,
-                hw_serial: Some("100000000A000001".into()),
-                stale_serial: Some("192.168.1.175:40921".into()),
+            ReconnectDecision::Connect {
+                candidates: vec![
+                    candidate("192.168.1.88", 41234, "100000000A000001", true),
+                    candidate("192.168.1.175", 40921, "100000000A000001", false),
+                ]
             }
         );
     }
@@ -921,9 +966,8 @@ USBONLY999             unauthorized transport_id:4
         let decision = decide_reconnect(&target, &[], &[]);
         assert_eq!(
             decision,
-            ReconnectDecision::TryStored {
-                host: "192.168.1.175".into(),
-                port: 40921,
+            ReconnectDecision::Connect {
+                candidates: vec![candidate("192.168.1.175", 40921, "100000000A000001", false)]
             }
         );
 
@@ -970,6 +1014,112 @@ USBONLY999             unauthorized transport_id:4
         ] {
             let res = finalize_reconnect_result(Err(err.into()), "10.0.0.2".into(), 5555, None);
             assert_eq!(res.status, "unreachable", "{err}");
+        }
+    }
+
+    fn candidate(host: &str, port: u16, hw: &str, listed: bool) -> ConnectCandidate {
+        ConnectCandidate {
+            host: host.into(),
+            port,
+            hw_serial: Some(hw.into()),
+            listed,
+        }
+    }
+
+    fn phone(hw: Option<&str>, port: u16) -> ReconnectTarget {
+        ReconnectTarget {
+            hw_serial: hw.map(String::from),
+            host: "192.0.2.10".into(),
+            port,
+        }
+    }
+
+    /// One phone under two instance names, and a second phone.
+    fn two_entries(first: u16, second: u16) -> Vec<MdnsService> {
+        parse_mdns_services(&format!(
+            "adb-HW9-zzz999\t_adb-tls-connect._tcp\t192.0.2.20:30009\n\
+             adb-HW1-abc123 (2)\t_adb-tls-connect._tcp\t192.0.2.10:{first}\n\
+             adb-HW1-abc123\t_adb-tls-connect._tcp\t192.0.2.10:{second}\n"
+        ))
+    }
+
+    fn addresses(candidates: &[ConnectCandidate]) -> Vec<String> {
+        candidates.iter().map(ConnectCandidate::address).collect()
+    }
+
+    #[test]
+    fn every_entry_of_the_phone_is_a_candidate_and_no_other_phone() {
+        // The saved port is listed: first, whatever its place in the list.
+        for hw in [Some("HW1"), None] {
+            let found = connect_candidates(&phone(hw, 30002), &two_entries(30001, 30002));
+            assert_eq!(
+                addresses(&found),
+                ["192.0.2.10:30002", "192.0.2.10:30001"],
+                "{hw:?}"
+            );
+            assert_eq!(stale_address(&phone(hw, 30002), &found), None);
+        }
+    }
+
+    #[test]
+    fn a_saved_address_that_is_not_listed_is_the_last_candidate_and_stale() {
+        let target = phone(Some("HW1"), 30007);
+        let found = connect_candidates(&target, &two_entries(30001, 30002));
+        assert_eq!(
+            addresses(&found),
+            ["192.0.2.10:30001", "192.0.2.10:30002", "192.0.2.10:30007"]
+        );
+        assert_eq!(
+            stale_address(&target, &found).as_deref(),
+            Some("192.0.2.10:30007")
+        );
+    }
+
+    #[test]
+    fn an_address_listed_twice_is_one_candidate() {
+        let found = connect_candidates(&phone(Some("HW1"), 30001), &two_entries(30001, 30001));
+        assert_eq!(addresses(&found), ["192.0.2.10:30001"]);
+    }
+
+    #[test]
+    fn a_name_with_a_space_is_one_wireless_transport() {
+        let named = "adb-HW1-abc123 (2)._adb-tls-connect._tcp";
+        for line in [
+            format!("{named} device model:M transport_id:4\n"),
+            format!("{named}\tdevice\n"),
+        ] {
+            let listed = parse_adb_devices(&line);
+            assert_eq!(listed.len(), 1, "{line}");
+            assert_eq!(listed[0].serial, named);
+            assert_eq!(listed[0].state, "device");
+            assert_eq!(listed[0].transports.wifi.as_deref(), Some(named));
+        }
+        assert_eq!(
+            wireless_endpoint(named, &two_entries(30001, 30002)),
+            Some(("192.0.2.10".into(), 30001))
+        );
+    }
+
+    #[test]
+    fn a_named_live_phone_reports_the_saved_port_when_it_is_listed() {
+        let live = parse_adb_devices(&format!("{NAMED} device\n"));
+        let mdns = two_entries(30001, 30002);
+        let merged = merge_devices(live, &HashMap::new(), &mdns).devices;
+        let port = |live: &[DeviceInfo], saved: u16| match decide_reconnect(
+            &phone(Some("HW1"), saved),
+            live,
+            &mdns,
+        ) {
+            ReconnectDecision::AlreadyConnected { port, .. } => port,
+            other => panic!("{other:?}"),
+        };
+        // An advertised name keeps its own entry's port.
+        assert_eq!(port(&merged, 30001), Some(30002));
+        // A name that is not advertised could be either entry.
+        let gone = parse_adb_devices("adb-HW1-old000._adb-tls-connect._tcp device\n");
+        let gone = merge_devices(gone, &HashMap::new(), &mdns).devices;
+        for saved in [30001, 30002] {
+            assert_eq!(port(&gone, saved), Some(saved));
         }
     }
 }

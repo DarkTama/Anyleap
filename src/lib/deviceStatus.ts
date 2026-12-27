@@ -661,6 +661,9 @@ export function resolveDeviceTarget(
     }
   }
 
+  // The key may be the address of a dead adb entry: take the one the phone list shows.
+  if (matchedSaved) matchedDev = matchConnected(matchedSaved, mergedLive) ?? matchedDev;
+
   const device = matchedDev ?? null;
   const saved = matchedSaved ?? null;
   // A saved phone reached only over the Companion keeps its adb address for adb actions.
