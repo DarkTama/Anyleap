@@ -906,16 +906,56 @@ impl PhoneLink {
         self.server()?.app_version(&device_id)
     }
 
+    /// The device id of the paired Companion behind such a serial.
+    pub(crate) fn device_of(&self, serial: &str) -> Option<String> {
+        match serial.strip_prefix(linking::SERIAL_PREFIX) {
+            Some(id) => Some(id.to_string()),
+            None => self.companion_for(serial).map(|c| c.device_id),
+        }
+    }
+
+    /// What a Companion says its version is, for a serial adb cannot reach. `None`: adb is
+    /// to be asked. `Some(None)`: the phone has not said.
+    pub(crate) fn version_without_adb(&self, serial: &str) -> Option<Option<(u32, String)>> {
+        self.no_adb(serial).then(|| self.companion_version(serial))
+    }
+
+    /// The key of a phone adb cannot be asked about. `None`: ask adb for its hardware serial.
+    pub(crate) fn identity_without_adb(&self, serial: &str) -> Option<String> {
+        if !self.no_adb(serial) {
+            return None;
+        }
+        Some(match self.device_of(serial) {
+            Some(device_id) => self.identity_for(&device_id),
+            None => serial.to_string(),
+        })
+    }
+
+    /// The one answer to "can adb not reach the phone behind `serial`?", the rule of the
+    /// window's `isLinkOnly`: a stand-in serial, or an entry adb does not have as `device`
+    /// (`unauthorized`, say) whose Companion is connected.
+    pub(crate) fn no_adb(&self, serial: &str) -> bool {
+        serial.starts_with(linking::SERIAL_PREFIX)
+            || self
+                .listed(serial)
+                .is_some_and(|d| d.state != "device" && d.companion.is_some_and(|c| c.connected))
+    }
+
     /// The paired Companion behind such a serial, connected or not.
     fn companion_for(&self, serial: &str) -> Option<CompanionInfo> {
+        self.listed(serial)?.companion
+    }
+
+    /// The device list's entry with a Companion that goes by this serial.
+    fn listed(&self, serial: &str) -> Option<DeviceInfo> {
         let phones = self.companion_phones();
         let merged = linking::merge_companions(self.live.lock().unwrap().adb.clone(), &phones);
-        merged.into_iter().find_map(|d| {
-            let known = [Some(&d.serial), d.hw_serial.as_ref()]
-                .into_iter()
-                .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
-                .any(|s| s.is_some_and(|s| s == serial));
-            d.companion.filter(|_| known)
+        merged.into_iter().find(|d| {
+            d.companion.is_some()
+                && [Some(&d.serial), d.hw_serial.as_ref()]
+                    .into_iter()
+                    .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
+                    .any(|s| s.is_some_and(|s| s == serial))
         })
     }
 

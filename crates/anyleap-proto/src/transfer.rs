@@ -93,12 +93,18 @@ pub enum FromPc {
     Cameras {},
     Camera {
         want: CameraWant,
+        /// The PC asks again by itself after a lost stream; a start by its user never does.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
     },
     CameraEnd {},
     /// The screen to look at (protocol `SCREEN_PROTO`), answered like `Camera`, and that the
     /// user closed its window on the PC.
     Screen {
         want: ScreenWant,
+        /// As on `Camera`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
     },
     ScreenEnd {},
 }
@@ -1401,13 +1407,44 @@ pub(crate) mod tests {
         },
     }
 
+    #[test]
+    fn the_retry_mark_is_optional_in_both_directions() {
+        let want = crate::video::tests::want();
+        let start = FromPc::Camera {
+            want: want.clone(),
+            retry: false,
+        };
+        let again = FromPc::Camera {
+            want: want.clone(),
+            retry: true,
+        };
+        // A start is written as before there was a mark, and is read back without one.
+        let old = serde_json::to_string(&start).unwrap();
+        assert!(!old.contains("retry"), "{old}");
+        assert_eq!(serde_json::from_str::<FromPc>(&old).unwrap(), start);
+        let screen = r#"{"kind":"screen","want":{"max_side":1600,"fps":60,"bit_rate":8000000}}"#;
+        assert!(matches!(
+            serde_json::from_str::<FromPc>(screen).unwrap(),
+            FromPc::Screen { retry: false, .. }
+        ));
+        // A phone from before the mark reads past it.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Camera { want: CameraWant },
+        }
+        let marked = serde_json::to_string(&again).unwrap();
+        let Before::Camera { want: read } = serde_json::from_str(&marked).unwrap();
+        assert_eq!(read, want);
+    }
+
     #[tokio::test]
     async fn an_older_phone_refuses_the_camera_heads_and_stays_connected() {
         let p = pair().await;
         let want = crate::video::tests::want();
         for head in [
             FromPc::Cameras {},
-            FromPc::Camera { want },
+            FromPc::Camera { want, retry: true },
             FromPc::CameraEnd {},
             FromPc::Screen {
                 want: crate::video::ScreenWant {
@@ -1415,6 +1452,7 @@ pub(crate) mod tests {
                     fps: 60,
                     bit_rate: 8_000_000,
                 },
+                retry: true,
             },
             FromPc::ScreenEnd {},
         ] {

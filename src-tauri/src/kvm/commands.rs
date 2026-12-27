@@ -1274,8 +1274,13 @@ where
             }
         }
         TransferEvent::CursorFile { role, name, data } => {
-            let _ =
-                super::cursor_scheme::store_remote_cursor_file(&staging_root, &role, &name, &data);
+            let _ = super::cursor_scheme::receive_remote_cursor_file(
+                &staging_root,
+                &role,
+                &name,
+                &data,
+                super::dragdrop::pointer_scheme_enabled(),
+            );
         }
         _ => {}
     }
@@ -4869,6 +4874,9 @@ mod tests {
 
     #[test]
     fn late_clean_up_spares_the_next_link() {
+        let _one = super::super::cursor_scheme::CACHE_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = crate::test_dir::TempDir::new("anyleap-cmd-next-link");
         let root = tmp.path();
         let cursors = || -> Vec<std::path::PathBuf> {

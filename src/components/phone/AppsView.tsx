@@ -19,9 +19,10 @@ import {
 import {
   COMPANION_NAMES_NOTE,
   NO_ADB_OPEN,
-  isCompanionOnly,
 } from "@/lib/appIcons";
 import { useAppIcon } from "./useAppIcon";
+import { isLinkOnly } from "@/lib/deviceStatus";
+import { useAppStore } from "@/store/useAppStore";
 import { describeOpenApp } from "@/lib/openApp";
 import { logActivity } from "@/stores/activityStore";
 import type { PhoneApp } from "@/types/phone";
@@ -59,7 +60,7 @@ interface AppsViewProps {
 }
 
 export function AppsView({ serial }: AppsViewProps) {
-  const noAdb = isCompanionOnly(serial);
+  const noAdb = useAppStore((s) => isLinkOnly(serial, s.devices));
   // The Companion connecting (or its photo mode changing) is told by this event: icons that
   // were missed are asked for again.
   const [iconRetry, setIconRetry] = useState(0);

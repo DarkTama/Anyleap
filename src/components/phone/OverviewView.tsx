@@ -24,7 +24,7 @@ import { CompanionInstallCard } from "./CompanionInstallCard";
 import { useAudioOnly } from "./useAudioOnly";
 import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
-import { isCompanionSerial } from "@/lib/deviceStatus";
+import { isLinkOnly } from "@/lib/deviceStatus";
 import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
 
 interface OverviewViewProps {
@@ -135,7 +135,7 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
   const isStale = usePhoneHubStore((s) => Boolean(s.staleBySerial[serial]));
 
   // SPEC-35: without adb there is nothing to mirror.
-  const noAdb = isCompanionSerial(serial);
+  const noAdb = useAppStore((s) => isLinkOnly(serial, s.devices));
 
   const sessions = useAppStore((s) => s.sessions);
   const companion = useAppStore((s) => s.devices.find((d) => d.serial === serial)?.companion);

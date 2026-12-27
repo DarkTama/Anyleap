@@ -12,6 +12,7 @@ pub mod scrcpy_stream;
 mod win11;
 
 use serde::Serialize;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
 
 use crate::commands::CameraSettings;
@@ -269,6 +270,84 @@ pub fn retry_wait(attempt: usize, since_loss: u64, busy: bool) -> Option<u64> {
             .filter(|&l| busy && l > 0)?;
         Some(left.min(10))
     })
+}
+
+/// What ends a link session once the retries are used up; `None`: it stays for Stop.
+fn retries_over(busy: bool) -> Option<&'static str> {
+    busy.then(|| VideoRefusal::Busy.message())
+}
+
+/// What a link session does when its retries are used up.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutOfRetries {
+    /// Why the session ends; `None`: it stays for Stop.
+    pub final_text: Option<&'static str>,
+    pub why: &'static str,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn out_of_retries(busy: bool) -> OutOfRetries {
+    // The camera another app keeps ends the session (SPEC-42); a lost link waits for Stop.
+    let final_text = retries_over(busy);
+    OutOfRetries {
+        final_text,
+        why: final_text.unwrap_or("Phone camera disconnected and did not reconnect"),
+    }
+}
+
+/// The reason a session whose pictures are over ends by itself; `None`: it waits for Stop.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn ends_itself(final_text: Option<&'static str>, stopped: bool) -> Option<&'static str> {
+    final_text.filter(|_| !stopped)
+}
+
+/// Whether two serials name one phone; `device_of` gives the Companion behind a serial.
+pub fn same_phone(a: &str, b: &str, device_of: impl Fn(&str) -> Option<String>) -> bool {
+    a == b || device_of(a).is_some_and(|id| device_of(b) == Some(id))
+}
+
+/// `same_phone` with the paired phones of this PC.
+pub(crate) fn is_same_phone(app: &AppHandle, a: &str, b: &str) -> bool {
+    same_phone(a, b, |serial| {
+        let link = crate::phone_link::state(app).ok()?;
+        link.device_of(serial)
+    })
+}
+
+/// The loss of a link camera stream that no new one has made good yet.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+#[derive(Default)]
+pub struct Loss(Option<Instant>);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Loss {
+    pub fn lost(&mut self) {
+        self.0.get_or_insert_with(Instant::now);
+    }
+
+    pub fn made_good(&mut self) {
+        self.0 = None;
+    }
+
+    /// Seconds since it, which counts as now if nothing was noted.
+    pub fn seconds(&mut self) -> u64 {
+        self.0.get_or_insert_with(Instant::now).elapsed().as_secs()
+    }
+
+    /// Whether the next request is the PC asking again by itself.
+    pub fn marks_retry(&self, had_picture: bool) -> bool {
+        had_picture && self.0.is_some()
+    }
+}
+
+/// The serial of the live camera that a shortcut sent for `serial` belongs to.
+pub fn shortcut_camera(
+    live: Option<String>,
+    serial: &str,
+    device_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    live.filter(|camera| same_phone(camera, serial, device_of))
 }
 
 /// Where a live session takes its pictures from.
@@ -686,5 +765,55 @@ mod tests {
         assert_eq!(retry_wait(4, 37, true), Some(10));
         assert_eq!(retry_wait(5, 47, true), Some(8));
         assert_eq!(retry_wait(6, 55, true), None);
+    }
+
+    #[test]
+    fn a_camera_another_app_keeps_ends_the_session() {
+        let busy = out_of_retries(true);
+        assert_eq!(busy.final_text, Some(VideoRefusal::Busy.message()));
+        assert_eq!(ends_itself(busy.final_text, false), busy.final_text);
+        // The user pressed Stop meanwhile: that is what ends it.
+        assert_eq!(ends_itself(busy.final_text, true), None);
+        // A lost link stays as before: the user presses Stop.
+        let lost = out_of_retries(false);
+        assert_eq!(ends_itself(lost.final_text, false), None);
+    }
+
+    #[test]
+    fn one_phone_is_known_by_its_adb_serial_and_its_companion_one() {
+        let device = |serial: &str| match serial {
+            "USB1" | "companion-d1" => Some("d1".to_string()),
+            "USB2" => Some("d2".to_string()),
+            _ => None,
+        };
+        assert!(same_phone("companion-d1", "USB1", device));
+        assert!(same_phone("SER9", "SER9", device));
+        assert!(!same_phone("companion-d1", "USB2", device));
+        assert!(!same_phone("SER8", "SER9", device));
+    }
+
+    #[test]
+    fn only_asking_again_after_a_picture_is_marked_as_a_retry() {
+        let mut loss = Loss::default();
+        assert!(!loss.marks_retry(false), "the user's start");
+        // Failed before any picture: the phone may never have had the user's request.
+        loss.lost();
+        assert!(!loss.marks_retry(false));
+        assert!(loss.marks_retry(true));
+        loss.made_good();
+        assert!(!loss.marks_retry(true), "a new setting while it streams");
+    }
+
+    #[test]
+    fn a_shortcut_finds_the_camera_under_the_phones_other_serial() {
+        let device = |serial: &str| match serial {
+            "USB1" | "companion-d1" => Some("d1".to_string()),
+            "USB2" => Some("d2".to_string()),
+            _ => None,
+        };
+        let live = || Some("companion-d1".to_string());
+        assert_eq!(shortcut_camera(live(), "USB1", device), live());
+        assert_eq!(shortcut_camera(live(), "USB2", device), None);
+        assert_eq!(shortcut_camera(None, "USB1", device), None);
     }
 }

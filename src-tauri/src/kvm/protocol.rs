@@ -94,14 +94,14 @@ pub enum KvmPacket {
         computer_id: String,
         name: String,
         pin: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "received_monitors")]
         monitors: Vec<MonitorDisplay>,
     },
     PairAck {
         accepted: bool,
         computer_id: String,
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "received_monitors")]
         monitors: Vec<MonitorDisplay>,
     },
     MouseButton {
@@ -139,10 +139,11 @@ pub enum KvmPacket {
     },
     /// Linked PC to its controller: its monitors changed during the link.
     MonitorsChanged {
+        #[serde(deserialize_with = "received_monitors")]
         monitors: Vec<MonitorDisplay>,
     },
     Seams {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "received_seams")]
         seams: Vec<LinkedSeam>,
     },
     ClipboardText {
@@ -229,6 +230,43 @@ pub enum KvmPacket {
         roles: Vec<String>,
     },
     // --- end SPEC-25a ---
+}
+
+// Monitor and seam lists of the other PC are cut and clamped here, the one place every
+// packet comes through, so that nothing later has to add up hostile numbers.
+const MAX_MONITORS: usize = 16;
+const MAX_SEAMS: usize = MAX_MONITORS * MAX_MONITORS;
+const MAX_COORD: i32 = 1_000_000;
+const MAX_SIZE: i32 = 100_000;
+
+fn coord(v: i32) -> i32 {
+    v.clamp(-MAX_COORD, MAX_COORD)
+}
+
+fn received_monitors<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<MonitorDisplay>, D::Error> {
+    let mut monitors = Vec::<MonitorDisplay>::deserialize(d)?;
+    monitors.truncate(MAX_MONITORS);
+    for m in &mut monitors {
+        (m.x, m.y) = (coord(m.x), coord(m.y));
+        m.width = m.width.clamp(0, MAX_SIZE);
+        m.height = m.height.clamp(0, MAX_SIZE);
+    }
+    Ok(monitors)
+}
+
+fn received_seams<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LinkedSeam>, D::Error> {
+    let mut seams = Vec::<LinkedSeam>::deserialize(d)?;
+    seams.truncate(MAX_SEAMS);
+    for s in &mut seams {
+        (s.start, s.end) = (coord(s.start), coord(s.end));
+        s.main_offset = coord(s.main_offset);
+        s.main_start = s.main_start.map(coord);
+        s.main_end = s.main_end.map(coord);
+        s.open = s.open.map(|open| open.map(coord));
+    }
+    Ok(seams)
 }
 
 fn default_drag_button() -> u8 {
@@ -979,5 +1017,87 @@ mod origin_unit_tests {
         let json = serde_json::to_string(&desk).unwrap();
         assert!(json.contains(r#""origin_unit":"desk""#));
         assert_eq!(serde_json::from_str::<TopologyConfig>(&json).unwrap(), desk);
+    }
+}
+
+#[cfg(test)]
+mod hostile_monitor_tests {
+    use super::*;
+
+    fn huge(n: usize) -> Vec<MonitorDisplay> {
+        (0..n)
+            .map(|i| MonitorDisplay {
+                id: i.to_string(),
+                device_name: String::new(),
+                x: i32::MAX,
+                y: i32::MIN,
+                width: i32::MAX,
+                height: i32::MAX,
+                is_primary: i == 0,
+                mm: None,
+            })
+            .collect()
+    }
+
+    fn received(packet: &KvmPacket) -> KvmPacket {
+        serde_json::from_slice(&serde_json::to_vec(packet).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_received_monitor_list_is_short_and_safe_to_add_up() {
+        let sent = [
+            KvmPacket::Pair {
+                computer_id: "a".into(),
+                name: "a".into(),
+                pin: String::new(),
+                monitors: huge(5000),
+            },
+            KvmPacket::PairAck {
+                accepted: true,
+                computer_id: "a".into(),
+                name: "a".into(),
+                monitors: huge(5000),
+            },
+            KvmPacket::MonitorsChanged {
+                monitors: huge(5000),
+            },
+        ];
+        for packet in &sent {
+            let (KvmPacket::Pair { monitors, .. }
+            | KvmPacket::PairAck { monitors, .. }
+            | KvmPacket::MonitorsChanged { monitors }) = received(packet)
+            else {
+                panic!("another packet");
+            };
+            assert_eq!(monitors.len(), 16);
+            let union = crate::kvm::input_logic::union_rect(&monitors);
+            let origin = Point {
+                x: union.width,
+                y: 0,
+            };
+            crate::kvm::input_logic::compute_seams(&monitors, &monitors, origin);
+        }
+    }
+
+    #[test]
+    fn a_received_seam_list_is_bounded_and_safe_to_add_up() {
+        let seam = LinkedSeam {
+            linked_monitor_id: "a".into(),
+            side: "left".into(),
+            start: i32::MIN,
+            end: i32::MAX,
+            main_monitor_id: "b".into(),
+            main_offset: i32::MAX,
+            main_start: None,
+            main_end: None,
+            open: Some([i32::MIN, i32::MAX]),
+        };
+        let KvmPacket::Seams { seams } = received(&KvmPacket::Seams {
+            seams: vec![seam; 5000],
+        }) else {
+            panic!("another packet");
+        };
+        assert_eq!(seams.len(), 256);
+        seams[0].along_px(seams[0].end);
     }
 }

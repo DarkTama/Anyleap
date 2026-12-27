@@ -65,7 +65,7 @@ Out of scope:
 
 - Controlled by `pointerScheme` (default `false`).
 - Once per link (and when toggled on while linked), the Main PC reads `HKCU\Control Panel\Cursors` cursor roles and their `.cur`/`.ani` file paths, sends `KvmPacket::CursorSchemeOffer { roles }`, and streams each cursor file as `StreamHeader::CursorFile { role, name, size }`.
-- The Linked PC caches received cursor files in staging (never writing to the Linked PC's registry).
+- The Linked PC caches received cursor files in staging (never writing to the Linked PC's registry), one file per role. With its own setting off it writes none and holds them in memory until it is on. What an earlier run left is removed at start-up.
 - While the remote cursor is entered on the Linked PC (`CursorEnter` active), Linked PC applies the received cursors via `SetSystemCursor(LoadCursorFromFileW(...), OCR_*)`.
 - On cursor return, `EmergencyRelease` / `ReleaseAll`, disconnect/unlink, or crash recovery, Linked PC restores default cursors via `SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE)`.
 

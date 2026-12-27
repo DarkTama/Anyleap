@@ -126,6 +126,9 @@ export function ReadyCards(props: ReadyCardsProps) {
   return (
     <section className="space-y-2" aria-label="Ready to use">
       <h3 className={HEADING}>Ready to use</h3>
+      {offers.ready.some((c) => c.state === "connect") && (
+        <p className={NOTE}>Mirror, Flex and High fidelity connect to the phone first.</p>
+      )}
       {error && (
         <p role="alert" className="text-xs text-status-danger">
           {error}

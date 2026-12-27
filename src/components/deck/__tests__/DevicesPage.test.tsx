@@ -20,6 +20,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { StudioDeck } from "@/components/deck/StudioDeck";
+import { launchSelected } from "@/components/deck/launch";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { useActivityStore } from "@/stores/activityStore";
@@ -181,7 +182,7 @@ describe("the four states", () => {
     };
     for (const selectedSerial of [address, "companion-abc", "HW1"]) {
       await page({ devices: [dead, overLink()], savedDevices: [savedPhone], selectedSerial });
-      expect(cards(), selectedSerial).toEqual(["Show screen", "Camera"]);
+      expect(cards(), selectedSerial).toEqual(["Show screen", "Camera", "Mirror", "Flex", "High fidelity"]);
       expect(region("Companion")!.textContent).toContain("Connected");
     }
   });
@@ -195,11 +196,11 @@ describe("the four states", () => {
   it("no path", async () => {
     answers.reconnect_wireless = { status: "unreachable" };
     await page({ savedDevices: [savedPhone] });
-    expect(region("Ready to use")).toBeNull();
+    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
     expect(main().textContent).toContain("Not connected");
     expect(main().querySelector("h2")!.textContent).toBe("Saved Phone");
     expect(buttons()).not.toContain("Open Phone");
-    expect(buttons(list())).toEqual(["Saved Phone", "Rename Saved Phone", "Add a phone"]);
+    expect(buttons(list())).toEqual(["Saved Phone", "Rename Saved Phone", "Start Flex", "Add a phone"]);
     await press("Try now");
     expect(calls.map(([c]) => c)).toContain("reconnect_wireless");
   });
@@ -334,7 +335,7 @@ describe("starting and stopping", () => {
       savedDevices: [savedPhone],
       sessions: [{ id: "s1", serial: "192.0.2.10:5555", mode: "display", pid: 1, started_at: 0 }],
     });
-    expect(cards()).toEqual(["Mirror"]);
+    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
     expect(buttons(region("Ready to use")!)).toContain("Stop Mirror");
   });
 
@@ -361,6 +362,21 @@ describe("camera start from the list", () => {
     expect(starts()).toBe(1);
     await press("Model B", list());
     expect(starts()).toBe(1);
+  });
+  it("does not ask again by itself when the phone goes and comes back", async () => {
+    answers.list_device_cameras = [];
+    // Over at once: nothing keeps running, as after Stop on the phone.
+    answers.start_camera_mirror = { id: "c1", serial: "USB1", mode: "camera" };
+    const starts = () => calls.filter(([c]) => c === "start_camera_mirror").length;
+    await page({ devices: [USB], currentMode: "camera", selectedSerial: "USB1" });
+    await press("Start camera", list());
+    expect(starts()).toBe(1);
+    await act(async () => useAppStore.setState({ devices: [], sessions: [] }));
+    await act(async () => useAppStore.setState({ devices: [USB] }));
+    expect(starts()).toBe(1);
+    // A click still starts.
+    await press("Start camera", list());
+    expect(starts()).toBe(2);
   });
 });
 
@@ -404,21 +420,150 @@ describe("recent activity", () => {
     });
     useActivityStore.setState({
       activities: [
-        at(1, "Other phone", "HW9"),
+        at(1, "Failed on the other phone", "HW9"),
         at(2, "Failed to start mirror", "HW1"),
         at(3, "Mirrored", "companion-abc"),
         at(4, "Sent a file", "abc"),
         at(5, "Too old", "HW1"),
+        at(6, "Failed to start an older one", "HW1"),
       ],
     });
     await page({ devices: [overLink()] });
     const recent = region("Recent activity")!;
     expect(Array.from(recent.querySelectorAll("li")).map((li) => li.textContent)).toHaveLength(3);
     expect(recent.textContent).toContain("Sent a file");
-    expect(recent.textContent).not.toMatch(/Other phone|Too old/);
+    expect(recent.textContent).not.toMatch(/other phone|Too old/);
     expect(recent.querySelector('[aria-label="Failed"]')).not.toBeNull();
-    expect(recent.textContent).toContain("1 failed");
+    // Every failure of this phone, also one that is no longer among the three.
+    expect(recent.textContent).toContain("2 failed");
     await press("See all");
     expect(useAppStore.getState().timelineOpen).toBe(true);
   });
+});
+
+describe("start of a saved phone that is offline", () => {
+  const connected = {
+    status: "reconnected",
+    serial: "192.0.2.10:5555",
+    host: "192.0.2.10",
+    port: 5555,
+    hwSerial: "HW1",
+  };
+
+  it("connects once, then starts the chosen mode", async () => {
+    answers.reconnect_wireless = connected;
+    answers.start_mirror = { id: "s1", serial: "192.0.2.10:5555", mode: "display" };
+    await page({ savedDevices: [savedPhone] });
+    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
+    expect(region("Ready to use")!.textContent).toContain("connect to the phone first");
+    expect(buttons()).toContain("Try now");
+    await press("Start Mirror");
+    const names = calls.map(([c]) => c);
+    expect(names.filter((c) => c === "reconnect_wireless")).toHaveLength(1);
+    expect(names.indexOf("reconnect_wireless")).toBeLessThan(names.indexOf("start_mirror"));
+    expect(useAppStore.getState().currentMode).toBe("mirror");
+  });
+
+  it("shows why it could not connect and starts nothing", async () => {
+    answers.reconnect_wireless = { status: "unreachable" };
+    await page({ savedDevices: [savedPhone] });
+    await press("Start Flex");
+    expect(calls.map(([c]) => c)).not.toContain("start_mirror");
+    expect(useAppStore.getState().error).toBeTruthy();
+  });
+
+  it("is on the button in the list too", async () => {
+    answers.reconnect_wireless = connected;
+    answers.start_mirror = { id: "s1", serial: "192.0.2.10:5555", mode: "display" };
+    await page({ savedDevices: [savedPhone] });
+    await press("Start Flex", list());
+    const names = calls.map(([c]) => c);
+    expect(names.indexOf("reconnect_wireless")).toBeGreaterThanOrEqual(0);
+    expect(names.indexOf("reconnect_wireless")).toBeLessThan(names.indexOf("start_mirror"));
+  });
+});
+
+describe("an offline saved phone with nothing to start from the list", () => {
+  it("has Connect there, which only connects", async () => {
+    answers.reconnect_wireless = {
+      status: "reconnected",
+      serial: "192.0.2.10:5555",
+      hwSerial: "HW1",
+    };
+    await page({ savedDevices: [savedPhone], currentMode: "camera" });
+    await press("Connect", list());
+    const names = calls.map(([c]) => c);
+    expect(names).toContain("reconnect_wireless");
+    expect(names.filter((c) => c.startsWith("start_"))).toEqual([]);
+  });
+
+  it("selects the phone as it is pressed, and shows the reconnect icon", async () => {
+    // Still trying: nothing has come back yet.
+    answers.reconnect_wireless = new Promise(() => {});
+    const other = { ...savedPhone, id: "HW9", hw_serial: "HW9", label: "Other Phone" };
+    await page({ devices: [USB], savedDevices: [other], currentMode: "camera", selectedSerial: "USB1" });
+    const connect = Array.from(list().querySelectorAll("button")).find(
+      (b) => b.textContent === "Connect",
+    )!;
+    expect(connect.querySelector(".lucide-refresh-cw")).not.toBeNull();
+    await press("Connect", list());
+    expect(useAppStore.getState().selectedSerial).toBe("192.0.2.10:5555");
+  });
+});
+
+describe("a mode started from the command palette", () => {
+  const names = () => calls.map(([c]) => c);
+
+  it("connects a saved offline phone first", async () => {
+    answers.reconnect_wireless = {
+      status: "reconnected",
+      serial: "192.0.2.10:5555",
+      host: "192.0.2.10",
+      port: 5555,
+      hwSerial: "HW1",
+    };
+    answers.start_mirror = { id: "s1", serial: "192.0.2.10:5555", mode: "display" };
+    useAppStore.setState({ savedDevices: [savedPhone], selectedSerial: savedPhone.lastSerial });
+    await launchSelected("mirror");
+    expect(names().indexOf("reconnect_wireless")).toBeGreaterThanOrEqual(0);
+    expect(names().indexOf("reconnect_wireless")).toBeLessThan(names().indexOf("start_mirror"));
+  });
+
+  it("starts a phone that adb reaches at once", async () => {
+    answers.start_mirror = { id: "s1", serial: "USB1", mode: "display" };
+    useAppStore.setState({ devices: [USB], selectedSerial: "USB1" });
+    await launchSelected("flex");
+    expect(names()).toContain("start_mirror");
+    expect(names()).not.toContain("reconnect_wireless");
+  });
+});
+
+describe("Companion connected while USB says unauthorized", () => {
+  const waiting = overLink({}, {
+    serial: "USB1",
+    state: "unauthorized",
+    transports: { usb: "USB1", wifi: null },
+  });
+
+  it("opens the Phone tab, keeps the hint, and offers a camera without microphone", async () => {
+    answers.list_device_cameras = [];
+    await page({ devices: [waiting] });
+    expect(region("Debugging")!.textContent).toContain("Allow USB debugging");
+    await press("Open Phone");
+    expect(onOpenPhone).toHaveBeenCalledWith("USB1");
+    await press("Camera settings and preview");
+    expect(buttons()).toContain("Torch");
+    expect(buttons()).not.toContain("Mic");
+  });
+});
+
+it("counts only the failures the list shows", async () => {
+  useActivityStore.setState({
+    activities: [
+      { id: "1", kind: "mirror", title: "Failed to start mirror", deviceId: "HW9", at: 2 },
+      { id: "2", kind: "mirror", title: "Mirrored", deviceId: "HW1", at: 1 },
+    ],
+  });
+  await page({ devices: [USB] });
+  expect(region("Recent activity")!.textContent).not.toContain("failed");
 });

@@ -3,14 +3,17 @@ import {
   buildCommands,
   filterAndRankCommands,
   normalizeOpenableUrl,
+  paletteModes,
   type PaletteCommand,
   type CommandPaletteContext,
 } from "./commandPalette";
+import type { DeviceInfo } from "./types";
 
 function makeCtx(overrides: Partial<CommandPaletteContext> = {}): CommandPaletteContext {
   return {
     selectedSerial: "ABC123",
     hasOnlineDevice: true,
+    modes: (["mirror", "flex", "hifi", "camera"] as const).map((id) => ({ id, state: "start" })),
     hasActiveSession: false,
     isRecording: false,
     kvmRunning: false,
@@ -52,7 +55,7 @@ describe("filterAndRankCommands", () => {
   });
 
   it("marks device-dependent commands disabled with a reason when no device is selected", () => {
-    const cmds = buildCommands(makeCtx({ selectedSerial: null, hasOnlineDevice: false }));
+    const cmds = buildCommands(makeCtx({ selectedSerial: null, hasOnlineDevice: false, modes: [] }));
     const flex = cmds.find((c) => c.id === "mode-flex");
     const stop = cmds.find((c) => c.id === "stop-mirror");
     expect(flex?.disabled).toBe("No device selected");
@@ -153,5 +156,60 @@ describe("filterAndRankCommands", () => {
 
     const bareResults = filterAndRankCommands(cmds, "youtube.com");
     expect(bareResults[0]?.label).toBe("Open https://youtube.com on Linked PC");
+  });
+});
+
+describe("mode commands follow the Devices page", () => {
+  const link: DeviceInfo = {
+    serial: "companion-abc",
+    hw_serial: "HW1",
+    state: "companion",
+    model: "Model A",
+    product: null,
+    transports: { usb: null, wifi: null },
+    companion: {
+      deviceId: "abc",
+      name: "Test Phone",
+      connected: true,
+      rttMs: 5,
+      debug: null,
+      foreignAdb: false,
+      linkQuestion: null,
+      camera: true,
+      screen: true,
+    },
+  };
+  const saved = {
+    id: "HW1",
+    hw_serial: "HW1",
+    label: "Saved Phone",
+    host: "192.0.2.10",
+    port: 5555,
+    lastSerial: "192.0.2.10:5555",
+  };
+  const disabled = (modes: CommandPaletteContext["modes"], id: string) =>
+    buildCommands(makeCtx({ hasOnlineDevice: false, hasCompanion: true, modes })).find(
+      (c) => c.id === id,
+    )!.disabled;
+
+  it("starts Camera for a phone with only the Companion", () => {
+    const modes = paletteModes("companion-abc", [link], []);
+    expect(disabled(modes, "mode-camera")).toBeUndefined();
+    expect(disabled(modes, "mode-mirror")).toBe("Needs debugging: connect the phone with adb");
+  });
+
+  it("starts the display modes of a saved phone that is offline", () => {
+    const modes = paletteModes(saved.lastSerial, [], [saved]);
+    for (const id of ["mode-mirror", "mode-flex", "mode-hifi"]) {
+      expect(disabled(modes, id)).toBeUndefined();
+    }
+    expect(disabled(modes, "mode-camera")).toBeTruthy();
+  });
+
+  it("asks for a newer Companion", () => {
+    const old = { ...link, companion: { ...link.companion!, camera: false } };
+    expect(disabled(paletteModes("companion-abc", [old], []), "mode-camera")).toBe(
+      "Update the Companion on the phone",
+    );
   });
 });

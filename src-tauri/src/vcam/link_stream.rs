@@ -47,10 +47,11 @@ impl LinkCameraSession {
         server: Arc<LinkServer>,
         device_id: &str,
         want: CameraWant,
+        retry: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Self>, LinkEnd> {
         let answer = handle.block_on(async {
-            let open = server.open_camera(device_id, want);
+            let open = server.open_camera(device_id, want, retry);
             tokio::pin!(open);
             loop {
                 if cancelled() {

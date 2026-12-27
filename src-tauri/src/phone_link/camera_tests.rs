@@ -45,7 +45,7 @@ pub(super) fn video() -> TransferAnswer {
 
 fn open(rig: &Rig, device_id: &str) -> tokio::task::JoinHandle<Result<VideoStream, VideoRefusal>> {
     let (server, id) = (Arc::clone(&rig.server), device_id.to_string());
-    tokio::spawn(async move { server.open_camera(&id, want()).await })
+    tokio::spawn(async move { server.open_camera(&id, want(), false).await })
 }
 
 /// What the PC makes of this answer of the phone.
@@ -70,7 +70,13 @@ async fn a_tap_opens_the_stream_and_the_pcs_half_stays_open() {
     let phone = phone(&rig, CAMERA_PROTO).await;
     let opening = open(&rig, &phone.device_id);
     let (head, mut send, mut recv) = asked(&phone).await;
-    assert_eq!(head, FromPc::Camera { want: want() });
+    assert_eq!(
+        head,
+        FromPc::Camera {
+            want: want(),
+            retry: false
+        }
+    );
     write_frame(&mut send, &video()).await.unwrap();
     let mut camera = timeout(WAIT, opening).await.unwrap().unwrap().ok().unwrap();
     camera.send.write_all(&7u64.to_be_bytes()).await.unwrap();
@@ -107,7 +113,10 @@ async fn any_other_answer_is_failed() {
 async fn an_older_companion_is_sent_nothing() {
     let rig = rig().await;
     let phone = phone(&rig, CAMERA_PROTO - 1).await;
-    let got = rig.server.open_camera(&phone.device_id, want()).await;
+    let got = rig
+        .server
+        .open_camera(&phone.device_id, want(), false)
+        .await;
     assert_eq!(got.err(), Some(VideoRefusal::TooOld));
     assert!(timeout(Duration::from_millis(500), phone.conn.accept_bi())
         .await
@@ -117,7 +126,7 @@ async fn an_older_companion_is_sent_nothing() {
 #[tokio::test]
 async fn a_phone_that_is_not_there_is_offline() {
     let rig = rig().await;
-    let got = rig.server.open_camera("nobody", want()).await;
+    let got = rig.server.open_camera("nobody", want(), false).await;
     assert_eq!(got.err(), Some(VideoRefusal::Offline));
 }
 
@@ -140,7 +149,7 @@ async fn nobody_tapping_ends_the_wait_and_the_phone_learns_it() {
     let (server, id) = (Arc::clone(&rig.server), phone.device_id.clone());
     let opening = tokio::spawn(async move {
         let wait = Duration::from_millis(400);
-        server.open_camera_within(&id, want(), wait).await
+        server.open_camera_within(&id, want(), false, wait).await
     });
     let (_, send, _recv) = asked(&phone).await;
     let got = timeout(WAIT, opening).await.unwrap().unwrap();
@@ -226,7 +235,7 @@ mod stream {
         let handle = Handle::current();
         tokio::task::spawn_blocking(move || {
             let cancelled = || cancel.load(Ordering::Acquire);
-            LinkCameraSession::connect(&handle, server, &id, want(), &cancelled)
+            LinkCameraSession::connect(&handle, server, &id, want(), false, &cancelled)
         })
     }
 

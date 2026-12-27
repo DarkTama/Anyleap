@@ -20,7 +20,6 @@ import {
   onSessionStarted,
   setTransferFoldersConfig,
   onScreenPower,
-  startMirror,
   stopMirror,
   saveScreenshot,
   startRecording,
@@ -35,7 +34,9 @@ import {
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
-import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { sessionFor, sessionIdFor } from "@/lib/sessionChoice";
+import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, phonePath, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { launchSelected } from "@/components/deck/launch";
 import { surfaceAdbError } from "@/lib/adbError";
 import { applyPhoneReconnect, refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
@@ -56,7 +57,7 @@ import {
   isValidAndroidPackage,
   migrateInvalidPerAppEntries,
 } from "@/lib/notificationStorage";
-import { resolveLaunchSettings, toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
+import { toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
 import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
 import {
   isStaleSessionExit,
@@ -77,7 +78,7 @@ import { useKvmStore } from "@/stores/kvmStore";
 import { kvmPrefsLoaded } from "@/stores/kvmPrefs";
 import { kvmOpenUrlOnLinked } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
-import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
+import { buildCommands, dndSerial, normalizeOpenableUrl, paletteModes } from "@/lib/commandPalette";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -149,9 +150,9 @@ function App() {
     (s) => s.status.allow_control ?? s.status.is_host_running
   );
 
-  const onlineDevices = devices.filter((d) => d.state === "device");
+  const onlineDevices = devices.filter((d) => phonePath(d) === "adb");
   // SPEC-35: a Companion-only phone has notifications too.
-  const phoneDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
+  const phoneDevices = devices.filter((d) => phonePath(d) !== null);
   const activePhoneSerial =
     selectedPhoneSerial && phoneDevices.some((d) => d.serial === selectedPhoneSerial)
       ? selectedPhoneSerial
@@ -495,14 +496,11 @@ function App() {
   const paletteCommands = useMemo(() => {
     const hasOnlineDevice = Boolean(
       selectedSerial &&
-        devices.some((d) => d.serial === selectedSerial && d.state === "device"),
+        devices.some((d) => d.serial === selectedSerial && phonePath(d) === "adb"),
     );
-    const activeSession = selectedSerial
-      ? sessions.find((s) => s.serial === selectedSerial) ?? sessions[0]
-      : sessions[0];
-    const isRecording = Boolean(
-      selectedSerial && sessions.some((s) => s.serial === selectedSerial && !!s.recording_path),
-    );
+    const chosen = selectedSerial ? sessionFor(sessions, selectedSerial) : undefined;
+    const activeSession = chosen ?? sessions[0];
+    const isRecording = Boolean(chosen?.recording_path);
 
     const toggleDnd = async (serial: string) => {
       const dnd = await phoneLinkDnd(serial);
@@ -515,6 +513,7 @@ function App() {
     return buildCommands({
       selectedSerial,
       hasOnlineDevice,
+      modes: paletteModes(selectedSerial, devices, savedDevices),
       hasActiveSession: Boolean(activeSession),
       isRecording,
       kvmRunning,
@@ -526,13 +525,8 @@ function App() {
         if (mode === "camera") store.openModePanel("camera");
         setActiveTab("devices");
         if (!selectedSerial) return;
-        if (mode !== "camera") {
-          void startMirror(selectedSerial, resolveLaunchSettings(mode, store.modeDefaults)).catch((err) => {
-            const msg = String(err);
-            store.setError(msg);
-            logActivity({ kind: "mirror", title: "Failed to start mirror", detail: msg });
-          });
-        }
+        // As the Devices page starts it: a saved phone that is offline is connected first.
+        if (mode !== "camera") void launchSelected(mode);
       },
       stopMirroring: () => {
         if (!activeSession) return;
@@ -540,7 +534,11 @@ function App() {
       },
       toggleRecording: () => {
         if (!selectedSerial) return;
-        const op = isRecording ? stopRecording(selectedSerial) : startRecording(selectedSerial);
+        const id = sessionIdFor(sessions, selectedSerial);
+        const named: [] | [string] = id ? [id] : [];
+        const op = isRecording
+          ? stopRecording(selectedSerial, ...named)
+          : startRecording(selectedSerial, ...named);
         void op.then(upsertSession).catch((err) => setError(String(err)));
       },
       openLinkOnPhone: (urlArg?: string) => {

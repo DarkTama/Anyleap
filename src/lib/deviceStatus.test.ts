@@ -5,6 +5,8 @@ import {
   buildRows,
   resolveDeviceNickname,
   getNicknameKey,
+  isLinkOnly,
+  phonePath,
 } from "./deviceStatus";
 import type { DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
@@ -450,5 +452,28 @@ describe("unreachable is not a pairing problem", () => {
     expect(adbActionMessage("error: device offline", "10.0.0.2:5555")).toBe(MSG_UNREACHABLE);
     expect(adbActionMessage("error: device offline", "R58M123")).toBe("error: device offline");
     expect(adbActionMessage("no such camera", "10.0.0.2:5555")).toBe("no such camera");
+  });
+});
+
+describe("how this PC reaches a phone", () => {
+  const phone = (state: string, connected?: boolean): DeviceInfo => ({
+    serial: "USB1",
+    state,
+    model: null,
+    product: null,
+    companion: connected === undefined ? null : ({ connected } as DeviceInfo["companion"]),
+  });
+
+  it("goes over the link when adb may not control the phone", () => {
+    expect(phonePath(phone("unauthorized", true))).toBe("link");
+    expect(isLinkOnly("USB1", [phone("unauthorized", true)])).toBe(true);
+    expect(isLinkOnly("companion-a", [])).toBe(true);
+  });
+
+  it("goes over adb when it can, and not at all without either", () => {
+    expect(phonePath(phone("device", true))).toBe("adb");
+    expect(isLinkOnly("USB1", [phone("device", true)])).toBe(false);
+    expect(phonePath(phone("unauthorized", false))).toBeNull();
+    expect(isLinkOnly("USB1", [phone("unauthorized")])).toBe(false);
   });
 });

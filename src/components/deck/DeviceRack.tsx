@@ -18,7 +18,7 @@ import { repairKeyFor } from "@/lib/deviceSync";
 import { saveNickname } from "@/lib/settingsStore";
 import { launchMode } from "@/lib/modeActions";
 import type { DeviceInfo, SavedDevice } from "@/lib/types";
-import { launchDisplay, stopSession } from "./launch";
+import { launchDisplay, reconnectPhone, stopSession } from "./launch";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { resolveBatteryChipData } from "./phoneOverviewStore";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
@@ -134,26 +134,48 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
           const camera =
             currentMode === "camera" && offers.ready.some((c) => c.id === "camera" && c.state === "start");
 
+          const mode = launchMode(currentMode);
+          const display =
+            currentMode === "camera"
+              ? undefined
+              : offers.ready.find((c) => c.id === mode && (c.state === "start" || c.state === "connect"));
+
           const action = session
             ? { label: "Stop", stop: true, run: () => void run(key, () => stopSession(session.sessionId!, session.kind)) }
             : camera && onLaunchCamera
               ? { label: "Start camera", run: () => onLaunchCamera(cameraSerial) }
-              : offers.adb && currentMode !== "camera"
+              : display
                 ? {
-                    label: `Start ${RUNNING_LABEL[launchMode(currentMode)]}`,
+                    label: `Start ${RUNNING_LABEL[mode]}`,
                     run: () => {
                       onSelectDevice(serial);
                       void run(key, () =>
-                        launchDisplay(launchMode(currentMode), {
+                        launchDisplay(mode, {
                           serial,
-                          saved: saved && isWifiSerial(serial) ? saved : null,
+                          saved: saved && (!offers.adb || isWifiSerial(serial)) ? saved : null,
                           hwSerial: device?.hw_serial ?? saved?.hw_serial ?? null,
-                          isLive: true,
+                          isLive: offers.adb,
                         }),
                       );
                     },
                   }
-                : null;
+                : // Nothing to start: an offline saved phone can still be connected.
+                  !offers.adb && saved?.host && saved.port
+                  ? {
+                      label: "Connect",
+                      reconnect: true,
+                      run: () => {
+                        onSelectDevice(serial);
+                        void run(key, () =>
+                          reconnectPhone({
+                            serial,
+                            saved,
+                            hwSerial: device?.hw_serial ?? saved.hw_serial ?? null,
+                          }),
+                        );
+                      },
+                    }
+                  : null;
 
           return (
             <DeviceListItem

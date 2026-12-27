@@ -42,6 +42,10 @@ pub struct SessionInfo {
     pub mode: String,
     pub recording_path: Option<String>,
     pub turn_screen_off: bool,
+    /// Shown in a mirror window of its phone, which may then stop it.
+    pub embedded: bool,
+    /// An app in its own window that has no window of ours.
+    pub windowless: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -109,6 +113,8 @@ struct SessionRestarting {
     id: String,
     serial: String,
     reason: String,
+    /// Shown in a mirror window of its phone.
+    embedded: bool,
 }
 
 pub(crate) fn mirror_label_for_serial(serial: &str) -> String {
@@ -1265,6 +1271,8 @@ pub(crate) fn spawn_session_inner<'a>(
             mode: mode.to_string(),
             recording_path: recording_path_from_args(&args),
             turn_screen_off,
+            embedded: window.embedded,
+            windowless: window.windowless,
         };
 
         let is_flex_session = args_is_flex(&args);
@@ -1500,6 +1508,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                     id: id2.clone(),
                                     serial: serial2.clone(),
                                     reason: "auto-retry".into(),
+                                    embedded: window.embedded,
                                 },
                             );
                             let _ = app2.emit("session-replaced", &id2);
@@ -1638,6 +1647,7 @@ pub async fn start_mirror(
     let window = WindowSpec {
         preset: Preset::of(preset.as_deref(), settings.flex_display),
         embedded: settings.embedded,
+        windowless: false,
     };
     spawn_session(&app, serial, args, false, "display", opts, window).await
 }
@@ -1757,6 +1767,7 @@ pub async fn start_camera_mirror(
     let window = WindowSpec {
         preset: Preset::Mirror,
         embedded: settings.embedded,
+        windowless: false,
     };
     let opts = WakeOpts::default();
     spawn_session(&app, serial, args, false, "camera", opts, window).await
@@ -1880,14 +1891,22 @@ unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool)
 
 #[tauri::command]
 pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
-    if let Some(res) = app
-        .state::<crate::vcam::VcamState>()
-        .handle_shortcut(&serial, &action)
-    {
+    // The session keeps the serial it started under; adb may name the phone since then.
+    let vcam = app.state::<crate::vcam::VcamState>();
+    let camera = crate::vcam::shortcut_camera(
+        vcam.active_session_info().map(|s| s.serial),
+        &serial,
+        |serial| crate::phone_link::state(&app).ok()?.device_of(serial),
+    );
+    if let Some(res) = camera.and_then(|camera| vcam.handle_shortcut(&camera, &action)) {
         return res;
     }
-    // No window and no adb behind a stand-in serial.
-    if serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX) {
+    // No window and no adb behind a phone only the link reaches.
+    let link = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>();
+    if link.map_or_else(
+        || serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX),
+        |link| link.no_adb(&serial),
+    ) {
         return Err("Start the camera first.".to_string());
     }
     #[cfg(windows)]
@@ -2204,6 +2223,7 @@ where
             id: old_id.clone(),
             serial: serial.to_string(),
             reason: reason.to_string(),
+            embedded: old_window.embedded,
         },
     );
 
@@ -2296,8 +2316,9 @@ pub async fn restart_with_screen_off(
     app: AppHandle,
     serial: String,
     off: bool,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
-    restart_with_screen_off_for_session(app, serial, None, off).await
+    restart_with_screen_off_for_session(app, serial, session_id.as_deref(), off).await
 }
 
 async fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> bool {
@@ -2789,6 +2810,8 @@ pub fn list_sessions(
             mode: s.mode.clone(),
             recording_path: recording_path_from_args(&s.args),
             turn_screen_off: turn_screen_off_from_args(&s.args),
+            embedded: s.window.embedded,
+            windowless: s.window.windowless,
         })
         .collect();
     if let Some(vcam_session) = app.state::<crate::vcam::VcamState>().active_session_info() {
@@ -3328,18 +3351,15 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
     if output.status.success() {
         if woke_from_power {
             crate::mirror_keep_alive::on_user_woke_phone(&serial);
-            let had_screen_off = app
-                .try_state::<AppState>()
-                .and_then(|st| {
-                    st.sessions.lock().ok().map(|map| {
-                        map.values().any(|s| {
-                            s.serial == serial && s.args.iter().any(|a| a == "--turn-screen-off")
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if had_screen_off {
-                let _ = restart_with_screen_off(app.clone(), serial.clone(), false).await;
+            // The session that turned the screen off, not just any of this phone.
+            let screen_off = app.try_state::<AppState>().and_then(|st| {
+                let map = st.sessions.lock().ok()?;
+                map.values()
+                    .find(|s| s.serial == serial && s.args.iter().any(|a| a == "--turn-screen-off"))
+                    .map(|s| s.id.clone())
+            });
+            if let Some(id) = screen_off {
+                let _ = restart_with_screen_off(app.clone(), serial.clone(), false, Some(id)).await;
             }
             let _ = app.emit(
                 "screen-power",
@@ -5566,11 +5586,10 @@ pub(crate) async fn spawn_app_window(
     mut settings: CoreSettings,
     preset: Option<String>,
 ) -> Result<SessionInfo, String> {
-    // The window of the session still follows the settings as they came.
-    let window = WindowSpec {
-        preset: Preset::of(preset.as_deref(), settings.flex_display),
-        embedded: settings.embedded,
-    };
+    let window = WindowSpec::of_app_window(
+        Preset::of(preset.as_deref(), settings.flex_display),
+        settings.embedded,
+    );
     // A per-app window is never an embedded host pane.
     settings.embedded = false;
     let device_label = query_device_model(app, &serial).await;
@@ -5658,13 +5677,18 @@ pub async fn start_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     serial: String,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
     {
         let map = state.sessions.lock().map_err(poison_error)?;
-        let target = map
-            .values()
-            .find(|s| s.serial == serial && s.mode == "display")
-            .or_else(|| map.values().find(|s| s.serial == serial));
+        let target = match &session_id {
+            Some(id) => map.get(id).filter(|s| s.serial == serial),
+            None => crate::session_windows::default_session(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s, s.mode.as_str(), s.window, s.started_at)),
+            ),
+        };
         let Some(s) = target else {
             return Err("No active mirror session to record".into());
         };
@@ -5677,6 +5701,8 @@ pub async fn start_recording(
                 mode: s.mode.clone(),
                 recording_path: Some(rec),
                 turn_screen_off: turn_screen_off_from_args(&s.args),
+                embedded: s.window.embedded,
+                windowless: s.window.windowless,
             });
         }
     }
@@ -5696,7 +5722,7 @@ pub async fn start_recording(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "recording",
             missing_err: "No active mirror session to record",
             wake_display_first: false,
@@ -5712,12 +5738,13 @@ pub async fn stop_recording(
     app: AppHandle,
     _state: State<'_, AppState>,
     serial: String,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
     restart_session_in_place(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "recording",
             missing_err: "No active recording session",
             wake_display_first: false,
@@ -5751,11 +5778,13 @@ pub async fn restart_with_audio_buffer(
     state: State<'_, AppState>,
     serial: String,
     audio_buffer: AudioBufferSetting,
+    session_id: Option<String>,
 ) -> Result<Option<SessionInfo>, String> {
     let target_ms = resolve_audio_buffer_ms(&serial, audio_buffer);
     let target_arg = format!("--audio-buffer={}", target_ms);
     let needs_restart = |s: &Session| {
         s.serial == serial
+            && session_id.as_ref().is_none_or(|id| *id == s.id)
             && s.mode == "display"
             && !s
                 .args
@@ -5774,7 +5803,7 @@ pub async fn restart_with_audio_buffer(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "audio-buffer",
             missing_err: "No active mirror session to restart",
             wake_display_first: false,

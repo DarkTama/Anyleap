@@ -179,6 +179,9 @@ fn read_local_cursor_scheme_win() -> Vec<CursorRoleFile> {
 struct CursorSchemeCache {
     offered_roles: Vec<String>,
     files: HashMap<String, PathBuf>,
+    /// Images that came while this PC does not show the other PC's pointers, by role: their
+    /// name and bytes. Memory only.
+    held: HashMap<&'static str, (String, Vec<u8>)>,
     applied: bool,
 }
 
@@ -195,6 +198,9 @@ static APPLIES: AtomicU64 = AtomicU64::new(0);
 static SYSTEM_POINTERS: Mutex<()> = Mutex::new(());
 /// Keeps two links' pointer images apart, so the late clean-up of one spares the other's.
 static STORED: AtomicU64 = AtomicU64::new(0);
+/// The cache is one per process: the tests that look at it go one at a time.
+#[cfg(test)]
+pub(super) static CACHE_TESTS: Mutex<()> = Mutex::new(());
 
 fn system_pointers() -> std::sync::MutexGuard<'static, ()> {
     SYSTEM_POINTERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -223,6 +229,7 @@ pub fn forget_remote_cursors(staging_root: &Path) -> PointerLeftovers {
         let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
         g.offered_roles.clear();
         g.files.clear();
+        g.held.clear();
         restore_later(staging_root)
     };
     let files = std::fs::read_dir(cursors_cache_dir(staging_root))
@@ -273,26 +280,31 @@ pub fn set_offered_roles(staging_root: &Path, roles: Vec<String>) {
     }
 }
 
+/// The role and safe file name of a pointer image from the other PC.
+fn checked(role: &str, name: &str, data: &[u8]) -> Result<(&'static str, String), String> {
+    let canonical =
+        canonical_cursor_role(role).ok_or_else(|| format!("unsupported cursor role {role:?}"))?;
+    let safe_name = sanitize_name(name).ok_or_else(|| format!("unsafe cursor name {name:?}"))?;
+    if !is_supported_cursor_file(Path::new(&safe_name)) {
+        return Err(format!("unsupported cursor extension {safe_name:?}"));
+    }
+    if data.is_empty() || data.len() as u64 > MAX_CURSOR_FILE_BYTES {
+        return Err("invalid cursor file size".into());
+    }
+    Ok((canonical, safe_name))
+}
+
+/// One file per role: the one it replaces goes.
 pub fn store_remote_cursor_file(
     staging_root: &Path,
     role: &str,
     name: &str,
     data: &[u8],
 ) -> Result<(), String> {
-    let canonical =
-        canonical_cursor_role(role).ok_or_else(|| format!("unsupported cursor role {role:?}"))?;
-    let safe_name = sanitize_name(name).ok_or_else(|| format!("unsafe cursor name {name:?}"))?;
-    let path_check = Path::new(&safe_name);
-    if !is_supported_cursor_file(path_check) {
-        return Err(format!("unsupported cursor extension {safe_name:?}"));
-    }
-    if data.is_empty() || data.len() as u64 > MAX_CURSOR_FILE_BYTES {
-        return Err("invalid cursor file size".into());
-    }
-
+    let (canonical, safe_name) = checked(role, name, data)?;
     let dir = cursors_cache_dir(staging_root);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let ext = path_check
+    let ext = Path::new(&safe_name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("cur")
@@ -301,14 +313,59 @@ pub fn store_remote_cursor_file(
     let dest = dir.join(format!("{canonical}-{seq}.{ext}"));
     std::fs::write(&dest, data).map_err(|e| e.to_string())?;
 
+    // Not while pointers are loaded from the files.
+    let _order = system_pointers();
     if let Ok(mut g) = cache().lock() {
-        g.files.insert(canonical.to_string(), dest);
+        g.held.remove(canonical);
+        if let Some(old) = g.files.insert(canonical.to_string(), dest) {
+            if old.starts_with(&dir) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
     }
     Ok(())
 }
 
+/// A pointer image from the other PC: written only while this PC shows its pointers
+/// (`wanted`), else held until it does.
+pub fn receive_remote_cursor_file(
+    staging_root: &Path,
+    role: &str,
+    name: &str,
+    data: &[u8],
+    wanted: bool,
+) -> Result<(), String> {
+    if wanted {
+        return store_remote_cursor_file(staging_root, role, name, data);
+    }
+    let (canonical, safe_name) = checked(role, name, data)?;
+    if let Ok(mut g) = cache().lock() {
+        g.held.insert(canonical, (safe_name, data.to_vec()));
+    }
+    Ok(())
+}
+
+/// Writes what was held back while the setting was off.
+fn write_held(staging_root: &Path) {
+    let held = match cache().lock() {
+        Ok(mut g) => std::mem::take(&mut g.held),
+        Err(_) => return,
+    };
+    for (role, (name, data)) in held {
+        let _ = store_remote_cursor_file(staging_root, role, &name, &data);
+    }
+}
+
+/// At start-up: nothing of an earlier run's link stays.
+pub fn clear_leftovers_of_an_earlier_run(staging_root: &Path) {
+    clear_remote_cursors(staging_root);
+}
+
 /// Apply cached remote cursor files using `SetSystemCursor` (never touches registry).
 pub fn apply_remote_cursors(staging_root: &Path) {
+    write_held(staging_root);
+    // Taken before the paths are read, so that none of them is replaced meanwhile.
+    let _order = system_pointers();
     let entries: Vec<(u32, PathBuf)> = {
         let Ok(g) = cache().lock() else {
             return;
@@ -327,7 +384,6 @@ pub fn apply_remote_cursors(staging_root: &Path) {
         return;
     }
 
-    let _order = system_pointers();
     let dir = cursors_cache_dir(staging_root);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(APPLIED_MARKER_NAME), b"1");
@@ -400,6 +456,7 @@ pub fn clear_remote_cursors(staging_root: &Path) {
     if let Ok(mut g) = cache().lock() {
         g.offered_roles.clear();
         g.files.clear();
+        g.held.clear();
         g.applied = false;
     }
     let dir = cursors_cache_dir(staging_root);
@@ -411,6 +468,48 @@ pub fn clear_remote_cursors(staging_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn files_in(root: &Path) -> Vec<Vec<u8>> {
+        std::fs::read_dir(cursors_cache_dir(root))
+            .map(|dir| {
+                dir.flatten()
+                    .map(|e| std::fs::read(e.path()).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_replaced_pointer_image_does_not_stay_on_disk() {
+        let _one = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = crate::test_dir::TempDir::new("anyleap-cur-replaced");
+        for data in [b"ONE", b"TWO", b"SIX"] {
+            store_remote_cursor_file(tmp.path(), "Help", "a.cur", data).unwrap();
+        }
+        assert_eq!(files_in(tmp.path()), [b"SIX".to_vec()]);
+    }
+
+    #[test]
+    fn with_the_setting_off_nothing_is_written_until_it_is_on() {
+        let _one = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = crate::test_dir::TempDir::new("anyleap-cur-off");
+        for data in [b"ONE", b"TWO"] {
+            receive_remote_cursor_file(tmp.path(), "Wait", "a.cur", data, false).unwrap();
+        }
+        assert!(files_in(tmp.path()).is_empty());
+        write_held(tmp.path());
+        assert_eq!(files_in(tmp.path()), [b"TWO".to_vec()]);
+    }
+
+    #[test]
+    fn what_an_earlier_run_left_is_gone_at_start_up() {
+        let _one = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = crate::test_dir::TempDir::new("anyleap-cur-earlier");
+        std::fs::create_dir_all(cursors_cache_dir(tmp.path())).unwrap();
+        std::fs::write(cursors_cache_dir(tmp.path()).join("Arrow-0.cur"), b"OLD").unwrap();
+        clear_leftovers_of_an_earlier_run(tmp.path());
+        assert!(files_in(tmp.path()).is_empty());
+    }
 
     #[test]
     fn a_late_restore_leaves_a_newer_link_s_pointers_alone() {
@@ -469,6 +568,7 @@ mod tests {
 
     #[test]
     fn store_remote_cursor_file_validates_role_extension_and_writes_cache() {
+        let _one = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("anyleap-cur-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 

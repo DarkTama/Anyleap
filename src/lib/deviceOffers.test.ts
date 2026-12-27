@@ -98,15 +98,20 @@ describe("what is offered (SPEC-44 §4)", () => {
     expect(ids(o)).toContain("camera:start");
   });
 
-  it("a saved phone that adb is not connected to is not ready", () => {
+  it("a saved phone that adb is not connected to has only the connect-first starts", () => {
     const o = offers({ saved: savedPhone });
-    expect(o.ready).toEqual([]);
+    expect(o.ready.map((r) => r.state)).toEqual(["connect", "connect", "connect"]);
+    expect(o.openPhone).toBe(false);
     expect(o.missing).toBe("try");
     expect(o.neverPaired).toBe(false);
   });
 
   it("a running session keeps its card when its path drops", () => {
-    expect(ids(offers({ saved: savedPhone, running: ["flex"] }))).toEqual(["flex:running"]);
+    expect(ids(offers({ saved: savedPhone, running: ["flex"] }))).toEqual([
+      "flex:running",
+      "mirror:connect",
+      "hifi:connect",
+    ]);
     expect(ids(offers({ device: overLink, running: ["mirror", "camera"] }))).toEqual([
       "mirror:running",
       "screen:start",
@@ -170,5 +175,33 @@ describe("what runs on this phone", () => {
       { kind: "camera", sessionId: "vcam-1" },
       { kind: "audio", sessionId: null },
     ]);
+  });
+});
+
+describe("a saved wireless phone adb does not reach (SPEC-44 §4)", () => {
+  const CONNECT = ["mirror:connect", "flex:connect", "hifi:connect"];
+
+  it("offers the display modes, which connect first", () => {
+    const o = offers({ saved: savedPhone });
+    expect(ids(o)).toEqual(CONNECT);
+    expect(o.missing).toBe("try");
+  });
+
+  it("offers them after what the Companion can do now", () => {
+    expect(ids(offers({ device: overLink, saved: savedPhone }))).toEqual([
+      "screen:start",
+      "camera:start",
+      ...CONNECT,
+    ]);
+  });
+
+  it("not for a phone without a known address", () => {
+    expect(ids(offers({ saved: { ...savedPhone, host: "", port: 0 } }))).toEqual([]);
+    expect(ids(offers({ device: overLink }))).toEqual(["screen:start", "camera:start"]);
+  });
+
+  it("not while the phone says Wireless debugging is off", () => {
+    const off = link({ debug: { wifi_enabled: false } as CompanionInfo["debug"] });
+    expect(ids(offers({ device: off, saved: savedPhone }))).toEqual(["screen:start", "camera:start"]);
   });
 });

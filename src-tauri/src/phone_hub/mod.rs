@@ -43,14 +43,15 @@ pub(crate) async fn scrcpy(
     crate::commands::spec27_scrcpy_cmd(app).await
 }
 
-/// The key of a `companion-` serial, from the phone link; `None` for an adb serial. Never
-/// cached: it changes when the phone is linked.
-fn companion_identity(
-    serial: &str,
-    identity_for: impl FnOnce(&str) -> Option<String>,
-) -> Option<String> {
-    let device_id = serial.strip_prefix(SERIAL_PREFIX)?;
-    Some(identity_for(device_id).unwrap_or_else(|| serial.to_string()))
+/// The key of a phone adb cannot be asked about; `None`: ask adb. Never cached: it changes
+/// when the phone is linked.
+fn identity_off_adb(serial: &str, link: Option<&PhoneLink>) -> Option<String> {
+    match link {
+        Some(link) => link.identity_without_adb(serial),
+        None => serial
+            .starts_with(SERIAL_PREFIX)
+            .then(|| serial.to_string()),
+    }
 }
 
 pub(crate) async fn resolve_device_identity(
@@ -58,11 +59,8 @@ pub(crate) async fn resolve_device_identity(
     state: &PhoneHubState,
     serial: &str,
 ) -> String {
-    let link = |id: &str| {
-        app.try_state::<Arc<PhoneLink>>()
-            .map(|link| link.identity_for(id))
-    };
-    if let Some(id) = companion_identity(serial, link) {
+    let link = app.try_state::<Arc<PhoneLink>>();
+    if let Some(id) = identity_off_adb(serial, link.as_ref().map(|l| l.as_ref())) {
         return id;
     }
     if let Ok(map) = state.serial_identities.lock() {
@@ -93,22 +91,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_companion_serial_is_identified_by_the_link_not_by_adb() {
-        let unlinked = |id: &str| Some(format!("companion-{id}"));
-        assert_eq!(
-            companion_identity("companion-a", unlinked).as_deref(),
-            Some("companion-a")
-        );
-        // Linked since: the answer follows.
-        assert_eq!(
-            companion_identity("companion-a", |id| (id == "a").then(|| "HW1".into())).as_deref(),
-            Some("HW1")
-        );
-        // Without the phone link the serial stands; adb is still not asked.
-        assert_eq!(
-            companion_identity("companion-a", |_| None).as_deref(),
-            Some("companion-a")
-        );
-        assert_eq!(companion_identity("USB1", unlinked), None);
+    fn without_the_phone_link_a_stand_in_serial_stands() {
+        let stand_in = identity_off_adb("companion-a", None);
+        assert_eq!(stand_in.as_deref(), Some("companion-a"));
+        assert_eq!(identity_off_adb("USB1", None), None);
     }
 }

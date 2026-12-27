@@ -20,7 +20,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session,
     MFVirtualCameraType_SoftwareCameraSource, MFSTARTUP_FULL, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+    CO_MTA_USAGE_COOKIE,
+};
 
 use crate::commands::CameraSettings;
 
@@ -29,9 +32,41 @@ use super::mf_decoder::MfH264Decoder;
 use super::preview::{encode_nv12_jpeg_bytes, Pace, Picture, Preview};
 use super::scrcpy_stream::{connect_error_is_fatal, ScrcpyCameraSession};
 use super::{
-    link_end_is_final, retry_wait, tells_phone_on_stop, want_from_settings, CameraSource, LinkEnd,
+    ends_itself, link_end_is_final, out_of_retries, retry_wait, tells_phone_on_stop,
+    want_from_settings, CameraSource, LinkEnd, Loss,
 };
 use crate::phone_link::server::VideoRefusal;
+
+/// Media Foundation and the process's multithreaded COM, held for one virtual camera and
+/// given back once, when dropped. Neither half belongs to a thread: a session starts on one
+/// and may end on another.
+pub(super) struct MediaRuntime(CO_MTA_USAGE_COOKIE);
+
+// The cookie is a process-wide count, given back from any thread.
+unsafe impl Send for MediaRuntime {}
+unsafe impl Sync for MediaRuntime {}
+
+impl MediaRuntime {
+    pub(super) fn start() -> Result<Self, String> {
+        unsafe {
+            let com = CoIncrementMTAUsage().map_err(|e| format!("COM failed: {e:?}"))?;
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                let _ = CoDecrementMTAUsage(com);
+                return Err(format!("MFStartup failed: {e:?}"));
+            }
+            Ok(Self(com))
+        }
+    }
+}
+
+impl Drop for MediaRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            let _ = CoDecrementMTAUsage(self.0);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VcamTransformState {
@@ -215,6 +250,8 @@ pub struct LiveVcamSession {
     source: CameraSource,
     /// Cleared when a new session on the same phone takes this one's place.
     tell_phone: Arc<AtomicBool>,
+    /// Last, so that it outlives the camera.
+    _media: MediaRuntime,
 }
 
 impl LiveVcamSession {
@@ -234,10 +271,9 @@ impl LiveVcamSession {
         let writer = SharedFrameWriter::create(out_w, out_h, out_fps)?;
         let telemetry = TelemetryHost::create()?;
 
+        // Declared before the camera: a failed start gives it back after the camera.
+        let media = MediaRuntime::start()?;
         let vcam = unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)
-                .map_err(|e| format!("MFStartup failed: {e:?}"))?;
             let friendly_w = to_wide_null(VCAM_FRIENDLY_NAME);
             let clsid_w = to_wide_null(VCAM_CLSID_STR);
             let cam = MFCreateVirtualCamera(
@@ -312,9 +348,9 @@ impl LiveVcamSession {
                 prev_w,
             );
             if let CameraSource::Link { device_id } = source_w {
-                match final_text {
+                match ends_itself(final_text, stopped.load(Ordering::Acquire)) {
                     // Its own thread: ending the session joins this one.
-                    Some(text) if !stopped.load(Ordering::Acquire) => {
+                    Some(text) => {
                         std::thread::spawn(move || {
                             app_end
                                 .state::<super::VcamState>()
@@ -354,6 +390,7 @@ impl LiveVcamSession {
             worker: Some(worker),
             source,
             tell_phone,
+            _media: media,
         })
     }
 
@@ -477,20 +514,20 @@ impl LiveVcamSession {
             .ok_or_else(|| "Failed to encode JPEG photo".to_string())
     }
 
+    /// Once: `Drop` asks again after a caller that stopped it.
     pub fn stop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         self.stop_flag.store(true, Ordering::Release);
         if let Some(mut child) = self.audio_child.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        let _ = worker.join();
         unsafe {
             let _ = self.vcam.0.Stop();
             let _ = self.vcam.0.Shutdown();
-            let _ = MFShutdown();
-            CoUninitialize();
         }
     }
 }
@@ -528,8 +565,10 @@ fn run_pipeline_loop(
     let mut reconnect_attempts = 0u32;
     let mut preview_pace = Pace::default();
     // Since the loss that no stream has made good yet.
-    let mut lost_at = None;
+    let mut loss = Loss::default();
     let mut final_text = None;
+    // The phone still waits for this PC to come back: it has to hear the end.
+    let mut gave_up = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         restart_stream.store(false, Ordering::Release);
@@ -551,6 +590,8 @@ fn run_pipeline_loop(
                 torch,
                 &cancelled,
                 !had_live_frame,
+                // Asking again for a stream that was lost, not at a start.
+                loss.marks_retry(had_live_frame),
                 &live_state,
             )
             .map(|s| s.map(|s| Feed::Link(Box::new(s))))
@@ -562,7 +603,7 @@ fn run_pipeline_loop(
             Ok(None) => continue,
             Ok(Some(mut feed)) => {
                 reconnect_attempts = 0;
-                lost_at = None;
+                loss.made_good();
                 *last_error.lock().unwrap() = None;
                 if matches!(feed, Feed::Link(_)) {
                     *live_state.lock().unwrap() = "connecting".to_string();
@@ -663,6 +704,11 @@ fn run_pipeline_loop(
             }
         }
 
+        // Noted before a restart can skip the rest: the next request follows a loss then too.
+        if link_end.is_some() {
+            loss.lost();
+        }
+
         if stop_flag.load(Ordering::Acquire) || restart_stream.load(Ordering::Acquire) {
             continue;
         }
@@ -679,14 +725,12 @@ fn run_pipeline_loop(
         }
 
         let busy = link_end == Some(LinkEnd::Refused(VideoRefusal::Busy));
-        let since_loss = lost_at.get_or_insert_with(Instant::now).elapsed().as_secs();
+        let since_loss = loss.seconds();
         let Some(secs) = retry_wait(reconnect_attempts as usize, since_loss, busy) else {
-            let why = if busy {
-                VideoRefusal::Busy.message()
-            } else {
-                "Phone camera disconnected and did not reconnect"
-            };
-            *last_error.lock().unwrap() = Some(why.to_string());
+            let out = out_of_retries(busy);
+            final_text = out.final_text;
+            gave_up = final_text.is_some();
+            *last_error.lock().unwrap() = Some(out.why.to_string());
             *live_state.lock().unwrap() = "error".to_string();
             break;
         };
@@ -714,6 +758,11 @@ fn run_pipeline_loop(
     unsafe {
         CoUninitialize();
     }
+    if let (true, CameraSource::Link { device_id }) = (gave_up, &source) {
+        if let Some(server) = link_server(&app) {
+            tauri::async_runtime::block_on(server.end_camera(device_id));
+        }
+    }
     final_text
 }
 
@@ -722,6 +771,7 @@ fn link_server(app: &AppHandle) -> Option<Arc<crate::phone_link::server::LinkSer
 }
 
 /// Asks the phone, looked up anew each time: pairing restarts the link's server.
+#[allow(clippy::too_many_arguments)] // The loop's flags for one ask; it has this one caller.
 fn connect_link(
     app: &AppHandle,
     device_id: &str,
@@ -729,6 +779,7 @@ fn connect_link(
     torch: bool,
     cancelled: &dyn Fn() -> bool,
     first: bool,
+    retry: bool,
     live_state: &Mutex<String>,
 ) -> Result<Option<LinkCameraSession>, LinkEnd> {
     let server = link_server(app).ok_or(LinkEnd::Refused(VideoRefusal::Offline))?;
@@ -746,6 +797,7 @@ fn connect_link(
         server,
         device_id,
         want_from_settings(settings, torch),
+        retry,
         &waiting,
     )
 }
@@ -771,5 +823,17 @@ fn emit_placeholder_for_secs(
         render_placeholder_nv12(out_buf, out_w, out_h, *placeholder_idx);
         let _ = writer.write_frame(out_buf, *seq, now_100ns(), SharedFrameState::Placeholder);
         std::thread::sleep(Duration::from_millis(66));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MediaRuntime;
+
+    #[test]
+    fn media_foundation_is_held_on_one_thread_and_given_back_on_another() {
+        let held = MediaRuntime::start().unwrap();
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        drop(MediaRuntime::start().unwrap());
     }
 }

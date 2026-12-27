@@ -3,12 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmbeddedMirrorWindow } from "./EmbeddedMirrorWindow";
 import { useAppStore } from "@/store/useAppStore";
-import { embedMirror, toggleFlexOrientation } from "@/lib/tauri";
+import { embedMirror, stopMirror, toggleFlexOrientation } from "@/lib/tauri";
 import { defaultModeDefaults } from "@/lib/modeSettings";
 import type { SessionExited, SessionInfo } from "@/lib/types";
 
 let startedHandler: ((e: { payload: SessionInfo }) => void) | null = null;
-let restartingHandler: ((e: { payload: { id: string; serial: string; reason: string } }) => void) | null = null;
+let restartingHandler: ((e: { payload: { id: string; serial: string; reason: string; embedded?: boolean } }) => void) | null = null;
 let replacedHandler: ((e: { payload: string }) => void) | null = null;
 let exitedHandler: ((e: { payload: SessionExited }) => void) | null = null;
 let clipboardResultHandler:
@@ -47,7 +47,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
       return Promise.resolve(() => {});
     }),
     onSessionRestarting: vi.fn(
-      (cb: (e: { payload: { id: string; serial: string; reason: string } }) => void) => {
+      (cb: (e: { payload: { id: string; serial: string; reason: string; embedded?: boolean } }) => void) => {
         restartingHandler = cb;
         return Promise.resolve(() => {});
       },
@@ -93,6 +93,8 @@ describe("EmbeddedMirrorWindow", () => {
     mockWin.destroy.mockClear();
     mockWin.close.mockClear();
     vi.mocked(embedMirror).mockClear();
+    vi.mocked(stopMirror).mockClear();
+    mockWin.onCloseRequested.mockClear();
     useAppStore.setState({ modeDefaults: defaultModeDefaults(), sessions: [], sessionModes: {} });
     mockListSessions.mockReset();
     host = document.createElement("div");
@@ -265,6 +267,62 @@ describe("EmbeddedMirrorWindow", () => {
     });
     expect(useAppStore.getState().modeDefaults.flex.scroll.speed).toBe(2.75);
     expect(host.textContent).toContain("Scroll speed 2.75x · Flex");
+  });
+
+  it("stops only the session it shows, never an app's own window of the same phone", async () => {
+    const mirrored: SessionInfo = {
+      id: "sess-mirror",
+      serial: "dev-7",
+      pid: 400,
+      started_at: 1,
+      mode: "display",
+      recording_path: null,
+      embedded: true,
+    };
+    const app: SessionInfo = { ...mirrored, id: "sess-app", pid: 401, embedded: false };
+    mockListSessions.mockResolvedValue([app, mirrored]);
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-7" initialMode="display" flexDisplay={false} />);
+    });
+    // The app's window restarting and starting again is none of this window's business.
+    await act(async () => {
+      restartingHandler?.({ payload: { id: "sess-app", serial: "dev-7", reason: "screen-off" } });
+      startedHandler?.({ payload: { ...app, id: "sess-app-2" } });
+    });
+    expect(host.textContent).not.toContain("Reconnecting");
+    const close = () => host.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!;
+    await act(async () => close().click());
+    expect(vi.mocked(stopMirror).mock.calls).toEqual([["sess-mirror"]]);
+
+    // The mirroring is gone already: nothing is left to stop.
+    vi.mocked(stopMirror).mockClear();
+    mockListSessions.mockResolvedValue([app]);
+    const registered = vi.mocked(mockWin.onCloseRequested).mock.calls;
+    const onClose = registered[registered.length - 1] as unknown as [
+      (e: { preventDefault: () => void }) => Promise<void>,
+    ];
+    await act(async () => onClose[0]({ preventDefault: () => {} }));
+    expect(stopMirror).not.toHaveBeenCalled();
+  });
+
+  it("is not left reconnecting by an app's own restart before its session is known", async () => {
+    mockListSessions.mockReturnValue(new Promise(() => {}));
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-8" initialMode="display" flexDisplay={false} />);
+    });
+    await act(async () => {
+      restartingHandler?.({
+        payload: { id: "sess-app", serial: "dev-8", reason: "screen-off", embedded: false },
+      });
+    });
+    expect(host.textContent).not.toContain("Reconnecting");
+    // Its own restart in that first moment does say so.
+    await act(async () => {
+      restartingHandler?.({
+        payload: { id: "sess-own", serial: "dev-8", reason: "screen-off", embedded: true },
+      });
+    });
+    expect(host.textContent).toContain("Reconnecting");
   });
 
   it("hides Scroll button in Camera mode", async () => {

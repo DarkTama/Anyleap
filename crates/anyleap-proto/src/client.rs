@@ -1215,7 +1215,7 @@ impl Dialer {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::NotAllowed).await;
             return;
         }
-        if let FromPc::Camera { want } = &mut head {
+        if let FromPc::Camera { want, .. } = &mut head {
             // The app is only ever asked for what is within the limits.
             let Some(checked) = check_want(want.clone()) else {
                 transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
@@ -1223,7 +1223,7 @@ impl Dialer {
             };
             *want = checked;
         }
-        if matches!(&head, FromPc::Screen { want } if check_screen(*want).is_none()) {
+        if matches!(&head, FromPc::Screen { want, .. } if check_screen(*want).is_none()) {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
             return;
         }
@@ -3407,7 +3407,7 @@ mod tests {
         want: CameraWant,
     ) -> (quinn::SendStream, quinn::RecvStream) {
         let (mut send, recv) = conn.open_bi().await.unwrap();
-        write_frame(&mut send, &FromPc::Camera { want })
+        write_frame(&mut send, &FromPc::Camera { want, retry: false })
             .await
             .unwrap();
         (send, recv)
@@ -3426,7 +3426,7 @@ mod tests {
         let (request, what) = pc_request(&asked);
         // The app is given the wish with the limits applied.
         want.bit_rate = Some(4_000_000);
-        assert_eq!(what, FromPc::Camera { want });
+        assert_eq!(what, FromPc::Camera { want, retry: false });
         let from = scratch("camera.bin");
         let mut pictures = crate::video::tests::frame(true, false, 0, b"sps");
         pictures.extend(crate::video::tests::frame(false, true, 5_000, b"key"));
@@ -3484,9 +3484,9 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let want = screen_want();
-        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want }));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want, retry: false }));
         let (request, what) = pc_request(&asked);
-        assert_eq!(what, FromPc::Screen { want });
+        assert_eq!(what, FromPc::Screen { want, retry: false });
         let from = scratch("screen.bin");
         std::fs::write(
             &from,
@@ -3520,7 +3520,7 @@ mod tests {
         let (conn, _s, _r) = rt.block_on(welcome(&ea));
         let mut want = screen_want();
         want.max_side = 4096;
-        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want }));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want, retry: false }));
         assert_eq!(
             rt.block_on(transfer::read_answer(&mut recv)),
             Some(TransferAnswer::Failed)

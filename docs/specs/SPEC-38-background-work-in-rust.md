@@ -55,9 +55,9 @@ Rust shows the toast when a Companion pushes notifications: toasts on or off, mu
 ### Part C: windows, log, reconnect
 
 - HUD, administrator notice and transfer bar are opened from Rust. They stay small windows made on demand: a Windows notification can be held back by Do Not Disturb.
-- The activity log gets one Rust writer with the same store file and limit (200). The window sends its own entries there.
+- The activity log gets one Rust writer with the same store file and limit (200). The window sends its own entries there. A mirror and the camera of one phone are logged each when it ends, and a saved recording is always logged; a session replaced or restarted on the same phone is logged once.
 - Battery alerts are shown from Rust, with the same switch and thresholds.
-- Phone reconnect and session clean-up move as they are; mirror and control windows are opened from Rust when a session starts.
+- Phone reconnect and session clean-up move as they are; mirror and control windows are opened from Rust when a session starts. Closing a mirror window ends the sessions shown in it; an app in its own window goes on.
 
 ## 5. Order
 

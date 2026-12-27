@@ -2,6 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InstallState } from "@/lib/tauri";
+import type { CompanionInfo } from "@/lib/types";
+import { useAppStore } from "@/store/useAppStore";
 
 let state: InstallState = { state: "missing", bundled: "1.3.0" };
 const read = vi.fn(async (_serial: string): Promise<InstallState> => state);
@@ -111,6 +113,27 @@ describe("CompanionInstallCard (SPEC-35 Phase 5a, mockup)", () => {
     await render("R58M");
     expect(button("Update")).toBeDefined();
     expect(text()).not.toContain("Turn on Wireless debugging");
+  });
+
+  it("says what to do when USB may not control an outdated phone", async () => {
+    state = { state: "outdated", installed: "1.3.0", bundled: "1.4.0" };
+    useAppStore.setState({
+      devices: [
+        {
+          serial: "USB1",
+          state: "unauthorized",
+          model: null,
+          product: null,
+          companion: { connected: true } as CompanionInfo,
+        },
+      ],
+    });
+    await render("USB1");
+    expect(text()).toContain(
+      "Allow USB debugging on the phone, or turn on Wireless debugging, to update from here.",
+    );
+    expect(container.querySelector("button")).toBeNull();
+    useAppStore.setState({ devices: [] });
   });
 
   it("shows nothing for a phone without adb in any other state, or with no version", async () => {

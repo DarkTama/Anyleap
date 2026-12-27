@@ -3,6 +3,7 @@
 //! labels are never printed to a log.
 use crate::commands::SessionInfo;
 use crate::phone_link::transfers::Received;
+use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -175,22 +176,94 @@ fn ended_entries(
     entries
 }
 
+/// Whether the phone of the ended session still has one like it, so that this end is
+/// part of a replaced or restarted session. `sessions` and `camera` are serial and mode.
+fn another_runs(
+    info: &SessionInfo,
+    sessions: &[(String, String)],
+    restarting: &[String],
+    camera: Option<&str>,
+    same: impl Fn(&str) -> bool,
+) -> bool {
+    // A mirror and the camera of one phone are two sessions, each logged when it ends.
+    let is_camera = info.mode == "camera";
+    let one_like_it =
+        |(serial, mode): &(String, String)| (mode == "camera") == is_camera && same(serial);
+    // The native camera never restarts in place.
+    let restarts = !info.id.starts_with("vcam-") && restarting.iter().any(|s| same(s));
+    sessions.iter().any(one_like_it) || restarts || (is_camera && camera.is_some_and(&same))
+}
+
+/// Everything the log gets for a session that stopped being there. `saved`: its recording
+/// file is on disk.
+fn session_entries(
+    info: &SessionInfo,
+    label: Option<&Label>,
+    end: End,
+    another: bool,
+    saved: bool,
+    now_ms: i64,
+) -> Vec<NewActivity> {
+    match logged_error(end, another) {
+        Some(error) => ended_entries(info, label, error, now_ms),
+        // The recording is there whatever became of the session.
+        None if saved => ended_entries(info, label, "", now_ms).split_off(1),
+        None => Vec::new(),
+    }
+}
+
+/// The entries for a session that ended, beside what runs now.
+#[allow(clippy::too_many_arguments)] // What `session_ended` reads from the app.
+fn entries_at_end(
+    info: &SessionInfo,
+    sessions: &[(String, String)],
+    restarting: &[String],
+    camera: Option<&str>,
+    same: impl Fn(&str) -> bool,
+    label: Option<&Label>,
+    end: End,
+    now_ms: i64,
+) -> Vec<NewActivity> {
+    let another = another_runs(info, sessions, restarting, camera, same);
+    let saved = info
+        .recording_path
+        .as_ref()
+        .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
+    session_entries(info, label, end, another, saved, now_ms)
+}
+
 /// Called where a session ends. `info` is the ended one, which may be out of the map already.
 pub(crate) fn session_ended(app: &AppHandle, info: &SessionInfo, end: End) {
-    let camera = app.try_state::<crate::vcam::VcamState>();
-    let another = crate::commands::has_active_or_restarting_session_for_serial(app, &info.serial)
-        || camera
-            .and_then(|v| v.active_session_info())
-            .is_some_and(|s| s.serial == info.serial);
-    let Some(error) = logged_error(end, another) else {
-        return;
-    };
+    let (mut sessions, mut restarting) = (Vec::new(), Vec::new());
+    if let Some(state) = app.try_state::<AppState>() {
+        // One after the other: a phone restarting in place is in one of the two.
+        if let Ok(map) = state.sessions.lock() {
+            sessions.extend(map.values().map(|s| (s.serial.clone(), s.mode.clone())));
+        }
+        if let Ok(map) = state.restarting_serials.lock() {
+            restarting.extend(map.keys().cloned());
+        }
+    }
+    let camera = app
+        .try_state::<crate::vcam::VcamState>()
+        .and_then(|v| v.active_session_info())
+        .map(|s| s.serial);
     let label = LABELS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&info.serial)
         .cloned();
-    for a in ended_entries(info, label.as_ref(), error, crate::commands::now_ms()) {
+    let entries = entries_at_end(
+        info,
+        &sessions,
+        &restarting,
+        camera.as_deref(),
+        |serial| crate::vcam::is_same_phone(app, serial, &info.serial),
+        label.as_ref(),
+        end,
+        crate::commands::now_ms(),
+    );
+    for a in entries {
         add(app, a);
     }
 }
@@ -310,6 +383,8 @@ mod tests {
             mode: mode.into(),
             recording_path: recording.map(String::from),
             turn_screen_off: false,
+            embedded: false,
+            windowless: false,
         }
     }
 
@@ -328,6 +403,84 @@ mod tests {
             device_id: Some("HW1".into()),
             duration_ms: Some(4_000),
         }
+    }
+
+    #[test]
+    fn mirror_and_camera_end_each_in_their_own_right() {
+        let mirror = session("display", None);
+        let camera = SessionInfo {
+            id: "vcam-1".into(),
+            serial: "companion-d1".into(),
+            ..session("camera", None)
+        };
+        let same = |s: &str| s == "SER1" || s == "companion-d1";
+        let running = |mode: &str| vec![("SER1".to_string(), mode.to_string())];
+        let restarting = vec!["SER1".to_string()];
+
+        assert!(!another_runs(&mirror, &[], &[], Some("companion-d1"), same));
+        assert!(!another_runs(&camera, &running("display"), &[], None, same));
+        assert!(!another_runs(&camera, &[], &restarting, None, same));
+        // Replaced or restarted on the same phone: once.
+        assert!(another_runs(&mirror, &running("display"), &[], None, same));
+        assert!(another_runs(&mirror, &[], &restarting, None, same));
+        assert!(another_runs(&camera, &running("camera"), &[], None, same));
+        let over_adb = session("camera", None);
+        assert!(another_runs(
+            &over_adb,
+            &[],
+            &[],
+            Some("companion-d1"),
+            same
+        ));
+    }
+
+    #[test]
+    fn a_mirror_that_ends_beside_the_camera_is_logged_with_its_recording() {
+        let file = std::env::temp_dir().join(format!("anyleap-rec-{}.mp4", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let info = session("display", file.to_str());
+        let camera_runs = [("SER1".to_string(), "camera".to_string())];
+        let titles = |sessions: &[(String, String)]| -> Vec<String> {
+            let same = |s: &str| s == "SER1";
+            let label = pixel();
+            entries_at_end(
+                &info,
+                sessions,
+                &[],
+                None,
+                same,
+                Some(&label),
+                End::Stopped,
+                5_000,
+            )
+            .into_iter()
+            .map(|a| a.title)
+            .collect()
+        };
+        let both = titles(&camera_runs);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert_eq!(both, titles(&[]));
+        // Replaced by another mirror of the same phone: only the recording.
+        let replaced = titles(&[("SER1".to_string(), "display".to_string())]);
+        assert_eq!(replaced, ["Recording saved (Pixel)"]);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_saved_recording_is_always_logged() {
+        let info = session("display", Some("rec.mp4"));
+        let titles = |end, another, saved| -> Vec<String> {
+            session_entries(&info, Some(&pixel()), end, another, saved, 5_000)
+                .into_iter()
+                .map(|a| a.title)
+                .collect()
+        };
+        let recording = ["Recording saved (Pixel)".to_string()];
+        assert_eq!(titles(End::Stopped, true, true), recording);
+        assert_eq!(titles(End::Replaced, false, true), recording);
+        assert_eq!(titles(End::RestartFailed, false, true), recording);
+        assert!(titles(End::Replaced, false, false).is_empty());
+        assert_eq!(titles(End::Stopped, false, true).len(), 2);
     }
 
     #[test]

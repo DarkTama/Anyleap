@@ -5,12 +5,14 @@ import { clockTime } from "./PhoneHeader";
 import { isFailedActivity } from "./TimelinePanel";
 import { CARD, HEADING } from "./ui";
 
-/** The last three entries of this phone; "See all" opens the whole list. */
+/** The last three entries of this phone and how many of all of them failed; "See all" opens
+ *  the whole list. */
 export function RecentActivity({ ids }: { ids: Set<string> }) {
   const activities = useActivityStore((s) => s.activities);
   const setTimelineOpen = useAppStore((s) => s.setTimelineOpen);
-  const mine = activities.filter((a) => a.deviceId && ids.has(a.deviceId)).slice(0, 3);
-  const failed = activities.filter(isFailedActivity).length;
+  const ofPhone = activities.filter((a) => a.deviceId && ids.has(a.deviceId));
+  const mine = ofPhone.slice(0, 3);
+  const failed = ofPhone.filter(isFailedActivity).length;
 
   return (
     <section className="space-y-2" aria-label="Recent activity">

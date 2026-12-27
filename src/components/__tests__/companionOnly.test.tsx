@@ -206,7 +206,10 @@ describe("nicknames", () => {
 
   it("never shows the raw stand-in serial for a disconnected phone", async () => {
     useAppStore.setState({
-      devices: [phone(null, { state: "offline" })],
+      // As Rust lists a phone that nothing reaches.
+      devices: [
+        phone(null, { state: "offline", companion: { ...phone(null).companion!, connected: false } }),
+      ],
       notificationStorage: { ...DEFAULT_NOTIFICATION_STORAGE, historyEnabled: true },
     });
     const { invoke } = await import("@tauri-apps/api/core");
@@ -264,5 +267,22 @@ describe("the camera of a phone without adb (SPEC-42)", () => {
     await render(<StudioDeck />);
     expect(calls).toContainEqual(["list_device_cameras", { serial: SERIAL }]);
     expect(calls.filter(([c]) => c === "list_device_cameras")).toHaveLength(1);
+  });
+});
+
+describe("Companion connected while USB says unauthorized", () => {
+  it("shows that phone in the Phone tab, as one without adb", async () => {
+    useAppStore.setState({
+      devices: [
+        phone("HW1", {
+          serial: "USB1",
+          state: "unauthorized",
+          transports: { usb: "USB1", wifi: null },
+        }),
+      ],
+    });
+    await render(phoneView("apps", "USB1"));
+    expect(options()).toHaveLength(1);
+    expect(container.textContent).not.toContain("Companion not connected");
   });
 });

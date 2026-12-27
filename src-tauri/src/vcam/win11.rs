@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::commands::{CameraSettings, SessionInfo};
 
-use super::pipeline::LiveVcamSession;
+use super::pipeline::{LiveVcamSession, MediaRuntime};
 use super::{
     build_register_ps_script, build_unregister_ps_script, is_build_supported, CameraSource,
     VcamStatus,
@@ -293,6 +293,8 @@ struct ActiveTestSession {
     telemetry: TelemetryHost,
     stop_flag: Arc<AtomicBool>,
     feeder: Option<JoinHandle<()>>,
+    /// Last, so that it outlives the camera.
+    _media: MediaRuntime,
 }
 
 struct SendVirtualCamera(IMFVirtualCamera);
@@ -414,6 +416,8 @@ impl VcamState {
             mode: "camera".to_string(),
             recording_path: None,
             turn_screen_off: false,
+            embedded: false,
+            windowless: false,
         };
         let _ = app.emit("session-started", &info);
         drop(guard);
@@ -432,6 +436,8 @@ impl VcamState {
                 mode: "camera".to_string(),
                 recording_path: None,
                 turn_screen_off: false,
+                embedded: false,
+                windowless: false,
             })
         } else {
             None
@@ -458,11 +464,9 @@ impl VcamState {
             mode: "camera".to_string(),
             recording_path: None,
             turn_screen_off: false,
+            embedded: false,
+            windowless: false,
         };
-        // This thread has no COM of its own yet, and stopping leaves it.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
         drop(live);
         let _ = app.emit(
             "session-exited",
@@ -497,6 +501,8 @@ impl VcamState {
                 mode: "camera".to_string(),
                 recording_path: None,
                 turn_screen_off: false,
+                embedded: false,
+                windowless: false,
             };
             drop(guard);
             live.stop();
@@ -635,10 +641,8 @@ impl VcamState {
         let mut writer = SharedFrameWriter::create(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_FPS)?;
         let telemetry = TelemetryHost::create()?;
 
+        let media = MediaRuntime::start()?;
         let vcam = unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)
-                .map_err(|e| format!("MFStartup failed: {e:?}"))?;
             let friendly_w = to_wide_null(VCAM_FRIENDLY_NAME);
             let clsid_w = to_wide_null(VCAM_CLSID_STR);
             let cam = MFCreateVirtualCamera(
@@ -681,6 +685,7 @@ impl VcamState {
             telemetry,
             stop_flag,
             feeder: Some(feeder),
+            _media: media,
         }));
 
         Ok(self.status())
@@ -704,9 +709,6 @@ fn shut_down(active: Option<ActiveVcamKind>) {
             unsafe {
                 let _ = session.vcam.0.Stop();
                 let _ = session.vcam.0.Shutdown();
-                drop(session.vcam);
-                let _ = MFShutdown();
-                CoUninitialize();
             }
         }
         Some(ActiveVcamKind::Live(mut live)) => {

@@ -456,7 +456,7 @@ async fn ask(
                 bit_rate: None,
                 torch: num(4) == 1,
             };
-            let camera = match server.open_camera(&device, want).await {
+            let camera = match server.open_camera(&device, want, false).await {
                 Ok(camera) => camera,
                 Err(e) => return say(format!("error={e:?} ms={}", started.elapsed().as_millis())),
             };
@@ -473,7 +473,7 @@ async fn ask(
                 fps: num(2) as u32,
                 bit_rate: super::screen::WANT.bit_rate,
             };
-            let screen = match server.open_screen(&device, want).await {
+            let screen = match server.open_screen(&device, want, false).await {
                 Ok(screen) => screen,
                 Err(e) => return say(format!("error={e:?} ms={}", started.elapsed().as_millis())),
             };

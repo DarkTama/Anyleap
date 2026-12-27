@@ -59,7 +59,7 @@ The spatial transition mechanism that lets a cursor move seamlessly between PCs 
 - **Overlay windows** (`SPEC-38`, `overlay/`): the Transfer Bar, cursor badge and administrator notice; one backend task owns their state and opens and closes them.
 - **Session windows** (`SPEC-38`, `session_windows.rs`): the mirror and controls windows, opened and closed by the backend from the running sessions.
 - **Unlinked vs lost**: a session ended by a user (the `SessionDisconnect` frame, or the QUIC close reason `unlinked`, `disconnect` or `shutdown`) raises `kvm-peer-unlinked` and stops automatic tries; any other end is a lost link and is retried.
-- **Busy**: a PC that has a session from, or its own link to, one PC turns every other PC away (QUIC close code 5, reason `busy`) before the PIN is looked at. The linked PC itself always gets in (reconnect, mutual link).
+- **Busy**: a PC that has a session from, or its own link to, one PC turns every other PC away (QUIC close code 5, reason `busy`). An unpaired PC has its PIN checked first: a wrong one is answered and counted as when idle, a right one hears `busy` and is neither trusted nor given a session. The linked PC itself always gets in (reconnect, mutual link). Every session starts with `Pair`, from a paired PC too; anything else first closes the connection.
 - **Monitors changed**: the Linked PC reports its new monitors to its controller (`MonitorsChanged` packet, skipped by older peers); the link engine chooses the layout.
 - **Silent peer**: the other PC sent no datagram for 1.5 s while the cursor is over there (3 s on the controlled PC). The cursor and held keys are released and no leap starts until it answers; the link itself stays until the QUIC idle timeout (`kvm/link_watch.rs`).
 

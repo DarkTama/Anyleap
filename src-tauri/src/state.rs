@@ -602,10 +602,11 @@ impl AppState {
                 .filter(|s| s.serial == serial && pred(s))
                 .map(|s| s.id.clone())
         } else {
-            map.iter()
-                .find(|(_, s)| s.serial == serial && s.mode == "display" && pred(s))
-                .or_else(|| map.iter().find(|(_, s)| s.serial == serial && pred(s)))
-                .map(|(k, _)| k.clone())
+            crate::session_windows::default_session(
+                map.iter()
+                    .filter(|(_, s)| s.serial == serial && pred(s))
+                    .map(|(k, s)| (k.clone(), s.mode.as_str(), s.window, s.started_at)),
+            )
         };
         let Some(id) = target_id else {
             return Ok(None);

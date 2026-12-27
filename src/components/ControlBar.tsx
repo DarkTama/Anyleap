@@ -47,6 +47,7 @@ import {
   getVcamStatus,
   setVcamMirror,
 } from "@/lib/tauri";
+import { onSide, sessionFor, sessionIdFor } from "@/lib/sessionChoice";
 import type { SessionMode } from "@/lib/types";
 import type { DisplayMode } from "@/lib/modeSettings";
 import { editMode } from "@/lib/modeActions";
@@ -152,8 +153,10 @@ export function ControlBar({
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
 
-  const recordingSession = sessions.find((s) => s.serial === serial && !!s.recording_path);
-  const activeSession = sessions.find((s) => s.serial === serial && s.mode !== "camera");
+  const side = surface === "floating" ? "floating" : "embedded";
+  const chosen = sessionFor(sessions, serial, side);
+  const recordingSession = chosen?.recording_path ? chosen : undefined;
+  const activeSession = chosen?.mode !== "camera" ? chosen : undefined;
   const isRecording = !!recordingSession;
   const recordingPath = recordingSession?.recording_path ?? null;
   const camera = sessionMode === "camera";
@@ -170,8 +173,8 @@ export function ControlBar({
       listSessions()
         .then((list) => {
           if (cancelled || !Array.isArray(list)) return;
-          const active = list.find((s) => s.serial === serial && s.mode !== "camera");
-          if (active && typeof active.turn_screen_off === "boolean") {
+          const active = sessionFor(list, serial, side);
+          if (active && active.mode !== "camera" && typeof active.turn_screen_off === "boolean") {
             setDeviceToggle(serial, "screenOff", active.turn_screen_off);
           }
         })
@@ -193,6 +196,7 @@ export function ControlBar({
           if (
             e.payload.serial === serial &&
             e.payload.mode !== "camera" &&
+            onSide(e.payload, side) &&
             typeof e.payload.turn_screen_off === "boolean"
           ) {
             setDeviceToggle(serial, "screenOff", e.payload.turn_screen_off);
@@ -217,7 +221,7 @@ export function ControlBar({
       void unlistenStarted.then((fn) => fn()).catch(() => {});
       void unlistenMirrorNotice.then((fn) => fn()).catch(() => {});
     };
-  }, [serial, camera, setDeviceToggle]);
+  }, [serial, camera, side, setDeviceToggle]);
 
   // End call is only offered during a call: poll the call state while enabled.
   useEffect(() => {
@@ -253,14 +257,23 @@ export function ControlBar({
   const notify = (n: ControlBarNotice) => (onNotice ? onNotice(n) : setLocalNotice(n));
   const err = (e: unknown) => setError(String(e));
   const key = (code: number) => sendKeyevent(serial, code).catch(err);
+  // Which session the backend is to take, asked anew: nothing when the phone has one.
+  const named = async (): Promise<[] | [string]> => {
+    const list = await listSessions().catch(() => sessions);
+    const id = sessionIdFor(list ?? sessions, serial, side);
+    return id ? [id] : [];
+  };
 
   const toggleRecord = () => {
     if (recBusy) return;
     setRecBusy(true);
     const wasRecording = isRecording;
     const savedPath = recordingPath;
-    const op = wasRecording ? stopRecording(serial) : startRecording(serial);
-    op.then((next) => {
+    named()
+      .then((id) =>
+        wasRecording ? stopRecording(serial, ...id) : startRecording(serial, ...id),
+      )
+      .then((next) => {
       upsertSession(next);
       if (wasRecording) {
         notify({
@@ -290,7 +303,8 @@ export function ControlBar({
         .then(() => setDeviceToggle(serial, "screenOff", next))
         .catch(err);
     } else {
-      restartWithScreenOff(serial, next)
+      named()
+        .then((id) => restartWithScreenOff(serial, next, ...id))
         .then((session) => {
           if (session) {
             upsertSession(session);
@@ -345,7 +359,7 @@ export function ControlBar({
   };
   const stopCameraStream = async () => {
     const list = await listSessions().catch(() => []);
-    const current = list.find((s) => s.serial === serial);
+    const current = list.find((s) => s.serial === serial && s.mode === "camera");
     if (current) stopMirror(current.id).catch(err);
   };
 

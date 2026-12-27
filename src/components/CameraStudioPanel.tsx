@@ -34,7 +34,7 @@ import {
   updateVcamSettings,
 } from "@/lib/tauri";
 import { drawPreview } from "@/lib/previewFrame";
-import { adbActionMessage, isCompanionSerial } from "@/lib/deviceStatus";
+import { adbActionMessage, isLinkOnly } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, VcamStatus } from "@/lib/types";
 import { editMode } from "@/lib/modeActions";
 import { toCameraSettings, type CameraBitrate } from "@/lib/modeSettings";
@@ -45,6 +45,8 @@ interface CameraStudioPanelProps {
   serial: string | null;
   deviceName: string | null;
   autoStartSignal?: number;
+  /** The signal was acted on: the parent drops it, so that a panel mounted anew does not. */
+  onAutoStartHandled?: () => void;
   /** Written with its activity entries, so the phone's page shows them. */
   deviceId?: string;
 }
@@ -92,6 +94,7 @@ export function CameraStudioPanel({
   serial,
   deviceName,
   autoStartSignal = 0,
+  onAutoStartHandled,
   deviceId,
 }: CameraStudioPanelProps) {
   const camera = useAppStore((s) => s.modeDefaults.camera);
@@ -128,10 +131,24 @@ export function CameraStudioPanel({
   const isStreaming = Boolean(activeCameraSession || (vcamStatus?.active && vcamStatus.state !== "test"));
   const isTesting = Boolean(vcamStatus?.active && vcamStatus.state === "test");
   // Only the Companion reaches this phone: no adb, so no microphone either.
-  const overLink = Boolean(serial && isCompanionSerial(serial));
+  const overLink = useAppStore((s) => isLinkOnly(serial, s.devices));
   const waiting = vcamStatus?.state === "waiting_for_phone";
   // Asking again for a camera that the phone itself is using.
   const cameraTaken = vcamStatus?.state === "phone_camera_busy";
+  // What a session without a running picture is doing. A scrcpy preview window (no virtual
+  // camera) has no such state: it runs as long as its session does.
+  const trouble = waiting
+    ? { badge: "WAITING", dot: "bg-status-warning" }
+    : cameraTaken
+      ? { badge: "PHONE BUSY", dot: "bg-status-warning" }
+      : vcamStatus?.state === "reconnecting"
+        ? { badge: "RECONNECTING", dot: "bg-status-warning" }
+        : vcamStatus?.state === "connecting"
+          ? { badge: "CONNECTING", dot: "bg-status-warning" }
+          : vcamStatus?.state === "error"
+            ? { badge: "ERROR", dot: "bg-status-danger" }
+            : null;
+  const running = isStreaming && !trouble;
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -279,10 +296,12 @@ export function CameraStudioPanel({
   // phone) must not ask the phone again.
   const handledSignal = useRef(0);
   useEffect(() => {
+    if (autoStartSignal === 0) handledSignal.current = 0;
     if (autoStartSignal === 0 || autoStartSignal === handledSignal.current || !serial) return;
     handledSignal.current = autoStartSignal;
+    onAutoStartHandled?.();
     if (!isStreaming) void handleStart();
-  }, [autoStartSignal, serial, isStreaming, handleStart]);
+  }, [autoStartSignal, onAutoStartHandled, serial, isStreaming, handleStart]);
 
   const handleTogglePause = async () => {
     if (!isStreaming || typeof setVcamPaused !== "function") return;
@@ -535,7 +554,11 @@ export function CameraStudioPanel({
                 role="status"
                 aria-live="polite"
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                  vcamStatus?.paused
+                  trouble
+                    ? trouble.badge === "ERROR"
+                      ? "border-status-danger/50 bg-ink-950/90 text-status-danger"
+                      : "border-status-warning/50 bg-ink-950/90 text-status-warning"
+                    : vcamStatus?.paused
                     ? "border-gold-400/50 bg-ink-950/90 text-gold-400"
                     : isStreaming
                       ? "border-status-success/50 bg-ink-950/90 text-status-success"
@@ -546,7 +569,9 @@ export function CameraStudioPanel({
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    vcamStatus?.paused
+                    trouble
+                      ? trouble.dot
+                      : vcamStatus?.paused
                       ? "bg-gold-400"
                       : isStreaming
                         ? "bg-status-success"
@@ -555,8 +580,8 @@ export function CameraStudioPanel({
                           : "bg-ink-600"
                   }`}
                 />
-                {waiting
-                  ? "WAITING"
+                {trouble
+                  ? trouble.badge
                   : vcamStatus?.paused
                   ? "PAUSED"
                   : isStreaming
@@ -643,7 +668,7 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming || waiting || capturing}
+            disabled={!running || capturing}
             onClick={() => void handleCapture()}
             className="btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-950 px-3 text-xs font-medium text-text transition-colors duration-150 hover:text-text-strong disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -653,7 +678,8 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming || waiting}
+            // Resume stays reachable while the picture is away.
+            disabled={!running && !(isStreaming && vcamStatus?.paused)}
             aria-pressed={!!vcamStatus?.paused}
             onClick={() => void handleTogglePause()}
             className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${

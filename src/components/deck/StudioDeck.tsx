@@ -308,6 +308,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
                   serial={cameraSerial}
                   deviceName={name}
                   autoStartSignal={cameraTick}
+                  onAutoStartHandled={() => setCameraTick(0)}
                   deviceId={hwSerial ?? cameraSerial ?? undefined}
                 />
               </div>

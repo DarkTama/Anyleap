@@ -1462,10 +1462,11 @@ mod win_embed {
         let state = app.state::<AppState>();
         let target_pid = {
             let map = state.sessions.lock().map_err(|e| e.to_string())?;
-            map.values()
-                .find(|s| s.serial == serial && s.mode == "display")
-                .or_else(|| map.values().find(|s| s.serial == serial))
-                .map(|s| s.pid)
+            crate::session_windows::embed_pid(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s.mode.as_str(), s.window, s.pid)),
+            )
         }
         .ok_or_else(|| format!("No active session found for serial '{}'", serial))?;
 
@@ -1661,10 +1662,11 @@ mod win_embed {
         let state = app.state::<AppState>();
         let active_pid = {
             let map = state.sessions.lock().map_err(|e| e.to_string())?;
-            map.values()
-                .find(|s| s.serial == serial && s.mode == "display")
-                .or_else(|| map.values().find(|s| s.serial == serial))
-                .map(|s| s.pid)
+            crate::session_windows::embed_pid(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s.mode.as_str(), s.window, s.pid)),
+            )
         };
 
         let cached = get_embedded_map()

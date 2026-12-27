@@ -39,12 +39,12 @@ PC window: VideoDecoder <─channel─ Rust <──packets── same stream <�
 ```
 
 ### 4.1 Wire (protocol 12)
-- `FromPc::Screen { want }` with `ScreenWant { max_side, fps, bit_rate }`: answered like `Camera`, same packets, same receipts, same drop rule (SPEC-42 §4.2, §4.3).
+- `FromPc::Screen { want, retry }` with `ScreenWant { max_side, fps, bit_rate }` (`retry`: SPEC-42 §4.4): answered like `Camera`, same packets, same receipts, same drop rule (SPEC-42 §4.2, §4.3).
 - `FromPc::ScreenEnd {}`: the user closed the window. Answered with `Saved`.
 - An older phone is sent neither.
 
 ### 4.2 The phone
-- The session follows the camera's rules (SPEC-42 §4.4) with the same state machine: a question per session with the PC's name, **Show screen** and **Decline**, phone unlocked; one session; the same PC may come back within 60 s of a broken stream; another PC gets `Busy`; Stop, unpairing and the end of the wait end it. Camera and screen are separate sessions and may run together.
+- The session follows the camera's rules (SPEC-42 §4.4) with the same state machine: a question per session with the PC's name, **Show screen** and **Decline**, phone unlocked; one session; the same PC may come back within 60 s of a broken stream; another PC gets `Busy`; Stop, unpairing and the end of the wait end it, and after a Stop that PC's own retries are refused (SPEC-42 §4.4): the app's Stop, and a share that Android ends by itself, since its Stop chip cannot be told from the lock or another app sharing. Camera and screen are separate sessions and may run together.
 - Android's own question names AnyLeap, not the PC. So the notification names it, and the activity that opens Android's question checks PC and token before it asks and again with the answer. A question that is over opens nothing. "Cancel" there counts as Decline.
 - What the user picks in Android's question counts: the whole screen or one app.
 - One consent is one projection with **one** virtual display for the whole session, waiting included. A new stream, size or direction only changes its surface. While waiting there is no surface, but Android's sharing sign stays, because the permission is still held.
@@ -58,7 +58,7 @@ PC window: VideoDecoder <─channel─ Rust <──packets── same stream <�
 - Rust reads the packets and passes them to the window through a channel; the window decodes them. The receipt goes out when the window's decoder has **taken** a picture, not when Rust has read it. So a window that is slow or stuck makes the phone drop, and nothing piles up on the PC. It is not tied to the decoder's output: a decoder that holds back its last picture must not look like a PC that is behind.
 - After a decoder error the window waits for the next key frame.
 - **Silence is allowed.** A phone with its screen off sends nothing. Only the end of the stream or of the link counts as a loss; the camera's 8 s rule does not apply. After 3 s without a picture the window says "No new picture. The phone's screen may be off, or the app it shares is not in front."
-- A lost stream is asked for again after 2, 5, 10 and 20 s, for at most 55 s, so that a retry never puts a new question on the phone. Then, and after a clean end, refusal or nobody answering (90 s: there are two things to tap), the window says what happened and offers **Ask again**.
+- A lost stream is asked for again after 2, 5, 10 and 20 s, for at most 55 s, so that a retry never puts a new question on the phone. These requests carry `retry`; the first one and **Ask again** do not. Then, and after a clean end, refusal or nobody answering (90 s: there are two things to tap), the window says what happened and offers **Ask again**.
 - Closing the window ends the session and tells the phone. The window works without the main window. A window that hangs or crashes and takes nothing for 90 s, although pictures wait, ends the session too, because the phone keeps its screen on for it.
 - A web view without `VideoDecoder` says that this PC cannot show the video.
 
