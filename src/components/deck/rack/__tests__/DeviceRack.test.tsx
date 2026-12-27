@@ -75,7 +75,7 @@ describe("DeviceRack", () => {
     });
 
     expect(container.textContent).toContain("Aster A5");
-    expect(container.textContent).toContain("USB");
+    expect(container.textContent).toContain("Debugging");
     expect(container.textContent).toContain("82%");
 
     const card = container.querySelector(".cursor-pointer") as HTMLElement | null;

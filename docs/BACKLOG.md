@@ -63,6 +63,7 @@ Items observed during M2 testing, to be sequenced into future milestones.
 
 - **Camera over the Companion (SPEC-42), left out or open:** no microphone; the encoder's bit rate is not lowered while pictures are dropped, so the delay grows on a link slower than about 40% of the bit rate (SPEC-42 §4.3); the silent "Camera in use" notification is not on the lock screen under Android's default, so Stop there needs an unlock; no run on Android 10 to 15 or a real phone.
 - **View-only mirror (SPEC-43), left out or open:** no sound and no input; with **one app** shared the PC gets black or no pictures while that app is not visible; no run on Android 10 to 15 or a real phone; the release build was built but not walked.
+- **Devices page by what works now (SPEC-44, implemented), left out or open:** a stored last-seen time, so "Last seen" survives a restart of AnyLeap (needs Rust to store it); the page cannot tell that the view-only screen window is open; no walk with a real phone.
 
 ## Notifications (SPEC-38)
 

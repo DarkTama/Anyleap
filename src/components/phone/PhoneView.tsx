@@ -18,7 +18,6 @@ import { useAppStore } from "@/store/useAppStore";
 import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
-  onPhoneAudioState,
   onPhoneLinkMoney,
   onPhoneMessagesUpdated,
   phoneLinkMoneyStatus,
@@ -212,7 +211,6 @@ export function PhoneView({
   );
   const mutedPackages = usePhoneHubStore((s) => s.mutedPackages);
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
-  const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
   const applyConversations = usePhoneHubStore((s) => s.applyConversations);
 
   const unreadMessages = getTotalUnreadMessages(conversations);
@@ -372,9 +370,6 @@ export function PhoneView({
   // Subscribe to phone hub events while PhoneView is mounted
   useEffect(() => {
     const unlisteners = [
-      onPhoneAudioState((payload) => {
-        applyAudioState(payload.serial, payload.playing);
-      }),
       onPhoneMessagesUpdated((payload) => {
         phoneGetConversations(payload.serial)
           .then((convs) => applyConversations(payload.serial, convs))
@@ -384,7 +379,7 @@ export function PhoneView({
     return () => {
       unlisteners.forEach((p) => p.then((un) => un()).catch(() => {}));
     };
-  }, [applyAudioState, applyConversations]);
+  }, [applyConversations]);
 
   if (!activeSerial || (!activeDevice && !activeOfflineDevice)) {
     return (

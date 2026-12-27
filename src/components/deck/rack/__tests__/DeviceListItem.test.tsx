@@ -6,6 +6,9 @@ import { DeviceListItem } from "../DeviceListItem";
 describe("DeviceListItem", () => {
   let container: HTMLDivElement;
   let root: Root;
+  const onSelect = vi.fn();
+  const onRename = vi.fn();
+  const run = vi.fn();
 
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -19,49 +22,72 @@ describe("DeviceListItem", () => {
     container.remove();
   });
 
-  it("renders device identity, transport badge, and battery", () => {
-    act(() => {
+  const click = (name: string) =>
+    act(() =>
+      [...container.querySelectorAll("button")]
+        .find((b) => (b.getAttribute("aria-label") ?? b.textContent) === name)!
+        .click(),
+    );
+
+  it("shows a chip for each path, renames, and runs its one action without selecting", () => {
+    act(() =>
       root.render(
         <DeviceListItem
-          title="Pixel 8"
-          subtitle='"My phone"'
-          telemetryLabel="192.168.1.24:5555"
-          status="connected"
-          isSelected={true}
-          transport="wifi"
-          battery={{ level: 78, charging: true }}
-          isEditing={false}
-          editingName=""
-          serial="192.168.1.24:5555"
-          hasSession={false}
-          isBusy={false}
-          showDoctor={false}
-          showDisconnect={true}
-          canQuickAction={true}
-          canForget={false}
-          quickAction={null}
-          quickInput=""
-          quickNote={null}
-          onSelect={vi.fn()}
-          onStartEdit={vi.fn()}
-          onEditingNameChange={vi.fn()}
-          onSaveEdit={vi.fn()}
-          onCancelEdit={vi.fn()}
-          onStop={vi.fn()}
-          onLaunch={vi.fn()}
-          onDoctor={vi.fn()}
-          onDisconnect={vi.fn()}
-          onOpenQuickInput={vi.fn()}
-          onQuickInputChange={vi.fn()}
-          onSubmitQuickInput={vi.fn()}
-          onCloseQuickInput={vi.fn()}
+          name="Desk"
+          realName="Model A"
+          nickname="Desk"
+          isSelected
+          companion
+          debugging
+          running={["flex", "mirror"]}
+          reconnecting={false}
+          pairAgain={false}
+          foreignDebugger={false}
+          battery={{ level: 80, charging: true }}
+          action={{ label: "Stop", stop: true, run }}
+          busy={false}
+          onSelect={onSelect}
+          onRename={onRename}
         />,
-      );
-    });
+      ),
+    );
+    for (const text of ["Desk", "Model A", "Companion", "Debugging", "80%"]) {
+      expect(container.textContent).toContain(text);
+    }
+    expect(container.textContent).not.toContain("Offline");
+    expect(container.textContent!.match(/Mirroring/g)).toHaveLength(1);
+    click("Stop");
+    expect(run).toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    click("Rename Desk");
+    click("Save nickname");
+    expect(onRename).toHaveBeenCalledWith("Desk");
+  });
 
-    expect(container.textContent).toContain("Pixel 8");
-    expect(container.textContent).toContain('"My phone"');
-    expect(container.textContent).toContain("Wireless");
-    expect(container.textContent).toContain("78%");
+  it("says Offline without a path and has no action", () => {
+    act(() =>
+      root.render(
+        <DeviceListItem
+          name="Phone"
+          nickname=""
+          isSelected={false}
+          companion={false}
+          debugging={false}
+          running={[]}
+          reconnecting
+          pairAgain
+          foreignDebugger={false}
+          battery={null}
+          action={null}
+          busy={false}
+          onSelect={onSelect}
+          onRename={onRename}
+        />,
+      ),
+    );
+    for (const text of ["Offline", "Reconnecting…", "Pair again"]) {
+      expect(container.textContent).toContain(text);
+    }
+    expect(container.querySelectorAll("button")).toHaveLength(2);
   });
 });

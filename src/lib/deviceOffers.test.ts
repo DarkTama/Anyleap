@@ -1,0 +1,174 @@
+import { describe, expect, it } from "vitest";
+import { deviceOffers, runningOn, type PhoneEntry } from "./deviceOffers";
+import type { CompanionInfo, DeviceInfo, SavedDevice, SessionInfo } from "./types";
+
+const companion: CompanionInfo = {
+  deviceId: "abc",
+  name: "Test Phone",
+  connected: true,
+  rttMs: 5,
+  debug: null,
+  foreignAdb: false,
+  linkQuestion: null,
+  camera: true,
+  screen: true,
+};
+
+const onAdb: DeviceInfo = {
+  serial: "192.0.2.10:5555",
+  hw_serial: "HW1",
+  state: "device",
+  model: "Model A",
+  product: null,
+  transports: { usb: null, wifi: "192.0.2.10:5555" },
+};
+
+const overLink: DeviceInfo = {
+  serial: "companion-abc",
+  hw_serial: "HW1",
+  state: "companion",
+  model: "Model A",
+  product: null,
+  transports: { usb: null, wifi: null },
+  companion,
+};
+
+const savedPhone: SavedDevice = {
+  id: "HW1",
+  hw_serial: "HW1",
+  label: "Saved Phone",
+  host: "192.0.2.10",
+  port: 5555,
+  lastSerial: "192.0.2.10:5555",
+};
+
+const offers = (over: Partial<PhoneEntry>) =>
+  deviceOffers({ device: null, saved: null, running: [], ...over });
+const ids = (o: ReturnType<typeof deviceOffers>) => o.ready.map((r) => `${r.id}:${r.state}`);
+const link = (patch: Partial<CompanionInfo>, device: Partial<DeviceInfo> = {}) => ({
+  ...overLink,
+  ...device,
+  companion: { ...companion, ...patch },
+});
+
+const ADB_ALL = ["mirror:start", "flex:start", "hifi:start", "camera:start", "audio:start"];
+
+describe("what is offered (SPEC-44 §4)", () => {
+  it("debugging with the Companion: everything, nothing missing", () => {
+    const o = offers({ device: { ...onAdb, companion } });
+    expect(ids(o)).toEqual(ADB_ALL);
+    expect(o.missing).toBeNull();
+    expect([o.companion, o.debugging, o.openPhone]).toEqual(["connected", "Wireless", true]);
+  });
+
+  it("debugging without the Companion: everything, and the Companion is missing", () => {
+    const o = offers({ device: onAdb, saved: savedPhone });
+    expect(ids(o)).toEqual(ADB_ALL);
+    expect(o.missing).toBe("companion");
+    expect([o.companion, o.openPhone]).toEqual(["none", true]);
+  });
+
+  it("Companion only: Show screen and Camera, debugging is missing", () => {
+    const o = offers({ device: overLink });
+    expect(ids(o)).toEqual(["screen:start", "camera:start"]);
+    expect(o.missing).toBe("debugging");
+    expect([o.debugging, o.openPhone]).toEqual(["Not connected", true]);
+  });
+
+  it("no path: nothing to start, Try now", () => {
+    const o = offers({ device: link({ connected: false, camera: false, screen: false }) });
+    expect(o.ready).toEqual([]);
+    expect(o.missing).toBe("try");
+    expect([o.companion, o.openPhone]).toEqual(["offline", false]);
+  });
+
+  it("knows never paired for debugging from having neither a saved entry nor a hardware serial", () => {
+    expect(offers({ device: link({}, { hw_serial: null }) }).neverPaired).toBe(true);
+    expect(offers({ device: overLink }).neverPaired).toBe(false);
+    expect(offers({ device: link({}, { hw_serial: null }), saved: savedPhone }).neverPaired).toBe(false);
+  });
+
+  it("an older Companion gets an update card without a start", () => {
+    const o = offers({ device: link({ camera: false, screen: false }) });
+    expect(ids(o)).toEqual(["screen:update", "camera:update"]);
+  });
+
+  it("an older Companion does not take the camera away from debugging", () => {
+    const o = offers({ device: { ...onAdb, companion: { ...companion, camera: false } } });
+    expect(ids(o)).toContain("camera:start");
+  });
+
+  it("a saved phone that adb is not connected to is not ready", () => {
+    const o = offers({ saved: savedPhone });
+    expect(o.ready).toEqual([]);
+    expect(o.missing).toBe("try");
+    expect(o.neverPaired).toBe(false);
+  });
+
+  it("a running session keeps its card when its path drops", () => {
+    expect(ids(offers({ saved: savedPhone, running: ["flex"] }))).toEqual(["flex:running"]);
+    expect(ids(offers({ device: overLink, running: ["mirror", "camera"] }))).toEqual([
+      "mirror:running",
+      "screen:start",
+      "camera:running",
+    ]);
+  });
+
+  it("offers no view-only screen and no debugging row while the link question is open", () => {
+    const o = offers({ device: link({ linkQuestion: { hwSerial: "HW2", model: "B" } }) });
+    expect(ids(o)).toEqual(["camera:start"]);
+    expect(o.missing).toBeNull();
+  });
+
+  it.each([
+    [{ usb: "USB1", wifi: null }, "USB1", "USB"],
+    [{ usb: null, wifi: "192.0.2.10:5555" }, "192.0.2.10:5555", "Wireless"],
+    [{ usb: "USB1", wifi: "192.0.2.10:5555" }, "USB1", "USB and wireless"],
+    [undefined, "USB1", "USB"],
+  ])("names debugging %#", (transports, serial, label) => {
+    expect(offers({ device: { ...onAdb, serial, transports } }).debugging).toBe(label);
+  });
+
+  it("says Off only when the Companion says wireless debugging is off", () => {
+    const debug = { usb_enabled: false, wifi_enabled: false, adb_notice: false, wifi_port: null, foreign: false };
+    expect(offers({ device: link({ debug }) }).debugging).toBe("Off");
+    expect(offers({ device: link({ debug, connected: false }) }).debugging).toBe("Not connected");
+    expect(offers({ device: { ...onAdb, state: "unauthorized" } }).debugging).toBe("Not connected");
+  });
+});
+
+describe("what runs on this phone", () => {
+  const session = (id: string, serial: string, mode: "display" | "camera" = "display"): SessionInfo => ({
+    id,
+    serial,
+    mode,
+    pid: 1,
+    started_at: 0,
+  });
+
+  it("takes the kind from the mode it was started with, Mirror when unknown", () => {
+    const running = runningOn(
+      { device: onAdb, saved: savedPhone },
+      [session("1", onAdb.serial), session("2", "other"), session("3", savedPhone.lastSerial)],
+      { "1": "flex" },
+      false,
+    );
+    expect(running).toEqual([
+      { kind: "flex", sessionId: "1" },
+      { kind: "mirror", sessionId: "3" },
+    ]);
+  });
+
+  it("finds a camera session under the stand-in serial after adb came back, and audio", () => {
+    const running = runningOn(
+      { device: { ...onAdb, companion }, saved: savedPhone },
+      [session("vcam-1", "companion-abc", "camera")],
+      {},
+      true,
+    );
+    expect(running).toEqual([
+      { kind: "camera", sessionId: "vcam-1" },
+      { kind: "audio", sessionId: null },
+    ]);
+  });
+});

@@ -1,0 +1,159 @@
+/** One card for each thing that can start now (SPEC-44 §4). */
+import { useState, type ReactNode } from "react";
+import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Zap } from "lucide-react";
+import { useAudioOnly } from "@/components/phone/useAudioOnly";
+import type { CardId, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
+import { screenOpen } from "@/lib/tauri";
+import { RUNNING_LABEL } from "./PhoneHeader";
+import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
+
+const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor }> = {
+  mirror: { title: "Mirror", text: "See and control the phone with mouse and keyboard.", icon: MonitorSmartphone },
+  flex: { title: "Flex", text: "Phone apps in their own desktop on this PC.", icon: Monitor },
+  hifi: { title: "High fidelity", text: "Mirror at the highest quality, for games and video.", icon: Zap },
+  screen: { title: "Show screen", text: "See the phone's screen. View only, you allow it on the phone.", icon: ScanEye },
+  camera: { title: "Camera", text: "Use the phone as this PC's webcam.", icon: Video },
+  audio: { title: "Audio only", text: "Play the phone's sound on this PC.", icon: Headphones },
+};
+
+interface ReadyCardsProps {
+  offers: PhoneOffers;
+  running: RunningSession[];
+  adbSerial: string | null;
+  companionId?: string;
+  openPanel: "mirror" | "flex" | "camera" | null;
+  /** A launch is on its way: no second one. */
+  busy: boolean;
+  onStart: (mode: "mirror" | "flex" | "hifi") => void;
+  onStop: (session: RunningSession) => void;
+  onPanel: (panel: "mirror" | "flex" | "camera" | null) => void;
+}
+
+export function ReadyCards(props: ReadyCardsProps) {
+  const { offers, running, openPanel, companionId, onPanel } = props;
+  const [error, setError] = useState<string | null>(null);
+  const audio = useAudioOnly(props.adbSerial ?? "", setError);
+
+  const showScreen = () => {
+    setError(null);
+    screenOpen(companionId!).catch((e) => setError(String(e)));
+  };
+
+  const actions = (id: CardId, look: string): ReactNode => {
+    const session = running.find((r) => r.kind === id);
+    const stop = session && (
+      <button
+        type="button"
+        className={STOP}
+        aria-label={`Stop ${RUNNING_LABEL[session.kind]}`}
+        onClick={() => props.onStop(session)}
+      >
+        Stop
+      </button>
+    );
+    const start = (label: string, name: string, onClick: () => void, disabled = false) =>
+      stop || (
+        <button type="button" className={look} aria-label={name} disabled={disabled} onClick={onClick}>
+          {label}
+        </button>
+      );
+    const panel = (kind: "mirror" | "flex", name: string) => (
+      <button
+        type="button"
+        className={BUTTON}
+        aria-label={name}
+        aria-expanded={openPanel === kind}
+        onClick={() => onPanel(openPanel === kind ? null : kind)}
+      >
+        <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+        Settings
+      </button>
+    );
+
+    switch (id) {
+      case "mirror":
+      case "flex":
+        return (
+          <>
+            {start(`Start ${CARDS[id].title}`, `Start ${CARDS[id].title}`, () => props.onStart(id), props.busy)}
+            {panel(id, `${CARDS[id].title} settings`)}
+          </>
+        );
+      case "hifi":
+        return start("Start", "Start High fidelity", () => props.onStart("hifi"), props.busy);
+      case "screen":
+        return start("Show screen", "Show screen", showScreen);
+      case "camera":
+        return (
+          <>
+            {stop}
+            <button
+              type="button"
+              className={stop ? BUTTON : look}
+              aria-label="Camera settings and preview"
+              aria-expanded={openPanel === "camera"}
+              onClick={() => onPanel(openPanel === "camera" ? null : "camera")}
+            >
+              {openPanel === "camera" ? "Close Camera" : "Open Camera"}
+            </button>
+          </>
+        );
+      case "audio":
+        return audio.playing || session ? (
+          <button
+            type="button"
+            className={STOP}
+            aria-label="Stop Audio only"
+            disabled={audio.busy}
+            onClick={() => void audio.toggle()}
+          >
+            Stop audio
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={look}
+            aria-label="Start Audio"
+            disabled={audio.busy}
+            onClick={() => void audio.toggle()}
+          >
+            Start Audio
+          </button>
+        );
+    }
+  };
+
+  return (
+    <section className="space-y-2" aria-label="Ready to use">
+      <h3 className={HEADING}>Ready to use</h3>
+      {error && (
+        <p role="alert" className="text-xs text-status-danger">
+          {error}
+        </p>
+      )}
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-2.5">
+        {offers.ready.map(({ id, state }, index) => {
+          const { title, text, icon: Icon } = CARDS[id];
+          return (
+            <article key={id} aria-label={title} className={`${CARD} flex flex-col gap-2`}>
+              <h4 className={`flex items-center gap-2 ${HEADING}`}>
+                <Icon className="h-4 w-4 text-mist-300" aria-hidden="true" />
+                {title}
+              </h4>
+              <p className={`flex-1 ${NOTE}`}>
+                {id === "camera" && !offers.adb ? `${text} You allow it on the phone.` : text}
+              </p>
+              {state === "update" ? (
+                <p className="text-[11px] font-medium text-status-warning">
+                  Update the Companion on the phone.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">{actions(id, index === 0 ? PRIMARY : BUTTON)}</div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

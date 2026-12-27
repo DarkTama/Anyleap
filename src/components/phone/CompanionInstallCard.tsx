@@ -65,6 +65,8 @@ interface CompanionInstallCardProps {
   onPair?: () => void;
   /** In the pairing panel the card shows only what can be installed or updated. */
   inPairing?: boolean;
+  /** The "Needs the Companion" row of the Devices page (SPEC-44). */
+  row?: boolean;
 }
 
 /**
@@ -76,6 +78,7 @@ export function CompanionInstallCard({
   deviceName,
   onPair,
   inPairing = false,
+  row = false,
 }: CompanionInstallCardProps) {
   const [state, setState] = useState<InstallState | null>(null);
   const [running, setRunning] = useState(false);
@@ -224,7 +227,7 @@ export function CompanionInstallCard({
         <p className="mt-0.5 text-xs text-text-muted">
           Notifications, messages, money, gallery and sharing without debugging.
         </p>
-        {button("Install on phone", () => void install())}
+        {button(row ? "Install Companion" : "Install on phone", () => void install())}
       </>
     );
   } else if (state?.state === "outdated") {
@@ -238,6 +241,16 @@ export function CompanionInstallCard({
             : "Your data on the phone stays."}
         </p>
         {!noAdb && button("Update", () => void install())}
+      </>
+    );
+  } else if (upToDate && row) {
+    content = (
+      <>
+        {heading("Open the Companion on the phone")}
+        <p className="mt-0.5 text-xs text-text-muted">
+          It is installed. Open it on the same Wi-Fi as this PC.
+        </p>
+        {onPair && button("Pair this phone", onPair)}
       </>
     );
   } else if (upToDate && !inPairing) {
@@ -262,7 +275,8 @@ export function CompanionInstallCard({
   return (
     <section
       aria-label="AnyLeap Companion install"
-      className="rounded-xl border border-ink-700 bg-ink-900 px-3.5 py-3"
+      // The row of the Devices page is a card already.
+      className={row ? "border-t border-ink-700 pt-2.5" : "rounded-xl border border-ink-700 bg-ink-900 px-3.5 py-3"}
     >
       {content}
     </section>

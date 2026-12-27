@@ -107,6 +107,7 @@ beforeEach(() => {
     sessions: [],
     nicknames: {},
     selectedSerial: null,
+    openPanel: null,
     notificationStorage: DEFAULT_NOTIFICATION_STORAGE,
   });
   usePhoneHubStore.setState({ overviewsBySerial: {}, notificationsBySerial: {} });
@@ -183,7 +184,7 @@ describe("nicknames", () => {
     useAppStore.setState({ devices: [onAdb], nicknames: { [SERIAL]: "Desk" } });
     await render(<DeviceRack selectedSerial="USB1" onSelectDevice={() => {}} />);
     await act(async () =>
-      container.querySelector<HTMLButtonElement>('[aria-label="Edit nickname"]')!.click(),
+      container.querySelector<HTMLButtonElement>('[aria-label^="Rename "]')!.click(),
     );
     const input = container.querySelector("input")!;
     await act(async () => {
@@ -224,13 +225,11 @@ describe("wording with no phone", () => {
 });
 
 describe("Devices tab, phone never seen over adb", () => {
-  it("says how to get the adb features and lists the activity", async () => {
+  it("says how to get the adb features and shows its activity", async () => {
     useAppStore.setState({ devices: [phone(null)] });
     await render(<StudioDeck />);
     expect(container.textContent).toContain("Not connected");
-    expect(container.textContent).toContain(
-      "Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or use Pair Device.",
-    );
+    expect(container.textContent).toContain("Needs debugging");
     expect(container.textContent).toContain("No activity yet");
   });
 });
@@ -242,15 +241,13 @@ describe("the camera of a phone without adb (SPEC-42)", () => {
   };
 
   it("offers Camera Studio when the Companion can stream it", async () => {
-    useAppStore.setState({ devices: [withCamera(true)] });
+    useAppStore.setState({ devices: [withCamera(true)], openPanel: "camera" });
     await render(<StudioDeck />);
     expect(container.querySelector("#vcam-lens")).toBeTruthy();
-    expect(container.textContent).toContain("Mirror and Flex need this PC");
-    expect(container.textContent).not.toContain("Mirror, Flex and Camera");
   });
 
   it("asks an older Companion to be updated", async () => {
-    useAppStore.setState({ devices: [withCamera(false)] });
+    useAppStore.setState({ devices: [withCamera(false)], openPanel: "camera" });
     await render(<StudioDeck />);
     expect(container.querySelector("#vcam-lens")).toBeNull();
     expect(container.textContent).toContain("Update the Companion on the phone");
@@ -262,6 +259,7 @@ describe("the camera of a phone without adb (SPEC-42)", () => {
       savedDevices: [savedPhone],
       selectedSerial: savedPhone.lastSerial,
       currentMode: "camera",
+      openPanel: "camera",
     });
     await render(<StudioDeck />);
     expect(calls).toContainEqual(["list_device_cameras", { serial: SERIAL }]);
