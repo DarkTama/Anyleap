@@ -36,3 +36,6 @@ pnpm-workspace.yaml
 # Signing keys never belong in the repository
 *.jks
 *.keystore
+
+# Local agent files stay on the machine
+.claude/

@@ -49,7 +49,7 @@ A phone file manager or all-files access; two build flavors; Wi-Fi/Bluetooth tog
 - Desktop identity today: phones are keyed by `hw_serial` (CONTEXT.md "Stable Device Identity"); the notification vault ingests by `hw_serial` (`phone_hub/vault.rs` `ingest_notifications_into_vault`); events `phone-notifications` / `phone-messages-updated` carry the adb `serial` (`poller.rs:335-400`).
 - Ports in use: KVM QUIC `4177` (`kvm/commands.rs:24`), KVM discovery UDP broadcast `4179` (`kvm/discovery.rs:8`). The phone link must use its own ports and its own trust store; KVM code is not modified.
 - `crates/anyleap-proto` (Phase 0) provides TLS identity/pinning, ALPN `anyleap-phone/1`, PIN gate, `u32` BE + JSON framing, UniFFI exports; Android `.so` is built in `android-ci`.
-- Real-device testing follows `.claude/skills/anyleap-android/SKILL.md` (ask first, ≤20 min, counts only, no phone setting changes).
+- Real-device testing: ask first, ≤20 min, counts only, no phone setting changes.
 
 ### 5.2 Android / Play platform limits (from knowledge, NOT checked this session — confirm against official docs in the phase plan)
 - A normal app cannot read the hardware serial (Android 10+), cannot toggle Wi-Fi (10+) or Bluetooth (13+ target), and cannot start activities from the background.
