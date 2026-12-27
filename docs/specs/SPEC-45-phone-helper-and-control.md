@@ -1,0 +1,143 @@
+# SPEC-45: Phone helper, and mirror with control without a PC's `adb`
+
+Status: Approved (2026-12-27), not built. In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+
+## 1. Problem
+
+Without `adb` on the PC, the phone's screen can only be looked at (SPEC-43). Touching it, hearing all of its sound and opening apps in a window of their own (Flex) need rights Android gives to its `shell` user, not to an ordinary app.
+
+## 2. Goal
+
+The phone starts a small helper with those rights by itself, after one setup **on the phone**. A PC that is paired with the Companion can then show and control the phone. The PC needs no `adb`, no cable and no Wireless Debugging address.
+
+**This spec:** the helper, its setup and return, mirror with touch, mouse, wheel, keys and text.
+**Next, on the same helper, also in v2:** phone sound to the PC (also for **Show screen**), then Flex. The interfaces in §4.3 already leave room for both.
+**Not here:** PC sound to the phone and the output device; they need no helper and get their own specs.
+
+What exists stays: mirror, Flex and sound over `adb`, and **Show screen**, work as in 1.4.0 and SPEC-43.
+
+## 3. What is known
+
+### 3.1 Measured on a real phone (Android 16, 2026-12-27)
+
+| Check | Result |
+|---|---|
+| Process started detached from `adb` | goes on; its parent is `init`, its control group is still that of `adbd` |
+| Wi-Fi off for 10 s and on, USB debugging on | **the process survived**; `adbd` kept running |
+| Wireless Debugging after that | switched off by Android; still off 6 s after Wi-Fi was back, when the user turned it on. The port was a new one |
+| Bundled mirror server, started detached | picture, sound and control sockets open; stopped when they closed |
+| Virtual display from the same server | created and removed; size and density of the main screen unchanged |
+| `shell` rights | screen capture, sound capture, input, trusted displays and secure settings are granted |
+
+### 3.2 Measured on an emulator (Android 16, release build that checks keys, 2026-12-27)
+
+A throwaway app, no `adb` from the PC for any of these steps:
+
+| Check | Result |
+|---|---|
+| Pairing with the device's own Wireless Debugging, code typed into a notification | works; a wrong code and a key that was never paired are refused |
+| Helper started by the app | runs as `shell`, goes on after the connection closed |
+| Sign-in over loopback from the real app process | works; wrong token, repeated proof, swapped role and silence are refused |
+| Wireless Debugging turned on by the app | works without a question on an allowed network. On another one Android asks, and sets the value back to 0 |
+| New port | found by mDNS (which also lists dead ports) and by a search on loopback (3.3 s) |
+| Wi-Fi off and on, app ended, restart | the helper lived, was found again, and was started again without a tap about 8.5 s after the restart |
+| USB debugging switched off | ended `adbd` and the helper at once, although Wireless Debugging was on and its setting stayed 1. Turning Wireless Debugging off and on brought them back |
+
+**The same app on the real phone of §3.1 (Android 16):** pairing with the code typed into the notification, start of the helper, sign-in from the app's process and its four refusals, and the refusal of a key that was never paired all passed. With Wireless Debugging off and the helper ended, one call of the app had both back after about 6 s without a question. After Wi-Fi went off and on with USB debugging on, the same helper answered, and the app turned Wireless Debugging on again. mDNS listed a dead port here too.
+
+### 3.3 Not proven yet
+
+- On the real phone: the return after a restart, USB debugging switched off, and a network not allowed before.
+- Wi-Fi coming back while USB debugging is off.
+- The phone keeping the Companion's key. This phone forgets a key that has not connected for 7 days (`adb_allowed_connection_time`).
+- A touch sent from the PC, real sound, the screen off, and hours of running with the phone maker's battery saver.
+- USB debugging off. By Android's source the helper then ends when Wi-Fi drops, because `adbd` stops.
+
+The first point is tested with build step 3.
+
+## 4. Design
+
+```text
+PC window ──phone link (QUIC)── Companion ──loopback, both sides prove a token── helper (shell)
+  picture <───────────────────────  passes  <──────────────────────────  mirror server: video
+  input   ───────────────────────>  checks  ───────────────────────────> mirror server: control
+```
+
+### 4.1 Setup, once, on the phone
+1. **Control from a PC** in the Companion's settings explains what the helper can do (§5) and asks for agreement.
+2. The Companion opens Developer options. The user turns on Wireless Debugging and taps **Pair device with pairing code**.
+3. Leaving that dialog makes the code invalid, so the code is typed into a notification of the Companion. Where a phone hides that field, a small window beside Settings takes it.
+4. The Companion pairs with the phone's own `adbd`, starts the helper and shows "Ready".
+
+Needs Android 11. On Android 10 the entry says so, and the other ways stay.
+
+### 4.2 The helper returns by itself
+- While the helper runs, a restarted Companion connects to it again without `adb`.
+- After a phone restart, or when `adbd` ended it, the Companion turns Wireless Debugging on, starts the helper and connects. The setting being 1 does not mean that `adbd` runs: the Companion reads it back, asks every port it finds whether it is `adbd`, and turns Wireless Debugging off and on once if none answers. It needs the right to write secure settings for that, which the helper grants once.
+- On a network the user has not allowed, each try would put Android's question on the screen. So it does so only on a Wi-Fi network where the setup worked before (recognised without the location permission, by its router and address range), with growing pauses (2 s to 10 min). It never does so when Developer options are off, when the user has turned Wireless Debugging off by hand, or when **Start by itself** is off.
+- It leaves Wireless Debugging as it found it once the helper runs, if USB debugging is on. If USB debugging is off, turning it off would end the helper, so it stays on. The setting says so.
+- So that the phone does not forget the key while the helper runs for weeks, the Companion connects to `adbd` once a day if Wireless Debugging is on, or can be turned on by the rules above. A phone away from known Wi-Fi for longer than its limit (7 days by default) needs the setup again; the app says so and does not try in silence.
+- USB debugging is never switched by AnyLeap, except by the pause in §7.5. With it on, the helper survives a Wi-Fi change; with it off, it is started again. Moving that switch may itself end the helper, which is then a loss like any other. The setup page tells the user this.
+
+### 4.3 The helper
+- A small program inside the Companion's own package, started as `shell`. It starts the bundled mirror server and passes its streams on. The server file is part of the package. The helper writes it to `/data/local/tmp/` under a name of its own, readable and writable by `shell` only, checks it against a hash fixed at build time, starts it and deletes it once the server is up.
+- It takes a **fixed list of commands**: start and stop a mirror, input, state, quit. Later: sound, Flex. **No command takes a shell line**, a path or a free argument.
+- The start keeps its `adb` connection open until the helper has said that it is detached; closed too early, no helper started in the emulator.
+- It listens on loopback only. Both sides prove that they know a random token made for each start, over fresh random numbers; the token is never sent, and it is not on the command line, where other programs could read it. Three seconds in all to sign in, few places, constant-time comparison.
+- Before the Companion sends anything to a port it takes for `adbd`, it checks that the other side really runs as `shell`.
+- It ends itself: on **Turn off**, when the Companion is updated or removed, and an hour after the Companion last spoke to it. A helper that starts first ends an older one and deletes server files that a crash left; **Turn off** does the same.
+
+### 4.4 Mirror with control
+- The picture goes the way of SPEC-43: same packets, receipts and drop rule. After a dropped picture the PC needs a key frame, also when the screen stands still and the encoder gets nothing new. The helper then sends the server's "reset video" message (present in the bundled 5.0.1), at most once a second. Step 4 measures how long that takes on a still screen.
+- The PC sends input as typed messages (touch with up to 10 fingers, mouse, wheel, key, text), never the server's raw bytes. The Companion checks range, rate and size and writes the server's format.
+- A broken link lifts all fingers and keys at once.
+- Text that the virtual keyboard cannot type is pasted through the phone's clipboard. Its previous content is put back if it can be read.
+- The window is the one of SPEC-43 with input added. **Mirror** on the Devices page picks the way by itself: `adb` if it reaches the phone, else the helper, else **Show screen**.
+- An older Companion or PC is sent none of the new messages.
+
+### 4.5 Who may control
+- Per PC, on the phone: **May control this phone**, off at first (ADR-0012). A PC without it is offered **Show screen**.
+- While a PC controls the phone, a notification names it and has **Stop**. After a Stop that PC's own retries are refused, as in SPEC-42 §4.4.
+- A locked phone stays locked. The PC sees the lock screen and can type the PIN there like a finger could; AnyLeap neither stores nor skips it.
+
+## 5. Privacy and security
+
+- The helper has the rights of Android's `shell`: see the screen, hear the sound, enter input, change settings and permissions, install apps. The setup page says this in these words. The fixed command list keeps a paired PC from most of it, not a flaw in the helper itself.
+- With control allowed, a PC can do on the phone what the user can do by touch. That is why it is allowed per PC and off at first.
+- Apps that forbid screenshots stay black.
+- Some banking apps refuse to run while debugging is on. The setup page says so, and **Turn off** ends the helper, takes back the right to write secure settings, deletes the key and restores Wireless Debugging to its state before. The right is taken back by name, since clearing the app's data keeps it. The entry in Android's "Paired devices" stays until the user taps **Forget**; the page says so. After **Turn off** nothing starts by itself, also not after a restart.
+- The key for `adbd` is made on the phone, sealed by Android's key store and left out of backups. Pairing and the connection are done in the shared Rust library: Android offers the needed TLS function to apps only from version 12, and this way Android 11 is kept.
+- Logs hold counts, states and result codes; never keys, text, touch positions or the token.
+- The package then carries the mirror server, so its licence text and notice go into the app's own licence page and into `THIRD-PARTY-NOTICES.md`.
+- PRIVACY, SECURITY and the README describe the helper before it is released.
+
+## 6. Risks
+
+- Phone makers' battery savers may end the Companion or the helper. The return in §4.2 covers the helper; the setup page names the battery setting.
+- Android's development branch no longer lists the `shell` rights for trusted displays. If that ships, Flex breaks both over `adb` and here; mirror, input and sound do not depend on them.
+- An app store may refuse the helper. It is a part that can be left out of such a build.
+
+## 7. Decisions (approved 2026-12-27)
+
+1. **Control is off for every PC until it is allowed on the phone.**
+2. **AnyLeap may turn Wireless Debugging on by itself** on known Wi-Fi, so that nothing has to be tapped after a restart. A switch turns this off.
+3. **With control allowed, no question on the phone at each session**, only the notification with Stop. Otherwise the phone has to be picked up each time.
+4. **`adb` first when both ways work.** It is the tested way.
+5. **A pause for payment and banking apps:** one button (and tile) that ends the helper and turns debugging off, and puts back exactly what was on when it is pressed again. It comes in the step after control works. Whether an app then opens depends on that app.
+
+## 8. Build order
+
+1. **Proof, throwaway** (done on the emulator and the real phone, §3.2): the Companion pairs with the phone's own `adbd`, starts an empty helper and exchanges the proof over loopback; the helper grants the right to write secure settings, the Companion turns Wireless Debugging on with it and finds the new port. First the emulator, then the real phone. If this fails, the rest is not built as written.
+2. Pairing, key, helper with sign-in, **Turn off**; unit tests against a stand-in `adbd`.
+3. Return after a restart and a Wi-Fi change; every "never" of §4.2 has a test.
+4. Mirror server through the helper into the window of SPEC-43.
+5. Input, the permission per PC, the choice of way on the Devices page.
+6. Documents, security review, real phone.
+
+## 9. Tests
+
+- Sign-in: wrong token, repeated proof, swapped roles, silence, too many at once.
+- Commands: unknown, too long, out of range; nothing reaches a shell.
+- A dropped link with fingers down; Stop during a stream; the Companion updated while the helper runs.
+- Old PC with new phone, and the other way round.
+- **With the real phone:** touch, text, a turned phone, locked phone, Wi-Fi change with USB debugging on and off, a restart, a night of idling with battery use.

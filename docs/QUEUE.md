@@ -44,7 +44,11 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 16b | v2: the cursor crosses at the same physical height, screens drawn at real size | SPEC-40, ADR-0015 | implemented | The checks on two PCs are open. |
 | 17 | v2: Money added by hand | `docs/specs/SPEC-41-money-by-hand.md` | implemented | Open: a test with a real phone and a PC on a backed-up book, the walk through the PC page in the app, and the choices in SPEC-41 §7. |
 | 18 | v2: camera without `adb`, then the view-only mirror | `docs/specs/SPEC-42-camera-over-the-companion.md`, `docs/specs/SPEC-43-view-only-mirror.md` | implemented | Neither is in a release. Open: tests with the real phone and both PCs (checklist sections M and N). |
-| 19 | v2: Flex without `adb` | research done, no spec | queued | One experiment on the real phone decides whether it is possible. |
+| 19 | v2: phone helper, and mirror with control without a PC's `adb` | `docs/specs/SPEC-45-phone-helper-and-control.md`, ADR-0016 | spec approved | The first experiment on a real phone passed (SPEC-45 §3.1). The proof passed on an emulator and the real phone (§3.2); next: §8 step 2. |
+| 19a | v2: the phone's sound without `adb`, also for Show screen | no spec | queued | On the helper of 19. |
+| 19b | v2: Flex without `adb` | no spec | queued | On the helper of 19. |
+| 19c | v2: PC sound to the phone | no spec | queued | Needs no helper. |
+| 19d | v2: phone and Linked PC as entries of their own in Windows' output devices | no spec | queued | After 19c. |
 | 20 | v2: the Devices page by what works now | `docs/specs/SPEC-44-devices-page-by-path.md` | implemented | Not in a release. Open: the walk with the real phone (checklist section O). |
 
 ## Out of scope (requires an Android companion app)
