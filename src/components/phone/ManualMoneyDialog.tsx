@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { amountText, localDateTime, parseAmount } from "@/lib/moneySummary";
+import {
+  amountText,
+  groupAmount,
+  localDateTime,
+  parseAmount,
+  tidyAmount,
+} from "@/lib/moneySummary";
 import { selectClass } from "@/lib/styles";
 import type { ManualTx, StoredTransaction, TxDirection } from "@/types/phone";
 
@@ -32,7 +38,9 @@ export function ManualMoneyDialog({
 }: ManualMoneyDialogProps) {
   const [openedMs] = useState(() => row?.timestampMs ?? Date.now());
   const [direction, setDirection] = useState<TxDirection>(row?.direction ?? "out");
-  const [amount, setAmount] = useState(row ? amountText(row.amountMinor) : "");
+  const [amount, setAmount] = useState(
+    row ? tidyAmount(amountText(row.amountMinor)) : "",
+  );
   const [code, setCode] = useState(row?.currency ?? currency);
   const [category, setCategory] = useState(row ? row.manualCategory || row.category : "");
   const [note, setNote] = useState(row?.note ?? "");
@@ -161,7 +169,22 @@ export function ManualMoneyDialog({
               inputMode="decimal"
               autoComplete="off"
               value={amount}
-              onChange={(e) => setAmount(e.target.value)}
+              onChange={(e) => {
+                const field = e.target;
+                const next = groupAmount(
+                  amount,
+                  field.value,
+                  field.selectionStart ?? field.value.length,
+                  (e.nativeEvent as InputEvent).inputType === "deleteContentForward",
+                );
+                // Written here: React would leave the cursor at the end.
+                if (field.value !== next.text) {
+                  field.value = next.text;
+                  field.setSelectionRange(next.cursor, next.cursor);
+                }
+                setAmount(next.text);
+              }}
+              onBlur={() => setAmount(tidyAmount(amount))}
               className={inputClass}
               {...invalid("amount")}
             />

@@ -15,6 +15,8 @@ import {
   moneyPendingLine,
   amountText,
   parseAmount,
+  groupAmount,
+  tidyAmount,
   moneyStatusLine,
   needsMoneySetup,
   pickPrimaryCurrency,
@@ -22,6 +24,7 @@ import {
 import { DEFAULT_NOTIFICATION_STORAGE, type NotificationStorageSettings } from "./notificationStorage";
 import type { LiabilityEvent, MoneyVaultSnapshot, StoredTransaction } from "@/types/phone";
 import sharedCases from "./testdata/money_summary_cases.json";
+import amountCases from "./amountCases.txt?raw";
 
 function makeTx(overrides: Partial<StoredTransaction> = {}): StoredTransaction {
   return {
@@ -460,5 +463,42 @@ describe("amounts typed by hand (SPEC-41)", () => {
     for (const minor of [5, 3_250, 3_200_000, 123_456]) {
       expect(parseAmount(amountText(minor))).toBe(minor);
     }
+  });
+});
+
+describe("the amount field (the cases of MoneyModelsTest.kt)", () => {
+  const cases = amountCases
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(" | "));
+  const split = (marked: string) => ({
+    text: marked.replace("^", ""),
+    cursor: marked.indexOf("^"),
+  });
+  const marked = ({ text, cursor }: { text: string; cursor: number }) =>
+    `${text.slice(0, cursor)}^${text.slice(cursor)}`;
+
+  it("has cases of every kind", () => {
+    expect(new Set(cases.map((c) => c[0]))).toEqual(new Set(["keys", "type", "forward", "leave"]));
+  });
+
+  it.each(cases)("%s %s | %s", (kind, first, second, third) => {
+    if (kind === "leave") {
+      expect(tidyAmount(first)).toBe(second);
+      return;
+    }
+    if (kind === "keys") {
+      let field = { text: "", cursor: 0 };
+      for (const key of first) {
+        const typed = field.text.slice(0, field.cursor) + key + field.text.slice(field.cursor);
+        field = groupAmount(field.text, typed, field.cursor + 1);
+      }
+      expect(marked(field)).toBe(second);
+      return;
+    }
+    const edit = split(second);
+    expect(marked(groupAmount(split(first).text, edit.text, edit.cursor, kind === "forward"))).toBe(
+      third,
+    );
   });
 });

@@ -1,6 +1,7 @@
 package dev.anyleap.companion.ui.money
 
 import dev.anyleap.companion.data.MoneyState
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -80,6 +81,35 @@ class MoneyModelsTest {
         "9".repeat(40), "\u0663\u0662",
     )
 
+    /** The same cases as `groupAmount` and `tidyAmount` in `src/lib/moneySummary.test.ts`. */
+    @Test
+    fun the_amount_field_groups_as_it_is_typed_in() {
+        val cases = File("../../src/lib/amountCases.txt").readLines()
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { it.split(" | ") }
+        assertEquals(setOf("keys", "type", "forward", "leave"), cases.map { it[0] }.toSet())
+        fun split(marked: String) = AmountField(marked.replace("^", ""), marked.indexOf('^'))
+        fun marked(f: AmountField) = f.text.substring(0, f.cursor) + "^" + f.text.substring(f.cursor)
+        for (c in cases) {
+            val name = c.joinToString(" | ")
+            when (c[0]) {
+                "leave" -> assertEquals(name, c[2], tidyAmount(c[1]))
+                "keys" -> {
+                    var field = AmountField("", 0)
+                    for (key in c[1]) {
+                        val typed = field.text.substring(0, field.cursor) + key + field.text.substring(field.cursor)
+                        field = groupAmount(field.text, typed, field.cursor + 1)
+                    }
+                    assertEquals(name, c[2], marked(field))
+                }
+                else -> {
+                    val edit = split(c[2])
+                    assertEquals(name, c[3], marked(groupAmount(split(c[1]).text, edit.text, edit.cursor, c[0] == "forward")))
+                }
+            }
+        }
+    }
+
     @Test
     fun a_typed_amount_is_read_the_same_whatever_the_language_of_the_phone() {
         val before = Locale.getDefault()
@@ -127,7 +157,7 @@ class MoneyModelsTest {
     fun an_edited_row_keeps_its_id_and_time() {
         val d = editDraft(hand())
         assertFalse(d.isNew)
-        assertEquals(listOf("manual-a", "32000", "IDR", "Food", "Lunch, cash"), listOf(d.id, d.amount, d.currency, d.category, d.note))
+        assertEquals(listOf("manual-a", "32,000", "IDR", "Food", "Lunch, cash"), listOf(d.id, d.amount, d.currency, d.category, d.note))
         assertEquals(
             MoneyOp.Put(ManualTx("manual-a", TxDirection.OUT, 3_200_000, "IDR", "Food", "Lunch, cash", NOW)),
             putOp(d),
