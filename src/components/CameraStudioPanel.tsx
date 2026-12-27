@@ -18,7 +18,9 @@ import {
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   captureVcamPhoto,
-  getVcamPreviewFrame,
+  vcamPreviewDrawn,
+  vcamPreviewUnwatch,
+  vcamPreviewWatch,
   getVcamStatus,
   listDeviceCameras,
   registerVcam,
@@ -31,6 +33,7 @@ import {
   stopVcam,
   updateVcamSettings,
 } from "@/lib/tauri";
+import { drawPreview } from "@/lib/previewFrame";
 import { adbActionMessage, isCompanionSerial } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, VcamStatus } from "@/lib/types";
 import { editMode } from "@/lib/modeActions";
@@ -96,7 +99,8 @@ export function CameraStudioPanel({
   const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
   const [loadingLenses, setLoadingLenses] = useState(false);
   const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
-  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [hasPicture, setHasPicture] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const [busy, setBusy] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [savedPhotoPath, setSavedPhotoPath] = useState<string | null>(null);
@@ -123,6 +127,8 @@ export function CameraStudioPanel({
   // Only the Companion reaches this phone: no adb, so no microphone either.
   const overLink = Boolean(serial && isCompanionSerial(serial));
   const waiting = vcamStatus?.state === "waiting_for_phone";
+  // Asking again for a camera that the phone itself is using.
+  const cameraTaken = vcamStatus?.state === "phone_camera_busy";
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -169,26 +175,37 @@ export function CameraStudioPanel({
     return () => window.clearInterval(id);
   }, [refreshStatus]);
 
+  const active = Boolean(vcamStatus?.active);
+  const previewing = active && vcamStatus?.state !== "test";
+
   useEffect(() => {
-    if (!vcamStatus?.active || vcamStatus.state === "test" || typeof getVcamPreviewFrame !== "function") {
-      if (!vcamStatus?.active) setPreviewSrc(null);
-      return;
-    }
+    if (!active) setHasPicture(false);
+  }, [active]);
+
+  useEffect(() => {
+    if (!previewing || typeof vcamPreviewWatch !== "function") return;
     let alive = true;
-    const tick = () => {
-      getVcamPreviewFrame()
-        .then((b64) => {
-          if (alive && b64) setPreviewSrc(`data:image/jpeg;base64,${b64}`);
-        })
-        .catch(() => {});
-    };
-    tick();
-    const id = window.setInterval(tick, 100);
+    let drawn = 0;
+    const watching = vcamPreviewWatch((message) => {
+      if (!alive) return;
+      const canvas = canvasRef.current;
+      if (canvas) {
+        try {
+          drawPreview(canvas, message);
+          setHasPicture(true);
+        } catch (e) {
+          console.warn("[camera] preview", e);
+        }
+      }
+      // Also for one that could not be drawn, or no other would come.
+      void vcamPreviewDrawn(++drawn).catch(() => {});
+    });
+    watching.catch(() => {});
     return () => {
       alive = false;
-      window.clearInterval(id);
+      void watching.then(vcamPreviewUnwatch).catch(() => {});
     };
-  }, [vcamStatus?.active, vcamStatus?.state]);
+  }, [previewing]);
 
   const pushLiveFraming = useCallback(
     (patch: Partial<typeof camera>) => {
@@ -245,7 +262,7 @@ export function CameraStudioPanel({
       } else if (typeof stopVcam === "function") {
         await stopVcam();
       }
-      setPreviewSrc(null);
+      setHasPicture(false);
       refreshStatus();
     } catch (e) {
       setError(String(e));
@@ -455,6 +472,12 @@ export function CameraStudioPanel({
             canDragPan ? "cursor-grab active:cursor-grabbing" : ""
           }`}
         >
+          <canvas
+            ref={canvasRef}
+            role="img"
+            aria-label="AnyLeap Camera live preview"
+            className={`h-full w-full object-contain ${hasPicture && !waiting && !cameraTaken ? "" : "hidden"}`}
+          />
           {waiting ? (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-gold-400" aria-hidden="true" />
@@ -473,14 +496,14 @@ export function CameraStudioPanel({
                 Cancel
               </button>
             </div>
-          ) : previewSrc ? (
-            <img
-              src={previewSrc}
-              alt="AnyLeap Camera live preview"
-              draggable={false}
-              className="h-full w-full object-contain"
-            />
-          ) : (
+          ) : cameraTaken ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-gold-400" aria-hidden="true" />
+              <p role="status" className="text-xs font-medium text-text-strong">
+                The phone is using its camera. The picture comes back by itself.
+              </p>
+            </div>
+          ) : hasPicture ? null : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
               <Camera className="h-8 w-8 text-ink-600" aria-hidden="true" />
               <p className="text-xs font-medium text-text-strong">

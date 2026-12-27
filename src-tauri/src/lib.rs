@@ -112,6 +112,7 @@ pub fn run() {
         .manage(kvm::prefs::PrefsState::default())
         .manage(kvm::link_engine::Engine::default())
         .manage(vcam::VcamState::default())
+        .manage(vcam::preview::Preview::default())
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
@@ -247,7 +248,9 @@ pub fn run() {
             vcam::set_vcam_mirror,
             vcam::set_vcam_framing,
             vcam::set_vcam_paused,
-            vcam::get_vcam_preview_frame,
+            vcam::preview::vcam_preview_watch,
+            vcam::preview::vcam_preview_unwatch,
+            vcam::preview::vcam_preview_drawn,
             vcam::capture_vcam_photo,
             vcam::update_vcam_settings,
             // --- end SPEC-32 ---

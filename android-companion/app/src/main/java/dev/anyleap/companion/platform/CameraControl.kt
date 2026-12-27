@@ -7,11 +7,11 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import dev.anyleap.companion.data.SESSION_WAIT_MS
 import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.Session
 import dev.anyleap.companion.data.SessionState
+import dev.anyleap.companion.data.pauses
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +51,9 @@ class CameraControl(
         val effects = session.on(event)
         mutableState.value = session.state
         // Posted inside the lock, so effects keep the order of the events.
-        if (effects.isNotEmpty()) handler.post { effects.forEach { run(it) } }
+        // A session that only pauses breaks its stream, so that the PC asks again.
+        val broken = pauses(effects)
+        if (effects.isNotEmpty()) handler.post { effects.forEach { run(it, broken) } }
     }
 
     /** A PC asks. The token tells this question's notification from an older one. */
@@ -60,7 +62,7 @@ class CameraControl(
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 
-    private fun run(effect: SessionEffect<CameraWant>) {
+    private fun run(effect: SessionEffect<CameraWant>, broken: Boolean) {
         try {
             when (effect) {
                 is SessionEffect.Answer -> {
@@ -80,12 +82,12 @@ class CameraControl(
                     encoder = CameraEncoder(context, effect.want, effect.gen, handler, ::on).also { it.open() }
                 }
                 SessionEffect.Close -> {
-                    encoder?.close()
+                    encoder?.close(broken)
                     encoder = null
                     if (wake.isHeld) wake.release()
                     if (wifi.isHeld) wifi.release()
                 }
-                is SessionEffect.Wait -> handler.postDelayed({ on(SessionEvent.WaitOver(effect.gen)) }, SESSION_WAIT_MS)
+                is SessionEffect.Wait -> handler.postDelayed({ on(SessionEvent.WaitOver(effect.gen)) }, effect.ms)
             }
         } catch (e: Exception) {
             Log.w(CAMERA_TAG, "effect failed ${e.javaClass.simpleName}")

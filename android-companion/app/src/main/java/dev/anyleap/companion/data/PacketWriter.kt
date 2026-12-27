@@ -10,7 +10,7 @@ import kotlin.concurrent.thread
 /**
  * Writes video packets `[pts_flags u64 BE][size u32 BE][payload]` into the pipe on a thread of
  * its own, so that a write that blocks never holds up the camera, and closing it never waits.
- * The pipe is closed between two packets, which the PC takes as a clean end. What does not fit
+ * [finish] closes the pipe between two packets, which the PC takes as a clean end. What does not fit
  * the queue is dropped up to the next key frame. [onBroken] is called once when a write fails.
  */
 class PacketWriter(
@@ -26,6 +26,7 @@ class PacketWriter(
     private var queued = 0
     private var dropping = false
     private var done = false
+    private var torn = false
 
     init {
         thread(isDaemon = true, name = "camera-pipe") { run() }
@@ -53,6 +54,15 @@ class PacketWriter(
         changed.signal()
     }
 
+    /**
+     * As [finish], but inside a packet: the PC then sees a broken stream, not an end, and asks
+     * again.
+     */
+    fun abort() = lock.withLock {
+        torn = true
+        finish()
+    }
+
     private fun next(): Packet? = lock.withLock {
         while (queue.isEmpty() && !done) changed.await()
         queue.removeFirstOrNull()?.also { queued -= it.payload.size }
@@ -66,6 +76,10 @@ class PacketWriter(
                 data.writeLong(p.flags)
                 data.writeInt(p.payload.size)
                 data.write(p.payload)
+                data.flush()
+            }
+            if (lock.withLock { torn }) {
+                data.write(0)
                 data.flush()
             }
         } catch (e: IOException) {

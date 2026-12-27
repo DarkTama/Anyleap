@@ -30,6 +30,8 @@ private class Sink(blocked: Boolean = false, private val broken: Boolean = false
 
     override fun close() = closed.countDown()
 
+    fun size() = synchronized(out) { out.size() }
+
     /** The packets written, as (flags and pts, payload size). Fails on a cut one. */
     fun packets(): List<Pair<ULong, Int>> {
         val bytes = synchronized(out) { out.toByteArray() }
@@ -101,6 +103,17 @@ class PacketWriterTest {
         awaitPackets(sink, 4)
         assertEquals(listOf(KEY or 1UL, 2UL, 3UL, KEY or 6UL), sink.packets().map { it.first })
         w.finish()
+    }
+
+    @Test fun abortClosesInsideAPacketSoThatThePcSeesABrokenStream() {
+        val sink = Sink()
+        val w = PacketWriter(sink, onBroken = {})
+        w.offer(false, true, 1, ByteArray(10))
+        awaitPackets(sink, 1)
+        w.abort()
+        await(sink.closed)
+        // One whole packet, then the start of a head that never ends.
+        assertTrue(sink.size() > 22 && sink.size() < 22 + 12)
     }
 
     @Test fun aBrokenPipeIsReportedOnceAndClosed() {

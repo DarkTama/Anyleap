@@ -12,8 +12,10 @@ sealed interface SessionState<out W> {
     data object Idle : SessionState<Nothing>
     data class Asking<W>(val pcId: String, val request: ULong, val token: Int, val want: W) : SessionState<W>
     /** The source is open or opening; [pending] is the request that still waits for its stream. */
-    data class Running(val pcId: String, val gen: Int, val pending: ULong?) : SessionState<Nothing>
-    data class Waiting(val pcId: String, val gen: Int) : SessionState<Nothing>
+    /** [until]: set while the request is a retry, to the end of the wait it came from. */
+    data class Running(val pcId: String, val gen: Int, val pending: ULong?, val until: Long? = null) : SessionState<Nothing>
+    /** [taken]: the source was taken from the session, not the stream from the PC. */
+    data class Waiting(val pcId: String, val gen: Int, val taken: Boolean = false) : SessionState<Nothing>
 }
 
 sealed interface SessionEvent<out W> {
@@ -39,7 +41,7 @@ sealed interface SessionEffect<out W> {
     data class Open<W>(val gen: Int, val want: W) : SessionEffect<W>
     /** With [Wait] in the same list the session only pauses; alone it is over. */
     data object Close : SessionEffect<Nothing>
-    data class Wait(val gen: Int) : SessionEffect<Nothing>
+    data class Wait(val gen: Int, val ms: Long = SESSION_WAIT_MS) : SessionEffect<Nothing>
 }
 
 /** How long a session waits for its PC after a broken stream. */
@@ -53,6 +55,9 @@ class Session<W>(private val now: () -> Long) {
     /** One per opening: what a replaced source still reports carries an old one. */
     private var gen = 0
     private var waitEnds = 0L
+
+    /** The PC whose next retry is refused, and until when: it was stopped here while waiting. */
+    private var refused: Pair<String, Long>? = null
 
     fun on(event: SessionEvent<W>): List<SessionEffect<W>> = when (event) {
         is SessionEvent.Asked -> asked(event)
@@ -69,11 +74,11 @@ class Session<W>(private val now: () -> Long) {
         }
         is SessionEvent.Gone -> gone(event.request)
         is SessionEvent.Opened -> running(event.gen)?.let { s ->
-            state = s.copy(pending = null)
+            state = s.copy(pending = null, until = null)
             s.pending?.let { listOf(SessionEffect.Stream(it)) }
         }.orEmpty()
-        is SessionEvent.OpenFailed -> running(event.gen)?.let { failed(it, event.inUse) }.orEmpty()
-        is SessionEvent.Lost -> running(event.gen)?.let { failed(it, inUse = true) }.orEmpty()
+        is SessionEvent.OpenFailed -> running(event.gen)?.let { if (event.inUse) taken(it) else failed(it, inUse = false) }.orEmpty()
+        is SessionEvent.Lost -> running(event.gen)?.let { taken(it) }.orEmpty()
         is SessionEvent.Broke -> running(event.gen)?.takeIf { it.pending == null }?.let { waitFor(it) }.orEmpty()
         is SessionEvent.WaitOver -> {
             if ((state as? SessionState.Waiting)?.gen != event.gen) emptyList() else {
@@ -87,6 +92,12 @@ class Session<W>(private val now: () -> Long) {
 
     private fun asked(e: SessionEvent.Asked<W>): List<SessionEffect<W>> {
         val busy = listOf(SessionEffect.Answer(e.request, TransferAnswer.Busy))
+        refused?.let { (pc, until) ->
+            if (pc == e.pcId) {
+                refused = null
+                if (now() < until) return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
+            }
+        }
         fun ask(): List<SessionEffect<W>> {
             if (!e.canAsk) {
                 state = SessionState.Idle
@@ -106,21 +117,22 @@ class Session<W>(private val now: () -> Long) {
             is SessionState.Running -> if (s.pcId != e.pcId) busy else {
                 listOfNotNull(
                     s.pending?.let { SessionEffect.Answer(it, TransferAnswer.Failed) },
-                    open(e.pcId, e.request, e.want),
+                    // Replacing a stream that began is a retry for it: a camera in use is waited for.
+                    open(e.pcId, e.request, e.want, s.until ?: (now() + SESSION_WAIT_MS).takeIf { s.pending == null }),
                 )
             }
             is SessionState.Waiting -> when {
                 // The timer stands still while the phone sleeps.
                 now() >= waitEnds -> on(SessionEvent.WaitOver(s.gen)) + ask()
                 s.pcId != e.pcId -> busy
-                else -> listOf(open(e.pcId, e.request, e.want))
+                else -> listOf(open(e.pcId, e.request, e.want, waitEnds))
             }
         }
     }
 
-    private fun open(pcId: String, request: ULong, want: W): SessionEffect<W> {
+    private fun open(pcId: String, request: ULong, want: W, until: Long? = null): SessionEffect<W> {
         gen += 1
-        state = SessionState.Running(pcId, gen, request)
+        state = SessionState.Running(pcId, gen, request, until)
         return SessionEffect.Open(gen, want)
     }
 
@@ -145,6 +157,24 @@ class Session<W>(private val now: () -> Long) {
         return listOf(SessionEffect.Close, SessionEffect.Wait(s.gen))
     }
 
+    /**
+     * The source was taken, or is in use. A stream that began, or a retry for one, is waited
+     * for like a broken one: the PC asks again. A first request is refused as busy.
+     */
+    private fun taken(s: SessionState.Running): List<SessionEffect<W>> {
+        if (s.pending != null && s.until == null) return failed(s, inUse = true)
+        // A retry does not begin the wait anew.
+        val left = s.until?.let { it - now() } ?: SESSION_WAIT_MS
+        if (left <= 0) return failed(s, inUse = true)
+        state = SessionState.Waiting(s.pcId, s.gen, taken = true)
+        waitEnds = now() + left
+        return listOfNotNull(
+            s.pending?.let { SessionEffect.Answer(it, TransferAnswer.Busy) },
+            SessionEffect.Close,
+            SessionEffect.Wait(s.gen, left),
+        )
+    }
+
     /** A request still open is refused; after the stream began, closing it is the clean end. */
     private fun failed(s: SessionState.Running, inUse: Boolean): List<SessionEffect<W>> {
         state = SessionState.Idle
@@ -155,12 +185,21 @@ class Session<W>(private val now: () -> Long) {
     private fun stop(why: TransferAnswer): List<SessionEffect<W>> {
         val s = state
         if (s !is SessionState.Running && s !is SessionState.Waiting) return emptyList()
+        // Its stream is broken, so it is asking again by itself: that must not put a question.
+        if (s is SessionState.Waiting && s.taken) refused = s.pcId to waitEnds
         state = SessionState.Idle
         val pending = (s as? SessionState.Running)?.pending
         return listOfNotNull(pending?.let { SessionEffect.Answer(it, why) }, SessionEffect.Close)
     }
 
     private fun ended(pcId: String?): List<SessionEffect<W>> {
+        val effects = close(pcId)
+        // The PC stopped by itself, or is gone: nothing of it is left to refuse.
+        if (pcId == null || refused?.first == pcId) refused = null
+        return effects
+    }
+
+    private fun close(pcId: String?): List<SessionEffect<W>> {
         val s = state
         val owner = when (s) {
             SessionState.Idle -> return emptyList()
@@ -198,4 +237,17 @@ fun rates(ranges: List<IntRange>): List<Int> = ranges.map { it.last }.filter { i
 fun chooseFps(ranges: List<IntRange>, fps: Int): IntRange? {
     val top = rates(ranges).minWithOrNull(compareBy<Int> { abs(it - fps) }.thenByDescending { it }) ?: return null
     return ranges.filter { it.last == top }.maxByOrNull { it.first }
+}
+
+/** What an app can read of a lens that the list of cameras leaves out. */
+data class UnlistedLens(val facing: String, val minZoom: Float?, val focal: List<Float>, val sensorWidth: Float?)
+
+fun unlistedIds(listed: List<String>): List<String> = (0..9).map { it.toString() } - listed.toSet()
+
+/** For the log. [lens] is null when the id cannot be read. */
+fun unlistedLine(id: String, lens: UnlistedLens?): String = if (lens == null) {
+    "unlisted lens id=$id readable=no"
+} else {
+    "unlisted lens id=$id readable=yes facing=${lens.facing} minZoom=${lens.minZoom ?: "-"} " +
+        "focal=${lens.focal.joinToString("/").ifEmpty { "-" }} sensorWidth=${lens.sensorWidth ?: "-"}"
 }

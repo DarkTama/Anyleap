@@ -109,7 +109,7 @@ class CameraSessionTest {
     @Test fun theSamePcReplacesAStreamWithoutATap() {
         running()
         assertEquals(listOf(Open(2, other)), asked(request = 2u, w = other, canAsk = false))
-        assertEquals(SessionState.Running("a", 2, 2u), s.state)
+        assertEquals(SessionState.Running("a", 2, 2u, until = SESSION_WAIT_MS), s.state)
         // Again before the camera is open: the older request is let go.
         assertEquals(listOf(Answer(2u, TransferAnswer.Failed), Open(3, want)), asked(request = 3u))
         // What the replaced camera still reports changes nothing.
@@ -125,7 +125,7 @@ class CameraSessionTest {
         assertEquals(listOf(Open(2, want)), asked(request = 2u))
         // The old wait ends nothing.
         assertEquals(emptyList<Effect>(), s.on(WaitOver(1)))
-        assertEquals(SessionState.Running("a", 2, 2u), s.state)
+        assertEquals(SessionState.Running("a", 2, 2u, until = SESSION_WAIT_MS), s.state)
     }
 
     @Test fun theWaitEndsTheSessionAndTheNextAskNeedsATap() {
@@ -152,16 +152,118 @@ class CameraSessionTest {
         assertEquals(listOf(Answer(2u, TransferAnswer.Failed), Close), s.on(OpenFailed(2, inUse = false)))
     }
 
-    @Test fun aCameraTakenAwayEndsTheSession() {
+    @Test fun aCameraTakenFromAStreamIsWaitedForLikeABrokenStream() {
         running()
-        assertEquals(listOf(Close), s.on(Lost(1)))
+        assertEquals(listOf(Close, Wait(1)), s.on(Lost(1)))
+        assertEquals(SessionState.Waiting("a", 1, taken = true), s.state)
+        // The PC comes back without a tap.
+        assertEquals(listOf(Open(2, want)), asked(request = 2u))
+        s.on(Opened(2))
+        assertEquals(listOf(Close, Wait(2)), s.on(Lost(2)))
+    }
+
+    @Test fun aCameraReportedInUseDuringAStreamIsTakenToo() {
+        running()
+        assertEquals(listOf(Close, Wait(1)), s.on(OpenFailed(1, inUse = true)))
+    }
+
+    @Test fun aRetryThatFindsTheCameraInUseIsBusyAndTheWaitRunsOn() {
+        running()
+        s.on(Lost(1))
+        now = 20_000
+        asked(request = 2u)
+        assertEquals(listOf(Answer(2u, TransferAnswer.Busy), Close, Wait(2, 40_000)), s.on(Lost(2)))
+        assertEquals(SessionState.Waiting("a", 2, taken = true), s.state)
+        now = 50_000
+        asked(request = 3u)
+        assertEquals(
+            listOf(Answer(3u, TransferAnswer.Busy), Close, Wait(3, 10_000)),
+            s.on(OpenFailed(3, inUse = true)),
+        )
+        assertEquals(listOf(Close), s.on(WaitOver(3)))
+        assertEquals(listOf(Notify("a", 12)), asked(request = 4u, token = 12))
+    }
+
+    /** The retry of a lost link may find the camera in use too. */
+    @Test fun aRetryAfterABrokenStreamThatFindsTheCameraInUseWaitsOn() {
+        waiting()
+        now = 5_000
+        asked(request = 2u)
+        assertEquals(listOf(Answer(2u, TransferAnswer.Busy), Close, Wait(2, 55_000)), s.on(Lost(2)))
+    }
+
+    @Test fun aRetryFindingTheCameraInUseAfterTheWaitEndsTheSession() {
+        running()
+        s.on(Lost(1))
+        now = 59_000
+        asked(request = 2u)
+        now = SESSION_WAIT_MS
+        assertEquals(listOf(Answer(2u, TransferAnswer.Busy), Close), s.on(Lost(2)))
         assertEquals(SessionState.Idle, s.state)
     }
 
-    @Test fun aCameraTakenBeforeTheStreamBeganIsBusy() {
+    /** A lens or torch change that finds the camera in use: still no new tap. */
+    @Test fun aReplacementThatFindsTheCameraInUseIsWaitedFor() {
+        running()
+        now = 1_000
+        asked(request = 2u, w = other)
+        assertEquals(
+            listOf(Answer(2u, TransferAnswer.Busy), Close, Wait(2)),
+            s.on(OpenFailed(2, inUse = true)),
+        )
+    }
+
+    @Test fun aCameraTakenBeforeTheFirstStreamIsBusyAndTheEnd() {
         asked()
         s.on(Tapped("a", 11))
         assertEquals(listOf(Answer(1u, TransferAnswer.Busy), Close), s.on(Lost(1)))
+        assertEquals(SessionState.Idle, s.state)
+    }
+
+    @Test fun anotherPcIsBusyWhileTheCameraIsWaitedFor() {
+        running()
+        s.on(Lost(1))
+        assertEquals(listOf(Answer(9u, TransferAnswer.Busy)), asked(pc = "b", request = 9u))
+    }
+
+    @Test fun stopWhileTheCameraIsWaitedForAlsoRefusesTheNextRetry() {
+        running()
+        s.on(Lost(1))
+        assertEquals(listOf(Close), s.on(Stop))
+        assertEquals(SessionState.Idle, s.state)
+        assertEquals(listOf(Answer(2u, TransferAnswer.NotAllowed)), asked(request = 2u, token = 12))
+        // Only that one: the next is the user pressing Start.
+        assertEquals(listOf(Notify("a", 13)), asked(request = 3u, token = 13))
+    }
+
+    private fun takenAndStopped() {
+        running()
+        s.on(Lost(1))
+        s.on(Stop)
+    }
+
+    @Test fun theRefusalAfterStopIsNotForAnotherPc() {
+        takenAndStopped()
+        assertEquals(listOf(Notify("b", 12)), asked(pc = "b", request = 2u, token = 12))
+    }
+
+    @Test fun theRefusalAfterStopEndsWithThePcsOwnStop() {
+        takenAndStopped()
+        s.on(Ended("a"))
+        assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
+    }
+
+    @Test fun theRefusalAfterStopEndsWithTheWait() {
+        takenAndStopped()
+        now = SESSION_WAIT_MS
+        assertEquals(listOf(Notify("a", 12)), asked(request = 2u, token = 12))
+    }
+
+    @Test fun unpairingEndsAWaitForTheCamera() {
+        running()
+        s.on(Lost(1))
+        assertEquals(listOf(Close), s.on(Ended("a")))
+        assertEquals(SessionState.Idle, s.state)
     }
 
     @Test fun stopEndsStreamingWaitingAndOpeningButNotAQuestion() {
@@ -252,5 +354,23 @@ class CameraChoiceTest {
         assertEquals(7..30, chooseFps(front.fps, 60))
         assertNull(chooseFps(emptyList(), 30))
         assertEquals(listOf(15, 30, 60), rates(back.fps + listOf(120..120)))
+    }
+}
+
+class UnlistedLensTest {
+    @Test fun theIdsZeroToNineThatAreNotListed() {
+        assertEquals(listOf("2", "3", "4", "5", "6", "7", "8", "9"), unlistedIds(listOf("0", "1", "41")))
+    }
+
+    @Test fun oneLinePerId() {
+        assertEquals(
+            "unlisted lens id=2 readable=yes facing=back minZoom=0.6 focal=2.2 sensorWidth=4.71",
+            unlistedLine("2", UnlistedLens("back", 0.6f, listOf(2.2f), 4.71f)),
+        )
+        assertEquals(
+            "unlisted lens id=5 readable=yes facing=front minZoom=- focal=- sensorWidth=-",
+            unlistedLine("5", UnlistedLens("front", null, emptyList(), null)),
+        )
+        assertEquals("unlisted lens id=3 readable=no", unlistedLine("3", null))
     }
 }

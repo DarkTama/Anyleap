@@ -236,8 +236,19 @@ export const setVcamFraming = (params: {
 export const setVcamPaused = (paused: boolean) =>
   invoke<import("./types").VcamStatus>("set_vcam_paused", { paused });
 
-export const getVcamPreviewFrame = () =>
-  invoke<string | null>("get_vcam_preview_frame");
+/** Has the preview's pictures pushed (see `previewFrame.ts`); the answer is the id to stop with. */
+export function vcamPreviewWatch(onPicture: (picture: ArrayBuffer | number[]) => void) {
+  const channel = new Channel<ArrayBuffer | number[]>();
+  channel.onmessage = onPicture;
+  return invoke<number>("vcam_preview_watch", { channel });
+}
+
+export const vcamPreviewUnwatch = (id: number) =>
+  invoke<void>("vcam_preview_unwatch", { id });
+
+/** How many pictures of this watch are drawn: nothing new comes while two are not. */
+export const vcamPreviewDrawn = (count: number) =>
+  invoke<void>("vcam_preview_drawn", { count });
 
 export const captureVcamPhoto = () =>
   invoke<string>("capture_vcam_photo");

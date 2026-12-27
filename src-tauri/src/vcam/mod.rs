@@ -6,6 +6,7 @@ pub mod link_stream;
 pub mod mf_decoder;
 #[cfg(windows)]
 pub mod pipeline;
+pub mod preview;
 pub mod scrcpy_stream;
 #[cfg(windows)]
 mod win11;
@@ -166,10 +167,6 @@ impl VcamState {
 
     pub fn set_paused(&self, _paused: bool) {}
 
-    pub fn preview_jpeg_base64(&self) -> Option<String> {
-        None
-    }
-
     pub fn stop(&self) {}
 }
 
@@ -259,6 +256,21 @@ pub fn tells_phone_on_stop(old: &str, replaced_by: Option<&str>) -> bool {
     replaced_by != Some(old)
 }
 
+/// Seconds to wait before the next try for a lost stream; `None`: give up. A camera in use
+/// is asked for until just before the phone stops waiting, so that no new question comes up.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+pub fn retry_wait(attempt: usize, since_loss: u64, busy: bool) -> Option<u64> {
+    // The phone waits 60 s from the loss.
+    const BUSY_UNTIL: u64 = 55;
+    let listed = crate::phone_link::server::RETRY_SECS.get(attempt).copied();
+    listed.or_else(|| {
+        let left = BUSY_UNTIL
+            .checked_sub(since_loss)
+            .filter(|&l| busy && l > 0)?;
+        Some(left.min(10))
+    })
+}
+
 /// Where a live session takes its pictures from.
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,7 +292,12 @@ pub enum LinkEnd {
 #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
 pub fn link_end_is_final(end: LinkEnd, had_picture: bool) -> Option<&'static str> {
     match end {
-        LinkEnd::Refused(VideoRefusal::Offline) | LinkEnd::Lost if had_picture => None,
+        // Busy after a picture: the phone took its camera for a moment.
+        LinkEnd::Refused(VideoRefusal::Offline | VideoRefusal::Busy) | LinkEnd::Lost
+            if had_picture =>
+        {
+            None
+        }
         LinkEnd::Refused(why) => Some(why.message()),
         LinkEnd::Clean => Some("The camera was stopped on the phone, or another app took it."),
         LinkEnd::Lost => {
@@ -374,11 +391,6 @@ pub fn set_vcam_paused(app: AppHandle, paused: bool) -> VcamStatus {
     let state = app.state::<VcamState>();
     state.set_paused(paused);
     state.status()
-}
-
-#[tauri::command]
-pub fn get_vcam_preview_frame(app: AppHandle) -> Option<String> {
-    app.state::<VcamState>().preview_jpeg_base64()
 }
 
 #[tauri::command]
@@ -637,7 +649,7 @@ mod tests {
     #[test]
     fn a_refusal_and_a_clean_end_are_final_and_a_lost_link_is_not() {
         use VideoRefusal::*;
-        for why in [TooOld, Declined, NobodyTapped, Busy, Failed] {
+        for why in [TooOld, Declined, NobodyTapped, Failed] {
             for had in [false, true] {
                 assert_eq!(
                     link_end_is_final(LinkEnd::Refused(why), had),
@@ -656,5 +668,23 @@ mod tests {
         );
         assert_eq!(link_end_is_final(LinkEnd::Lost, true), None);
         assert!(link_end_is_final(LinkEnd::Lost, false).is_some());
+        // A first request finds the camera in use and ends; a retry goes on.
+        assert_eq!(
+            link_end_is_final(LinkEnd::Refused(Busy), false),
+            Some(Busy.message())
+        );
+        assert_eq!(link_end_is_final(LinkEnd::Refused(Busy), true), None);
+    }
+
+    #[test]
+    fn a_camera_in_use_is_asked_for_until_just_before_the_phone_gives_up() {
+        for busy in [false, true] {
+            let waits: Vec<_> = (0..4).map(|n| retry_wait(n, 0, busy)).collect();
+            assert_eq!(waits, [Some(2), Some(5), Some(10), Some(20)]);
+        }
+        assert_eq!(retry_wait(4, 37, false), None);
+        assert_eq!(retry_wait(4, 37, true), Some(10));
+        assert_eq!(retry_wait(5, 47, true), Some(8));
+        assert_eq!(retry_wait(6, 55, true), None);
     }
 }

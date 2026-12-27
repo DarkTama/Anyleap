@@ -13,8 +13,6 @@ use anyleap_vcam_ipc::{
     SharedFrameState, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, VCAM_CLSID_STR, VCAM_DIR,
     VCAM_FRIENDLY_NAME,
 };
-use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
 use windows::Win32::Media::MediaFoundation::{
@@ -28,8 +26,11 @@ use crate::commands::CameraSettings;
 
 use super::link_stream::{LinkCameraSession, LinkRead};
 use super::mf_decoder::MfH264Decoder;
+use super::preview::{encode_nv12_jpeg_bytes, Pace, Picture, Preview};
 use super::scrcpy_stream::{connect_error_is_fatal, ScrcpyCameraSession};
-use super::{link_end_is_final, tells_phone_on_stop, want_from_settings, CameraSource, LinkEnd};
+use super::{
+    link_end_is_final, retry_wait, tells_phone_on_stop, want_from_settings, CameraSource, LinkEnd,
+};
 use crate::phone_link::server::VideoRefusal;
 
 #[derive(Debug, Clone)]
@@ -192,7 +193,8 @@ impl Feed {
     }
 }
 
-type PreviewFrameSlot = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
+/// The newest picture, for the photo button. Taken out to be encoded, never encoded in place.
+type PreviewFrameSlot = Arc<Mutex<Option<Picture>>>;
 
 pub struct LiveVcamSession {
     pub session_id: String,
@@ -467,21 +469,12 @@ impl LiveVcamSession {
     }
 
     pub fn snapshot_preview_jpeg_bytes(&self, quality: u8) -> Result<Vec<u8>, String> {
-        let guard = self.preview_nv12.lock().unwrap();
-        let (w, h, ref nv12) = *guard
-            .as_ref()
-            .ok_or_else(|| "No camera frame available yet".to_string())?;
+        let picture = self.preview_nv12.lock().unwrap().clone();
+        let picture = picture.ok_or_else(|| "No camera frame available yet".to_string())?;
+        let (w, h, ref nv12) = *picture;
         let step = if quality >= 90 || w < 960 { 1 } else { 3 };
         encode_nv12_jpeg_bytes(nv12, w, h, step, quality)
             .ok_or_else(|| "Failed to encode JPEG photo".to_string())
-    }
-
-    pub fn snapshot_preview_jpeg_base64(&self) -> Option<String> {
-        let guard = self.preview_nv12.lock().unwrap();
-        let (w, h, ref nv12) = *guard.as_ref()?;
-        let step = if w >= 960 { 3 } else { 2 };
-        let jpeg = encode_nv12_jpeg_bytes(nv12, w, h, step, 72)?;
-        Some(base64_encode(&jpeg))
     }
 
     pub fn stop(&mut self) {
@@ -533,8 +526,9 @@ fn run_pipeline_loop(
     let mut placeholder_idx = 0u64;
     let mut had_live_frame = false;
     let mut reconnect_attempts = 0u32;
-    let mut last_preview_at = Instant::now() - Duration::from_secs(1);
-    use crate::phone_link::server::RETRY_SECS as BACKOFF_SECS;
+    let mut preview_pace = Pace::default();
+    // Since the loss that no stream has made good yet.
+    let mut lost_at = None;
     let mut final_text = None;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -568,6 +562,7 @@ fn run_pipeline_loop(
             Ok(None) => continue,
             Ok(Some(mut feed)) => {
                 reconnect_attempts = 0;
+                lost_at = None;
                 *last_error.lock().unwrap() = None;
                 if matches!(feed, Feed::Link(_)) {
                     *live_state.lock().unwrap() = "connecting".to_string();
@@ -622,10 +617,10 @@ fn run_pipeline_loop(
                                         pan_y: t.pan_y,
                                     },
                                 );
-                                if last_preview_at.elapsed() >= Duration::from_millis(80) {
-                                    last_preview_at = Instant::now();
-                                    let mut p = preview_nv12.lock().unwrap();
-                                    *p = Some((out_w, out_h, out_buf.clone()));
+                                if preview_pace.take(Instant::now()) {
+                                    let picture = Arc::new((out_w, out_h, out_buf.clone()));
+                                    *preview_nv12.lock().unwrap() = Some(picture.clone());
+                                    app.state::<Preview>().offer(picture);
                                 }
                                 seq = seq.wrapping_add(1);
                                 let _ = writer.write_frame(
@@ -683,16 +678,26 @@ fn run_pipeline_loop(
             break;
         }
 
-        let idx = reconnect_attempts as usize;
-        if idx >= BACKOFF_SECS.len() {
-            *last_error.lock().unwrap() =
-                Some("Phone camera disconnected and did not reconnect".to_string());
+        let busy = link_end == Some(LinkEnd::Refused(VideoRefusal::Busy));
+        let since_loss = lost_at.get_or_insert_with(Instant::now).elapsed().as_secs();
+        let Some(secs) = retry_wait(reconnect_attempts as usize, since_loss, busy) else {
+            let why = if busy {
+                VideoRefusal::Busy.message()
+            } else {
+                "Phone camera disconnected and did not reconnect"
+            };
+            *last_error.lock().unwrap() = Some(why.to_string());
             *live_state.lock().unwrap() = "error".to_string();
             break;
-        }
+        };
 
         reconnect_attempts += 1;
-        *live_state.lock().unwrap() = "reconnecting".to_string();
+        let state = if busy {
+            "phone_camera_busy"
+        } else {
+            "reconnecting"
+        };
+        *live_state.lock().unwrap() = state.to_string();
         emit_placeholder_for_secs(
             &mut writer,
             &mut out_buf,
@@ -701,10 +706,11 @@ fn run_pipeline_loop(
             &mut seq,
             &mut placeholder_idx,
             &stop_flag,
-            BACKOFF_SECS[idx],
+            secs,
         );
     }
 
+    app.state::<Preview>().forget();
     unsafe {
         CoUninitialize();
     }
@@ -766,74 +772,4 @@ fn emit_placeholder_for_secs(
         let _ = writer.write_frame(out_buf, *seq, now_100ns(), SharedFrameState::Placeholder);
         std::thread::sleep(Duration::from_millis(66));
     }
-}
-
-fn encode_nv12_jpeg_bytes(
-    nv12: &[u8],
-    width: u32,
-    height: u32,
-    step: usize,
-    quality: u8,
-) -> Option<Vec<u8>> {
-    if nv12.len() < nv12_frame_size(width, height) || width < 4 || height < 4 {
-        return None;
-    }
-    let w = width as usize;
-    let h = height as usize;
-    let step = step.max(1);
-    let pw = (w / step).max(2);
-    let ph = (h / step).max(2);
-    let y_len = w * h;
-    let mut rgb = Vec::with_capacity(pw * ph * 3);
-
-    for py in 0..ph {
-        let sy = (py * step).min(h - 1);
-        let y_row = sy * w;
-        let uv_row = y_len + (sy / 2) * w;
-        for px in 0..pw {
-            let sx = (px * step).min(w - 1);
-            let y = nv12[y_row + sx] as i32 - 16;
-            let uv_idx = uv_row + (sx & !1);
-            let u = nv12[uv_idx] as i32 - 128;
-            let v = nv12[uv_idx + 1] as i32 - 128;
-
-            let c = 298 * y;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-    }
-
-    let mut jpeg = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, quality);
-    enc.encode(&rgb, pw as u32, ph as u32, ColorType::Rgb8.into())
-        .ok()?;
-    Some(jpeg)
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

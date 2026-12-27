@@ -1,6 +1,6 @@
 # SPEC-42: Camera over the Companion
 
-Status: Implemented (2026-12-27), not in a release, no test with a real phone. In v2 (QUEUE item 18, first half). Implements SPEC-35 §4.4 for the camera and extends SPEC-32. The view-only mirror has its own spec, [SPEC-43](SPEC-43-view-only-mirror.md): screen capture asks for consent at every start and ends when the phone is locked. The session rules of §4.4 are now shared by both (`data/CameraRules.kt`).
+Status: Implemented (2026-12-27), not in a release. A first test with a real phone led to the changes at the end of §4; they are not tried on one yet. In v2 (QUEUE item 18, first half). Implements SPEC-35 §4.4 for the camera and extends SPEC-32. The view-only mirror has its own spec, [SPEC-43](SPEC-43-view-only-mirror.md): screen capture asks for consent at every start and ends when the phone is locked. The session rules of §4.4 are now shared by both (`data/CameraRules.kt`).
 
 ## 1. Problem
 
@@ -54,7 +54,7 @@ When the newest encoded picture is more than 800 ms ahead of what the PC has rea
 - `CameraService` (type `camera`) shows "Camera in use by NAME" with **Stop**. It holds a CPU and a Wi-Fi lock only while frames are sent.
 - One session at a time. A second request of the same PC replaces the stream without a tap (lens, size, torch, reconnect). Another PC gets `Busy`.
 - A stream that breaks closes the camera at once and keeps the service for 60 s ("Waiting for NAME"), because the PC tries again after 2, 5, 10 and 20 s. `CameraEnd`, Stop, unpairing or the end of the 60 s end the service.
-- Stop on the phone, or another app taking the camera, ends the stream cleanly. The PC then ends its session and does not ask again.
+- Stop on the phone ends the stream cleanly. The PC then ends its session and does not ask again. A camera that the phone takes back is waited for (below).
 - The phone chooses the nearest size and frame rate it supports; limits: 1920x1080, 60 frames a second, 20 Mbit/s. Pictures are sent as the sensor sees them, as today.
 
 ### 4.5 The PC
@@ -62,6 +62,21 @@ When the newest encoded picture is more than 800 ms ahead of what the PC has rea
 - New state "waiting for the phone". Stop works at any moment, also while waiting.
 - Declined, nobody tapped, busy and "stopped on the phone" are final and have their own text. A lost link is retried as today.
 - The Devices tab shows Camera Studio for a phone without `adb` when its Companion speaks protocol 11; an older one gets "Update the Companion on the phone". The microphone control is hidden on this path. If the virtual camera is not set up, the panel offers the existing setup.
+
+## After the first test with a phone (2026-12-27)
+
+Where this differs from §4, this counts.
+
+**A. A smooth preview.** Rust pushes pictures, about 640 px wide and at most 30 a second, over a channel to the open panel of a visible window, for both paths. A picture is its width and height (`u32`, little endian) and then NV12 with even sides: every nth pixel of the virtual camera's picture, not converted or encoded. The panel draws it as a `VideoFrame`. The frame is declared BT.709, limited range: the virtual camera names no matrix, and Windows then assumes that one. The photo button keeps its JPEG, converted with BT.601 as before. A thread of its own scales the pictures down and holds no lock the pipeline takes. The newest one wins; the panel reports how many it drew, and nothing is sent while two are unreported.
+
+**B. Unlisted lenses, a log line only.** At the first request for the lens list after the app starts, the phone reads the characteristics of the ids "0" to "9" that are not listed, opens none of them and logs per id: readable, facing, lowest zoom ratio (Android 11 and newer), focal length, sensor width. Nothing changes for the user or on the wire.
+
+**C. A camera taken for a moment.** When the phone takes the camera during a stream, the phone breaks the stream (not a clean end) and waits its 60 s, as after a lost link.
+- The PC tries again after 2, 5, 10 and 20 s. While the answer is "busy" it goes on until 55 s after the loss and says "The phone is using its camera. The picture comes back by itself." from the first such answer; then it says that the camera is in use.
+- A retry that finds the camera in use is answered "busy" and the 60 s run on from the first loss. A first request that finds it in use is answered "busy" and ends, as before.
+- **Stop** during the wait also refuses that PC's next retry, so no new question comes up. No new tap inside the 60 s, a new one after.
+- The notification says "Waiting for NAME" meanwhile. The screen session is not touched: it never loses its source this way.
+- A Companion without this change ends the stream cleanly, and the PC ends the session as before.
 
 ## 5. Privacy and security
 
@@ -78,3 +93,4 @@ Unit and loopback tests for the wire, the dropping, the waits and the path choic
 1. **A tap for every session** and no extra switch per PC. Proposed: yes; Android asks for the tap anyway.
 2. **`adb` first when it is there**, so nothing gets worse for a phone with debugging on. Proposed: yes.
 3. **No microphone on this path** for now. Proposed: accept for v2 or add it later as its own item.
+4. **A camera taken for a moment no longer ends the session** (2026-12-27): unlocking the phone ended the stream in the first test. An app that keeps the camera now ends it after about a minute instead of at once. Proposed: yes.
