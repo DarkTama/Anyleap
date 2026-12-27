@@ -199,6 +199,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 | **Screen request** | `FromPc::Screen`: the phone shows "Screen request from <PC>"; only the tap on **Show screen** and then Android's own consent question start the capture. The PC gives up after 90 s. |
 | **Screen session** | One per phone, separate from the camera session, with the same rules (`data/CameraRules.kt`, `Session`). One consent is one projection with one virtual display for the whole session, waiting included; it ends on Stop, `ScreenEnd`, unpairing, 60 s after a broken stream, or when Android ends the projection (such as a lock). |
 | **Phone helper** (SPEC-45, planned) | A small program of the Companion that runs with the rights of Android's `shell` user, started by the phone itself. It takes a fixed list of commands from the Companion only (`ADR-0016`). |
+| **AnyFlex** (SPEC-46, planned) | The Companion's own launcher for the Flex display: opened by AnyLeap when Flex starts, gone when it ends. Never the phone's default launcher. |
 | **Mixed setup** | The phone reads some Money apps and this PC others. A transfer between an app of each side cannot be matched (each side has only its own rows), so both sides count; the card says so and offers to add the PC-only apps to the phone. |
 
 ### Secure Content and Screen-Wake (`SPEC-29`)

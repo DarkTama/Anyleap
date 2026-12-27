@@ -1,0 +1,85 @@
+# SPEC-46: AnyFlex, a launcher for the Flex display
+
+Status: Draft (2026-12-27). Planned, not built. QUEUE item 19e.
+
+## 1. Problem
+
+**Start Flex** makes a virtual display and leaves it to Android to put a home screen on it. On some phones nothing comes and the window stays grey. Seen on a real phone (Android 16) with a launcher from a store as its default: that launcher offers no home for a second display, and the package the system names as its replacement is not installed. An app opened from the Phone tab works, because AnyLeap starts it on the display itself.
+
+Where the phone maker's launcher does appear there, it can leave the phone's own home screen with small icons afterwards.
+
+## 2. Goal
+
+Flex opens on **AnyFlex**, a launcher of our own inside the Companion. It exists only on the Flex display and only while Flex runs. The phone's launcher and its settings stay as they are.
+
+**First version:** app list, search, favourites.
+**Later, own steps:** a taskbar with open apps, wallpaper and layout, moving a running app from the phone to Flex and back.
+
+## 3. Design
+
+- AnyFlex is an ordinary activity of the Companion, not a home app: it never appears in Android's choice of a default launcher and has no icon of its own.
+- AnyLeap starts it on the Flex display as soon as the display exists, with `adb` today and through the phone helper (SPEC-45) later. It is not open to other apps: `exported="true"` with the permission `INJECT_EVENTS`, which the shell holds and which cannot be granted to an app (`exported="false"` would keep the shell out too).
+- The display is made without the system's own decorations. With them, the Home key puts the system's home above AnyFlex and nothing brings AnyFlex back. What becomes of the taskbar switch is open (§6).
+- It is the lowest thing on that display. Back on AnyFlex itself clears the search and never closes it. When an app there closes, AnyFlex is seen again, not grey.
+- A tap starts the app on the same display. An app opened from the Phone tab still opens directly, above AnyFlex. An app that is already open on the phone moves to Flex and is made anew there; what it had not saved can be lost.
+- It lays itself out by the window's size and density, and works with mouse, wheel, touch and keyboard: typing searches, also after the arrow keys moved into the list; Enter opens. No soft keyboard may open on the phone's own screen.
+- It does not show among the phone's recent apps and leaves the Companion's own screen as it is.
+- The end of Flex ends AnyFlex. Favourites and order are kept on the phone and are the same for every PC.
+- The list holds apps with a launcher entry, as the Companion already reads them. No new permission, and nothing about it is sent to a PC.
+
+### Look
+Chosen from three clickable mockups on 2026-12-27: the **desktop**.
+
+- The home shows the clock, the date and the favourites, nothing else.
+- A bar at the bottom holds **All apps** and the search field. **All apps** opens a sheet over the home with every app from A to Z; Escape, a click beside it or the button closes it.
+- Typing anywhere searches; the results show in the same sheet, and Enter opens the first.
+- A star on an app adds it to the favourites or takes it out.
+- In a narrow window the **All apps** button keeps its icon only, and its name stays for screen readers. In a wide one the sheet stays in the middle instead of filling the window.
+- Colours are the Companion's (Ink & Gold); icons and names are those of the phone's apps.
+- The bar is where the later taskbar goes.
+
+### When AnyFlex cannot open
+| Case | What the window shows |
+|---|---|
+| No Companion, or one too old | The apps to choose from, listed by the PC, and a hint about the Companion |
+| The display was made but refuses apps | The reason in plain words, and **Mirror** as the way on |
+| The phone makes no virtual display, or has Android below 10 | The same, before a window opens |
+
+A grey window without a word must not happen in any of them.
+
+## 4. Limits
+
+AnyFlex fills an empty display. It does not make Flex possible on a phone that refuses the display or refuses to start apps on it; neither does the helper, since it asks Android in the same way.
+
+## 5. To be proven first (emulator, throwaway)
+
+1. A shell start reaches the activity on the virtual display although other apps cannot start it.
+2. An app started from AnyFlex stays on the Flex display, also one that is already open on the phone.
+3. After that app closes, AnyFlex is in front again.
+4. Size and density follow the window without a restart that loses the search.
+5. The phone's own launcher, its size and its density are unchanged after Flex, also with the taskbar switch (`hideVirtualTaskbar`) on and off.
+6. Sleep and wake of the phone during Flex, and closing Flex while an app is in front.
+
+Then the same on the real phone.
+
+### Result so far (2026-12-28, emulator, Android 16; paused)
+
+| Point | Result |
+|---|---|
+| 1 shell only | passed |
+| 2 apps stay on Flex | passed, 20 of 20 |
+| 3 AnyFlex is back after an app closed, was stopped or crashed | passed |
+| 4 size and density | passed, the search is kept |
+| 5 the phone afterwards | passed; AnyLeap's own cleanup was not run in this test |
+| 6 sleep, wake, end | passed; the emulator does not lock the display, so a phone must show it |
+| Keyboard and mouse | open: the soft keyboard came up on the phone's screen, and typing after the arrow keys was lost. Wheel and click untested |
+| A default launcher without a second home (the case of §1) | not run |
+
+The first picture came 1.2 to 1.7 s after the start command. Until then the window is empty, so it needs a word of its own. An empty display can be told from outside: no task is listed for it.
+
+## 6. Decisions
+
+- Name **AnyFlex**, opened only for Flex: decided 2026-12-27.
+- The look is the **desktop** (§3): decided 2026-12-27.
+- Open: the taskbar switch while AnyFlex is the home (proposed: hidden then, since AnyFlex gets its own taskbar later).
+- Open: whether the first version ships in v2 (proposed: yes, if §5 passes); whether the maker's home stays available as a choice for those who like it. Proposed: yes, as a setting of Flex, with AnyFlex as the default.
