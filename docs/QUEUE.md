@@ -51,6 +51,7 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 19f | v2: Flex taskbar, phone load, and whether a phone supports Flex | `docs/specs/SPEC-47-flex-taskbar-and-support.md` | spec draft | Look approved. Next: the proof in SPEC-47 §5 on a real phone. |
 | 19c | v2: PC sound to the phone | no spec | queued | Needs no helper. |
 | 19d | v2: phone and Linked PC as entries of their own in Windows' output devices | no spec | queued | After 19c. |
+| 19g | v2: camera over the Companion, the missing parts: the 0.6x ultrawide, 60 fps, the phone's microphone | no spec; extends SPEC-42 | queued | Decided 2026-12-28. First a try on a real phone: 0.6x by zoom ratio, 60 fps as high-speed capture. |
 | 20 | v2: the Devices page by what works now | `docs/specs/SPEC-44-devices-page-by-path.md` | implemented | Not in a release. Open: the walk with the real phone (checklist section O). |
 
 ## Out of scope (requires an Android companion app)
