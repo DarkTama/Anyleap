@@ -20,7 +20,7 @@ import {
   startMirror,
 } from "@/lib/tauri";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
-import { FlexHomeOverlay } from "./FlexHomeOverlay";
+import { FlexHomeNotice } from "./FlexHomeNotice";
 import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
@@ -58,6 +58,7 @@ export function EmbeddedMirrorWindow({
   const sessionRef = useRef<SessionInfo | null>(null);
   sessionRef.current = session;
   const latestSessionIdRef = useRef<string | null>(null);
+  const flexHomeSeqRef = useRef(0);
   const [reconnecting, setReconnecting] = useState(false);
   const [flexHome, setFlexHome] = useState<FlexHomeState | null>(null);
   const [mode, setMode] = useState<SessionMode>(initialMode);
@@ -72,12 +73,17 @@ export function EmbeddedMirrorWindow({
   }, []);
 
   const loadFlexHome = useCallback(async (sessionId: string) => {
+    const seq = ++flexHomeSeqRef.current;
     const state = await flexHomeState(sessionId).catch(() => null);
+    const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+    if (seq !== flexHomeSeqRef.current || sessionId !== currentId) return;
     setFlexHome(state ?? null);
   }, []);
 
   const useMirrorInstead = useCallback(() => {
-    const settings = resolveLaunchSettings("mirror", useAppStore.getState().modeDefaults);
+    const store = useAppStore.getState();
+    store.setCurrentMode("mirror");
+    const settings = resolveLaunchSettings("mirror", store.modeDefaults);
     void startMirror(serial, settings).catch((err) => showToast(String(err), 4000));
   }, [serial, showToast]);
 
@@ -242,7 +248,9 @@ export function EmbeddedMirrorWindow({
   useEffect(() => {
     const unlisten = onFlexHomeState((e) => {
       const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-      if (e.payload.sessionId === currentId) setFlexHome(e.payload.state);
+      if (e.payload.sessionId !== currentId) return;
+      flexHomeSeqRef.current += 1;
+      setFlexHome(e.payload.state);
     });
     return () => {
       unlisten.then((un) => un()).catch(() => {});
@@ -413,7 +421,7 @@ export function EmbeddedMirrorWindow({
         }}
         className="flex h-9 cursor-grab items-center justify-between border-b border-ink-700 bg-ink-900 px-3 shrink-0 select-none active:cursor-grabbing"
       >
-        <div className="flex items-center gap-2 pointer-events-none">
+        <div className="flex min-w-0 items-center gap-2 pointer-events-none">
           {mode === "camera" ? (
             <>
               <Camera className="h-3.5 w-3.5 text-status-success" />
@@ -425,7 +433,17 @@ export function EmbeddedMirrorWindow({
           ) : (
             <>
               <GripHorizontal className="h-3.5 w-3.5 text-text-muted" />
-              <span className="text-xs font-medium text-text-strong">AnyLeap — {serial}</span>
+              <span className="truncate text-xs font-medium text-text-strong">
+                AnyLeap — {serial}
+              </span>
+              {flexHome === "opening" && (
+                <FlexHomeNotice
+                  state={flexHome}
+                  onChooseApp={() => openPhoneTab(serial, "apps")}
+                  onGetCompanion={() => openPhoneTab(serial, "overview")}
+                  onUseMirror={useMirrorInstead}
+                />
+              )}
             </>
           )}
         </div>
@@ -474,6 +492,16 @@ export function EmbeddedMirrorWindow({
         </div>
       </div>
 
+      {flexHome && flexHome !== "ready" && flexHome !== "opening" && (
+        <FlexHomeNotice
+          key={flexHome}
+          state={flexHome}
+          onChooseApp={() => openPhoneTab(serial, "apps")}
+          onGetCompanion={() => openPhoneTab(serial, "overview")}
+          onUseMirror={useMirrorInstead}
+        />
+      )}
+
       {/* Main Viewport & Integrated Sidebar */}
       <div className="flex flex-1 overflow-hidden">
         {/* Scrcpy Viewport Container */}
@@ -491,14 +519,6 @@ export function EmbeddedMirrorWindow({
                 Reconnecting…
               </div>
             </div>
-          )}
-          {flexHome && flexHome !== "ready" && (
-            <FlexHomeOverlay
-              state={flexHome}
-              onChooseApp={() => openPhoneTab(serial, "apps")}
-              onGetCompanion={() => openPhoneTab(serial, "overview")}
-              onUseMirror={useMirrorInstead}
-            />
           )}
         </div>
 

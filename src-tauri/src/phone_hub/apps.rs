@@ -389,6 +389,9 @@ pub(crate) async fn open_app(
                 || async { start_on_device(app, &serial, &package, Some(id)).await },
             )
             .await?;
+            if let Some(rt) = runtime.as_ref() {
+                crate::flex_home::app_opened(app, &session_id, rt);
+            }
             Ok(OpenAppResult {
                 outcome: OpenAppOutcome::Flex,
                 session: None,

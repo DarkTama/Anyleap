@@ -165,6 +165,8 @@ struct HomeState {
     /// One entry per announced display id of this session.
     displays: HashMap<u32, StartStatus>,
     notice: Option<FlexHomeNotice>,
+    /// An app opened from the Phone tab is above AnyFlex: later looks stay quiet.
+    app_opened: bool,
 }
 
 /// Per-session AnyFlex state: one start per display id, and a gate an app
@@ -177,7 +179,7 @@ pub struct FlexHomeRuntime {
 
 impl FlexHomeRuntime {
     pub fn new(plan: AnyFlexPlan) -> Self {
-        let notice = if plan.enabled {
+        let notice = if plan.enabled && plan.probe != ComponentProbe::Absent {
             FlexHomeNotice::Opening
         } else {
             FlexHomeNotice::Ready
@@ -187,6 +189,7 @@ impl FlexHomeRuntime {
             state: Mutex::new(HomeState {
                 displays: HashMap::new(),
                 notice: Some(notice),
+                app_opened: false,
             }),
             notify: Notify::new(),
         }
@@ -204,11 +207,26 @@ impl FlexHomeRuntime {
             .unwrap_or(FlexHomeNotice::Ready)
     }
 
-    /// Changes the notice; returns true when it actually changed.
-    pub fn set_notice(&self, notice: FlexHomeNotice) -> bool {
+    /// The app opened from the Phone tab is above AnyFlex now: the message goes
+    /// away and later display looks must not bring one back.
+    pub fn mark_app_opened(&self) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
+        state.app_opened = true;
+        let changed = state.notice != Some(FlexHomeNotice::Ready);
+        state.notice = Some(FlexHomeNotice::Ready);
+        changed
+    }
+
+    /// Applies a notice from a display look unless an app already opened there.
+    pub fn apply_look_notice(&self, notice: FlexHomeNotice) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.app_opened {
+            return false;
+        }
         let changed = state.notice != Some(notice);
         state.notice = Some(notice);
         changed
@@ -249,12 +267,6 @@ impl FlexHomeRuntime {
         state.displays.insert(display_id, status);
         drop(state);
         self.notify.notify_waiters();
-    }
-
-    /// True until the window no longer says "Opening AnyFlex on the phone". A
-    /// stall restart must not take this start for a stall.
-    pub fn is_starting(&self) -> bool {
-        self.notice() == FlexHomeNotice::Opening
     }
 
     /// Waits until the AnyFlex start of `display_id` settled or `limit` passed.
@@ -307,13 +319,49 @@ where
     launch().await
 }
 
-/// True when this session may be restarted for a stall. While AnyFlex is still
-/// starting on the new display, a zero frame rate is the start, not a stall.
-pub fn stall_restart_allowed(app: &AppHandle, session_id: &str) -> bool {
-    match session_flex_home(app, session_id) {
-        Some((_, runtime)) => !runtime.is_starting(),
-        None => true,
+/// The one sentence an outer Flex window (`embedded: false`) gets through the
+/// existing `mirror-notice` event. Embedded windows use the strip; Opening and
+/// Ready say nothing there.
+pub fn mirror_notice_text(embedded: bool, notice: FlexHomeNotice) -> Option<&'static str> {
+    if embedded {
+        return None;
     }
+    match notice {
+        FlexHomeNotice::Opening | FlexHomeNotice::Ready => None,
+        FlexHomeNotice::MissingCompanion => Some(
+            "AnyFlex is not on the phone: install or update the AnyLeap Companion, or choose an app from the Phone tab.",
+        ),
+        FlexHomeNotice::Refused => Some(
+            "The phone refused to open AnyFlex on the Flex display; choose an app from the Phone tab, or use Mirror instead.",
+        ),
+        FlexHomeNotice::Failed => Some(
+            "AnyFlex did not open on the Flex display; choose an app from the Phone tab.",
+        ),
+    }
+}
+
+fn notify_mirror_notice(app: &AppHandle, session_id: &str, notice: FlexHomeNotice) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let found = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        sessions
+            .get(session_id)
+            .map(|session| (session.window.embedded, session.serial.clone()))
+    };
+    let Some((embedded, serial)) = found else {
+        return;
+    };
+    let Some(text) = mirror_notice_text(embedded, notice) else {
+        return;
+    };
+    let _ = app.emit(
+        "mirror-notice",
+        serde_json::json!({ "serial": serial, "text": text }),
+    );
 }
 
 /// Parses the output of `cmd package query-activities --brief -n <component>`.
@@ -483,15 +531,27 @@ pub fn emit_state(app: &AppHandle, session_id: &str, state: FlexHomeNotice) {
     );
 }
 
-fn set_notice(
+fn publish_notice(app: &AppHandle, session_id: &str, notice: FlexHomeNotice) {
+    emit_state(app, session_id, notice);
+    notify_mirror_notice(app, session_id, notice);
+}
+
+fn set_look_notice(
     app: &AppHandle,
     session_id: &str,
     runtime: &FlexHomeRuntime,
     notice: FlexHomeNotice,
 ) {
-    if runtime.set_notice(notice) {
-        emit_state(app, session_id, notice);
+    if runtime.apply_look_notice(notice) {
+        publish_notice(app, session_id, notice);
     }
+}
+
+/// After an app opened from the Phone tab on the Flex display: the message goes
+/// away and later display looks leave it away.
+pub fn app_opened(app: &AppHandle, session_id: &str, runtime: &FlexHomeRuntime) {
+    runtime.mark_app_opened();
+    publish_notice(app, session_id, FlexHomeNotice::Ready);
 }
 
 /// Current notice of a session, for a window that opened after the event.
@@ -563,7 +623,7 @@ pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) 
         }
         let decided = decide_home_notice(true, StartStatus::Idle, at_3s, None);
         if decided != FlexHomeNotice::Opening {
-            set_notice(&app_check, &session_check, &runtime, decided);
+            set_look_notice(&app_check, &session_check, &runtime, decided);
             return;
         }
 
@@ -579,7 +639,7 @@ pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) 
             .display_status(display_id)
             .unwrap_or(StartStatus::Idle);
         let notice = decide_home_notice(true, attempt, at_3s, Some(at_8s));
-        set_notice(&app_check, &session_check, &runtime, notice);
+        set_look_notice(&app_check, &session_check, &runtime, notice);
     });
 }
 
@@ -596,6 +656,23 @@ mod tests {
 
     #[test]
     fn probe_output_tells_present_absent_and_unknown() {
+        // Measured on a real phone (Android 16):
+        assert_eq!(
+            parse_component_probe(
+                "1 activities found:\ndev.anyleap.companion/.ui.flex.FlexActivity\n"
+            ),
+            ComponentProbe::Present
+        );
+        assert_eq!(
+            parse_component_probe(
+                "1 activities found:\nActivity #0:\npriority=0 preferredOrder=0 match=0x108000\n  dev.anyleap.companion/.ui.flex.FlexActivity\n"
+            ),
+            ComponentProbe::Present
+        );
+        assert_eq!(
+            parse_component_probe("No activities found"),
+            ComponentProbe::Absent
+        );
         assert_eq!(
             parse_component_probe(
                 "priority=0 preferredOrder=0 match=0x108000\n  dev.anyleap.companion/.ui.flex.FlexActivity\n"
@@ -675,23 +752,67 @@ mod tests {
     }
 
     #[test]
-    fn stall_restart_waits_until_the_anyflex_start_settles() {
-        let runtime = present_runtime();
-        assert!(runtime.is_starting());
-        assert!(runtime.claim_display(7));
-        assert!(runtime.is_starting());
-        runtime.finish_start(7, StartStatus::Started);
-        // Still opening until a look at the display saw the task.
-        assert!(runtime.is_starting());
-        assert!(runtime.set_notice(FlexHomeNotice::Ready));
-        assert!(!runtime.is_starting());
+    fn absent_component_starts_ready_and_a_look_can_still_say_missing() {
+        let absent = FlexHomeRuntime::new(AnyFlexPlan {
+            enabled: true,
+            probe: ComponentProbe::Absent,
+        });
+        assert_eq!(absent.notice(), FlexHomeNotice::Ready);
+        assert!(absent.apply_look_notice(FlexHomeNotice::MissingCompanion));
+        assert_eq!(absent.notice(), FlexHomeNotice::MissingCompanion);
 
-        let failed = present_runtime();
-        assert!(failed.claim_display(9));
-        failed.mark_failed(9, StartFailure::Missing);
-        assert!(failed.is_starting());
-        assert!(failed.set_notice(FlexHomeNotice::MissingCompanion));
-        assert!(!failed.is_starting());
+        let phone = FlexHomeRuntime::new(AnyFlexPlan {
+            enabled: false,
+            probe: ComponentProbe::Present,
+        });
+        assert_eq!(phone.notice(), FlexHomeNotice::Ready);
+
+        let unknown = FlexHomeRuntime::new(AnyFlexPlan {
+            enabled: true,
+            probe: ComponentProbe::Unknown,
+        });
+        assert_eq!(unknown.notice(), FlexHomeNotice::Opening);
+    }
+
+    #[test]
+    fn app_open_sets_ready_and_later_looks_keep_the_message_away() {
+        let runtime = present_runtime();
+        assert_eq!(runtime.notice(), FlexHomeNotice::Opening);
+        assert!(runtime.claim_display(7));
+        runtime.finish_start(7, StartStatus::Failed(StartFailure::Missing));
+        assert!(runtime.apply_look_notice(FlexHomeNotice::MissingCompanion));
+        assert_eq!(runtime.notice(), FlexHomeNotice::MissingCompanion);
+
+        assert!(runtime.mark_app_opened());
+        assert_eq!(runtime.notice(), FlexHomeNotice::Ready);
+        assert!(!runtime.apply_look_notice(FlexHomeNotice::MissingCompanion));
+        assert!(!runtime.apply_look_notice(FlexHomeNotice::Failed));
+        assert_eq!(runtime.notice(), FlexHomeNotice::Ready);
+
+        let opened_early = present_runtime();
+        assert!(opened_early.mark_app_opened());
+        assert!(!opened_early.mark_app_opened());
+        assert_eq!(opened_early.notice(), FlexHomeNotice::Ready);
+        assert!(!opened_early.apply_look_notice(FlexHomeNotice::Refused));
+        assert_eq!(opened_early.notice(), FlexHomeNotice::Ready);
+    }
+
+    #[test]
+    fn outer_window_gets_one_sentence_only_for_problems() {
+        for state in [FlexHomeNotice::Opening, FlexHomeNotice::Ready] {
+            assert!(mirror_notice_text(false, state).is_none());
+            assert!(mirror_notice_text(true, state).is_none());
+        }
+        for state in [
+            FlexHomeNotice::MissingCompanion,
+            FlexHomeNotice::Refused,
+            FlexHomeNotice::Failed,
+        ] {
+            assert!(mirror_notice_text(true, state).is_none());
+            let text = mirror_notice_text(false, state).unwrap();
+            assert_eq!(text.chars().filter(|c| *c == '.').count(), 1);
+            assert!(!text.contains('\n'));
+        }
     }
 
     #[test]
@@ -781,14 +902,19 @@ mod tests {
 
     #[test]
     fn display_task_detection_reads_display_sections() {
+        // Measured on a real phone (Android 16): headings and `* Task{` lines.
         let dump = "Display #0 (activities from top to bottom):\n\
   * Task{abc #1 type=home}\n\
 Display #7 (activities from top to bottom):\n\
-  * Hist #0: ActivityRecord{123 u0 com.example/.Main t2}\n\
-Display #12 (activities from top to bottom):\n";
+Display #8 (activities from top to bottom):\n\
+  * Task{def #2 type=standard}\n\
+Display #12 (activities from top to bottom):\n\
+  * Hist #0: ActivityRecord{123 u0 com.example/.Main t2}\n";
         assert!(display_has_task(dump, 0));
-        assert!(display_has_task(dump, 7));
-        assert!(!display_has_task(dump, 12));
+        // An empty section followed by another display with a task stays empty.
+        assert!(!display_has_task(dump, 7));
+        assert!(display_has_task(dump, 8));
+        assert!(display_has_task(dump, 12));
         assert!(!display_has_task(dump, 1));
         let empty = "Display #7 (activities from top to bottom):\n";
         assert!(!display_has_task(empty, 7));

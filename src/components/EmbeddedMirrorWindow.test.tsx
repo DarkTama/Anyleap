@@ -20,6 +20,13 @@ let flexHomeHandler:
   | null = null;
 const mockListSessions = vi.fn<() => Promise<SessionInfo[]>>();
 const mockFlexHomeState = vi.fn<(sessionId: string) => Promise<FlexHomeState | null>>();
+const mockInvoke = vi.fn(async (..._args: unknown[]) => ({}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+  Channel: class {},
+  convertFileSrc: (p: string) => p,
+}));
 
 const mockWin = {
   label: "mirror-test",
@@ -83,7 +90,6 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
         return Promise.resolve(() => {});
       },
     ),
-    startMirror: vi.fn(() => Promise.resolve(null)),
     getScrollMultiplier: vi.fn(() => Promise.resolve(2.75)),
     setScrollFeel: vi.fn(() => Promise.resolve(null)),
     getCallActive: vi.fn(() => Promise.resolve(false)),
@@ -105,6 +111,7 @@ describe("EmbeddedMirrorWindow", () => {
     flexHomeHandler = null;
     mockFlexHomeState.mockReset();
     mockFlexHomeState.mockResolvedValue(null);
+    mockInvoke.mockClear();
     mockWin.destroy.mockClear();
     mockWin.close.mockClear();
     vi.mocked(embedMirror).mockClear();
@@ -129,7 +136,7 @@ describe("EmbeddedMirrorWindow", () => {
     useAppStore.getState().setSessions([]);
   });
 
-  it("shows Opening AnyFlex on the phone and then why it is missing", async () => {
+  it("shows Opening AnyFlex in the title bar and the problem strip outside the viewport", async () => {
     const baseSession: SessionInfo = {
       id: "sess-flex",
       serial: "dev-flex",
@@ -146,14 +153,128 @@ describe("EmbeddedMirrorWindow", () => {
     await vi.waitFor(() =>
       expect(host.textContent).toContain("Opening AnyFlex on the phone"),
     );
+    const opening = Array.from(host.querySelectorAll('[role="status"]')).find(
+      (el) => el.textContent === "Opening AnyFlex on the phone",
+    );
+    expect(opening).toBeTruthy();
+    expect(host.querySelector("#mirror-viewport")?.contains(opening!)).toBe(false);
+    expect(host.querySelector(".cursor-grab")?.contains(opening!)).toBe(true);
 
     await act(async () => {
       flexHomeHandler?.({
         payload: { sessionId: "sess-flex", state: "missingCompanion" },
       });
     });
-    expect(host.textContent).toContain("Get the Companion");
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain("Get the Companion");
     expect(host.textContent).not.toContain("Opening AnyFlex on the phone");
+    const viewport = host.querySelector("#mirror-viewport");
+    expect(viewport?.contains(alert!)).toBe(false);
+    expect(alert?.nextElementSibling?.querySelector("#mirror-viewport")).not.toBeNull();
+    expect(host.querySelector('button[aria-label="Dismiss"]')).not.toBeNull();
+  });
+
+  it("Use Mirror instead starts Mirror with the mirror preset and flexDisplay off", async () => {
+    const baseSession: SessionInfo = {
+      id: "sess-flex",
+      serial: "dev-flex",
+      pid: 100,
+      started_at: 1,
+      mode: "display",
+    };
+    mockListSessions.mockResolvedValue([baseSession]);
+    mockFlexHomeState.mockResolvedValue("refused");
+
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-flex" initialMode="display" flexDisplay={true} />);
+    });
+    const useMirror = await vi.waitFor(() => {
+      const button = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === "Use Mirror instead",
+      );
+      expect(button).toBeTruthy();
+      return button!;
+    });
+    await act(async () => useMirror.click());
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("start_mirror", expect.anything()),
+    );
+    const call = mockInvoke.mock.calls.find(([cmd]) => cmd === "start_mirror")!;
+    const args = call[1] as {
+      serial: string;
+      preset: string;
+      settings: { flexDisplay: boolean };
+    };
+    expect(args.serial).toBe("dev-flex");
+    expect(args.preset).toBe("mirror");
+    expect(args.settings.flexDisplay).toBe(false);
+    expect(useAppStore.getState().currentMode).toBe("mirror");
+  });
+
+  it("ignores a stale Flex home answer after a newer event", async () => {
+    let resolveLoad!: (value: FlexHomeState | null) => void;
+    const load = new Promise<FlexHomeState | null>((res) => {
+      resolveLoad = res;
+    });
+    const baseSession: SessionInfo = {
+      id: "sess-stale",
+      serial: "dev-stale",
+      pid: 100,
+      started_at: 1,
+      mode: "display",
+    };
+    mockListSessions.mockResolvedValue([baseSession]);
+    mockFlexHomeState.mockReturnValueOnce(load);
+
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-stale" initialMode="display" flexDisplay={true} />);
+    });
+    await vi.waitFor(() => expect(mockFlexHomeState).toHaveBeenCalledWith("sess-stale"));
+
+    await act(async () => {
+      flexHomeHandler?.({ payload: { sessionId: "sess-stale", state: "refused" } });
+    });
+    expect(host.textContent).toContain("Use Mirror instead");
+
+    await act(async () => {
+      resolveLoad("missingCompanion");
+      await load;
+    });
+    expect(host.textContent).toContain("Use Mirror instead");
+    expect(host.textContent).not.toContain("Get the Companion");
+  });
+
+  it("ignores a Flex home answer for a session that is no longer current", async () => {
+    let resolveOld!: (value: FlexHomeState | null) => void;
+    const oldLoad = new Promise<FlexHomeState | null>((res) => {
+      resolveOld = res;
+    });
+    const first: SessionInfo = {
+      id: "sess-first",
+      serial: "dev-switch",
+      pid: 100,
+      started_at: 1,
+      mode: "display",
+    };
+    mockListSessions.mockResolvedValue([first]);
+    mockFlexHomeState.mockReturnValueOnce(oldLoad);
+
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-switch" initialMode="display" flexDisplay={true} />);
+    });
+    await vi.waitFor(() => expect(mockFlexHomeState).toHaveBeenCalledWith("sess-first"));
+
+    await act(async () => {
+      startedHandler?.({ payload: { ...first, id: "sess-second" } });
+    });
+    await vi.waitFor(() => expect(mockFlexHomeState).toHaveBeenCalledWith("sess-second"));
+
+    await act(async () => {
+      resolveOld("missingCompanion");
+      await oldLoad;
+    });
+    expect(host.textContent).not.toContain("Get the Companion");
   });
 
   it("syncs active recording session into useAppStore and switches Flex orientation", async () => {
