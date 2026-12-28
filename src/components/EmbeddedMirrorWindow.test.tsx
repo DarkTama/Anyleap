@@ -40,7 +40,8 @@ const mockWin = {
 };
 
 vi.mock("@tauri-apps/api/webviewWindow", () => ({
-  getCurrentWebviewWindow: () => mockWin,
+  // Like the real one: a new object at every call.
+  getCurrentWebviewWindow: () => ({ ...mockWin }),
 }));
 
 vi.mock("@/lib/tauri", async (importOriginal) => {
@@ -134,6 +135,24 @@ describe("EmbeddedMirrorWindow", () => {
     act(() => root.unmount());
     host.remove();
     useAppStore.getState().setSessions([]);
+  });
+
+  it("asks for the sessions once, not again with every render", async () => {
+    // A new object per answer, as over IPC.
+    mockListSessions.mockImplementation(async () => [
+      { id: "sess-loop", serial: "dev-loop", pid: 100, started_at: 1, mode: "display" },
+    ]);
+    mockFlexHomeState.mockResolvedValue(null);
+
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-loop" initialMode="display" flexDisplay={true} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+    });
+    // The window itself and its control bar.
+    expect(mockListSessions.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(mockWin.onCloseRequested.mock.calls.length).toBeLessThanOrEqual(1);
   });
 
   it("shows Opening AnyFlex in the title bar and the problem strip outside the viewport", async () => {
