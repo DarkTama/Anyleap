@@ -64,7 +64,9 @@ export function EmbeddedMirrorWindow({
   const [mode, setMode] = useState<SessionMode>(initialMode);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
   const [isLandscape, setIsLandscape] = useState(true);
-  const win = getCurrentWebviewWindow();
+  // Kept: every call makes a new object, and effects that depend on it would run again
+  // with every render, without end.
+  const [win] = useState(getCurrentWebviewWindow);
 
   const showToast = useCallback((msg: string, durationMs = 3000) => {
     setToast(msg);
