@@ -99,6 +99,8 @@ impl DisplayOff {
             self.session_id = session_id.to_string();
             self.off_reads = 0;
             self.on_since_ms = None;
+            self.on_total = 0;
+            self.bad_total = 0;
         }
     }
 }
@@ -388,12 +390,17 @@ pub fn is_flex_session(args: &[String]) -> bool {
         && !args.iter().any(|a| a.starts_with("--start-app="))
 }
 
-/// Readings so far for this phone: `state ON`, and OFF or unreadable.
-pub fn display_read_totals(serial: &str) -> (u64, u64) {
+/// Readings so far of this session's display: `state ON`, and OFF or unreadable.
+/// None for another window of the same phone, whose display nobody reads.
+pub fn display_read_totals(serial: &str, session_id: &str) -> (u64, u64) {
     backoff_map()
         .lock()
         .ok()
-        .and_then(|m| m.get(serial).map(|r| (r.dark.on_total, r.dark.bad_total)))
+        .and_then(|m| {
+            m.get(serial)
+                .filter(|r| r.dark.session_id == session_id)
+                .map(|r| (r.dark.on_total, r.dark.bad_total))
+        })
         .unwrap_or((0, 0))
 }
 
@@ -517,7 +524,7 @@ pub fn spawn_flex_watcher(
                         break;
                     };
                     let ts = now_ms();
-                    let (on, bad) = display_read_totals(&serial);
+                    let (on, bad) = display_read_totals(&serial, &session_id);
                     detector.on_display_reads(on, bad);
                     let decision = match ev {
                         FpsWatchEvent::FpsCounterStarted => {
@@ -551,7 +558,7 @@ pub fn spawn_flex_watcher(
                     }
                     let ts = now_ms();
                     // Readings so far were taken under the previous power state.
-                    let (on, bad) = display_read_totals(&serial);
+                    let (on, bad) = display_read_totals(&serial, &session_id);
                     detector.on_display_reads(on, bad);
                     // A long stretch with the display on may have ended the back-off.
                     (detector.consecutive_restarts, detector.last_restart_ms) =
@@ -630,7 +637,9 @@ mod tests {
         note_display_state(s, "a", Some(true), 1_000);
         note_display_state(s, "a", Some(false), 2_000);
         note_display_state(s, "a", None, 3_000);
-        assert_eq!(display_read_totals(s), (1, 2));
+        assert_eq!(display_read_totals(s, "a"), (1, 2));
+        // An app window of the same phone must not borrow the Flex readings.
+        assert_eq!(display_read_totals(s, "app-window"), (0, 0));
     }
 
     #[test]
