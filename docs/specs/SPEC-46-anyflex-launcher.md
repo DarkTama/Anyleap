@@ -1,6 +1,6 @@
 # SPEC-46: AnyFlex, a launcher for the Flex display
 
-Status: Draft (2026-12-27). Planned, not built. QUEUE item 19e.
+Status: In progress (2026-12-28). Plan: `docs/superpowers/plans/2026-12-28-spec46-anyflex.md`. QUEUE item 19e.
 
 ## 1. Problem
 
@@ -19,10 +19,10 @@ Flex opens on **AnyFlex**, a launcher of our own inside the Companion. It exists
 
 - AnyFlex is an ordinary activity of the Companion, not a home app: it never appears in Android's choice of a default launcher and has no icon of its own.
 - AnyLeap starts it on the Flex display as soon as the display exists, with `adb` today and through the phone helper (SPEC-45) later. It is not open to other apps: `exported="true"` with the permission `INJECT_EVENTS`, which the shell holds and which cannot be granted to an app (`exported="false"` would keep the shell out too).
-- The display is made without the system's own decorations. With them, the Home key puts the system's home above AnyFlex and nothing brings AnyFlex back. What becomes of the taskbar switch is open (§6).
+- The display is made without the system's own decorations. With them, the Home key puts the system's home above AnyFlex and nothing brings AnyFlex back. The taskbar switch is for the phone's own home only.
 - It is the lowest thing on that display. Back on AnyFlex itself clears the search and never closes it. When an app there closes, AnyFlex is seen again, not grey.
 - A tap starts the app on the same display. An app opened from the Phone tab still opens directly, above AnyFlex. An app that is already open on the phone moves to Flex and is made anew there; what it had not saved can be lost.
-- It lays itself out by the window's size and density, and works with mouse, wheel, touch and keyboard: typing searches, also after the arrow keys moved into the list; Enter opens. No soft keyboard may open on the phone's own screen.
+- It lays itself out by the window's size and density, and works with mouse, wheel, touch and keyboard: typing searches, also after the arrow keys moved into the list; Enter opens. It takes the keys itself and has no text field, so no soft keyboard opens on the phone's own screen. Without a keyboard, by touch only, there is no typing in the first version.
 - It does not show among the phone's recent apps and leaves the Companion's own screen as it is.
 - The end of Flex ends AnyFlex. Favourites and order are kept on the phone and are the same for every PC.
 - The list holds apps with a launcher entry, as the Companion already reads them. No new permission, and nothing about it is sent to a PC.
@@ -75,11 +75,12 @@ Then the same on the real phone.
 | Keyboard and mouse | open: the soft keyboard came up on the phone's screen, and typing after the arrow keys was lost. Wheel and click untested |
 | A default launcher without a second home (the case of §1) | not run |
 
+On a real phone (Android 16, a store launcher as default, 2026-12-28): the shell start works; without decorations the display is empty before and AnyFlex stays after Home, Back and a closed app; keys taken without a text field reach the search after the arrow keys, and no soft keyboard opens; the wheel works. With decorations the Home key covers AnyFlex, as on the emulator. Two displays at once need an instance each: `singleTask` moved the only one and left the first display empty, the default launch mode with a multiple-task start did not. Sleep and lock are left for the first build.
+
 The first picture came 1.2 to 1.7 s after the start command. Until then the window is empty, so it needs a word of its own. An empty display can be told from outside: no task is listed for it.
 
 ## 6. Decisions
 
 - Name **AnyFlex**, opened only for Flex: decided 2026-12-27.
 - The look is the **desktop** (§3): decided 2026-12-27.
-- Open: the taskbar switch while AnyFlex is the home (proposed: hidden then, since AnyFlex gets its own taskbar later).
-- Open: whether the first version ships in v2 (proposed: yes, if §5 passes); whether the maker's home stays available as a choice for those who like it. Proposed: yes, as a setting of Flex, with AnyFlex as the default.
+- Built for v2: decided 2026-12-28. The taskbar switch is hidden while AnyFlex is the home; the phone's own home stays available as a setting of Flex, with AnyFlex as the default.
