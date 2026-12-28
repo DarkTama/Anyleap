@@ -326,6 +326,9 @@ static PEER_SILENT: AtomicBool = AtomicBool::new(false);
 
 static TRAP_STATE_WORD: AtomicU64 = AtomicU64::new(TrapState::new().encode());
 static PENDING_RETURN_POS: AtomicU64 = AtomicU64::new(0);
+/// Armed by a return placement, see `take_stale_return_move`. 0 when unused.
+#[cfg(windows)]
+static STALE_RETURN_MOVE: AtomicU64 = AtomicU64::new(0);
 static RETURN_MAIN_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
 static POST_RETURN_HYSTERESIS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_RETURN_MS: AtomicU64 = AtomicU64::new(0);
@@ -711,6 +714,44 @@ fn trapped_mouse_delta(
     } else {
         Some((dx, dy))
     }
+}
+
+#[cfg(any(windows, test))]
+fn arm_stale_return_move(placed_tick: u32) -> u64 {
+    (1 << 32) | u64::from(placed_tick)
+}
+
+/// Windows works out a move's point from where the cursor is at that moment,
+/// and waits for the hook before the next one. So one move made at the trap
+/// centre can reach the hook after the return placed the cursor, and letting it
+/// pass would drag the cursor back there. Returns where the cursor belongs for
+/// that move: its movement, applied from the return point.
+///
+/// It is that move only if it is the first one after the placement, is not
+/// stamped later than the placement, and lands nearer the centre than the
+/// cursor. A move that leaves the cursor where it is does not count.
+#[cfg(any(windows, test))]
+fn take_stale_return_move(
+    latch: &AtomicU64,
+    event_tick: u32,
+    pt: (i32, i32),
+    center: (i32, i32),
+    cursor: (i32, i32),
+) -> Option<(i32, i32)> {
+    if pt == cursor {
+        return None;
+    }
+    let armed = latch.swap(0, Ordering::AcqRel);
+    if armed == 0 || ((armed as u32).wrapping_sub(event_tick) as i32) < 0 {
+        return None;
+    }
+    let distance = |from: (i32, i32)| {
+        let dx = i64::from(pt.0) - i64::from(from.0);
+        let dy = i64::from(pt.1) - i64::from(from.1);
+        dx * dx + dy * dy
+    };
+    (distance(center) < distance(cursor))
+        .then(|| (cursor.0 + pt.0 - center.0, cursor.1 + pt.1 - center.1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1704,6 +1745,13 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
         return Some(LRESULT(1));
     }
 
+    if msg == WM_MOUSEMOVE
+        && is_physical
+        && correct_stale_return_move((pt.x, pt.y), hook_struct.time)
+    {
+        return Some(LRESULT(1));
+    }
+
     if msg != WM_MOUSEMOVE || !HAS_ACTIVE_LINK.load(Ordering::Acquire) {
         // --- SPEC-25a ---
         if is_physical {
@@ -1905,6 +1953,48 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
     }
 
     None
+}
+
+/// True when the move was a stale one and the cursor has been moved for it.
+/// `SetCursorPos` may re-enter the mouse hook; the latch is already used up.
+#[cfg(windows)]
+unsafe fn correct_stale_return_move(pt: (i32, i32), event_tick: u32) -> bool {
+    if STALE_RETURN_MOVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_err() {
+        return false;
+    }
+    let center = (
+        CLAMP_CENTER_X.load(Ordering::Relaxed),
+        CLAMP_CENTER_Y.load(Ordering::Relaxed),
+    );
+    let Some((x, y)) = take_stale_return_move(
+        &STALE_RETURN_MOVE,
+        event_tick,
+        pt,
+        center,
+        (cursor.x, cursor.y),
+    ) else {
+        return false;
+    };
+    let set_ok = SetCursorPos(x, y).is_ok();
+    if debug_log::is_enabled() {
+        debug_log::record_event(DebugEvent::Note {
+            ts_us: debug_log::now_us(),
+            hwnd: debug_log::foreground_hwnd_raw(),
+            text: format!(
+                "RETURN_STALE_MOVE pt=({},{}) cursor=({},{}) applied=({x},{y}) set_ok={}",
+                pt.0,
+                pt.1,
+                cursor.x,
+                cursor.y,
+                u8::from(set_ok),
+            ),
+        });
+    }
+    set_ok
 }
 
 fn check_dwell_resistance(resistance_ms: u64) -> bool {
@@ -2986,6 +3076,9 @@ unsafe fn place_return_cursor_and_complete(rx: i32, ry: i32, expected_gen: u32) 
         });
     }
 
+    // Before the phase turns Idle, the first phase that lets a move pass.
+    STALE_RETURN_MOVE.store(arm_stale_return_move(GetTickCount()), Ordering::Release);
+
     try_apply_trap_event(TrapEvent::CompleteReturn { expected_gen })
 }
 
@@ -3542,6 +3635,88 @@ mod tests {
         assert_eq!(
             trapped_mouse_delta(true, (975, 532), (960, 540)),
             Some((15, -8))
+        );
+    }
+
+    const PLACED: u32 = 5_000;
+
+    fn stale_move(
+        event_tick: u32,
+        pt: (i32, i32),
+        center: (i32, i32),
+        cursor: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let latch = AtomicU64::new(arm_stale_return_move(PLACED));
+        take_stale_return_move(&latch, event_tick, pt, center, cursor)
+    }
+
+    #[test]
+    fn a_move_worked_out_at_the_trap_centre_is_applied_from_the_return_point() {
+        let c = (960, 540);
+        // The two pairs from the log.
+        assert_eq!(
+            stale_move(PLACED, (1366, 540), c, (2, 543)),
+            Some((408, 543))
+        );
+        assert_eq!(
+            stale_move(PLACED - 16, (1221, 540), c, (2, 742)),
+            Some((263, 742))
+        );
+        // Right, top and bottom edges.
+        assert_eq!(
+            stale_move(PLACED, (900, 545), c, (1917, 300)),
+            Some((1857, 305))
+        );
+        assert_eq!(stale_move(PLACED, (955, 600), c, (700, 2)), Some((695, 62)));
+        assert_eq!(
+            stale_move(PLACED, (970, 480), c, (700, 1077)),
+            Some((710, 1017))
+        );
+        // A monitor left of the primary one.
+        assert_eq!(
+            stale_move(PLACED, (-900, 640), (-960, 640), (-1918, 200)),
+            Some((-1858, 200))
+        );
+    }
+
+    #[test]
+    fn a_real_move_from_the_return_point_is_left_alone() {
+        let c = (960, 540);
+        // A small move, and a flick past the centre made after the placement.
+        assert_eq!(stale_move(PLACED, (40, 545), c, (2, 543)), None);
+        assert_eq!(stale_move(PLACED + 16, (900, 543), c, (2, 543)), None);
+        // A game has already put the cursor back to the centre.
+        assert_eq!(stale_move(PLACED, (990, 540), c, c), None);
+        // Nothing armed.
+        let idle = AtomicU64::new(0);
+        assert_eq!(
+            take_stale_return_move(&idle, PLACED, (1366, 540), c, (2, 543)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_first_real_move_after_a_return_can_be_corrected() {
+        let c = (960, 540);
+        let latch = AtomicU64::new(arm_stale_return_move(PLACED));
+        // An echo of the placement moves nothing and does not use up the latch.
+        assert_eq!(
+            take_stale_return_move(&latch, PLACED, (2, 543), c, (2, 543)),
+            None
+        );
+        assert!(take_stale_return_move(&latch, PLACED, (1366, 540), c, (2, 543)).is_some());
+        assert_eq!(
+            take_stale_return_move(&latch, PLACED, (1366, 540), c, (2, 543)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_event_tick_may_wrap() {
+        let latch = AtomicU64::new(arm_stale_return_move(3));
+        assert!(
+            take_stale_return_move(&latch, u32::MAX - 3, (1366, 540), (960, 540), (2, 543))
+                .is_some()
         );
     }
 
