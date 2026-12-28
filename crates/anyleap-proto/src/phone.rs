@@ -243,6 +243,32 @@ pub enum ScreenWire {
     Locked,
 }
 
+/// Whether the phone can show apps on a second display, which Flex needs (SPEC-47 §4).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum FlexWire {
+    /// Seen working on this phone since its last system update.
+    Works,
+    /// The system says it can; not tried yet.
+    Supported,
+    Unsupported,
+}
+
+/// A value this version does not know reads as nothing instead of failing the whole Overview.
+fn known_flex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<FlexWire>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Known(FlexWire),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(d)? {
+        Lenient::Known(flex) => Some(flex),
+        Lenient::Other(_) => None,
+    })
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct PhoneOverviewWire {
@@ -257,6 +283,12 @@ pub struct PhoneOverviewWire {
     pub cellular: Option<CellWire>,
     pub screen: Option<ScreenWire>,
     pub uptime_secs: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_flex"
+    )]
+    pub flex: Option<FlexWire>,
 }
 
 const URI_PREFIX: &str = "anyleap-phone://pair?";
@@ -356,6 +388,51 @@ mod tests {
             token: "0f".repeat(32),
             pc_name: "Desk PC & Co".into(),
         }
+    }
+
+    #[test]
+    fn flex_support_in_the_overview_is_optional_both_ways() {
+        let without: PhoneOverviewWire =
+            serde_json::from_str(r#"{"model":"X1","uptime_secs":5}"#).unwrap();
+        assert_eq!(without.flex, None);
+        assert!(!serde_json::to_string(&without).unwrap().contains("flex"));
+
+        let ov = PhoneOverviewWire {
+            flex: Some(FlexWire::Unsupported),
+            model: Some("X1".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&ov).unwrap();
+        assert!(json.contains(r#""flex":"unsupported""#));
+        assert_eq!(
+            serde_json::from_str::<PhoneOverviewWire>(&json).unwrap(),
+            ov
+        );
+
+        // An older peer's struct has no such field.
+        #[derive(Deserialize)]
+        struct OldOverview {
+            model: Option<String>,
+        }
+        let old: OldOverview = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.model.as_deref(), Some("X1"));
+    }
+
+    #[test]
+    fn a_flex_value_of_a_newer_companion_reads_as_nothing() {
+        for value in [r#""wireless""#, "7", r#"{"state":"works"}"#, "null"] {
+            let json = format!(r#"{{"model":"X1","flex":{value},"uptime_secs":5}}"#);
+            let ov: PhoneOverviewWire = serde_json::from_str(&json).unwrap();
+            assert_eq!(ov.flex, None, "{value}");
+            assert_eq!(ov.model.as_deref(), Some("X1"));
+            assert_eq!(ov.uptime_secs, Some(5));
+        }
+        // The phone sends it inside the tagged message, which is read by another path.
+        let json = r#"{"kind":"overview","ov":{"model":"X1","flex":"wireless","uptime_secs":5}}"#;
+        let PhoneMsg::Overview { ov } = serde_json::from_str(json).unwrap() else {
+            panic!("not an Overview");
+        };
+        assert_eq!((ov.flex, ov.uptime_secs), (None, Some(5)));
     }
 
     #[test]

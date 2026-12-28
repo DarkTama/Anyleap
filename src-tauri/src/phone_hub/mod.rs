@@ -11,6 +11,7 @@ pub mod audio_only;
 #[cfg(test)]
 mod e2e_tests;
 pub mod feed;
+pub mod flex_support;
 pub mod media;
 pub mod media_copy;
 pub mod messages;
@@ -27,6 +28,7 @@ pub struct PhoneHubState {
     pub messages: Mutex<messages::MessageStore>,
     pub audio_only: Mutex<audio_only::AudioOnlyState>,
     pub notification_vault: Mutex<vault::VaultStore>,
+    pub flex: flex_support::FlexSupport,
 }
 
 pub(crate) fn validate_serial(serial: &str) -> Result<(), String> {

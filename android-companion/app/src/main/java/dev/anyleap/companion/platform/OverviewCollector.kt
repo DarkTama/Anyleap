@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -14,7 +15,10 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.data.RawOverview
+import dev.anyleap.companion.data.flexSupport
+import uniffi.anyleap_proto.FlexWire
 
 /** Reads the Overview. Needs no permission beyond the ones already declared; asks for none. */
 class OverviewCollector(private val context: Context) {
@@ -52,8 +56,15 @@ class OverviewCollector(private val context: Context) {
             interactive = service(PowerManager::class.java).isInteractive,
             locked = service(KeyguardManager::class.java).isKeyguardLocked,
             uptimeMs = SystemClock.elapsedRealtime(),
+            flex = flex(),
         )
     }
+
+    fun flex(): FlexWire = flexSupport(
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS),
+        (context.applicationContext as CompanionApp).flexNote.worked.value,
+        Build.FINGERPRINT,
+    )
 
     private fun <T> service(type: Class<T>): T = context.getSystemService(type)!!
 

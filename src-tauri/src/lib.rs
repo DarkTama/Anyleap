@@ -207,6 +207,7 @@ pub fn run() {
             // --- end SPEC-25a ---
             // --- SPEC-27a ---
             phone_hub::feed::phone_get_overview,
+            phone_hub::flex_support::phone_flex_support,
             phone_hub::apps::phone_list_apps,
             phone_hub::apps::phone_open_app,
             phone_hub::apps::phone_get_pinned_apps,

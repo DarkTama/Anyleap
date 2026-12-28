@@ -657,6 +657,34 @@ fn session_exists(app: &AppHandle, session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A look that found a task after AnyFlex was started. A `Ready` for the phone's own home, a
+/// missing component or an app opened from the Phone tab says nothing about AnyFlex.
+fn reached_anyflex(notice: FlexHomeNotice, status: Option<StartStatus>) -> bool {
+    notice == FlexHomeNotice::Ready && status == Some(StartStatus::Started)
+}
+
+/// Notes that Flex works on this phone (SPEC-47 §4). Runs after the look's notice went out, so a
+/// slow `am start` holds nothing back; `ready` is sent again for the views that ask on it.
+async fn note_reached(
+    app: &AppHandle,
+    session_id: &str,
+    serial: &str,
+    runtime: &FlexHomeRuntime,
+    display_id: u32,
+    notice: FlexHomeNotice,
+) {
+    if notice != FlexHomeNotice::Ready {
+        return;
+    }
+    let status = runtime
+        .wait_for_display_start(display_id, AM_START_LIMIT)
+        .await;
+    if reached_anyflex(notice, status) {
+        crate::phone_hub::flex_support::anyflex_reached(app, serial).await;
+        emit_state(app, session_id, FlexHomeNotice::Ready);
+    }
+}
+
 /// Called from the scrcpy event loop when `New display ... (id=N)` was read.
 /// Spawns the start and the two display looks off the event loop; at most one
 /// start per session and display id.
@@ -698,6 +726,15 @@ pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) 
         let decided = decide_home_notice(true, StartStatus::Idle, at_3s, None);
         if decided != FlexHomeNotice::Opening {
             set_look_notice(&app_check, &session_check, &runtime, decided);
+            note_reached(
+                &app_check,
+                &session_check,
+                &serial,
+                &runtime,
+                display_id,
+                decided,
+            )
+            .await;
             return;
         }
 
@@ -714,6 +751,15 @@ pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) 
             .unwrap_or(StartStatus::Idle);
         let notice = decide_home_notice(true, attempt, at_3s, Some(at_8s));
         set_look_notice(&app_check, &session_check, &runtime, notice);
+        note_reached(
+            &app_check,
+            &session_check,
+            &serial,
+            &runtime,
+            display_id,
+            notice,
+        )
+        .await;
     });
 }
 
@@ -726,6 +772,21 @@ mod tests {
             enabled: true,
             probe: ComponentProbe::Present,
         }))
+    }
+
+    #[test]
+    fn only_a_ready_look_after_a_started_anyflex_means_flex_works() {
+        use FlexHomeNotice::{Failed, Opening, Ready};
+        assert!(reached_anyflex(Ready, Some(StartStatus::Started)));
+        for status in [
+            None,
+            Some(StartStatus::Opening),
+            Some(StartStatus::Failed(StartFailure::Missing)),
+        ] {
+            assert!(!reached_anyflex(Ready, status), "{status:?}");
+        }
+        assert!(!reached_anyflex(Opening, Some(StartStatus::Started)));
+        assert!(!reached_anyflex(Failed, Some(StartStatus::Started)));
     }
 
     #[test]

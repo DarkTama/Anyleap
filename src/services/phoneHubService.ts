@@ -20,6 +20,7 @@ import type {
   PhoneNotificationsEvent,
   PhoneOverview,
   PhoneOverviewEvent,
+  FlexSupport,
   StoredNotification,
   TxClassification,
   VaultStatus,
@@ -28,6 +29,9 @@ import type {
 /** Ask for the notification list the phone's Companion last sent, again. */
 export const phoneRepublishNotifications = (serial: string) =>
   invoke<void>("phone_link_republish", { serial });
+
+export const phoneFlexSupport = (serial: string) =>
+  invoke<FlexSupport | null>("phone_flex_support", { serial });
 
 export const phoneGetOverview = (serial: string) =>
   invoke<PhoneOverview>("phone_get_overview", { serial });

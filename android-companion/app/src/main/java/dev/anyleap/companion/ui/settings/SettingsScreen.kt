@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,11 +36,13 @@ import dev.anyleap.companion.R
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HISTORY_OPTIONS
 import dev.anyleap.companion.data.HistoryStore
+import dev.anyleap.companion.data.flexLine
 import dev.anyleap.companion.data.historyLabel
 import dev.anyleap.companion.data.modeOf
 import dev.anyleap.companion.data.photosSummary
 import dev.anyleap.companion.platform.ClipboardTile
 import dev.anyleap.companion.platform.Link
+import dev.anyleap.companion.platform.OverviewCollector
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.Muted
 import dev.anyleap.companion.ui.NavRow
@@ -48,7 +51,9 @@ import dev.anyleap.companion.ui.apps.forwardingSummary
 import dev.anyleap.companion.ui.photos.PhotosModel
 import dev.anyleap.companion.ui.theme.InkGold
 import dev.anyleap.companion.ui.theme.rgb
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** What holds for every PC. What each one receives is on its own page. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -98,6 +103,7 @@ fun SettingsScreen(
             item(key = "sources") {
                 NavRow("Money sources", "The banking and wallet apps Money reads", onOpenSources)
             }
+            item(key = "flex") { FlexCard() }
             // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
             if (hasPcs && Build.VERSION.SDK_INT >= 33) {
                 item(key = "tile") { ClipboardTileCard() }
@@ -137,6 +143,20 @@ fun SettingsScreen(
                 }) { Text("Shorten") }
             },
         )
+    }
+}
+
+/** What this phone knows about Flex. Nothing to set. */
+@Composable
+private fun FlexCard() {
+    val context = LocalContext.current
+    // The note is a file: read off the main thread.
+    val line by produceState<String?>(null) {
+        value = withContext(Dispatchers.IO) { flexLine(OverviewCollector(context.applicationContext).flex()) }
+    }
+    InkCard {
+        Text("Flex", style = MaterialTheme.typography.titleSmall)
+        line?.let { Muted(it) }
     }
 }
 

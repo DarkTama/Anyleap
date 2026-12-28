@@ -26,6 +26,7 @@ pub fn companion_serial(device_id: &str) -> String {
 /// Commands that answer for a `companion-` serial without running adb.
 const SERVES_COMPANION: &[&str] = &[
     "phone_get_overview",
+    "phone_flex_support",
     // The camera takes the link when adb does not reach the phone (SPEC-42).
     "list_device_cameras",
     "start_camera_mirror",
@@ -285,6 +286,7 @@ pub fn overview_from_wire(ov: &PhoneOverviewWire, updated_at_ms: i64) -> PhoneOv
             ScreenWire::Locked => ScreenState::Locked,
         }),
         uptime_secs: ov.uptime_secs,
+        flex: ov.flex,
         updated_at_ms,
     }
 }
@@ -610,6 +612,7 @@ mod tests {
 
     #[test]
     fn overview_wire_maps_to_phone_overview() {
+        use anyleap_proto::phone::FlexWire;
         use anyleap_proto::phone::*;
         let wire = PhoneOverviewWire {
             model: Some("M".repeat(500)),
@@ -640,8 +643,10 @@ mod tests {
             }),
             screen: Some(ScreenWire::Locked),
             uptime_secs: Some(60),
+            flex: Some(FlexWire::Works),
         };
         let ov = overview_from_wire(&wire, 42);
+        assert_eq!(ov.flex, Some(FlexWire::Works));
         assert_eq!(ov.model.as_ref().unwrap().chars().count(), 64);
         assert_eq!(ov.brand.as_deref(), Some("B"));
         assert_eq!(ov.android_version.as_deref(), Some("16"));
