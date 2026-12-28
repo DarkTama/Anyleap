@@ -34,10 +34,12 @@ import dev.anyleap.companion.data.FlexKeyAction
 import dev.anyleap.companion.data.FlexKeyCode
 import dev.anyleap.companion.data.FlexState
 import dev.anyleap.companion.data.favouriteApps
+import dev.anyleap.companion.data.isPortraitOnly
 import dev.anyleap.companion.data.isSheetVisible
 import dev.anyleap.companion.data.on
 import dev.anyleap.companion.data.routeKey
 import dev.anyleap.companion.data.sortApps
+import dev.anyleap.companion.data.startFilling
 import dev.anyleap.companion.platform.launcherEntries
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
@@ -254,8 +256,15 @@ class FlexActivity : ComponentActivity() {
         val options = ActivityOptions.makeBasic()
             .setLaunchDisplayId(currentDisplayId())
             .toBundle()
+        val portraitOnly = runCatching {
+            isPortraitOnly(packageManager.getActivityInfo(parsed, 0).screenOrientation)
+        }.getOrDefault(false)
         try {
-            startActivity(intent, options)
+            startFilling(portraitOnly) { windowingMode ->
+                val bundle = Bundle(options)
+                if (windowingMode != null) bundle.putInt("android.activity.windowingMode", windowingMode)
+                startActivity(intent, bundle)
+            }
             launchError = null
             state = FlexState()
         } catch (_: Exception) {

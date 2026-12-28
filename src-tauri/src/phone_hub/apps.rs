@@ -281,6 +281,43 @@ async fn resolve_launcher_activity(app: &AppHandle, serial: &str, package: &str)
     parse_resolve_activity(&text)
 }
 
+/// True when `cmd package resolve-activity` (not `--brief`) declares a portrait
+/// orientation. The line is left out when nothing is declared.
+pub fn declares_portrait(output: &str) -> bool {
+    output
+        .split_once("screenOrientation=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|value| matches!(value, "1" | "7" | "9" | "12"))
+}
+
+/// The `am start` words for an app on a given display.
+pub fn display_start_args<'a>(component: &'a str, display: &'a str, fill: bool) -> Vec<&'a str> {
+    let mut args = vec!["am", "start", "--display", display];
+    if fill {
+        // Multi-window: in a new task a portrait-only app fills the display.
+        args.extend(["--windowingMode", "6"]);
+    }
+    args.extend(["-n", component]);
+    args
+}
+
+async fn launcher_is_portrait(app: &AppHandle, serial: &str, package: &str) -> bool {
+    adb_shell_text(
+        app,
+        serial,
+        &[
+            "cmd",
+            "package",
+            "resolve-activity",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            package,
+        ],
+    )
+    .await
+    .is_ok_and(|text| declares_portrait(&text))
+}
+
 async fn start_on_device(
     app: &AppHandle,
     serial: &str,
@@ -291,7 +328,14 @@ async fn start_on_device(
     let text = match (&component, display_id) {
         (Some(c), Some(d)) => {
             let d = d.to_string();
-            adb_shell_text(app, serial, &["am", "start", "--display", &d, "-n", c]).await?
+            let fill = launcher_is_portrait(app, serial, package).await;
+            let text = adb_shell_text(app, serial, &display_start_args(c, &d, fill)).await?;
+            // A refused windowing mode falls back to the plain start, once.
+            if fill && am_start_failed(&text) {
+                adb_shell_text(app, serial, &display_start_args(c, &d, false)).await?
+            } else {
+                text
+            }
         }
         (Some(c), None) => adb_shell_text(app, serial, &["am", "start", "-n", c]).await?,
         // monkey cannot target a display, so it is only a main-display fallback.
@@ -574,5 +618,43 @@ mod tests {
         );
         assert!(pins.get_pinned("companion-a").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_declared_portrait_orientation_fills() {
+        let dump = |o: &str| {
+            format!("priority=0\nActivityInfo:\n  name=a.b.Main\n  {o}\n  resizeMode=2\n")
+        };
+        for value in [1, 7, 9, 12] {
+            let line = format!("screenOrientation={value} configChanges=0x0 softInputMode=0x0");
+            assert!(declares_portrait(&dump(&line)), "{value}");
+        }
+        for value in [-1, 0, 6, 11, 10, 14] {
+            let line = format!("screenOrientation={value} configChanges=0x4a0 softInputMode=0x10");
+            assert!(!declares_portrait(&dump(&line)), "{value}");
+        }
+        assert!(!declares_portrait(&dump("launchMode=0")));
+        assert!(!declares_portrait(""));
+    }
+
+    #[test]
+    fn a_filling_start_adds_multi_window_only_when_asked() {
+        assert_eq!(
+            display_start_args("a.b/.Main", "7", false),
+            ["am", "start", "--display", "7", "-n", "a.b/.Main"]
+        );
+        assert_eq!(
+            display_start_args("a.b/.Main", "7", true),
+            [
+                "am",
+                "start",
+                "--display",
+                "7",
+                "--windowingMode",
+                "6",
+                "-n",
+                "a.b/.Main"
+            ]
+        );
     }
 }

@@ -107,3 +107,9 @@ Measured on a real phone with Android 16.
 
 - On a Flex display whose home is AnyFlex, the control bar's Home looks for AnyFlex's task under `Display #N` and runs `am task focus <id>`; with none there it starts AnyFlex as at the beginning. It never starts a second instance beside one that exists, and never takes another display's.
 - When the tasks cannot be read, or the focus or start fails, the Home key is sent as before. Every other case sends the key as before.
+
+### Portrait-only apps
+
+- An app that asks for portrait gets a narrow column on a wide Flex display. Started in multi-window mode (`--windowingMode 6`) in a new task, it filled the whole display; modes 1 and 5 did not.
+- Only an app whose launch activity declares portrait, sensorPortrait, reversePortrait or userPortrait is started that way, from the Phone tab on a Flex display and from AnyFlex (bundle key `android.activity.windowingMode`). A refused start is tried once more as before. Other apps are started as before. An app that is already running keeps its task.
+- Still to be shown on a phone: that Android accepts the bundle key from a normal app.
