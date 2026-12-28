@@ -287,9 +287,14 @@ describe("starting and stopping", () => {
     await press("Mirror settings");
     expect(main().textContent).toContain("Show touches");
     await press("Flex settings");
-    expect(main().textContent).toContain("Hide Android taskbar");
+    expect(main().textContent).toContain("Flex home");
+    expect(main().textContent).not.toContain("Hide Android taskbar");
     expect(buttons()).toContain("Match PC Resolution");
     expect(buttons()).toContain("Reset Density");
+    await press("Phone's own home");
+    expect(useAppStore.getState().modeDefaults.flex.flexHome).toBe("phone");
+    expect(useAppStore.getState().modeDefaults.mirror.flexHome).toBe("anyflex");
+    expect(main().textContent).toContain("Hide Android taskbar");
     await press("Flex settings");
     expect(main().textContent).not.toContain("Hide Android taskbar");
   });

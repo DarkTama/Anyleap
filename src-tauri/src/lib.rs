@@ -4,6 +4,7 @@ mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_home;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;

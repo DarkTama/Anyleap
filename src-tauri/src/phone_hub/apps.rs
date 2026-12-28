@@ -177,6 +177,7 @@ pub struct OpenAppResult {
 /// Minimal view of a running scrcpy session used to decide how to open an app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionView {
+    pub id: String,
     pub mode: String,
     pub args: Vec<String>,
     pub display_id: Option<u32>,
@@ -186,6 +187,7 @@ pub struct SessionView {
 pub enum OpenAppPlan {
     /// Flex session; `display_id` None = not captured yet, query `dumpsys display`.
     Flex {
+        session_id: String,
         display_id: Option<u32>,
     },
     Mirror,
@@ -210,6 +212,7 @@ pub fn plan_open_app(sessions: &[SessionView]) -> OpenAppPlan {
         .find(|s| s.display_id.is_some() || is_flex_args(&s.args))
     {
         return OpenAppPlan::Flex {
+            session_id: flex.id.clone(),
             display_id: flex.display_id,
         };
     }
@@ -233,7 +236,7 @@ pub fn parse_resolve_activity(output: &str) -> Option<String> {
 }
 
 /// `am start` prints errors but may still exit 0.
-fn am_start_failed(output: &str) -> bool {
+pub(crate) fn am_start_failed(output: &str) -> bool {
     output.contains("Error:")
         || output.contains("Exception")
         || output.contains("Permission Denial")
@@ -241,17 +244,21 @@ fn am_start_failed(output: &str) -> bool {
 }
 
 async fn adb_shell_text(app: &AppHandle, serial: &str, args: &[&str]) -> Result<String, String> {
-    let out = adb_cmd(app)
-        .await?
-        .args(["-s", serial, "shell"])
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        adb_cmd(app)
+            .await?
+            .args(["-s", serial, "shell"])
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "The phone did not answer in time".to_string())??;
     Ok(format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     ))
 }
 
@@ -325,11 +332,21 @@ fn sessions_for_serial(app: &AppHandle, serial: &str) -> Result<Vec<SessionView>
         .values()
         .filter(|s| s.serial == serial)
         .map(|s| SessionView {
+            id: s.id.clone(),
             mode: s.mode.clone(),
             args: s.args.clone(),
             display_id: s.display_id,
         })
         .collect())
+}
+
+fn flex_home_runtime(
+    app: &AppHandle,
+    session_id: &str,
+) -> Option<std::sync::Arc<crate::flex_home::FlexHomeRuntime>> {
+    let state = app.try_state::<AppState>()?;
+    let map = state.sessions.lock().ok()?;
+    map.get(session_id)?.flex_home.clone()
 }
 
 pub(crate) async fn open_app(
@@ -340,7 +357,10 @@ pub(crate) async fn open_app(
     preset: Option<String>,
 ) -> Result<OpenAppResult, String> {
     match plan_open_app(&sessions_for_serial(app, &serial)?) {
-        OpenAppPlan::Flex { display_id } => {
+        OpenAppPlan::Flex {
+            session_id,
+            display_id,
+        } => {
             // Display id comes from scrcpy's "New display" log line stored on the
             // session; `dumpsys display` is only a fallback if it was not seen yet.
             let id = match display_id {
@@ -349,14 +369,26 @@ pub(crate) async fn open_app(
                     let adb =
                         crate::commands::adb_path().ok_or_else(|| "adb not found".to_string())?;
                     let serial_c = serial.clone();
-                    tokio::task::spawn_blocking(move || query_virtual_display(&adb, &serial_c))
-                        .await
-                        .map_err(|e| e.to_string())?
+                    let found = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        tokio::task::spawn_blocking(move || query_virtual_display(&adb, &serial_c)),
+                    )
+                    .await
+                    .map_err(|_| "Flex display is not ready yet; try again".to_string())?
+                    .map_err(|e| e.to_string())?;
+                    found
                         .map(|(id, _)| id)
                         .ok_or_else(|| "Flex display is not ready yet; try again".to_string())?
                 }
             };
-            start_on_device(app, &serial, &package, Some(id)).await?;
+            let runtime = flex_home_runtime(app, &session_id);
+            crate::flex_home::with_home_started(
+                runtime.as_ref(),
+                id,
+                crate::flex_home::APP_OPEN_WAIT,
+                || async { start_on_device(app, &serial, &package, Some(id)).await },
+            )
+            .await?;
             Ok(OpenAppResult {
                 outcome: OpenAppOutcome::Flex,
                 session: None,
@@ -395,6 +427,7 @@ mod tests {
 
     fn view(mode: &str, args: &[&str], display_id: Option<u32>) -> SessionView {
         SessionView {
+            id: "s1".into(),
             mode: mode.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             display_id,
@@ -419,6 +452,7 @@ mod tests {
         assert_eq!(
             plan_open_app(std::slice::from_ref(&flex)),
             OpenAppPlan::Flex {
+                session_id: "s1".into(),
                 display_id: Some(18)
             }
         );
@@ -426,12 +460,16 @@ mod tests {
         let flex_pending = view("display", &["--new-display"], None);
         assert_eq!(
             plan_open_app(&[flex_pending]),
-            OpenAppPlan::Flex { display_id: None }
+            OpenAppPlan::Flex {
+                session_id: "s1".into(),
+                display_id: None
+            }
         );
         // Flex wins over a mirror regardless of order.
         assert_eq!(
             plan_open_app(&[mirror, flex]),
             OpenAppPlan::Flex {
+                session_id: "s1".into(),
                 display_id: Some(18)
             }
         );

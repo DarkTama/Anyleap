@@ -370,6 +370,9 @@ pub fn spawn_flex_watcher(
                         if !session_still_active(&app, &session_id) {
                             break;
                         }
+                        if !crate::flex_home::stall_restart_allowed(&app, &session_id) {
+                            continue;
+                        }
                         record_restart_for_serial(&serial, ts);
                         let _ = crate::commands::restart_flex_session_in_place(&app, &session_id).await;
                         break;
@@ -384,7 +387,9 @@ pub fn spawn_flex_watcher(
                         break;
                     }
                     let ts = now_ms();
-                    if detector.on_power_state(power, ts) == StallDecision::RestartInPlace {
+                    if detector.on_power_state(power, ts) == StallDecision::RestartInPlace
+                        && crate::flex_home::stall_restart_allowed(&app, &session_id)
+                    {
                         record_restart_for_serial(&serial, ts);
                         let _ = crate::commands::restart_flex_session_in_place(&app, &session_id).await;
                         break;

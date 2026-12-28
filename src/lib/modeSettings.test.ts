@@ -67,13 +67,30 @@ describe("defaults and resolver", () => {
     }
   });
 
-  it("resolveLaunchSettings returns all 22 CoreSettings keys", () => {
+  it("resolveLaunchSettings returns all 23 CoreSettings keys", () => {
     const d = defaultModeDefaults();
     for (const m of DISPLAY) {
       expect(Object.keys(resolveLaunchSettings(m, d)).sort()).toEqual(CORE_KEYS);
     }
-    expect(CORE_KEYS).toHaveLength(22);
+    expect(CORE_KEYS).toHaveLength(23);
     expect(CORE_KEYS).toContain("audioBuffer");
+    expect(CORE_KEYS).toContain("flexHome");
+  });
+
+  it("Flex home defaults to AnyFlex, keeps Phone's own home, and old settings load as AnyFlex", () => {
+    const d = defaultModeDefaults();
+    expect(d.flex.flexHome).toBe("anyflex");
+    expect(resolveLaunchSettings("flex", d).flexHome).toBe("anyflex");
+
+    const phone = normalizeModeDefaults({ flex: { flexHome: "phone" } });
+    expect(phone.flex.flexHome).toBe("phone");
+    expect(resolveLaunchSettings("flex", phone).flexHome).toBe("phone");
+
+    expect(normalizeModeDefaults({ flex: { flexHome: "bogus" } }).flex.flexHome).toBe("anyflex");
+
+    const old = JSON.parse(JSON.stringify(defaultModeDefaults()));
+    delete old.flex.flexHome;
+    expect(normalizeModeDefaults(old).flex.flexHome).toBe("anyflex");
   });
 
   it("keepMirrorOnPowerPress defaults to true on mirror and false on flex/hifi", () => {
@@ -326,6 +343,11 @@ describe("migrateLegacy (SPEC-28 section 5.4)", () => {
     expect(migrateLegacy(legacy({ embedded: true })).modeDefaults.camera.embedded).toBe(true);
     expect(migrateLegacy(legacy({ embedded: false })).modeDefaults.camera.embedded).toBe(false);
     expect(migrateLegacy({ maxFps: 60 }).modeDefaults.camera.embedded).toBe(false);
+  });
+
+  it("Flex home migrates from an old profile and defaults to AnyFlex", () => {
+    expect(migrateLegacy(legacy({ flexHome: "phone" })).modeDefaults.flex.flexHome).toBe("phone");
+    expect(migrateLegacy(legacy()).modeDefaults.flex.flexHome).toBe("anyflex");
   });
 
   it("step 1 keeps everything else the user chose in every mode", () => {

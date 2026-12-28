@@ -139,20 +139,39 @@ describe("PhoneMirroringSection", () => {
     expect(saveModeDefaults).toHaveBeenCalledTimes(1);
   });
 
-  it("Flex display controls exist on the Flex tab only; no flex or preset toggles elsewhere", async () => {
+  it("Flex display controls exist on the Flex tab only; Flex home hides the taskbar switch for AnyFlex", async () => {
     await mount();
     expect(el.textContent).not.toContain("Virtual display size");
     expect(el.textContent).not.toContain("Quality preset");
     expect(el.textContent).not.toContain("Flex display (desktop mode)");
     await act(async () => tab("Flex").click());
     expect(el.textContent).toContain("Virtual display size");
-    expect(el.textContent).toContain("Hide Android taskbar");
+    expect(el.textContent).toContain("Flex home");
+    expect(el.textContent).toContain("AnyFlex");
+    expect(el.textContent).toContain("Phone's own home");
+    expect(el.textContent).not.toContain("Hide Android taskbar");
     expect(el.textContent).toContain("Restore phone home screen after Flex");
     expect(sw("Restore phone home screen after Flex").getAttribute("aria-checked")).toBe("true");
     await act(async () => sw("Restore phone home screen after Flex").click());
     expect(useAppStore.getState().modeDefaults.flex.restoreLauncherAfterFlex).toBe(false);
+
+    const radio = (name: string) =>
+      Array.from(el.querySelectorAll<HTMLElement>('[role="radio"]')).find(
+        (r) => r.textContent === name,
+      )!;
+    await act(async () => radio("Phone's own home").click());
+    expect(useAppStore.getState().modeDefaults.flex.flexHome).toBe("phone");
+    expect(useAppStore.getState().modeDefaults.mirror.flexHome).toBe("anyflex");
+    expect(el.textContent).toContain("Hide Android taskbar");
+    expect(el.textContent).toMatch(/for the phone's own home/i);
+    await act(async () => sw("Hide Android taskbar").click());
+    expect(useAppStore.getState().modeDefaults.flex.hideVirtualTaskbar).toBe(true);
+
+    await act(async () => radio("AnyFlex").click());
+    expect(el.textContent).not.toContain("Hide Android taskbar");
     await act(async () => tab("High fidelity").click());
     expect(el.textContent).not.toContain("Virtual display size");
+    expect(el.textContent).not.toContain("Flex home");
   });
 
   it("aspect-ratio switch is disabled with a reason while one-window mode is on", async () => {

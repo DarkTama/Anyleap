@@ -38,7 +38,7 @@ import {
   type ScrollStyle,
 } from "@/lib/modeSettings";
 import { isWifiSerial } from "@/lib/deviceStatus";
-import type { AudioBufferSetting, Codec, CoreSettings } from "@/lib/types";
+import type { AudioBufferSetting, Codec, CoreSettings, FlexHome } from "@/lib/types";
 import { entry } from "./registry";
 import { ModeTabs } from "./ModeTabs";
 import { SegmentedControl } from "./SegmentedControl";
@@ -569,12 +569,24 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         })}
       </div>
 
-      <SwitchRow
-        label="Hide Android taskbar"
-        hint="Hides the navigation bar on the virtual display."
-        checked={s.hideVirtualTaskbar ?? false}
-        onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+      <SegmentedControl<FlexHome>
+        label="Flex home"
+        hint="AnyFlex is AnyLeap's own home for the Flex display. Phone's own home uses the phone's launcher."
+        segments={[
+          { value: "anyflex", label: "AnyFlex" },
+          { value: "phone", label: "Phone's own home" },
+        ]}
+        value={s.flexHome ?? "anyflex"}
+        onChange={(flexHome) => editMode("flex", { flexHome })}
       />
+      {(s.flexHome ?? "anyflex") === "phone" && (
+        <SwitchRow
+          label="Hide Android taskbar"
+          hint="Hides the navigation bar for the phone's own home on the Flex display."
+          checked={s.hideVirtualTaskbar ?? false}
+          onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+        />
+      )}
       <SwitchRow
         label="Restore phone home screen after Flex"
         hint="Resets the phone's home screen layout when Flex ends so icons return to normal size."

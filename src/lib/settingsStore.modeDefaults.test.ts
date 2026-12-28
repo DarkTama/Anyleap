@@ -87,6 +87,14 @@ describe("loadModeDefaultsFrom", () => {
     expect(calls).toEqual([]);
   });
 
+  it("an older modeDefaults file without Flex home loads with AnyFlex", async () => {
+    const old = defaultModeDefaults();
+    delete old.flex.flexHome;
+    const { store } = fakeStore({ modeDefaults: old });
+    const r = await loadModeDefaultsFrom(store);
+    expect(r.modeDefaults.flex.flexHome).toBe("anyflex");
+  });
+
   it("a half-written store (no modeDefaults) re-runs safely", async () => {
     const { store, data } = fakeStore({ ...REAL, modeDefaultsNotice: true });
     const a = await loadModeDefaultsFrom(store);

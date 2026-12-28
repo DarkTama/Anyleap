@@ -72,8 +72,9 @@ export const REGISTRY: SettingEntry[] = [
   e("M-14", "phone", "Show phone in one AnyLeap window", "Keeps the phone view and its toolbar together.", ["embedded", "sidebar", "integrated"]),
   e("M-15", "phone", "Virtual display size", "Match this PC's monitor for a desktop-like layout. Format 1920x1080/240 (pixels / dpi). Empty means automatic.", ["flex", "dpi", "desktop mode"]),
   e("M-16", "phone", "Use this PC's resolution", "Detects this PC's main monitor.", ["flex", "monitor"]),
+  e("M-17", "phone", "Flex home", "AnyFlex is AnyLeap's own home for the Flex display. Phone's own home uses the phone's launcher.", ["flex", "launcher", "home", "anyflex", "taskbar"]),
   e("M-18", "phone", "Size presets", undefined, ["flex", "compact", "hidpi"]),
-  e("M-19", "phone", "Hide Android taskbar", "Hides the navigation bar on the virtual display.", ["flex", "navigation bar"]),
+  e("M-19", "phone", "Hide Android taskbar", "Hides the navigation bar for the phone's own home on the Flex display.", ["flex", "navigation bar"]),
   e(
     "M-19b",
     "phone",
