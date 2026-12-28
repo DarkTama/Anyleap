@@ -452,7 +452,11 @@ pub fn start_args(serial: &str, display_id: u32) -> Vec<String> {
     .collect()
 }
 
-async fn adb_shell(app: &AppHandle, args: Vec<String>, limit: Duration) -> Option<String> {
+pub(crate) async fn adb_shell(
+    app: &AppHandle,
+    args: Vec<String>,
+    limit: Duration,
+) -> Option<String> {
     let fut = async {
         let cmd = crate::commands::adb_cmd(app).await.ok()?;
         let out = cmd.args(args).output().await.ok()?;
