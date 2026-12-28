@@ -5,13 +5,13 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.security.GeneralSecurityException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.RSAPublicKeySpec
-import javax.crypto.AEADBadTagException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.anyleap_proto.AdbException
@@ -42,7 +42,9 @@ fun helperText(state: HelperState): String = when (state) {
     HelperState.Off -> "Off."
     HelperState.WaitingForCode ->
         "Open Wireless debugging, then Pair device with pairing code. Keep it open and type the code into the notification."
-    HelperState.Ready -> "Ready."
+    HelperState.Ready ->
+        "Ready. The helper is running. It cannot show or control this phone yet, and it stops after an hour " +
+            "unused and when the phone restarts."
     is HelperState.Working -> when (state.step) {
         Step.Pairing -> "Pairing."
         Step.Finding -> "Looking for Wireless debugging."
@@ -61,8 +63,8 @@ fun helperText(state: HelperState): String = when (state) {
         Reason.Timeout -> "Android did not answer in time. Try again."
         Reason.Io -> "Something went wrong on this phone. Try again."
         Reason.NotTurnedOff ->
-            "Not turned off completely: the helper did not answer. To take its right back from a computer: " +
-                "adb shell pm revoke dev.anyleap.companion android.permission.WRITE_SECURE_SETTINGS. " +
+            "Not turned off completely: the helper did not answer. To take its right back on this phone, " +
+                "set up again, then tap Turn off. From a computer: adb shell pm revoke dev.anyleap.companion android.permission.WRITE_SECURE_SETTINGS. " +
                 "Uninstalling AnyLeap does the same. Check Wireless debugging in Developer options."
     }
 }
@@ -112,8 +114,10 @@ class HelperFiles(dir: File, private val wrapper: KeyWrapper) {
     } else {
         try {
             wrapper.unwrap(file.readBytes())
-        } catch (e: AEADBadTagException) {
-            null // the sealing key is gone for good: as if nothing was stored
+        } catch (e: GeneralSecurityException) {
+            null // the sealing key is gone or does not fit any more: as if nothing was stored
+        } catch (e: IllegalArgumentException) {
+            null // a file cut short
         }
     }
 }
@@ -136,9 +140,10 @@ interface HelperPhone {
     fun wifiDebugging(): Boolean
     /** Whether the app holds the right to write secure settings. */
     fun rightHeld(): Boolean
-    /** Null when the pairing dialog is not open. */
-    fun pairingPort(): Int?
-    fun connectPort(): Int?
+    /** A port not in [tried] that somebody holds; null when the pairing dialog is not open. */
+    fun pairingPort(tried: Set<Int>): Int?
+    /** Gives up once [cancelled] says so. */
+    fun connectPort(cancelled: () -> Boolean): Int?
     fun pair(port: Int, code: String, key: ByteArray)
     /** The port the started helper listens on. */
     fun start(port: Int, key: ByteArray, token: String): Int
@@ -146,11 +151,13 @@ interface HelperPhone {
 }
 
 private const val DONE = "exit=0"
+/** A list may hold pairing ports of other apps beside the dialog's. */
+private const val MAX_PAIRING_PORTS = 3
 private val SIX_DIGITS = Regex("[0-9]{6}")
 
 /**
- * The calls block and may run on different threads. [turnOff] cancels a running [code]: what that
- * one still gets is not stored, and a helper it started is told to quit.
+ * The calls block and may run on different threads. [turnOff] cancels a running [code] and waits
+ * for it to end, then quits the helper that one may have started.
  *
  * [enabled] is the build flag: without it nothing here does anything.
  */
@@ -164,9 +171,11 @@ class HelperSetup(
     private val log: (String) -> Unit = {},
 ) {
     private val lock = Any()
+    /** Held by the one set-up that runs, and by Turn off, which so waits for it. */
+    private val work = Any()
     /** Counts the Turn offs. */
+    @Volatile
     private var turnedOff = 0
-    private var quitWord = HelperWord.QuitWifiOff
     private val current = MutableStateFlow<HelperState>(if (supported) HelperState.Off else HelperState.Unsupported)
     val state: StateFlow<HelperState> = current
 
@@ -180,6 +189,9 @@ class HelperSetup(
     }
 
     private fun load(): HelperRecord? = runCatching { files.load() }.getOrNull()
+
+    /** Whether a key, a record or the right of an earlier set-up is still here. */
+    fun leftover(): Boolean = enabled && (load() != null || phone.rightHeld())
 
     /** Asks the helper anew: at the start of the app, and whenever the state is shown. */
     fun check() {
@@ -206,7 +218,11 @@ class HelperSetup(
             if (!phone.canNotify()) return set(HelperState.Failed(Reason.NotifyBlocked))
             try {
                 // Recorded once: a second try must not take the user's own switching as the state before.
-                if (load() == null) files.save(HelperRecord(phone.wifiDebugging()))
+                // A set-up that was left before any helper started says nothing about today.
+                val old = load()
+                if (old == null || old.port == null && current.value == HelperState.Off) {
+                    files.save(HelperRecord(phone.wifiDebugging()))
+                }
             } catch (e: Exception) {
                 return set(HelperState.Failed(Reason.Io))
             }
@@ -228,13 +244,15 @@ class HelperSetup(
             run = turnedOff
             set(HelperState.Working(Step.Pairing))
         }
-        try {
-            setUp(run, record.wifiWasOn, digits)
-        } catch (e: AdbException) {
-            finish(run, HelperState.Failed(reason(e)))
-        } catch (e: Exception) {
-            log("set-up failed: ${e.javaClass.simpleName}")
-            finish(run, HelperState.Failed(Reason.Io))
+        synchronized(work) {
+            try {
+                setUp(run, record.wifiWasOn, digits)
+            } catch (e: AdbException) {
+                finish(run, HelperState.Failed(reason(e)))
+            } catch (e: Exception) {
+                log("set-up failed: ${e.javaClass.simpleName}")
+                finish(run, HelperState.Failed(Reason.Io))
+            }
         }
     }
 
@@ -242,23 +260,43 @@ class HelperSetup(
         fun fail(reason: Reason) {
             finish(run, HelperState.Failed(reason))
         }
-        val pairing = phone.pairingPort() ?: return fail(Reason.NoPairingPort)
-        // Under the lock: no key is written after a Turn off.
-        val key = synchronized(lock) { if (run == turnedOff) files.key(newKey) else null } ?: return
-        phone.pair(pairing, code, key)
+        val key = pair(run, code) ?: return
         if (!finish(run, HelperState.Working(Step.Finding))) return
-        val connect = phone.connectPort() ?: return fail(Reason.NoConnectPort)
+        val connect = phone.connectPort { run != turnedOff } ?: return fail(Reason.NoConnectPort)
         if (!finish(run, HelperState.Working(Step.Starting))) return
         val token = randomBytes()
         val helper = phone.start(connect, key, token.toHex())
-        val late = synchronized(lock) {
-            (run != turnedOff).also { if (!it) files.save(HelperRecord(wifiWasOn, helper, token)) }
-        }
-        if (late) return quitLate(helper, token)
+        // Stored after a Turn off too: that one waits for this run and quits what is stored.
+        synchronized(lock) { files.save(HelperRecord(wifiWasOn, helper, token)) }
+        if (run != turnedOff) return
         if (phone.ask(helper, token, HelperWord.Ping) != "PONG") return fail(Reason.HelperDidNotStart)
         // The right is for the helper's return (§4.2); without it the helper works all the same.
         log("grant ${phone.ask(helper, token, HelperWord.Grant)}")
         finish(run, HelperState.Ready)
+    }
+
+    /**
+     * Pairs at one of the listed ports and returns the key; null when a Turn off came in between or
+     * no dialog is open. Throws the failure to tell: a wrong code before any other.
+     */
+    private fun pair(run: Int, code: String): ByteArray? {
+        val tried = mutableSetOf<Int>()
+        var failure: AdbException? = null
+        while (tried.size < MAX_PAIRING_PORTS && run == turnedOff) {
+            val port = phone.pairingPort(tried) ?: break
+            tried.add(port)
+            // Under the lock: no key is written after a Turn off.
+            val key = synchronized(lock) { if (run == turnedOff) files.key(newKey) else null } ?: return null
+            try {
+                phone.pair(port, code, key)
+                return key
+            } catch (e: AdbException) {
+                if (failure !is AdbException.WrongCode) failure = e
+            }
+        }
+        failure?.let { throw it }
+        finish(run, HelperState.Failed(Reason.NoPairingPort))
+        return null
     }
 
     /** Sets [new] unless a Turn off came in between. */
@@ -266,34 +304,37 @@ class HelperSetup(
         (run == turnedOff).also { if (it) set(new) }
     }
 
-    private fun quitLate(port: Int, token: ByteArray) {
-        val word = synchronized(lock) { quitWord }
-        if (phone.ask(port, token, word) == DONE) return
-        synchronized(lock) { if (idle) set(HelperState.Failed(Reason.NotTurnedOff)) }
-    }
-
     fun turnOff() {
         if (!runs) return
-        val record: HelperRecord?
-        val word: HelperWord
         synchronized(lock) {
             if (current.value == HelperState.Working(Step.TurningOff)) return
             turnedOff++
-            record = load()
-            word = if (record?.wifiWasOn == true) HelperWord.QuitWifiOn else HelperWord.QuitWifiOff
-            quitWord = word
+            // Said at once; what follows may have to wait for a running set-up.
             set(HelperState.Working(Step.TurningOff))
         }
+        synchronized(work) {
+            val done = try {
+                quit()
+            } catch (e: Exception) {
+                log("turn off failed: ${e.javaClass.simpleName}")
+                false
+            }
+            synchronized(lock) { set(if (done) HelperState.Off else HelperState.Failed(Reason.NotTurnedOff)) }
+        }
+    }
+
+    /** Whether nothing of the helper's is left behind. */
+    private fun quit(): Boolean {
+        val record = load()
         // Only the helper takes the right back and writes Wireless Debugging.
         val done = if (record?.port != null && record.token != null) {
+            val word = if (record.wifiWasOn) HelperWord.QuitWifiOn else HelperWord.QuitWifiOff
             phone.ask(record.port, record.token, word) == DONE
         } else {
             !phone.rightHeld()
         }
-        synchronized(lock) {
-            files.clear()
-            set(if (done) HelperState.Off else HelperState.Failed(Reason.NotTurnedOff))
-        }
+        files.clear()
+        return done
     }
 
     private fun reason(e: AdbException) = when (e) {

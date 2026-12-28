@@ -15,9 +15,10 @@ import org.junit.Test
 
 class HelperPortsTest {
     private val alive = ConcurrentHashMap.newKeySet<Int>()
+    private val asked = ConcurrentHashMap.newKeySet<Int>()
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private val found = LinkedBlockingQueue<Int>()
-    private val search = PortSearch({ it in alive }, executor, retryMs = 20) { found.add(it) }
+    private val search = PortSearch({ asked.add(it); it in alive }, executor, retryMs = 20) { found.add(it) }
 
     @After
     fun close() {
@@ -53,6 +54,67 @@ class HelperPortsTest {
         alive.add(3)
         search.offer(3)
         assertEquals(3, next())
+    }
+
+    @Test
+    fun a_lost_port_is_not_asked_any_more() {
+        search.offer(1)
+        assertNull(next(100))
+        search.lose(1)
+        Thread.sleep(60)
+        asked.clear()
+        assertNull(next(100))
+        assertTrue(asked.isEmpty())
+    }
+
+    @Test
+    fun only_the_newest_ports_are_kept() {
+        for (port in 1..20) search.offer(port)
+        Thread.sleep(100)
+        asked.clear()
+        assertNull(next(100))
+        assertEquals((13..20).toSet(), asked.toSet())
+    }
+
+    @Test
+    fun it_asks_less_often_while_nothing_answers() {
+        val delays = LinkedBlockingQueue<Long>()
+        val instant = object : java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): java.util.concurrent.ScheduledFuture<*> {
+                delays.add(delay)
+                return super.schedule(command, 1, TimeUnit.MILLISECONDS)
+            }
+        }
+        val slow = PortSearch({ false }, instant, retryMs = 5_000, maxRetryMs = 60_000) {}
+        slow.offer(1)
+        val seen = List(8) { delays.poll(2, TimeUnit.SECONDS) }
+        slow.stop()
+        instant.shutdownNow()
+        assertEquals(listOf(0L, 5_000L, 10_000L, 20_000L, 40_000L, 60_000L, 60_000L, 60_000L), seen)
+    }
+
+    @Test
+    fun the_loopback_search_stops_when_cancelled_and_after_its_time() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val range = port..port
+            assertNull(searchLoopback(range, cancelled = { true }) { true })
+            var now = 0L
+            assertNull(searchLoopback(range, limitMs = 10, clock = { now.also { now += 20_000_000 } }) { true })
+        }
+    }
+
+    @Test
+    fun a_port_with_only_a_closed_connection_left_is_free() {
+        val address = InetAddress.getByName("127.0.0.1")
+        val server = ServerSocket(0, 1, address)
+        val port = server.localPort
+        val client = java.net.Socket(address, port)
+        // The server side closes first, so its end stays in TIME_WAIT.
+        server.accept().close()
+        client.close()
+        server.close()
+        assertFalse(portInUse(port))
     }
 
     @Test

@@ -43,6 +43,16 @@ class OwnAdbTest {
     }
 
     @Test
+    fun a_warning_that_is_up_stays_the_same_one_when_the_companion_connects() {
+        see(0)
+        assertEquals(DebugVerdict.Foreign, see(ADB_GRACE_MS))
+        own.during({ now }) {
+            assertEquals(DebugVerdict.Foreign, see(ADB_GRACE_MS + 1_000))
+        }
+        assertEquals(0L, watch.unclaimedSinceMs)
+    }
+
+    @Test
     fun without_one_nothing_changes() {
         assertEquals(DebugVerdict.Quiet, see(1_000))
         assertEquals(DebugVerdict.Foreign, see(1_000 + ADB_GRACE_MS))

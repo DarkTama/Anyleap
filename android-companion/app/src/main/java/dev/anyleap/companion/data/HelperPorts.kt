@@ -10,31 +10,48 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+/** More than this many listed ports: the oldest are dropped. */
+private const val MAX_PORTS = 8
+
 /**
  * The first of the offered ports that answers. The network's list may hold dead ports, so each is
- * asked, again every [retryMs] until one answers or [stop] is called. Then they are forgotten.
+ * asked, again after [retryMs], then after twice as long each time up to [maxRetryMs], until one
+ * answers or [stop] is called. Then they are forgotten.
  */
 class PortSearch(
     private val answers: (Int) -> Boolean,
     private val executor: ScheduledExecutorService,
     private val retryMs: Long,
+    private val maxRetryMs: Long = retryMs,
     private val onPort: (Int) -> Unit,
 ) {
     private val ports = LinkedHashSet<Int>()
     /** Counts the ends of a search: what an older one finds is dropped. */
     private var search = 0
     private var next: ScheduledFuture<*>? = null
+    private var waitMs = retryMs
 
     @Synchronized
     fun offer(port: Int) {
-        ports.add(port)
+        // A port that is listed again changes nothing: the waiting goes on.
+        if (!ports.add(port)) return
+        if (ports.size > MAX_PORTS) ports.remove(ports.first())
+        waitMs = retryMs
         lookIn(0)
+    }
+
+    /** The network no longer lists [port]. */
+    @Synchronized
+    fun lose(port: Int) {
+        ports.remove(port)
+        if (ports.isEmpty()) next?.cancel(false)
     }
 
     @Synchronized
     fun stop() {
         search++
         ports.clear()
+        waitMs = retryMs
         next?.cancel(false)
     }
 
@@ -55,7 +72,12 @@ class PortSearch(
         synchronized(this) {
             if (mine != search) return
             if (found == null) {
-                if (asked.isNotEmpty()) lookIn(if (ports.size > asked.size) 0 else retryMs)
+                if (ports.any { it !in asked }) {
+                    lookIn(0)
+                } else if (ports.isNotEmpty()) {
+                    lookIn(waitMs)
+                    waitMs = minOf(waitMs * 2, maxRetryMs)
+                }
                 return
             }
             stop()
@@ -65,10 +87,14 @@ class PortSearch(
     }
 }
 
+/** Of a whole loopback search. */
+const val SEARCH_LIMIT_MS = 10_000L
+
 /** Whether somebody holds [port] on loopback. Nothing is sent to it. */
 fun portInUse(port: Int): Boolean = try {
     ServerSocket().use {
-        it.reuseAddress = false
+        // Still refused while somebody listens; a closed connection waiting out its time is not one.
+        it.reuseAddress = true
         it.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
     }
     false
@@ -76,9 +102,23 @@ fun portInUse(port: Int): Boolean = try {
     true
 }
 
-/** For when the network's list gives nothing: every used port of [ports] is asked. */
-fun searchLoopback(ports: IntRange, answers: (Int) -> Boolean): Int? =
-    ports.asSequence().filter(::portInUse).firstOrNull(answers)
+/**
+ * For when the network's list gives nothing: every used port of [ports] is asked, until [limitMs]
+ * have passed or [cancelled] says so. [clock] counts nanoseconds.
+ */
+fun searchLoopback(
+    ports: IntRange,
+    cancelled: () -> Boolean = { false },
+    limitMs: Long = SEARCH_LIMIT_MS,
+    clock: () -> Long = System::nanoTime,
+    answers: (Int) -> Boolean,
+): Int? {
+    val end = clock() + limitMs * 1_000_000
+    return ports.asSequence()
+        .takeWhile { !cancelled() && clock() < end }
+        .filter(::portInUse)
+        .firstOrNull(answers)
+}
 
 /** [read], or false when it fails or takes longer than [ms]. */
 fun within(ms: Long, read: () -> Boolean): Boolean {

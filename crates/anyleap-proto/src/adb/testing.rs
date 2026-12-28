@@ -10,8 +10,10 @@ use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, ServerConne
 use rustls::{SignatureScheme, Stream};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub const CNXN: u32 = 0x4e58_4e43;
 pub const STLS: u32 = 0x534c_5453;
@@ -144,6 +146,15 @@ pub type Registered = Arc<Mutex<Option<String>>>;
 
 /// The pairing port while Settings shows `code`.
 pub fn pairing(code: &'static str) -> (u16, Registered) {
+    let (port, registered, _) = pairing_as(code, 1);
+    (port, registered)
+}
+
+/// As [`pairing`], with the type byte of its own peer information. The channel says, once per
+/// connection, whether the client's peer information arrived.
+pub fn pairing_as(code: &'static str, kind: u8) -> (u16, Registered, Receiver<bool>) {
+    let (got_info, arrived) = channel();
+    let got_info = Mutex::new(got_info);
     let registered = Registered::default();
     let seen = registered.clone();
     let port = listen(move |mut sock| {
@@ -175,16 +186,41 @@ pub fn pairing(code: &'static str) -> (u16, Registered) {
         send(&mut tls, 0, &spake.message()).unwrap();
         let mut cipher = PairCipher::new(&spake.finish(&theirs.try_into().unwrap()).unwrap());
         let mut info = [0u8; 8192];
-        info[0] = 1; // the device's GUID
+        info[0] = kind; // 1 is the device's GUID
+                        // Written before reading, as `DoExchangePeerInfo` of the real one does.
         send(&mut tls, 1, &cipher.seal(&info)).unwrap();
-        let Some(sealed) = recv(&mut tls) else { return };
+        let sealed = recv(&mut tls);
+        let _ = got_info.lock().unwrap().send(sealed.is_some());
+        let Some(sealed) = sealed else { return };
         if let Ok(info) = cipher.open(&sealed) {
             assert_eq!((info.len(), info[0]), (8192, 0));
             let text: Vec<u8> = info[1..].iter().copied().take_while(|b| *b != 0).collect();
             *seen.lock().unwrap() = Some(String::from_utf8(text).unwrap());
         }
     });
-    (port, registered)
+    (port, registered, arrived)
+}
+
+/// A pairing port that does not know the code and sends every packet back as it came.
+pub fn echoing() -> u16 {
+    listen(|mut sock| {
+        sock.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut conn = tls_server(true);
+        let mut tls = Stream::new(&mut conn, &mut sock);
+        loop {
+            let mut head = [0u8; 6];
+            if tls.read_exact(&mut head).is_err() {
+                return;
+            }
+            let mut body = vec![0; u32::from_be_bytes(head[2..].try_into().unwrap()) as usize];
+            if tls.read_exact(&mut body).is_err() {
+                return;
+            }
+            let _ = tls.write_all(&[&head[..], &body[..]].concat());
+            let _ = tls.flush();
+        }
+    })
 }
 
 #[derive(Default)]

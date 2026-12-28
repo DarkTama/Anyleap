@@ -14,6 +14,8 @@ const PEER_INFO: u8 = 1;
 /// `adb`'s own limit of a pairing packet.
 const MAX_PACKET: usize = 16 * 1024;
 const PEER_INFO_SIZE: usize = 8192;
+/// The type of the peer information `adbd` sends.
+const DEVICE_GUID: u8 = 1;
 /// The fixed name the key has in Android's list of paired devices.
 const KEY_NAME: &str = " AnyLeap@phone";
 /// `adb`'s public key form is 524 bytes, in base64.
@@ -82,16 +84,23 @@ fn pair(
     let theirs = <[u8; 32]>::try_from(theirs).map_err(|_| AdbError::Io)?;
     let mut cipher = PairCipher::new(&Zeroizing::new(spake.finish(&theirs)?));
 
+    // The listener shows that it knows the code before it gets anything sealed with it: with our
+    // packet first, a fake one could try all codes on it, or send it back as its own. `adbd`
+    // writes before it reads (`PairingConnectionCtx::DoExchangePeerInfo`), so nothing waits.
+    let sealed = receive(&mut tls, PEER_INFO).map_err(|error| match error {
+        AdbError::Timeout => AdbError::Timeout,
+        // Under another code `adbd` closes.
+        _ => AdbError::WrongCode,
+    })?;
+    let theirs = cipher.open(&sealed)?;
+    if theirs.len() != PEER_INFO_SIZE || theirs[0] != DEVICE_GUID {
+        return Err(AdbError::Io);
+    }
+
     let mut info = vec![0u8; PEER_INFO_SIZE];
     // Type 0: an RSA public key, ended by the zeros that follow.
     info[1..1 + public_key.len()].copy_from_slice(public_key.as_bytes());
-    send(&mut tls, PEER_INFO, &cipher.seal(&info))?;
-    // Under another code `adbd` closes, or sends what cannot be opened.
-    let sealed = receive(&mut tls, PEER_INFO).map_err(|error| match error {
-        AdbError::Timeout => AdbError::Timeout,
-        _ => AdbError::WrongCode,
-    })?;
-    cipher.open(&sealed).map(|_| ())
+    send(&mut tls, PEER_INFO, &cipher.seal(&info))
 }
 
 /// Registers `public_key` with the `adbd` whose pairing dialog shows `code`.
@@ -140,6 +149,26 @@ mod tests {
         let (port, registered) = pairing("123456");
         assert_eq!(attempt(port, "654321"), Err(AdbError::WrongCode));
         assert_eq!(*registered.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn a_listener_without_the_code_never_gets_our_peer_information() {
+        let (port, registered, arrived) = pairing_as("123456", 1);
+        assert_eq!(attempt(port, "654321"), Err(AdbError::WrongCode));
+        assert_eq!(arrived.recv_timeout(Duration::from_secs(3)), Ok(false));
+        assert_eq!(*registered.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn a_listener_that_echoes_our_packets_is_not_a_success() {
+        assert_eq!(attempt(echoing(), "123456"), Err(AdbError::WrongCode));
+    }
+
+    #[test]
+    fn peer_information_that_is_not_the_devices_is_refused_before_ours_is_sent() {
+        let (port, _, arrived) = pairing_as("123456", 0);
+        assert_eq!(attempt(port, "123456"), Err(AdbError::Io));
+        assert_eq!(arrived.recv_timeout(Duration::from_secs(3)), Ok(false));
     }
 
     #[test]

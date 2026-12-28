@@ -29,6 +29,7 @@ import uniffi.anyleap_proto.adbStartHelper
 
 private const val TAG = "AnyLeapHelper"
 private const val SEARCH_MS = 4_000L
+private const val LOOK_MS = 100L
 private const val SEEN_MS = 900L
 private val SEARCH_PORTS = 30_000..65_535
 private const val CHECK_SETTING = "anyleap_shell_check"
@@ -55,14 +56,10 @@ class HelperControl(private val context: Context) : HelperPhone {
     /** Also brings back a notice that was swiped away. */
     fun begin() {
         setup.begin()
-        notice.show(setup.state.value)
+        refreshNotice()
     }
 
-    /** The reply of the notification. The notice is renewed even when the code is dropped. */
-    fun code(text: String) {
-        setup.code(text)
-        notice.show(setup.state.value)
-    }
+    fun refreshNotice() = notice.show(setup.state.value)
 
     override fun canNotify() = notice.canShow()
 
@@ -72,10 +69,12 @@ class HelperControl(private val context: Context) : HelperPhone {
         context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
     /** Old announcements stay listed: only a port somebody holds can be the open dialog's. */
-    override fun pairingPort(): Int? = announced(PAIRING_TYPE, ::portInUse)
+    override fun pairingPort(tried: Set<Int>): Int? =
+        announced(PAIRING_TYPE, { false }) { it !in tried && portInUse(it) }
 
-    override fun connectPort(): Int? =
-        announced(CONNECT_TYPE, ::answersAsAdbd) ?: searchLoopback(SEARCH_PORTS, ::answersAsAdbd)
+    override fun connectPort(cancelled: () -> Boolean): Int? =
+        announced(CONNECT_TYPE, cancelled, ::answersAsAdbd)
+            ?: searchLoopback(SEARCH_PORTS, cancelled, answers = ::answersAsAdbd)
 
     override fun pair(port: Int, code: String, key: ByteArray) = own {
         adbPair(port.toUShort(), code, adbCertificate(key), key, adbPublicKeyOf(key))
@@ -95,12 +94,17 @@ class HelperControl(private val context: Context) : HelperPhone {
     /** The debugging notice these raise is the Companion's own. */
     private fun <T> own(block: () -> T): T = OwnAdb.shared.during(SystemClock::elapsedRealtime, block)
 
-    private fun announced(type: String, answers: (Int) -> Boolean): Int? {
+    private fun announced(type: String, cancelled: () -> Boolean, answers: (Int) -> Boolean): Int? {
         val found = ArrayBlockingQueue<Int>(1)
-        val finder = DebugPortFinder(context, type, answers) { port -> if (port != null) found.offer(port) }
+        val finder = DebugPortFinder(context, type, answers, setupLooks) { port -> if (port != null) found.offer(port) }
         finder.start()
         try {
-            return found.poll(SEARCH_MS, TimeUnit.MILLISECONDS)
+            var left = SEARCH_MS
+            while (left > 0 && !cancelled()) {
+                found.poll(LOOK_MS, TimeUnit.MILLISECONDS)?.let { return it }
+                left -= LOOK_MS
+            }
+            return null
         } finally {
             finder.stop()
         }

@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27), not built. In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build step 2 is built behind a flag and not tried on a device (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -141,3 +141,21 @@ Needs Android 11. On Android 10 the entry says so, and the other ways stay.
 - A dropped link with fingers down; Stop during a stream; the Companion updated while the helper runs.
 - Old PC with new phone, and the other way round.
 - **With the real phone:** touch, text, a turned phone, locked phone, Wi-Fi change with USB debugging on and off, a restart, a night of idling with battery use.
+
+## Found while building
+
+### Step 2: pairing, key, helper, Turn off, page
+
+Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLEAP_HELPER=1`, which only a manual run of the `release` workflow with `helper` ticked sets). A release without it neither asks for `WRITE_SECURE_SETTINGS` nor has the set-up service.
+
+**Not tried:** nothing of step 2 ran on an emulator or a phone, so the helper under `app_process`, discovery, the notification reply, the foreground service and `pm grant`/`revoke` are unproven. The client passed once against a real `adbd` before pairing was changed to read the phone's peer information before it sends its own (the order of AOSP's `PairingConnectionCtx::DoExchangePeerInfo`, which writes before it reads); that run does not cover the new order.
+
+**Known limits:**
+- Another app on the phone can occupy the helper's sign-in places. **Turn off** then says it failed.
+- The check before the token is sent proves that the other side can write global settings, not that it is `shell`. An app that the user gave that right by hand could pose as `adbd`. It gains nothing today; before step 4 sends pictures or input through the helper, the check must prove more.
+- A helper whose start was not confirmed, or whose Companion was ended during the start, has a token nobody stored. **Turn off** cannot reach it; it ends after an hour, or when the next helper starts. §4.3 says that **Turn off** also ends older helpers: it does not yet.
+- The helper ends after an hour unused and with a restart, and only it can take the right to write secure settings back. The right then stays until the user sets up again and taps **Turn off**, or takes it back from a computer. The page says so.
+- A helper of an earlier set-up that died leaves how Wireless Debugging was before the first set-up as the state **Turn off** restores.
+- Android ends a `shortService` after about three minutes. A set-up does not take that long in the cases measured.
+- A local app that announces the connect service and answers like `adbd` can make the port told to PCs wrong, or a set-up fail. It gets no token.
+

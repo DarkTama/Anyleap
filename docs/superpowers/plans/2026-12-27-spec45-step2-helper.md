@@ -16,7 +16,7 @@
 - No export and no helper word takes a command, a path or a free argument.
 - Never logged: code, token, key, proof, exported key material. Errors carry a kind, not the bytes.
 - Android 11 and newer; on Android 10 the page says so. No API above 30 without a version check.
-- **Behind a build flag** until step 5 makes the helper useful: `BuildConfig.HELPER`, true for a local debug build and when `ANYLEAP_HELPER=1` is set, which only a manual run of the `release` workflow does, never a tag. Without it: no row in Settings, no key, no notification, no helper. (A debug build cannot replace the signed Companion on a phone without losing its data, so the flag must work in a signed build.)
+- **Behind a build flag** until step 5 makes the helper useful: `BuildConfig.HELPER`, true for a local debug build and when `ANYLEAP_HELPER=1` is set, which only a manual run of the `release` workflow with its input `helper` ticked (off by default) does, never a tag. Without it: no row in Settings, no key, no notification, no helper. (A debug build cannot replace the signed Companion on a phone without losing its data, so the flag must work in a signed build.)
 - Two repairs are **not** behind the flag, because they are right for everybody: `DebugPortFinder` skipping dead ports, `ForeignWatch` knowing the Companion's own connection. They go on the manual test list of v2.
 - Existing behaviour stays: link, camera, screen, notifications, debugging state.
 - Never `reference` code under GPL. The AOSP `adb` pairing and BoringSSL SPAKE2 sources (Apache-2.0) are the reference; the file header names them.

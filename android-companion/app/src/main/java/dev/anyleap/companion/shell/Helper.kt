@@ -22,6 +22,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -29,6 +30,8 @@ import kotlin.system.exitProcess
 const val IDLE_LIMIT_MS = 3_600_000L
 private const val LOOK_EVERY_MS = 30_000L
 private const val MAX_WAITING = 8
+/** Of one `pm` or `settings`; the app waits 10 s for its answer. */
+private const val COMMAND_MS = 8_000L
 
 private const val PACKAGE = "dev.anyleap.companion"
 private const val RIGHT = "android.permission.WRITE_SECURE_SETTINGS"
@@ -198,12 +201,20 @@ object Helper {
         // Let go of the adb stream, so that the helper does not depend on it.
         val nowhere = Os.open("/dev/null", OsConstants.O_RDWR, 0)
         for (stream in 0..2) Os.dup2(nowhere, stream)
+        Os.close(nowhere)
         Log.i(TAG, "listening")
         thread(isDaemon = true) { helper.serve() }
         while (!helper.expired()) Thread.sleep(LOOK_EVERY_MS)
         Log.i(TAG, "ending, unused or package gone")
         exitProcess(0)
     }
+}
+
+/** The exit code of [process], or -1 when it has not ended after [ms]; it is ended then. */
+fun exitCode(process: java.lang.Process, ms: Long): Int {
+    if (process.waitFor(ms, TimeUnit.MILLISECONDS)) return process.exitValue()
+    process.destroyForcibly()
+    return -1
 }
 
 private object DeviceActions : HelperActions {
@@ -216,8 +227,8 @@ private object DeviceActions : HelperActions {
     override fun exit() = exitProcess(0)
 
     private fun run(vararg command: String): Int = runCatching {
-        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
-        process.inputStream.readBytes()
-        process.waitFor()
+        // Nothing is read, so nothing can block the wait.
+        val process = ProcessBuilder(*command).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+        exitCode(process, COMMAND_MS)
     }.getOrDefault(-1)
 }

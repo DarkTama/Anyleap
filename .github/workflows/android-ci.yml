@@ -121,10 +121,14 @@ jobs:
           awk '/Class descriptor/ { helper = index($0, "Ldev/anyleap/companion/shell/Helper;") }
                helper && /name +: \047main\047/ { found = 1 }
                END { exit !found }' /tmp/dexdump.txt
-          # The debug trigger is in no release build, and without ANYLEAP_HELPER the helper is off.
-          if grep -q "Ldev/anyleap/companion/debug/" /tmp/dexdump.txt; then exit 1; fi
+          # Without ANYLEAP_HELPER the helper is off, and the app asks for neither its right nor has
+          # its service. The debug APK, which has both, shows that the two searches can find them.
           "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > /tmp/manifest.txt
-          if grep -q DebugHelper /tmp/manifest.txt; then exit 1; fi
+          "$tools/aapt2" dump xmltree --file AndroidManifest.xml app/build/outputs/apk/debug/app-debug.apk > /tmp/debug-manifest.txt
+          for name in android.permission.WRITE_SECURE_SETTINGS HelperSetupService; do
+            grep -q "$name" /tmp/debug-manifest.txt
+            if grep -q "$name" /tmp/manifest.txt; then exit 1; fi
+          done
           grep -q 'HELPER = false' app/build/generated/source/buildConfig/release/dev/anyleap/companion/BuildConfig.java
         working-directory: android-companion
 

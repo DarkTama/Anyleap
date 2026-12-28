@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The phone helper (SPEC-45). Merged into debug builds and into a release built with
+    ANYLEAP_HELPER=1 (app/build.gradle.kts); no other build asks for the right or has the service.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!--
+        Only the helper can give this: `pm grant` refuses a right an app does not ask for. It is
+        for the helper's return.
+    -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <application>
+        <!-- Takes the pairing code typed into the helper's notification. Not exported. -->
+        <service
+            android:name=".platform.HelperSetupService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+    </application>
+</manifest>

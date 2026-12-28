@@ -96,7 +96,13 @@ val buildRustLib = tasks.register<Exec>("buildRustLib") {
 tasks.named("preBuild") { dependsOn(buildRustLib) }
 
 androidComponents {
-    onVariants { it.sources.java?.addStaticSourceDirectory("build/generated/uniffi") }
+    onVariants {
+        it.sources.java?.addStaticSourceDirectory("build/generated/uniffi")
+        // The helper's permission and service exist only where the helper does.
+        if (it.buildType == "debug" || helperInRelease) {
+            it.sources.manifests.addStaticManifestFile("src/helper/AndroidManifest.xml")
+        }
+    }
 }
 
 dependencies {

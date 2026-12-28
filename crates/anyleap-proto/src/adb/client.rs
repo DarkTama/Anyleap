@@ -23,6 +23,8 @@ const BANNER: &[u8] = b"host::features=shell_v2,cmd\0";
 const MAX_MESSAGE: usize = 1024 * 1024;
 /// Of all that one service says.
 const MAX_OUTPUT: usize = 64 * 1024;
+/// Longer than any path Android gives a package.
+const MAX_APK: usize = 512;
 
 const HELPER_CLASS: &str = "dev.anyleap.companion.shell.Helper";
 const CHECK_SETTING: &str = "anyleap_shell_check";
@@ -136,10 +138,10 @@ impl Adb {
                     }
                 }
                 WRTE => {
-                    output.extend(&message.data);
-                    if output.len() > MAX_OUTPUT {
+                    if message.data.len() > MAX_OUTPUT - output.len() {
                         return Err(AdbError::Io);
                     }
+                    output.extend(&message.data);
                     write(&mut self.tls, OKAY, id, message.arg0, &[])?;
                     if let Some(found) = done(&output) {
                         write(&mut self.tls, CLSE, id, message.arg0, &[])?;
@@ -181,7 +183,7 @@ impl Adb {
 /// Starts `program` detached from the `adb` session, with the session's standard input. The
 /// shell stays, so that `adbd` does not end the session before the program has left it.
 fn detached(program: &str) -> String {
-    format!("exec 3<&0; ({program} <&3 2>/dev/null &); sleep 20")
+    format!("exec 3<&0; ({program} <&3 3<&- 2>/dev/null &); sleep 20")
 }
 
 /// The port of the line `ready <port>`.
@@ -214,15 +216,17 @@ pub(super) fn start(
 
 /// The path Android gives an installed package, and nothing a shell would read as more.
 fn is_apk(path: &str) -> bool {
-    path.strip_prefix("/data/app/")
-        .and_then(|rest| rest.strip_suffix(".apk"))
-        .is_some_and(|name| {
-            !name.is_empty()
-                && !path.contains("..")
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_=~./-".contains(&b))
-        })
+    path.len() <= MAX_APK
+        && path
+            .strip_prefix("/data/app/")
+            .and_then(|rest| rest.strip_suffix(".apk"))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && !path.contains("..")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_=~./-".contains(&b))
+            })
 }
 
 /// True when the listener answers `CNXN` with `STLS`, as `adbd` does. Sends nothing secret.
@@ -284,7 +288,7 @@ mod tests {
             seen.services[1..],
             [
                 "exec:settings delete global anyleap_shell_check",
-                "exec:exec 3<&0; (program <&3 2>/dev/null &); sleep 20",
+                "exec:exec 3<&0; (program <&3 3<&- 2>/dev/null &); sleep 20",
             ]
         );
     }
@@ -304,7 +308,7 @@ mod tests {
             start,
             format!(
                 "exec:exec 3<&0; (CLASSPATH={APK} setsid app_process /system/bin \
-                 dev.anyleap.companion.shell.Helper <&3 2>/dev/null &); sleep 20"
+                 dev.anyleap.companion.shell.Helper <&3 3<&- 2>/dev/null &); sleep 20"
             )
         );
     }
@@ -399,6 +403,7 @@ mod tests {
     #[test]
     fn odd_apk_or_token_is_refused_before_connecting() {
         let long = format!("{}0", token());
+        let endless = format!("/data/app/{}/base.apk", "a".repeat(500));
         let odd = token().replace('a', ";");
         let cases = [
             ("/data/app/x/base.apk; reboot", token()),
@@ -408,6 +413,7 @@ mod tests {
             ("/data/app/a b/base.apk", token()),
             ("/data/app/.apk", token()),
             ("/data/app/x/base.apk\n", token()),
+            (endless.as_str(), token()),
             (APK, long),
             (APK, odd),
             (APK, String::new()),

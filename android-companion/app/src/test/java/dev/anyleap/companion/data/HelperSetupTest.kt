@@ -37,7 +37,15 @@ class HelperSetupTest {
         var wifi = false
         var right = false
         var pairingPort: Int? = 1111
+        /** Further ports listed as pairing ports. */
+        var others: List<Int> = emptyList()
+        var portErrors: Map<Int, Exception> = emptyMap()
+        var quitError: Exception? = null
+        /** Ports nothing answers on any more. */
+        var dead: Set<Int> = emptySet()
         var connectPort: Int? = 2222
+        var cancelled: () -> Boolean = { false }
+        var startPort = 3333
         var pairError: Exception? = null
         var startError: Exception? = null
         var answer: String? = "PONG"
@@ -51,14 +59,14 @@ class HelperSetupTest {
         override fun canNotify() = notify
         override fun wifiDebugging() = wifi
         override fun rightHeld() = right
-        override fun pairingPort() = pairingPort
-        override fun connectPort() = connectPort
+        override fun pairingPort(tried: Set<Int>) = (listOfNotNull(pairingPort) + others).firstOrNull { it !in tried }
+        override fun connectPort(cancelled: () -> Boolean) = connectPort.also { this.cancelled = cancelled }
 
         override fun pair(port: Int, code: String, key: ByteArray) {
             calls.add("pair $port $code")
             pairing.countDown()
             pairGate?.await(5, TimeUnit.SECONDS)
-            pairError?.let { throw it }
+            (portErrors[port] ?: pairError)?.let { throw it }
         }
 
         override fun start(port: Int, key: ByteArray, token: String): Int {
@@ -67,15 +75,19 @@ class HelperSetupTest {
             starting.countDown()
             startGate?.await(5, TimeUnit.SECONDS)
             startError?.let { throw it }
-            return 3333
+            return startPort
         }
 
         override fun ask(port: Int, token: ByteArray, word: HelperWord): String? {
             calls.add("ask $port $word")
+            if (port in dead) return null
             return when (word) {
                 HelperWord.Ping -> answer
                 HelperWord.Grant -> "exit=0".also { right = true }
-                else -> quitAnswer?.also { if (it == "exit=0") right = false }
+                else -> {
+                    quitError?.let { throw it }
+                    quitAnswer?.also { if (it == "exit=0") right = false }
+                }
             }
         }
     }
@@ -344,50 +356,172 @@ class HelperSetupTest {
         assertEquals(HelperState.Failed(Reason.NotTurnedOff), setup.state.value)
     }
 
+    /** Turn off on a thread of its own, once it has been accepted. */
+    private fun turnOffNow(setup: HelperSetup): Thread {
+        val off = thread { setup.turnOff() }
+        val end = System.nanoTime() + 5_000_000_000L
+        while (setup.state.value != HelperState.Working(Step.TurningOff) && System.nanoTime() < end) Thread.sleep(5)
+        return off
+    }
+
     @Test
-    fun turn_off_while_pairing_stops_before_the_start() {
+    fun turn_off_while_pairing_waits_for_it_and_stops_before_the_start() {
         phone.pairGate = CountDownLatch(1)
         val setup = setup()
         setup.begin()
         val run = thread { setup.code(CODE) }
         assertTrue(phone.pairing.await(5, TimeUnit.SECONDS))
-        setup.turnOff()
+        val off = turnOffNow(setup)
+        off.join(200)
+        assertTrue(off.isAlive)
+        assertEquals(HelperState.Working(Step.TurningOff), setup.state.value)
         phone.pairGate!!.countDown()
         run.join(5000)
+        off.join(5000)
         assertEquals(HelperState.Off, setup.state.value)
         assertTrue(phone.calls.none { it.startsWith("start") })
         assertEquals(emptyList<String>(), written())
     }
 
     @Test
-    fun a_helper_that_starts_after_turn_off_is_told_to_quit_and_never_stored() {
+    fun turn_off_while_starting_quits_that_helper_before_it_is_off() {
         phone.wifi = true
         phone.startGate = CountDownLatch(1)
         val setup = setup()
         setup.begin()
         val run = thread { setup.code(CODE) }
         assertTrue(phone.starting.await(5, TimeUnit.SECONDS))
-        setup.turnOff()
-        assertEquals(HelperState.Off, setup.state.value)
+        val off = turnOffNow(setup)
+        off.join(200)
+        assertEquals(HelperState.Working(Step.TurningOff), setup.state.value)
+        // No second set-up while the first one runs.
+        setup.begin()
+        setup.code(CODE)
         phone.startGate!!.countDown()
         run.join(5000)
-        assertEquals("ask 3333 QuitWifiOn", phone.calls.last())
+        off.join(5000)
+        assertEquals(listOf("pair 1111 123456", "start 2222", "ask 3333 QuitWifiOn"), phone.calls)
         assertEquals(HelperState.Off, setup.state.value)
         assertNull(files.load())
+        assertEquals(emptyList<String>(), written())
     }
 
     @Test
-    fun a_late_helper_that_does_not_quit_is_said() {
+    fun a_helper_that_starts_during_turn_off_and_does_not_quit_is_said() {
         phone.startGate = CountDownLatch(1)
         phone.quitAnswer = null
         val setup = setup()
         setup.begin()
         val run = thread { setup.code(CODE) }
         assertTrue(phone.starting.await(5, TimeUnit.SECONDS))
-        setup.turnOff()
+        val off = turnOffNow(setup)
         phone.startGate!!.countDown()
         run.join(5000)
+        off.join(5000)
         assertEquals(HelperState.Failed(Reason.NotTurnedOff), setup.state.value)
+    }
+
+    @Test
+    fun turn_off_quits_the_new_helper_and_not_the_one_of_an_earlier_set_up() {
+        files.save(HelperRecord(false, 9999, ByteArray(32)))
+        phone.startPort = 4444
+        phone.dead = setOf(9999)
+        phone.startGate = CountDownLatch(1)
+        val setup = setup()
+        setup.begin()
+        val run = thread { setup.code(CODE) }
+        assertTrue(phone.starting.await(5, TimeUnit.SECONDS))
+        val off = turnOffNow(setup)
+        phone.startGate!!.countDown()
+        run.join(5000)
+        off.join(5000)
+        assertEquals("ask 4444 QuitWifiOff", phone.calls.last())
+        assertEquals(HelperState.Off, setup.state.value)
+    }
+
+    @Test
+    fun turn_off_tells_the_search_to_give_up() {
+        phone.startGate = CountDownLatch(1)
+        val setup = setup()
+        setup.begin()
+        val run = thread { setup.code(CODE) }
+        assertTrue(phone.starting.await(5, TimeUnit.SECONDS))
+        assertTrue(!phone.cancelled())
+        val off = turnOffNow(setup)
+        assertTrue(phone.cancelled())
+        phone.startGate!!.countDown()
+        run.join(5000)
+        off.join(5000)
+    }
+
+    @Test
+    fun an_exception_in_turn_off_is_said_and_can_be_tried_again() {
+        val setup = ready()
+        phone.quitError = SecurityException("refused")
+        runCatching { setup.turnOff() }
+        assertEquals(HelperState.Failed(Reason.NotTurnedOff), setup.state.value)
+        phone.quitError = null
+        setup.turnOff()
+        assertEquals(HelperState.Off, setup.state.value)
+    }
+
+    @Test
+    fun a_port_that_fails_is_followed_by_the_other_listed_ones() {
+        phone.others = listOf(1112)
+        phone.portErrors = mapOf(1111 to AdbException.WrongCode())
+        val setup = setup()
+        setup.begin()
+        setup.code(CODE)
+        assertEquals(HelperState.Ready, setup.state.value)
+        assertEquals(listOf("pair 1111 123456", "pair 1112 123456"), phone.calls.filter { it.startsWith("pair") })
+    }
+
+    @Test
+    fun at_most_three_pairing_ports_are_tried_and_a_wrong_code_is_what_is_said() {
+        phone.others = listOf(1112, 1113, 1114)
+        phone.pairError = AdbException.Io()
+        phone.portErrors = mapOf(1112 to AdbException.WrongCode())
+        val setup = setup()
+        setup.begin()
+        setup.code(CODE)
+        assertEquals(HelperState.Failed(Reason.WrongCode), setup.state.value)
+        assertEquals(3, phone.calls.count { it.startsWith("pair") })
+    }
+
+    @Test
+    fun a_set_up_that_was_left_does_not_keep_how_wireless_debugging_was_then() {
+        setup().begin() // off then, and left
+        phone.wifi = true // the user turned it on for their own use
+        val setup = setup()
+        setup.begin()
+        setup.code(CODE)
+        phone.calls.clear()
+        setup.turnOff()
+        assertEquals(listOf("ask 3333 QuitWifiOn"), phone.calls)
+    }
+
+    @Test
+    fun a_stored_file_that_cannot_be_opened_counts_as_nothing() {
+        for (error in listOf(java.security.InvalidKeyException(), IllegalArgumentException())) {
+            folder.root.resolve("adb.key.sealed").writeBytes(byteArrayOf(1))
+            val broken = object : KeyWrapper {
+                override fun wrap(plain: ByteArray) = plain
+                override fun unwrap(blob: ByteArray): ByteArray = throw error
+            }
+            val key = runCatching { HelperFiles(folder.root, broken).key { byteArrayOf(7) } }.getOrNull()
+            assertArrayEquals(byteArrayOf(7), key)
+        }
+    }
+
+    @Test
+    fun what_an_earlier_set_up_left_is_known() {
+        val setup = setup()
+        assertTrue(!setup.leftover())
+        phone.right = true
+        assertTrue(setup.leftover())
+        phone.right = false
+        files.save(HelperRecord(false))
+        assertTrue(setup.leftover())
     }
 
     @Test

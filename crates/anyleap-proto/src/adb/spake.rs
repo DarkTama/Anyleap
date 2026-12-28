@@ -8,6 +8,7 @@
 use super::AdbError;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{aead, hkdf};
 use sha2::{Digest, Sha512};
@@ -110,11 +111,12 @@ impl Spake {
             #[cfg(test)]
             Role::Server => M,
         };
-        let shared = Zeroizing::new(
-            ((peer - prime_order_part(mask) * self.w).mul_by_cofactor() * self.x)
-                .compress()
-                .to_bytes(),
-        );
+        let point = (peer - prime_order_part(mask) * self.w).mul_by_cofactor() * self.x;
+        // Only a peer point that is the mask alone, or off it by a small-order part, ends here.
+        if point.is_identity() {
+            return Err(AdbError::Io);
+        }
+        let shared = Zeroizing::new(point.compress().to_bytes());
         let (client, server) = match self.role {
             Role::Client => (&self.message, theirs),
             #[cfg(test)]
@@ -168,7 +170,7 @@ impl PairCipher {
         self.key
             .seal_in_place_append_tag(nonce(self.sealed), aead::Aad::empty(), &mut out)
             .expect("a pairing packet is small");
-        self.sealed += 1;
+        self.sealed = self.sealed.checked_add(1).expect("two packets a pairing");
         out
     }
 
@@ -180,7 +182,7 @@ impl PairCipher {
             .map_err(|_| AdbError::WrongCode)?
             .len();
         out.truncate(plain);
-        self.opened += 1;
+        self.opened = self.opened.checked_add(1).ok_or(AdbError::Io)?;
         Ok(out)
     }
 }
@@ -271,6 +273,13 @@ mod tests {
         let server = Spake::server(b"123457");
         let (a, b) = (client.message(), server.message());
         assert_ne!(client.finish(&b).unwrap(), server.finish(&a).unwrap());
+    }
+
+    #[test]
+    fn peer_point_that_leaves_no_secret_is_refused() {
+        let spake = Spake::client(b"123456");
+        let only_the_mask = (prime_order_part(N) * spake.w).compress().to_bytes();
+        assert!(spake.finish(&only_the_mask).is_err());
     }
 
     #[test]

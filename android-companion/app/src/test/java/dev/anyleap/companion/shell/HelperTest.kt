@@ -265,4 +265,21 @@ class HelperTest {
         val name = Regex("HELPER_CLASS: &str = \"([^\"]+)\"").find(rust)!!.groupValues[1]
         assertEquals(Helper::class.java.name, name)
     }
+
+    @Test
+    fun a_program_that_hangs_is_ended_and_counts_as_failed() {
+        var ended = false
+        val hangs = object : java.lang.Process() {
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+            override fun getInputStream() = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun getErrorStream() = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun waitFor() = error("waited without a limit")
+            override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit) = false
+            override fun exitValue(): Int = error("still running")
+            override fun destroy() { ended = true }
+            override fun destroyForcibly(): java.lang.Process = also { ended = true }
+        }
+        assertEquals(-1, runCatching { exitCode(hangs, 10) }.getOrNull())
+        assertTrue(ended)
+    }
 }
