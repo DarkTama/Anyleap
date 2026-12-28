@@ -25,6 +25,9 @@ export interface PhoneCellularInfo {
 
 export type PhoneScreenState = "on" | "off" | "locked";
 
+/** Whether the phone can show apps on a second screen, which Flex needs. */
+export type FlexSupport = "works" | "supported" | "unsupported";
+
 export interface PhoneOverview {
   model: string | null;
   brand: string | null;
@@ -37,6 +40,7 @@ export interface PhoneOverview {
   cellular: PhoneCellularInfo | null;
   screen: PhoneScreenState | null;
   uptimeSecs: number | null;
+  flex?: FlexSupport | null;
   updatedAtMs: number;
 }
 

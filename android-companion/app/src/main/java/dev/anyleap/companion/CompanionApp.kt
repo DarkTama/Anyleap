@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.FavouriteStore
+import dev.anyleap.companion.data.FlexNote
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
@@ -62,6 +63,8 @@ class CompanionApp : Application() {
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
     /** Favourite apps pinned to AnyFlex, shared by all Flex display instances. */
     val favouriteStore by lazy { FavouriteStore(File(filesDir, "flex-favourites.json")) }
+    /** Whether AnyFlex was seen working on this system version. */
+    val flexNote by lazy { FlexNote(File(filesDir, "flex-worked")) }
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {

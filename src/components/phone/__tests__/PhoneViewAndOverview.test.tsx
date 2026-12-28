@@ -7,6 +7,7 @@ import { DEFAULT_TRANSFER_FOLDERS } from "@/lib/transferFolders";
 import { DEFAULT_NOTIFICATION_STORAGE } from "@/lib/notificationStorage";
 import type { PhoneOverview } from "@/types/phone";
 
+const mockPhoneFlexSupport = vi.fn<(serial: string) => Promise<string | null>>(() => Promise.resolve(null));
 const mockRepublish = vi.fn((..._args: unknown[]) => Promise.resolve());
 const mockPhoneGetOverview = vi.fn<(...args: unknown[]) => Promise<PhoneOverview>>((..._args: unknown[]) =>
   Promise.resolve({
@@ -85,6 +86,7 @@ vi.mock("@tauri-apps/api/path", () => ({
 vi.mock("@/services/phoneHubService", () => ({
   phoneRepublishNotifications: (...args: unknown[]) => mockRepublish(...args),
   phoneGetOverview: (...args: unknown[]) => mockPhoneGetOverview(...args),
+  phoneFlexSupport: (serial: string) => mockPhoneFlexSupport(serial),
   phoneGetConversations: (...args: unknown[]) => mockPhoneGetConversations(...args),
   phoneGetSavedNotificationDevices: () => mockPhoneGetSavedNotificationDevices(),
   phoneGetSavedHistoryDevices: () => mockPhoneGetSavedHistoryDevices(),
@@ -118,6 +120,7 @@ vi.mock("@/services/phoneHubService", () => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
+  onFlexHomeState: vi.fn(async () => () => {}),
   phoneLinkDnd: (...args: unknown[]) => mockPhoneLinkDnd(...args),
   startMirror: vi.fn(() => Promise.resolve()),
   stopMirror: vi.fn(() => Promise.resolve()),
@@ -429,6 +432,40 @@ describe("PhoneView & OverviewView (SPEC-27b Task B2)", () => {
     expect(mockPhoneGetOverview).toHaveBeenCalledWith("192.168.1.50:5555");
     expect(container.textContent).toContain("Pixel 8");
     expect(container.textContent).toContain("82%");
+  });
+
+  it("shows what is known about Flex in the Device list", async () => {
+    linkCompanion();
+    mockPhoneFlexSupport.mockResolvedValueOnce("unsupported");
+    mockPhoneGetOverview.mockResolvedValueOnce({
+      model: "Phone X1",
+      brand: null,
+      androidVersion: "14",
+      securityPatch: null,
+      battery: null,
+      storage: null,
+      ram: null,
+      wifi: null,
+      cellular: null,
+      screen: "on",
+      uptimeSecs: null,
+      updatedAtMs: Date.now(),
+    });
+
+    await act(async () => {
+      root.render(
+        <PhoneView
+          subTab="overview"
+          onSubTabChange={() => {}}
+          selectedSerial="192.168.1.50:5555"
+          onSelectSerial={() => {}}
+          notifications={[]}
+          onRefreshNotifications={() => {}}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("FlexNot supported");
   });
 
   it("shows notification and muted app counts in Notifications page subtitle without duplicating toolbar text", async () => {

@@ -2,6 +2,7 @@
 import { useState, type ReactNode } from "react";
 import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Zap } from "lucide-react";
 import { useAudioOnly } from "@/components/phone/useAudioOnly";
+import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import type { CardId, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
 import { screenOpen } from "@/lib/tauri";
 import { RUNNING_LABEL } from "./PhoneHeader";
@@ -33,6 +34,7 @@ export function ReadyCards(props: ReadyCardsProps) {
   const { offers, running, openPanel, companionId, onPanel } = props;
   const [error, setError] = useState<string | null>(null);
   const audio = useAudioOnly(props.adbSerial ?? "", setError);
+  const flex = useFlexSupport(props.adbSerial);
 
   const showScreen = () => {
     setError(null);
@@ -72,13 +74,16 @@ export function ReadyCards(props: ReadyCardsProps) {
 
     switch (id) {
       case "mirror":
-      case "flex":
+      case "flex": {
+        // Flex is never locked: Android's word is shown, the start stays.
+        const label = id === "flex" && flex === "unsupported" ? "Try anyway" : `Start ${CARDS[id].title}`;
         return (
           <>
-            {start(`Start ${CARDS[id].title}`, `Start ${CARDS[id].title}`, () => props.onStart(id), props.busy)}
+            {start(label, label, () => props.onStart(id), props.busy)}
             {panel(id, `${CARDS[id].title} settings`)}
           </>
         );
+      }
       case "hifi":
         return start("Start", "Start High fidelity", () => props.onStart("hifi"), props.busy);
       case "screen":
@@ -146,6 +151,14 @@ export function ReadyCards(props: ReadyCardsProps) {
               <p className={`flex-1 ${NOTE}`}>
                 {id === "camera" && !offers.adb ? `${text} You allow it on the phone.` : text}
               </p>
+              {id === "flex" && flex === "supported" && (
+                <p className={NOTE}>Should work on this phone. Not tried yet.</p>
+              )}
+              {id === "flex" && flex === "unsupported" && (
+                <p className="text-[11px] font-medium text-status-warning">
+                  This phone does not allow apps on a second screen, which Flex needs.
+                </p>
+              )}
               {state === "update" ? (
                 <p className="text-[11px] font-medium text-status-warning">
                   Update the Companion on the phone.

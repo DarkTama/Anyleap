@@ -1311,6 +1311,7 @@ async fn overview_debug_state_and_rtt_cross_the_link() {
     // Handed over before there is any connection: it must still arrive.
     let ov = PhoneOverviewWire {
         model: Some("Stand-in".into()),
+        flex: Some(anyleap_proto::phone::FlexWire::Works),
         ..Default::default()
     };
     phone.send_overview(ov.clone());

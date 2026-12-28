@@ -68,7 +68,7 @@ jobs:
               PhoneLink LinkListener PcTarget PairProof LinkState LinkException PcBeaconInfo QrPairing \
               parsePairingQr shortCode setPcs nudge unpair discover fetchFingerprint updateHosts shutdown \
               sendOverview sendDebugState setRttReporting setPendingUnpairs onRtt onAdbPresence onWatch \
-              AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire \
+              AdbTransport DebugStateWire PhoneOverviewWire BatteryWire UsageWire WifiWire CellWire ScreenWire FlexWire \
               notifFromInput NotifInput NotifWire ChatLineWire ActionResult setNotifications sendActionResult \
               DndWire setDndState onSetDnd NEEDS_USER ForwardingAppWire setForwardingApps setManagers PcSharing setSharing setHistoryDays onSetForwarding onDismiss onReply \
               MoneyBook MoneyError MoneyBatch MoneyItem MoneyRecord MoneyOp MoneyNoticeWire MoneyConfigWire \

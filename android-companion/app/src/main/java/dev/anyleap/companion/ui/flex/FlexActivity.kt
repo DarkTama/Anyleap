@@ -144,6 +144,8 @@ class FlexActivity : ComponentActivity() {
         if (finishOnDefaultDisplay()) return
         configVersion++
         reloadApps()
+        // In front on a second display: Flex works here. Off the main thread, so AnyFlex is not held up.
+        lifecycleScope.launch(Dispatchers.IO) { app.flexNote.note(Build.FINGERPRINT) }
     }
 
     override fun onStop() {

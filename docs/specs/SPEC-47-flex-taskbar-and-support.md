@@ -1,6 +1,6 @@
 # SPEC-47: Flex taskbar, phone load, and whether a phone supports Flex
 
-Status: Draft (2026-12-28). Planned, not built. QUEUE item 19f. Builds on SPEC-46.
+Status: §4 (whether a phone supports Flex) implemented, not in a release; the taskbar (§2) and the phone load (§3) are planned. QUEUE item 19f. Builds on SPEC-46.
 
 ## 1. Problem
 

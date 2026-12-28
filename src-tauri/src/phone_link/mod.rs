@@ -1187,6 +1187,14 @@ pub(crate) fn message_key_for(app: &AppHandle, serial: &str) -> Option<String> {
     state(app).ok()?.message_key_for(serial)
 }
 
+/// False for a phone only its Companion reaches.
+pub(crate) fn has_adb(app: &AppHandle, serial: &str) -> bool {
+    match state(app) {
+        Ok(link) => !link.no_adb(serial),
+        Err(_) => !serial.starts_with(linking::SERIAL_PREFIX),
+    }
+}
+
 /// Keep adb presence current while any phone is linked.
 async fn watch_adb(app: AppHandle) {
     let mut ticks = tokio::time::interval(PRESENCE_INTERVAL);

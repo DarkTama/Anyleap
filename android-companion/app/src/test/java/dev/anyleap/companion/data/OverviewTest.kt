@@ -5,6 +5,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import uniffi.anyleap_proto.BatteryWire
 import uniffi.anyleap_proto.CellWire
+import uniffi.anyleap_proto.FlexWire
 import uniffi.anyleap_proto.ScreenWire
 import uniffi.anyleap_proto.UsageWire
 import uniffi.anyleap_proto.WifiWire
@@ -21,6 +22,8 @@ class OverviewTest {
         assertNull(ov.cellular)
         assertNull(ov.screen)
         assertNull(ov.uptimeSecs)
+        assertNull(ov.flex)
+        assertEquals(FlexWire.WORKS, overviewWire(RawOverview(flex = FlexWire.WORKS)).flex)
     }
 
     @Test
