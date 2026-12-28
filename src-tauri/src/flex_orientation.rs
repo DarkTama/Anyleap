@@ -185,8 +185,11 @@ pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
 }
 
 /// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.
+///
+/// The base line decides. Measured on a real phone (Android 16): after a lock it
+/// says OFF while the override line still says ON, or UNKNOWN all the time.
 pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> {
-    let mut base = None;
+    let mut from_override = None;
     for line in dumpsys.lines() {
         let Some((info, is_override)) = parse_display_info_line(line) else {
             continue;
@@ -201,13 +204,13 @@ pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> 
                 _ => None,
             }
         });
-        // The override line is the live one.
         if is_override {
+            from_override = from_override.or(on);
+        } else if on.is_some() {
             return on;
         }
-        base = base.or(on);
     }
-    base
+    from_override
 }
 
 /// Consecutive matching reads required before acting on follow/mismatch.
@@ -1150,14 +1153,17 @@ Display #9 (activities from top to bottom):\n";
     #[test]
     fn display_state_is_read_for_the_asked_scrcpy_display_only() {
         let dump = r#"
-    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state ON, committedState ON, real 1280 x 720, rotation 0}
-    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state OFF, committedState ON, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state OFF, committedState ON, real 1280 x 720, rotation 0}
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state ON, committedState ON, real 1280 x 720, rotation 0}
     mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 43, state ON, committedState OFF, real 1280 x 720, rotation 0}
     mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 44, state DOZE, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 45, state ON, committedState UNKNOWN, real 1280 x 720, rotation 0}
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 45, state UNKNOWN, committedState UNKNOWN, real 1280 x 720, rotation 0}
 "#;
         assert_eq!(parse_virtual_display_on(dump, 42), Some(false));
         assert_eq!(parse_virtual_display_on(dump, 43), Some(true));
         assert_eq!(parse_virtual_display_on(dump, 44), None);
+        assert_eq!(parse_virtual_display_on(dump, 45), Some(true));
         assert_eq!(parse_virtual_display_on(dump, 9), None);
     }
 
