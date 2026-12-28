@@ -139,25 +139,77 @@ pub fn decide_home_notice(
     }
 }
 
-/// True when `dumpsys activity activities` lists a task under `Display #N`.
-pub fn display_has_task(dump: &str, display_id: u32) -> bool {
+/// The lines of the `Display #N` section of `dumpsys activity activities`;
+/// `None` when the display is not listed.
+pub fn display_lines(dump: &str, display_id: u32) -> Option<Vec<&str>> {
     let mut inside = false;
+    let mut listed = false;
+    let mut lines = Vec::new();
     for line in dump.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("Display #") {
+        if let Some(rest) = line.trim_start().strip_prefix("Display #") {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             inside = digits.parse::<u32>().ok() == Some(display_id);
-            continue;
-        }
-        if inside
-            && (line.contains("Task{")
-                || line.contains("Hist #")
-                || line.contains("ActivityRecord{"))
-        {
-            return true;
+            listed |= inside;
+        } else if inside {
+            lines.push(line);
         }
     }
-    false
+    listed.then_some(lines)
+}
+
+/// True when `dumpsys activity activities` lists a task under `Display #N`.
+pub fn display_has_task(dump: &str, display_id: u32) -> bool {
+    display_lines(dump, display_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|line| {
+            line.contains("Task{") || line.contains("Hist #") || line.contains("ActivityRecord{")
+        })
+}
+
+/// What Home does on an AnyFlex display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeAction {
+    Focus(u32),
+    Start,
+    Key,
+}
+
+/// Focus the AnyFlex task that is on this display, start one when there is
+/// none, and send the key when the display's tasks could not be read.
+pub fn plan_home(dump: &str, display_id: u32) -> HomeAction {
+    let Some(lines) = display_lines(dump, display_id) else {
+        return HomeAction::Key;
+    };
+    lines
+        .iter()
+        .filter_map(|line| line.split_once("ActivityRecord{")?.1.split_once(COMPONENT))
+        // `f}` marks an instance that is finishing.
+        .filter(|(_, rest)| !rest.contains(" f}"))
+        .find_map(|(_, rest)| {
+            let task = rest.split_whitespace().next()?.strip_prefix('t')?;
+            task.trim_end_matches('}').parse().ok()
+        })
+        .map_or(HomeAction::Start, HomeAction::Focus)
+}
+
+/// Home on an AnyFlex display. `false`: send the key as usual.
+pub async fn go_home(app: &AppHandle, serial: &str, display_id: u32) -> bool {
+    let dump = adb_shell(app, display_task_args(serial), DISPLAY_CHECK_LIMIT).await;
+    match plan_home(&dump.unwrap_or_default(), display_id) {
+        HomeAction::Key => false,
+        HomeAction::Start => run_am_start(app, serial, display_id).await == StartStatus::Started,
+        HomeAction::Focus(task) => {
+            let task = task.to_string();
+            let args = ["-s", serial, "shell", "am", "task", "focus", &task]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            adb_shell(app, args, AM_START_LIMIT)
+                .await
+                .is_some_and(|out| !crate::phone_hub::apps::am_start_failed(&out))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -991,5 +1043,26 @@ Display #12 (activities from top to bottom):\n\
                 .await,
             None
         );
+    }
+
+    #[test]
+    fn home_focuses_the_anyflex_task_of_its_own_display_only() {
+        let dump = "Display #7 (activities from top to bottom):\n\
+  * Task{aa #21 type=standard}\n\
+      * Hist  #0: ActivityRecord{1 u0 app.one/.Main t21}\n\
+  * Task{bb #19 type=standard}\n\
+      * Hist  #0: ActivityRecord{2 u0 dev.anyleap.companion/.ui.flex.FlexActivity t19}\n\
+Display #8 (activities from top to bottom):\n\
+      * Hist  #0: ActivityRecord{3 u0 dev.anyleap.companion/.ui.flex.FlexActivity t30}\n\
+Display #9 (activities from top to bottom):\n\
+      * Hist  #1: ActivityRecord{4 u0 dev.anyleap.companion/.ui.flex.FlexActivity t40 f}\n\
+      * Hist  #0: ActivityRecord{5 u0 app.two/.Main t41}\n";
+        assert_eq!(plan_home(dump, 7), HomeAction::Focus(19));
+        assert_eq!(plan_home(dump, 8), HomeAction::Focus(30));
+        // A finishing instance, and one on another display, do not count.
+        assert_eq!(plan_home(dump, 9), HomeAction::Start);
+        // A display that is not listed, or nothing read: the key as before.
+        assert_eq!(plan_home(dump, 3), HomeAction::Key);
+        assert_eq!(plan_home("", 7), HomeAction::Key);
     }
 }

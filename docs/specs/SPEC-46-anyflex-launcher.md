@@ -102,3 +102,8 @@ Measured on a real phone with Android 16.
 - **Keep Flex on when the phone is locked** (`keepFlexOn`, default on, also for older settings files) adds `--keep-active` to Flex sessions only. The phone's screen can be off; anyone at this PC can go on using the open Flex window; it uses more battery.
 - When the display reads `state OFF` twice while the phone is awake and unlocked (setting off, older Android), the session restarts in place: once per wake, with the existing back-off. A display that stays on for 30 s ends the back-off.
 - A still picture gives no frames, so a display kept on is not restarted for `0 fps` after a lock: only when every reading since the lock said `state ON`, one of them taken while the phone was locked. Any reading that was OFF, unreadable or missing keeps the restart.
+
+### Home
+
+- On a Flex display whose home is AnyFlex, the control bar's Home looks for AnyFlex's task under `Display #N` and runs `am task focus <id>`; with none there it starts AnyFlex as at the beginning. It never starts a second instance beside one that exists, and never takes another display's.
+- When the tasks cannot be read, or the focus or start fails, the Home key is sent as before. Every other case sends the key as before.

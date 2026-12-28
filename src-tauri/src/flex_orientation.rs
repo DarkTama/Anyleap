@@ -167,19 +167,10 @@ pub fn parse_virtual_display_info(
 /// first `topResumedActivity` or `* Hist` line of that section. `Some("")` when
 /// the section lists no activity, `None` when the display is not listed.
 pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
-    let mut inside = false;
-    let mut listed = false;
-    for line in dump.lines() {
+    for line in crate::flex_home::display_lines(dump, display_id)? {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("Display #") {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            inside = digits.parse::<u32>().ok() == Some(display_id);
-            listed |= inside;
-            continue;
-        }
-        if !inside
-            || !(trimmed.starts_with("* Hist")
-                || trimmed.starts_with("topResumedActivity=ActivityRecord{"))
+        if !(trimmed.starts_with("* Hist")
+            || trimmed.starts_with("topResumedActivity=ActivityRecord{"))
         {
             continue;
         }
@@ -190,7 +181,7 @@ pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
             return Some(package.to_string());
         }
     }
-    listed.then(String::new)
+    Some(String::new())
 }
 
 /// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.

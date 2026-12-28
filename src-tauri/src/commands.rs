@@ -3367,10 +3367,18 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         keyevent_args(&serial, 224, Some(0))
     } else {
         let targeted = DISPLAY_TARGETED_KEYCODES.contains(&keycode);
+        let mut anyflex = false;
         let target = if targeted {
             let state = app.state::<AppState>();
             let sessions = state.sessions.lock().map_err(poison_error)?;
-            match sessions.values().find(|s| s.serial == serial) {
+            let session = sessions.values().find(|s| s.serial == serial);
+            // Home on a Flex display whose home is AnyFlex goes to its task.
+            anyflex = keycode == 3
+                && session
+                    .and_then(|s| s.flex_home.as_ref())
+                    .map(|runtime| runtime.plan())
+                    .is_some_and(|plan| plan.enabled && plan.probe != ComponentProbe::Absent);
+            match session {
                 Some(s) => nav_target(
                     true,
                     s.display_id,
@@ -3407,6 +3415,11 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
                 found.map(|(d, _)| d)
             }
         };
+        if let Some(id) = display_id.filter(|_| anyflex) {
+            if crate::flex_home::go_home(&app, &serial, id).await {
+                return Ok(());
+            }
+        }
         keyevent_args(&serial, keycode, display_id)
     };
 
