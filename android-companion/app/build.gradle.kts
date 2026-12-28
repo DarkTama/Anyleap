@@ -31,6 +31,10 @@ val signingEnv = listOf(
 ).map { System.getenv(it).orEmpty() }
 val canSign = signingEnv.all { it.isNotEmpty() }
 
+// The phone helper (SPEC-45) is not useful yet: in every local debug build, and in a release build
+// only when asked for. Without it nothing of the helper runs.
+val helperInRelease = System.getenv("ANYLEAP_HELPER") == "1"
+
 android {
     namespace = "dev.anyleap.companion"
     compileSdk = 37
@@ -44,7 +48,10 @@ android {
         // Only read when minification is turned on: keeps the class the desktop starts over adb.
         proguardFiles("proguard-rules.pro")
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     if (canSign) {
         signingConfigs.create("release") {
             storeFile = file(signingEnv[0])
@@ -54,7 +61,9 @@ android {
         }
     }
     buildTypes {
+        debug { buildConfigField("boolean", "HELPER", "true") }
         release {
+            buildConfigField("boolean", "HELPER", "$helperInRelease")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -87,7 +96,13 @@ val buildRustLib = tasks.register<Exec>("buildRustLib") {
 tasks.named("preBuild") { dependsOn(buildRustLib) }
 
 androidComponents {
-    onVariants { it.sources.java?.addStaticSourceDirectory("build/generated/uniffi") }
+    onVariants {
+        it.sources.java?.addStaticSourceDirectory("build/generated/uniffi")
+        // The helper's permission and service exist only where the helper does.
+        if (it.buildType == "debug" || helperInRelease) {
+            it.sources.manifests.addStaticManifestFile("src/helper/AndroidManifest.xml")
+        }
+    }
 }
 
 dependencies {

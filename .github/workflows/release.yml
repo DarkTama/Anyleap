@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      helper:
+        description: 'Test build of the Companion with the phone helper (SPEC-45)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write # tauri-action creates the Release and uploads assets
@@ -166,6 +171,8 @@ jobs:
           ANYLEAP_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANYLEAP_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANYLEAP_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # The phone helper (SPEC-45): only in a manual run that asks for it, never for a tag.
+          ANYLEAP_HELPER: ${{ inputs.helper && github.ref_type != 'tag' && '1' || '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $ks = Join-Path $env:RUNNER_TEMP 'companion-release.jks'

@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HISTORY_OPTIONS
@@ -67,6 +68,7 @@ fun SettingsScreen(
     onOpenApps: () -> Unit,
     onOpenPhotos: () -> Unit,
     onOpenSources: () -> Unit,
+    onOpenHelper: () -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -104,6 +106,9 @@ fun SettingsScreen(
                 NavRow("Money sources", "The banking and wallet apps Money reads", onOpenSources)
             }
             item(key = "flex") { FlexCard() }
+            if (BuildConfig.HELPER) {
+                item(key = "helper") { NavRow("Control from a PC", "Set up a helper on this phone", onOpenHelper) }
+            }
             // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
             if (hasPcs && Build.VERSION.SDK_INT >= 33) {
                 item(key = "tile") { ClipboardTileCard() }

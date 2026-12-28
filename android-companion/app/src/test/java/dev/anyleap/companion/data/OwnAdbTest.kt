@@ -1,0 +1,60 @@
+package dev.anyleap.companion.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** The Companion's own connection to `adbd` raises the same notice as a stranger's. */
+class OwnAdbTest {
+    private val own = OwnAdb()
+    private val watch = ForeignWatch(own)
+    private var now = 0L
+    private fun see(atMs: Long) = watch.update(notice = true, onlinePcs = 1, claimed = false, nowMs = atMs.also { now = it })
+
+    @Test
+    fun a_connection_that_is_open_is_never_foreign() {
+        own.during({ now }) {
+            assertEquals(DebugVerdict.Quiet, see(0))
+            assertEquals(DebugVerdict.Quiet, see(10 * ADB_GRACE_MS))
+        }
+    }
+
+    @Test
+    fun it_counts_for_five_seconds_after_it_closed_and_then_the_grace_starts() {
+        own.during({ now }) { see(0) }
+        now = 0
+        assertEquals(DebugVerdict.Quiet, see(5_000 + ADB_GRACE_MS - 1))
+        assertEquals(DebugVerdict.Foreign, see(5_000 + ADB_GRACE_MS))
+    }
+
+    @Test
+    fun a_connection_opened_and_closed_between_two_looks_counts() {
+        see(0)
+        now = 5_000
+        own.during({ now }) { now = 6_000 }
+        assertEquals(DebugVerdict.Quiet, see(ADB_GRACE_MS))
+        // The monitor knows when to look again.
+        assertEquals(11_000L, watch.unclaimedSinceMs)
+    }
+
+    @Test
+    fun a_connection_that_failed_is_closed_too() {
+        runCatching { own.during({ 1_000L }) { error("refused") } }
+        assertEquals(6_000L, own.claimedUntil(100_000))
+    }
+
+    @Test
+    fun a_warning_that_is_up_stays_the_same_one_when_the_companion_connects() {
+        see(0)
+        assertEquals(DebugVerdict.Foreign, see(ADB_GRACE_MS))
+        own.during({ now }) {
+            assertEquals(DebugVerdict.Foreign, see(ADB_GRACE_MS + 1_000))
+        }
+        assertEquals(0L, watch.unclaimedSinceMs)
+    }
+
+    @Test
+    fun without_one_nothing_changes() {
+        assertEquals(DebugVerdict.Quiet, see(1_000))
+        assertEquals(DebugVerdict.Foreign, see(1_000 + ADB_GRACE_MS))
+    }
+}

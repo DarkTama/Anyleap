@@ -25,7 +25,7 @@ class ScreenTest {
 
     @Test
     fun settings_and_what_it_opens_need_no_pc() {
-        for (screen in listOf(Screen.Settings, Screen.Apps, Screen.Photos)) {
+        for (screen in listOf(Screen.Settings, Screen.Apps, Screen.Photos, Screen.Helper)) {
             assertEquals(screen, settle(screen, hasPcs = false))
         }
     }

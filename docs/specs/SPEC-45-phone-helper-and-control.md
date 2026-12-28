@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27), not built. In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build step 2 is built behind a flag; it passed on an emulator and was not tried on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -11,7 +11,7 @@ Without `adb` on the PC, the phone's screen can only be looked at (SPEC-43). Tou
 The phone starts a small helper with those rights by itself, after one setup **on the phone**. A PC that is paired with the Companion can then show and control the phone. The PC needs no `adb`, no cable and no Wireless Debugging address.
 
 **This spec:** the helper, its setup and return, mirror with touch, mouse, wheel, keys and text.
-**Next, on the same helper, also in v2:** phone sound to the PC (also for **Show screen**), then Flex. The interfaces in §4.3 already leave room for both.
+**Also on this helper, in v2:** Flex (§4.6), then its taskbar (SPEC-47), then phone sound to the PC (also for **Show screen**). v2 is not released before Flex and the taskbar run without a PC's `adb` (decided 2026-12-28).
 **Not here:** PC sound to the phone and the output device; they need no helper and get their own specs.
 
 What exists stays: mirror, Flex and sound over `adb`, and **Show screen**, work as in 1.4.0 and SPEC-43.
@@ -81,7 +81,7 @@ Needs Android 11. On Android 10 the entry says so, and the other ways stay.
 
 ### 4.3 The helper
 - A small program inside the Companion's own package, started as `shell`. It starts the bundled mirror server and passes its streams on. The server file is part of the package. The helper writes it to `/data/local/tmp/` under a name of its own, readable and writable by `shell` only, checks it against a hash fixed at build time, starts it and deletes it once the server is up.
-- It takes a **fixed list of commands**: start and stop a mirror, input, state, quit. Later: sound, Flex. **No command takes a shell line**, a path or a free argument.
+- It takes a **fixed list of commands**: start and stop a mirror, input, state, quit, and those of §4.6. Later: sound. **No command takes a shell line**, a path or a free argument.
 - The start keeps its `adb` connection open until the helper has said that it is detached; closed too early, no helper started in the emulator.
 - It listens on loopback only. Both sides prove that they know a random token made for each start, over fresh random numbers; the token is never sent, and it is not on the command line, where other programs could read it. Three seconds in all to sign in, few places, constant-time comparison.
 - Before the Companion sends anything to a port it takes for `adbd`, it checks that the other side really runs as `shell`.
@@ -99,6 +99,29 @@ Needs Android 11. On Android 10 the entry says so, and the other ways stay.
 - Per PC, on the phone: **May control this phone**, off at first (ADR-0012). A PC without it is offered **Show screen**.
 - While a PC controls the phone, a notification names it and has **Stop**. After a Stop that PC's own retries are refused, as in SPEC-42 §4.4.
 - A locked phone stays locked. The PC sees the lock screen and can type the PIN there like a finger could; AnyLeap neither stores nor skips it.
+
+### 4.6 Flex through the helper
+
+Flex is the same mirror server, started with a display of its own instead of the phone's screen. The window, AnyFlex (SPEC-46) and the settings stay the same; only the way to the phone changes.
+
+| Command | Takes | Does |
+|---|---|---|
+| Start Flex | width, height, density, frame rate, bit rate, codec, keep on while locked, own home or the phone's | starts the server with a new display; the helper keeps the display's number |
+| Resize | width, height | the server's own message |
+| Open app | a package name | opens it on this session's display |
+| Home | nothing | AnyFlex, or the phone's own home |
+| List | nothing | the open apps: task, package, which is in front |
+| Switch, Close | a task from the last list | SPEC-47 §2 |
+| State | nothing | display on or off, phone awake, locked |
+| Load | nothing | the readings of SPEC-47 §3 |
+
+- **A command names the session, never a display or a process.** The helper looks the display up itself, so a PC cannot reach the phone's own screen, another PC's Flex or a task that is not in this Flex.
+- Numbers have fixed ranges and choices are fixed words. The one text is the package name: letters, digits, `_` and `.`, at most 255 characters, and only an app the phone lists in its launcher. It is handed over as one argument, never through a shell.
+- Close reads the task again first: still on this display, still the same package. The command reports success for a task that is already gone, so the list is read again afterwards and only that counts.
+- Answers are parsed on the phone. The PC gets the fields above, never the text of a system dump: that also names apps outside Flex.
+- Flex needs the same permission per PC as control (§4.5).
+- An app already open on the phone moves to Flex when it is opened there, as over `adb`.
+- `adb` stays the first way when it reaches the phone (§7.4). Both ways give the window the same answers, so the taskbar is built once.
 
 ## 5. Privacy and security
 
@@ -129,10 +152,14 @@ Needs Android 11. On Android 10 the entry says so, and the other ways stay.
 
 1. **Proof, throwaway** (done on the emulator and the real phone, §3.2): the Companion pairs with the phone's own `adbd`, starts an empty helper and exchanges the proof over loopback; the helper grants the right to write secure settings, the Companion turns Wireless Debugging on with it and finds the new port. First the emulator, then the real phone. If this fails, the rest is not built as written.
 2. Pairing, key, helper with sign-in, **Turn off**; unit tests against a stand-in `adbd`.
-3. Return after a restart and a Wi-Fi change; every "never" of §4.2 has a test.
-4. Mirror server through the helper into the window of SPEC-43.
+3. Return after a restart and a Wi-Fi change; every "never" of §4.2 has a test. With it: **Turn off** ends older helpers too, and says so when Wireless Debugging stays on after a set-up that failed.
+4. Mirror server through the helper into the window of SPEC-43. Before that, the check of the `adbd` connection must prove `shell`, not only the right to write settings. A running session counts as use, so the one-hour limit does not end it.
 5. Input, the permission per PC, the choice of way on the Devices page.
-6. Documents, security review, real phone.
+6. Flex (§4.6): first a proof on the real phone that the helper can open, list, switch and close.
+7. The taskbar of SPEC-47 on both ways.
+8. Documents, security review, real phone.
+
+Steps 3 to 7 each end with unit tests against stand-ins. What needs the real phone is collected into few short blocks, each asked for before.
 
 ## 9. Tests
 
@@ -141,3 +168,24 @@ Needs Android 11. On Android 10 the entry says so, and the other ways stay.
 - A dropped link with fingers down; Stop during a stream; the Companion updated while the helper runs.
 - Old PC with new phone, and the other way round.
 - **With the real phone:** touch, text, a turned phone, locked phone, Wi-Fi change with USB debugging on and off, a restart, a night of idling with battery use.
+
+## Found while building
+
+### Step 2: pairing, key, helper, Turn off, page
+
+Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLEAP_HELPER=1`, which only a manual run of the `release` workflow with `helper` ticked sets). A release without it neither asks for `WRITE_SECURE_SETTINGS` nor has the set-up service.
+
+**Tried on an emulator (Android 16, debug build):** pairing in the new order against a real `adbd`, wrong code, set-up from the notification (2 to 3 s from the reply to Ready, 4 s when the app had been ended), the right given and taken back, **Turn off** in each state, set-up again after the helper was killed, and a build without the flag. No defect that needed a change.
+
+**Not tried:** a real phone, Android 11 to 13, a release build with the helper, a screen reader, and whether the Companion's own connection leads to a warning about a foreign debugger while a PC is online.
+
+**Known limits:**
+- Another app on the phone can occupy the helper's sign-in places. **Turn off** then says it failed.
+- The check before the token is sent proves that the other side can write global settings, not that it is `shell`. An app that the user gave that right by hand could pose as `adbd`. It gains nothing today; before step 4 sends pictures or input through the helper, the check must prove more.
+- A helper whose start was not confirmed, or whose Companion was ended during the start, has a token nobody stored. **Turn off** cannot reach it; it ends after an hour, or when the next helper starts. §4.3 says that **Turn off** also ends older helpers: it does not yet.
+- The helper ends after an hour unused and with a restart, and only it can take the right to write secure settings back. The right then stays until the user sets up again and taps **Turn off**, or takes it back from a computer. The page says so.
+- A helper of an earlier set-up that died leaves how Wireless Debugging was before the first set-up as the state **Turn off** restores.
+- **Turn off** after a set-up that failed leaves Wireless Debugging as the user turned it on: without a helper nothing may write that setting. The page does not say so yet.
+- Android ends a `shortService` after about three minutes. A set-up does not take that long in the cases measured.
+- A local app that announces the connect service and answers like `adbd` can make the port told to PCs wrong, or a set-up fail. It gets no token.
+

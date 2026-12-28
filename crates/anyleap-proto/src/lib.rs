@@ -1,4 +1,5 @@
 //! Phone link primitives shared by AnyLeap Desktop and AnyLeap Companion (SPEC-35 Phase 0).
+pub mod adb;
 pub mod beacon;
 pub mod client;
 #[cfg(test)]

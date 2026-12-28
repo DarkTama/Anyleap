@@ -2,6 +2,10 @@
 -keep class dev.anyleap.companion.shell.EndDnd {
     public static void main(java.lang.String[]);
 }
+# The helper (SPEC-45), started the same way, by the Companion itself.
+-keep class dev.anyleap.companion.shell.Helper {
+    public static void main(java.lang.String[]);
+}
 
 # JNA (the generated Rust bindings call the library through it). Its AAR ships no rules.
 # - The native dispatch library looks up com/sun/jna/{Structure,Pointer,Callback,CallbackReference,
