@@ -2,6 +2,7 @@
 import { useId } from "react";
 import { getSystemResolution, resetDeviceDisplay } from "@/lib/tauri";
 import { editMode } from "@/lib/modeActions";
+import type { FlexHome } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
 import { DpiVisualizer } from "./DpiVisualizer";
 import { BUTTON, HEADING } from "./ui";
@@ -51,11 +52,57 @@ function Toggle({
 
 const GRID = "grid grid-cols-[repeat(auto-fit,minmax(13rem,1fr))] gap-3";
 
+function FlexHomeChoice({
+  value,
+  onChange,
+}: {
+  value: FlexHome;
+  onChange: (value: FlexHome) => void;
+}) {
+  const options: { value: FlexHome; label: string }[] = [
+    { value: "anyflex", label: "AnyFlex" },
+    { value: "phone", label: "Phone's own home" },
+  ];
+  return (
+    <div className="rounded-xl border border-ink-700 bg-ink-900 p-3">
+      <span className="text-xs font-semibold text-text-strong">Flex home</span>
+      <p className="mt-0.5 text-[11px] text-text-muted">
+        AnyFlex is AnyLeap&apos;s own home for the Flex display. Phone&apos;s own home uses the
+        phone&apos;s launcher.
+      </p>
+      <div
+        role="radiogroup"
+        aria-label="Flex home"
+        className="mt-2 inline-flex overflow-hidden rounded-lg border border-ink-700"
+      >
+        {options.map((o, i) => {
+          const selected = value === o.value;
+          return (
+            <button
+              key={o.value}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              onClick={() => onChange(o.value)}
+              className={`min-h-8 cursor-pointer px-3 text-xs font-medium focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gold-400 ${
+                selected ? "bg-gold-400 text-ink-950" : "bg-ink-900 text-text hover:text-text-strong"
+              } ${i > 0 ? "border-l border-ink-700" : ""}`}
+            >
+              {o.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
   const flex = useAppStore((s) => s.modeDefaults.flex);
   const setError = useAppStore((s) => s.setError);
   const raw = flex.flexDisplaySize || "";
   const dpi = Number.parseInt(raw.match(/\/(\d+)/)?.[1] ?? "160", 10);
+  const flexHome = flex.flexHome ?? "anyflex";
 
   const setDpi = (next: number) => {
     const size = raw.split("/")[0] || "1920x1080";
@@ -88,12 +135,23 @@ function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
         </button>
       </div>
       <DpiVisualizer dpi={dpi} onChange={setDpi} />
+      <FlexHomeChoice value={flexHome} onChange={(v) => editMode("flex", { flexHome: v })} />
       <div className={GRID}>
         <Toggle
           title="Hide Android taskbar"
-          hint="Removes the bottom bar for the full desktop area."
+          hint={
+            flexHome === "phone"
+              ? "For the phone's own home on the Flex display."
+              : "Used when Flex opens on the phone's own home."
+          }
           checked={flex.hideVirtualTaskbar ?? false}
           onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+        />
+        <Toggle
+          title="Keep Flex on when the phone is locked"
+          hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."
+          checked={flex.keepFlexOn ?? true}
+          onChange={(v) => editMode("flex", { keepFlexOn: v })}
         />
         <Toggle
           title="Turn phone screen off"

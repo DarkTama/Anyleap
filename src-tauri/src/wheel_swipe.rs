@@ -611,7 +611,26 @@ mod imp {
                     // Flex sessions: query `dumpsys display` at start and every VD_REFRESH_TICKS
                     // for live virtual display id, size, rotation, and density.
                     if *is_flex && (is_new || tick.is_multiple_of(VD_REFRESH_TICKS)) {
-                        if let Some(dump) = adb_shell_output(adb, serial, &["dumpsys", "display"]) {
+                        let dump = adb_shell_output(adb, serial, &["dumpsys", "display"]);
+                        // Only the Flex window's own display says whether it is dark.
+                        let watched = app.try_state::<AppState>().is_some_and(|state| {
+                            state.sessions.lock().is_ok_and(|map| {
+                                map.get(session_id)
+                                    .is_some_and(|s| crate::flex_watch::is_flex_session(&s.args))
+                            })
+                        });
+                        if watched {
+                            let on = dump.as_deref().zip(*display_id).and_then(|(dump, id)| {
+                                crate::flex_orientation::parse_virtual_display_on(dump, id)
+                            });
+                            crate::flex_watch::note_display_state(
+                                serial,
+                                session_id,
+                                on,
+                                crate::commands::now_ms() as u64,
+                            );
+                        }
+                        if let Some(dump) = dump {
                             if let Some(info) = crate::flex_orientation::parse_virtual_display_info(
                                 &dump,
                                 *display_id,

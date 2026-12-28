@@ -38,7 +38,7 @@ import {
   type ScrollStyle,
 } from "@/lib/modeSettings";
 import { isWifiSerial } from "@/lib/deviceStatus";
-import type { AudioBufferSetting, Codec, CoreSettings } from "@/lib/types";
+import type { AudioBufferSetting, Codec, CoreSettings, FlexHome } from "@/lib/types";
 import { entry } from "./registry";
 import { ModeTabs } from "./ModeTabs";
 import { SegmentedControl } from "./SegmentedControl";
@@ -569,11 +569,31 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         })}
       </div>
 
+      <SegmentedControl<FlexHome>
+        label="Flex home"
+        hint="AnyFlex is AnyLeap's own home for the Flex display. Phone's own home uses the phone's launcher."
+        segments={[
+          { value: "anyflex", label: "AnyFlex" },
+          { value: "phone", label: "Phone's own home" },
+        ]}
+        value={s.flexHome ?? "anyflex"}
+        onChange={(flexHome) => editMode("flex", { flexHome })}
+      />
       <SwitchRow
         label="Hide Android taskbar"
-        hint="Hides the navigation bar on the virtual display."
+        hint={
+          (s.flexHome ?? "anyflex") === "phone"
+            ? "Hides the navigation bar for the phone's own home on the Flex display."
+            : "Used when Flex opens on the phone's own home."
+        }
         checked={s.hideVirtualTaskbar ?? false}
         onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+      />
+      <SwitchRow
+        label="Keep Flex on when the phone is locked"
+        hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."
+        checked={s.keepFlexOn ?? true}
+        onChange={(v) => editMode("flex", { keepFlexOn: v })}
       />
       <SwitchRow
         label="Restore phone home screen after Flex"

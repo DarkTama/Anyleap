@@ -6,7 +6,10 @@
 //! 1. **Follow**: when the virtual display rotates (`rotation % 2 == 1`) or swaps
 //!    aspect relative to the window for 2 consecutive reads, AnyLeap adapts the
 //!    desktop window between landscape and portrait so the picture stays upright,
-//!    saving the pre-follow size and restoring it once rotation returns to 0.
+//!    saving the pre-follow size. Resizing the window resizes the display, so
+//!    rotation 0 is then the steady state. Each further confirmed quarter turn
+//!    of the same app swaps again; the saved size comes back only when the app
+//!    that was on top at the follow no longer is.
 //! 2. **Self-heal**: if window and display aspects still disagree after 2 reads,
 //!    AnyLeap re-pushes the current window viewport size to scrcpy; if the
 //!    mismatch persists, it performs at most one in-place Flex restart per 30 s
@@ -160,6 +163,53 @@ pub fn parse_virtual_display_info(
     Some(chosen)
 }
 
+/// The package on top of `Display #N` in `dumpsys activity activities`: the
+/// first `topResumedActivity` or `* Hist` line of that section. `Some("")` when
+/// the section lists no activity, `None` when the display is not listed.
+pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
+    for line in crate::flex_home::display_lines(dump, display_id)? {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("* Hist")
+            || trimmed.starts_with("topResumedActivity=ActivityRecord{"))
+        {
+            continue;
+        }
+        let package = trimmed
+            .split_once("ActivityRecord{")
+            .and_then(|(_, record)| record.split_whitespace().find_map(|t| t.split_once('/')));
+        if let Some((package, _)) = package {
+            return Some(package.to_string());
+        }
+    }
+    Some(String::new())
+}
+
+/// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.
+pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> {
+    let mut base = None;
+    for line in dumpsys.lines() {
+        let Some((info, is_override)) = parse_display_info_line(line) else {
+            continue;
+        };
+        if info.display_id != display_id {
+            continue;
+        }
+        let on = line.split_once(", state ").and_then(|(_, rest)| {
+            match rest.split([',', '}']).next().unwrap_or("").trim() {
+                "ON" => Some(true),
+                "OFF" => Some(false),
+                _ => None,
+            }
+        });
+        // The override line is the live one.
+        if is_override {
+            return on;
+        }
+        base = base.or(on);
+    }
+    base
+}
+
 /// Consecutive matching reads required before acting on follow/mismatch.
 pub const REQUIRED_ORIENTATION_READS: u32 = 2;
 /// Cooldown after an automatic follow window swap (ms).
@@ -170,12 +220,14 @@ pub const MANUAL_COOLDOWN_MS: u64 = 10_000;
 pub const RESTART_COOLDOWN_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OrientationObs {
+pub struct OrientationObs<'a> {
     pub display_w: u32,
     pub display_h: u32,
     pub rotation: u8,
     pub window_w: u32,
     pub window_h: u32,
+    /// Package on top of the display; `None` when it was not read.
+    pub top_app: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +242,8 @@ pub enum OrientationAction {
 #[derive(Debug, Default)]
 pub struct OrientationTracker {
     pre_follow_size: Option<(u32, u32)>,
+    /// Package that was on top when the active follow happened.
+    follow_app: Option<String>,
     consecutive_follow: u32,
     consecutive_return: u32,
     consecutive_mismatch: u32,
@@ -206,6 +260,7 @@ impl OrientationTracker {
     /// with app orientation requests instead of fighting in a loop.
     pub fn notify_manual_switch(&mut self, current_rotation: u8, now_ms: u64) {
         self.pre_follow_size = None;
+        self.follow_app = None;
         self.consecutive_follow = 0;
         self.consecutive_return = 0;
         self.consecutive_mismatch = 0;
@@ -214,7 +269,18 @@ impl OrientationTracker {
         self.manual_override_rotation = Some(current_rotation % 4);
     }
 
-    pub fn step(&mut self, obs: OrientationObs, now_ms: u64) -> OrientationAction {
+    pub fn follow_active(&self) -> bool {
+        self.pre_follow_size.is_some()
+    }
+
+    /// Remember whose request is being followed: the first readable answer wins.
+    pub fn note_follow_app(&mut self, top_app: Option<&str>) {
+        if self.follow_app.is_none() {
+            self.follow_app = top_app.map(str::to_string);
+        }
+    }
+
+    pub fn step(&mut self, obs: OrientationObs<'_>, now_ms: u64) -> OrientationAction {
         if obs.display_w == 0 || obs.display_h == 0 || obs.window_w == 0 || obs.window_h == 0 {
             return OrientationAction::None;
         }
@@ -243,18 +309,26 @@ impl OrientationTracker {
         let manual_locks_nonzero_follow =
             rotated_quarter && self.manual_override_rotation == Some(rot);
 
-        // Layer 1 (FOLLOW): adapt window when virtual display rotates 90°/270°,
-        // and restore previous window size when rotation returns to 0.
+        // Layer 1 (FOLLOW): swap the window on each confirmed quarter turn, and
+        // restore the earlier size when the followed app leaves the top.
         if now_ms >= self.follow_cooldown_until_ms && !manual_locks_nonzero_follow {
-            if self.pre_follow_size.is_none() && rotated_quarter && display_aspect != window_aspect
-            {
+            // Another app on top is the return's business, not a new swap.
+            let left = obs
+                .top_app
+                .zip(self.follow_app.as_deref())
+                .is_some_and(|(top, app)| top != app);
+            if !left && rotated_quarter && display_aspect != window_aspect {
                 self.consecutive_follow += 1;
                 self.consecutive_return = 0;
                 if self.consecutive_follow >= REQUIRED_ORIENTATION_READS {
                     self.consecutive_follow = 0;
                     self.consecutive_mismatch = 0;
                     self.resynced_for_mismatch = false;
-                    self.pre_follow_size = Some((obs.window_w, obs.window_h));
+                    // A later turn keeps the size from before the first follow.
+                    if self.pre_follow_size.is_none() {
+                        self.pre_follow_size = Some((obs.window_w, obs.window_h));
+                        self.follow_app = None;
+                    }
                     self.follow_cooldown_until_ms = now_ms.saturating_add(FOLLOW_COOLDOWN_MS);
                     return OrientationAction::AdaptWindow {
                         target_w: obs.window_h,
@@ -267,22 +341,31 @@ impl OrientationTracker {
             }
 
             if let Some((prev_w, prev_h)) = self.pre_follow_size {
-                if rot == 0 {
-                    self.consecutive_return += 1;
-                    if self.consecutive_return >= REQUIRED_ORIENTATION_READS {
-                        self.consecutive_return = 0;
-                        self.consecutive_mismatch = 0;
-                        self.resynced_for_mismatch = false;
-                        self.pre_follow_size = None;
-                        self.follow_cooldown_until_ms = now_ms.saturating_add(FOLLOW_COOLDOWN_MS);
-                        return OrientationAction::AdaptWindow {
-                            target_w: prev_w,
-                            target_h: prev_h,
-                        };
+                // An unread top app changes nothing, not even the count.
+                if let Some(top) = obs.top_app {
+                    if self.follow_app.as_deref().is_some_and(|app| app != top) {
+                        self.consecutive_return += 1;
+                        if self.consecutive_return >= REQUIRED_ORIENTATION_READS {
+                            self.consecutive_return = 0;
+                            self.consecutive_mismatch = 0;
+                            self.resynced_for_mismatch = false;
+                            self.pre_follow_size = None;
+                            self.follow_app = None;
+                            self.follow_cooldown_until_ms =
+                                now_ms.saturating_add(FOLLOW_COOLDOWN_MS);
+                            // A later turn may have put the window back already.
+                            if (prev_w, prev_h) == (obs.window_w, obs.window_h) {
+                                return OrientationAction::None;
+                            }
+                            return OrientationAction::AdaptWindow {
+                                target_w: prev_w,
+                                target_h: prev_h,
+                            };
+                        }
+                        return OrientationAction::None;
                     }
-                    return OrientationAction::None;
-                } else {
                     self.consecutive_return = 0;
+                    self.note_follow_app(Some(top));
                 }
             }
         } else {
@@ -596,12 +679,32 @@ pub fn resize_flex_window(
     }
 }
 
+/// Who is on top of the Flex display now, bounded in time. Call off any lock.
+fn read_top_app(app: &AppHandle, serial: &str, display_id: u32) -> Option<String> {
+    let dump = tauri::async_runtime::block_on(crate::flex_home::adb_shell(
+        app,
+        crate::flex_home::display_task_args(serial),
+        crate::flex_home::DISPLAY_CHECK_LIMIT,
+    ))?;
+    parse_top_app(&dump, display_id)
+}
+
+fn follow_active(serial: &str) -> bool {
+    trackers()
+        .lock()
+        .is_ok_and(|map| map.get(serial).is_some_and(|t| t.follow_active()))
+}
+
 /// Feed a fresh `dumpsys display` Flex observation into the per-serial orientation tracker
 /// and execute any follow / self-heal action outside locks.
 pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: VirtualDisplayInfo) {
     let Some((win_w, win_h)) = get_flex_window_viewport_size(app, serial) else {
         return;
     };
+    // Only a follow needs to know the top app; the read is off the lock.
+    let top_app = follow_active(serial)
+        .then(|| read_top_app(app, serial, info.display_id))
+        .flatten();
     let action = {
         let Ok(mut map) = trackers().lock() else {
             return;
@@ -614,6 +717,7 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
                 rotation: info.rotation,
                 window_w: win_w,
                 window_h: win_h,
+                top_app: top_app.as_deref(),
             },
             now_ms(),
         )
@@ -622,6 +726,15 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
     match action {
         OrientationAction::None => {}
         OrientationAction::AdaptWindow { target_w, target_h } => {
+            // Read before the resize: this is the app that asked.
+            let asking = follow_active(serial)
+                .then(|| read_top_app(app, serial, info.display_id))
+                .flatten();
+            if let Ok(mut map) = trackers().lock() {
+                if let Some(tracker) = map.get_mut(serial) {
+                    tracker.note_follow_app(asking.as_deref());
+                }
+            }
             let _ = resize_flex_window(app, serial, target_w, target_h);
         }
         OrientationAction::ResyncSize { width, height } => {
@@ -724,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_mode_adapts_window_and_restores_when_rotation_returns() {
+    fn follow_mode_adapts_window_and_restores_when_the_top_app_changes() {
         let mut tr = OrientationTracker::default();
         let landscape_obs = |rot: u8, dw: u32, dh: u32| OrientationObs {
             display_w: dw,
@@ -732,6 +845,7 @@ mod tests {
             rotation: rot,
             window_w: 1280,
             window_h: 720,
+            top_app: None,
         };
 
         // Read 1 of rotation=1 -> wait for 2 consecutive reads.
@@ -749,25 +863,26 @@ mod tests {
         );
 
         // Now window is portrait (720 x 1280) while app keeps rotation=1.
-        let portrait_obs = |rot: u8, dw: u32, dh: u32| OrientationObs {
-            display_w: dw,
-            display_h: dh,
+        let portrait_obs = |rot: u8, top: &'static str| OrientationObs {
+            display_w: 720,
+            display_h: 1280,
             rotation: rot,
             window_w: 720,
             window_h: 1280,
+            top_app: Some(top),
         };
         assert_eq!(
-            tr.step(portrait_obs(1, 720, 1280), 6_000),
+            tr.step(portrait_obs(1, "app.one"), 6_000),
             OrientationAction::None
         );
 
-        // App closes and rotation returns to 0 -> wait 2 reads, then restore (1280 x 720).
+        // Another app is on top -> wait 2 reads, then restore (1280 x 720).
         assert_eq!(
-            tr.step(portrait_obs(0, 720, 1280), 7_500),
+            tr.step(portrait_obs(0, "app.home"), 7_500),
             OrientationAction::None
         );
         assert_eq!(
-            tr.step(portrait_obs(0, 720, 1280), 9_000),
+            tr.step(portrait_obs(0, "app.home"), 9_000),
             OrientationAction::AdaptWindow {
                 target_w: 1280,
                 target_h: 720,
@@ -785,6 +900,7 @@ mod tests {
             rotation: 0,
             window_w: 524,
             window_h: 1030,
+            top_app: None,
         };
 
         // Read 1: wait.
@@ -827,6 +943,7 @@ mod tests {
             rotation: 1,
             window_w: 1280,
             window_h: 720,
+            top_app: None,
         };
 
         // Both during cooldown and long after cooldown while rotation remains 1,
@@ -849,6 +966,7 @@ mod tests {
                     rotation: 0,
                     window_w: 1280,
                     window_h: 720,
+                    top_app: None,
                 },
                 42_000,
             ),
@@ -866,6 +984,181 @@ mod tests {
                 target_h: 1280,
             }
         );
+    }
+
+    /// The phone and window as measured: a natural-portrait size while the
+    /// window is portrait, a quarter turn while a portrait app sits in a
+    /// landscape window. Returns the number of window changes.
+    struct Sim {
+        tr: OrientationTracker,
+        window: (u32, u32),
+        now: u64,
+        swaps: u32,
+        /// The app asks for landscape (a video in a portrait app).
+        video: bool,
+    }
+
+    impl Sim {
+        fn new() -> Self {
+            Self {
+                tr: OrientationTracker::default(),
+                window: (960, 540),
+                now: 0,
+                swaps: 0,
+                video: false,
+            }
+        }
+
+        fn obs<'a>(&self, portrait_app: bool, top: Option<&'a str>) -> OrientationObs<'a> {
+            let (w, h) = self.window;
+            let turned = if self.video {
+                h > w
+            } else {
+                portrait_app && w > h
+            };
+            let (dw, dh) = if turned { (h, w) } else { (w, h) };
+            OrientationObs {
+                display_w: dw,
+                display_h: dh,
+                rotation: u8::from(turned),
+                window_w: w,
+                window_h: h,
+                top_app: top,
+            }
+        }
+
+        fn run(&mut self, reads: u32, portrait_app: bool, top: Option<&str>) -> u32 {
+            let before = self.swaps;
+            for _ in 0..reads {
+                self.now += 1_500;
+                let obs = self.obs(portrait_app, top);
+                match self.tr.step(obs, self.now) {
+                    OrientationAction::None => {}
+                    OrientationAction::AdaptWindow { target_w, target_h } => {
+                        self.window = (target_w, target_h);
+                        self.swaps += 1;
+                        // The caller reads the top app right after a follow.
+                        if self.tr.follow_active() {
+                            self.tr.note_follow_app(top);
+                        }
+                    }
+                    other => panic!("unexpected {other:?} at {}", self.now),
+                }
+            }
+            self.swaps - before
+        }
+    }
+
+    #[test]
+    fn portrait_app_changes_the_window_once_and_stays() {
+        let mut sim = Sim::new();
+        assert_eq!(sim.run(120, true, Some("app.one")), 1);
+        assert_eq!(sim.window, (540, 960));
+    }
+
+    #[test]
+    fn video_in_a_portrait_app_swaps_once_per_turn_without_restart() {
+        let mut sim = Sim::new();
+        assert_eq!(sim.run(10, true, Some("app.one")), 1);
+        sim.video = true;
+        assert_eq!(sim.run(120, true, Some("app.one")), 1);
+        assert_eq!(sim.window, (960, 540));
+        sim.video = false;
+        assert_eq!(sim.run(120, true, Some("app.one")), 1);
+        assert_eq!(sim.window, (540, 960));
+        assert_eq!(sim.run(120, false, Some("app.home")), 1);
+        assert_eq!(sim.window, (960, 540));
+    }
+
+    #[test]
+    fn leaving_the_app_during_its_video_needs_no_swap() {
+        let mut sim = Sim::new();
+        sim.run(10, true, Some("app.one"));
+        sim.video = true;
+        sim.run(10, true, Some("app.one"));
+        sim.video = false;
+        assert_eq!(sim.run(120, false, Some("app.home")), 0);
+        assert_eq!(sim.window, (960, 540));
+        assert!(!sim.tr.follow_active());
+    }
+
+    #[test]
+    fn earlier_size_returns_once_when_the_top_app_changes() {
+        let mut sim = Sim::new();
+        sim.run(10, true, Some("app.one"));
+        assert_eq!(sim.run(120, false, Some("app.home")), 1);
+        assert_eq!(sim.window, (960, 540));
+    }
+
+    #[test]
+    fn unreadable_top_app_changes_nothing() {
+        let mut sim = Sim::new();
+        sim.run(10, true, Some("app.one"));
+        assert_eq!(sim.run(120, true, None), 0);
+        assert_eq!(sim.run(120, true, Some("app.one")), 0);
+        assert_eq!(sim.window, (540, 960));
+    }
+
+    #[test]
+    fn unreadable_top_app_at_the_follow_takes_the_first_readable_one() {
+        let mut sim = Sim::new();
+        assert_eq!(sim.run(10, true, None), 1);
+        assert_eq!(sim.run(10, true, Some("app.one")), 0);
+        assert_eq!(sim.run(10, false, Some("app.home")), 1);
+    }
+
+    #[test]
+    fn a_second_portrait_app_gets_its_own_follow() {
+        let mut sim = Sim::new();
+        sim.run(10, true, Some("app.one"));
+        // Back to landscape for the change of app, then portrait again.
+        assert_eq!(sim.run(120, true, Some("app.two")), 2);
+        assert_eq!(sim.window, (540, 960));
+    }
+
+    #[test]
+    fn manual_switch_during_a_follow_drops_the_saved_size() {
+        let mut sim = Sim::new();
+        sim.run(10, true, Some("app.one"));
+        sim.window = (960, 540);
+        sim.tr.notify_manual_switch(0, sim.now);
+        assert!(!sim.tr.follow_active());
+        assert_eq!(sim.run(6, true, Some("app.one")), 0, "manual cooldown");
+        // As before: after the cooldown the app's request is followed, once.
+        assert_eq!(sim.run(120, true, Some("app.one")), 1);
+    }
+
+    #[test]
+    fn top_app_parser_reads_only_the_asked_display() {
+        let dump = "Display #0 (activities from top to bottom):\n\
+\x20\x20\x20\x20topResumedActivity=ActivityRecord{1 u0 phone.app/.Main t1}\n\
+Display #7 (activities from top to bottom):\n\
+\x20\x20* Task{abc #9 type=standard}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{2 u10 app.one/.Main t9}\n\
+Display #8 (activities from top to bottom):\n\
+\x20\x20\x20\x20topResumedActivity=ActivityRecord{3 u0 app.two/app.two.Main t12}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{4 u0 app.below/.Main t12}\n\
+Display #9 (activities from top to bottom):\n";
+        assert_eq!(parse_top_app(dump, 7).as_deref(), Some("app.one"));
+        assert_eq!(parse_top_app(dump, 8).as_deref(), Some("app.two"));
+        // Listed but empty: nothing is on top, which is a readable answer.
+        assert_eq!(parse_top_app(dump, 9).as_deref(), Some(""));
+        assert_eq!(parse_top_app(dump, 3), None);
+        assert_eq!(parse_top_app("", 7), None);
+    }
+
+    #[test]
+    fn display_state_is_read_for_the_asked_scrcpy_display_only() {
+        let dump = r#"
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state ON, committedState ON, real 1280 x 720, rotation 0}
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state OFF, committedState ON, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 43, state ON, committedState OFF, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 44, state DOZE, real 1280 x 720, rotation 0}
+"#;
+        assert_eq!(parse_virtual_display_on(dump, 42), Some(false));
+        assert_eq!(parse_virtual_display_on(dump, 43), Some(true));
+        assert_eq!(parse_virtual_display_on(dump, 44), None);
+        assert_eq!(parse_virtual_display_on(dump, 9), None);
     }
 
     #[test]

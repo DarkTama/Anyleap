@@ -17,6 +17,7 @@ pub use crate::device_identity::{
     wireless_endpoint, ConnectCandidate, DeviceInfo, MdnsService, ReconnectDecision,
     ReconnectResult, ReconnectTarget, HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
+use crate::flex_home::{AnyFlexPlan, ComponentProbe, FlexHome};
 use crate::phone_link::server::VideoRefusal;
 use crate::secure_watch::{SessionWake, WakeOpts};
 use crate::session_windows::{Preset, WindowSpec};
@@ -269,11 +270,15 @@ pub struct CoreSettings {
     #[serde(default)]
     pub hide_virtual_taskbar: bool,
     #[serde(default)]
+    pub flex_home: FlexHome,
+    #[serde(default)]
     pub audio_buffer: AudioBufferSetting,
     #[serde(default = "default_true")]
     pub restore_launcher_after_flex: bool,
     #[serde(default = "default_true")]
     pub keep_mirror_on_power_press: bool,
+    #[serde(default = "default_true")]
+    pub keep_flex_on: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -562,6 +567,33 @@ fn build_scrcpy_args(serial: &str, s: &CoreSettings) -> Vec<String> {
         crate::transfer_paths::phone_upload_dir()
     ));
     a.push(format!("--window-title=AnyLeap — {}", serial));
+    a
+}
+
+/// Scrcpy arguments for a session that is actually launched: AnyFlex on a Flex
+/// display is made without system decorations, once. Everything else is today's
+/// arguments (`--new-display`, `--flex-display`, `--no-vd-system-decorations`
+/// only from `hide_virtual_taskbar`).
+fn build_scrcpy_args_for_home(
+    serial: &str,
+    s: &CoreSettings,
+    probe: Option<ComponentProbe>,
+) -> Vec<String> {
+    let mut a = build_scrcpy_args(serial, s);
+    // Flex sessions only: the display stays on while the phone is locked.
+    if s.flex_display && s.keep_flex_on {
+        a.push("--keep-active".into());
+    }
+    let anyflex = s.flex_display
+        && s.flex_home == FlexHome::Anyflex
+        && probe == Some(ComponentProbe::Present);
+    if anyflex && !a.iter().any(|x| x == "--no-vd-system-decorations") {
+        if let Some(pos) = a.iter().position(|x| x == "--print-fps") {
+            a.insert(pos + 1, "--no-vd-system-decorations".into());
+        } else {
+            a.push("--no-vd-system-decorations".into());
+        }
+    }
     a
 }
 
@@ -1193,6 +1225,7 @@ async fn stop_stale_sessions_for_serial(app: &AppHandle, serial: &str, new_is_fl
     had_recording
 }
 
+#[allow(clippy::too_many_arguments)] // What one spawn needs; the retry and restart paths pass it on as it is.
 async fn spawn_session(
     app: &AppHandle,
     serial: String,
@@ -1201,6 +1234,7 @@ async fn spawn_session(
     mode: &str,
     opts: WakeOpts,
     window: WindowSpec,
+    flex_home: Option<AnyFlexPlan>,
 ) -> Result<SessionInfo, String> {
     let new_is_flex = args_is_flex(&args);
     if stop_stale_sessions_for_serial(app, &serial, new_is_flex).await {
@@ -1214,7 +1248,10 @@ async fn spawn_session(
         crate::phone_hub::audio_only::stop_for_serial(app, &serial);
     }
     // --- end SPEC-27a ---
-    spawn_session_inner(app, serial, args, retried, mode, true, opts, window).await
+    spawn_session_inner(
+        app, serial, args, retried, mode, true, opts, window, flex_home,
+    )
+    .await
 }
 
 fn recording_path_from_args(args: &[String]) -> Option<String> {
@@ -1236,6 +1273,7 @@ pub(crate) fn spawn_session_inner<'a>(
     destroy_mirror_window: bool,
     opts: WakeOpts,
     window: WindowSpec,
+    flex_home: Option<AnyFlexPlan>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
         if destroy_mirror_window {
@@ -1284,6 +1322,9 @@ pub(crate) fn spawn_session_inner<'a>(
             app_state.register_flex_cleanup(&id);
         }
 
+        let flex_home_runtime =
+            flex_home.map(|plan| std::sync::Arc::new(crate::flex_home::FlexHomeRuntime::new(plan)));
+        let flex_home_initial = flex_home_runtime.as_ref().map(|runtime| runtime.notice());
         app_state.sessions.lock().map_err(poison_error)?.insert(
             id.clone(),
             Session {
@@ -1297,6 +1338,7 @@ pub(crate) fn spawn_session_inner<'a>(
                 virtual_size: None,
                 mode: mode.to_string(),
                 window,
+                flex_home: flex_home_runtime,
                 display_lookup_done: false,
                 input_block_notified: false,
                 wake: SessionWake::new(
@@ -1340,6 +1382,9 @@ pub(crate) fn spawn_session_inner<'a>(
         }
 
         let _ = app.emit("session-started", info.clone());
+        if let Some(state) = flex_home_initial {
+            crate::flex_home::emit_state(app, &id, state);
+        }
         let started = info.clone();
 
         // Drain the child's event stream; accumulate stderr, clean up + notify on exit.
@@ -1359,6 +1404,7 @@ pub(crate) fn spawn_session_inner<'a>(
                         let text = String::from_utf8_lossy(&bytes);
                         if let Some((did, size)) = parse_new_display_line(&text) {
                             let _ = note_virtual_display(&app2, &id2, did, size);
+                            crate::flex_home::on_display_announced(&app2, &id2, did);
                         }
                         if let Some(tx) = &flex_watch_tx {
                             if crate::flex_watch::is_fps_counter_started(&text) {
@@ -1375,6 +1421,7 @@ pub(crate) fn spawn_session_inner<'a>(
                         // scrcpy logs may land on either stream depending on build.
                         if let Some((did, size)) = parse_new_display_line(&text) {
                             let _ = note_virtual_display(&app2, &id2, did, size);
+                            crate::flex_home::on_display_announced(&app2, &id2, did);
                         }
                         if let Some(tx) = &flex_watch_tx {
                             if crate::flex_watch::is_fps_counter_started(&text) {
@@ -1521,6 +1568,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                 false,
                                 opts,
                                 window,
+                                flex_home,
                             )
                             .await
                             {
@@ -1639,7 +1687,17 @@ pub async fn start_mirror(
     app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
     let upload_dir = crate::transfer_paths::phone_upload_dir();
     ensure_phone_upload_dir_on_device(&app, &serial, &upload_dir).await;
-    let args = build_scrcpy_args(&serial, &settings);
+    let flex_home_plan = if settings.flex_display && settings.flex_home == FlexHome::Anyflex {
+        let probe = crate::flex_home::probe_component(&app, &serial).await;
+        Some(AnyFlexPlan {
+            enabled: true,
+            probe,
+        })
+    } else {
+        None
+    };
+    let args =
+        build_scrcpy_args_for_home(&serial, &settings, flex_home_plan.map(|plan| plan.probe));
     let opts = WakeOpts {
         wake_on_secure: wake_on_secure.unwrap_or(true),
         secure_detection: secure_detection.unwrap_or(true),
@@ -1649,7 +1707,17 @@ pub async fn start_mirror(
         embedded: settings.embedded,
         windowless: false,
     };
-    spawn_session(&app, serial, args, false, "display", opts, window).await
+    spawn_session(
+        &app,
+        serial,
+        args,
+        false,
+        "display",
+        opts,
+        window,
+        flex_home_plan,
+    )
+    .await
 }
 
 /// Where this serial's camera is reached right now.
@@ -1770,7 +1838,7 @@ pub async fn start_camera_mirror(
         windowless: false,
     };
     let opts = WakeOpts::default();
-    spawn_session(&app, serial, args, false, "camera", opts, window).await
+    spawn_session(&app, serial, args, false, "camera", opts, window, None).await
 }
 
 #[cfg(windows)]
@@ -2198,6 +2266,7 @@ where
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
     let old_window = old.window;
+    let old_flex_home = old.flex_home.as_ref().map(|runtime| runtime.plan());
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
         secure_detection: old.wake.secure_detection,
@@ -2242,6 +2311,7 @@ where
         false,
         opts,
         old_window,
+        old_flex_home,
     )
     .await
     {
@@ -3297,10 +3367,18 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         keyevent_args(&serial, 224, Some(0))
     } else {
         let targeted = DISPLAY_TARGETED_KEYCODES.contains(&keycode);
+        let mut anyflex = false;
         let target = if targeted {
             let state = app.state::<AppState>();
             let sessions = state.sessions.lock().map_err(poison_error)?;
-            match sessions.values().find(|s| s.serial == serial) {
+            let session = sessions.values().find(|s| s.serial == serial);
+            // Home on a Flex display whose home is AnyFlex goes to its task.
+            anyflex = keycode == 3
+                && session
+                    .and_then(|s| s.flex_home.as_ref())
+                    .map(|runtime| runtime.plan())
+                    .is_some_and(|plan| plan.enabled && plan.probe != ComponentProbe::Absent);
+            match session {
                 Some(s) => nav_target(
                     true,
                     s.display_id,
@@ -3337,6 +3415,11 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
                 found.map(|(d, _)| d)
             }
         };
+        if let Some(id) = display_id.filter(|_| anyflex) {
+            if crate::flex_home::go_home(&app, &serial, id).await {
+                return Ok(());
+            }
+        }
         keyevent_args(&serial, keycode, display_id)
     };
 
@@ -3974,9 +4057,11 @@ other _weird._tcp 10.0.0.6:1234\n";
             render_fit: String::new(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         }
     }
 
@@ -4024,6 +4109,87 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         let other = "DisplayInfo{\"Built-in Screen\", displayId 0, real 1080 x 2436}";
         assert!(parse_virtual_display(other).is_none());
         assert!(parse_virtual_display("").is_none());
+    }
+
+    #[test]
+    fn anyflex_arguments_need_the_component_and_keep_today_otherwise() {
+        let mut flex = base_settings();
+        flex.flex_display = true;
+        flex.keep_flex_on = false; // covered by its own test
+        flex.flex_home = FlexHome::Anyflex;
+
+        let present = build_scrcpy_args_for_home("SER", &flex, Some(ComponentProbe::Present));
+        assert_eq!(
+            present
+                .iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+
+        // Absent, unknown, or no answer: exactly today's arguments.
+        for probe in [
+            Some(ComponentProbe::Absent),
+            Some(ComponentProbe::Unknown),
+            None,
+        ] {
+            let args = build_scrcpy_args_for_home("SER", &flex, probe);
+            assert_eq!(args, build_scrcpy_args("SER", &flex));
+            assert!(!args.iter().any(|a| a == "--no-vd-system-decorations"));
+        }
+
+        // Phone's own home: exactly today's arguments, also with the taskbar flag.
+        let mut phone = base_settings();
+        phone.flex_display = true;
+        phone.keep_flex_on = false; // covered by its own test
+        phone.flex_home = FlexHome::Phone;
+        assert_eq!(
+            build_scrcpy_args_for_home("SER", &phone, Some(ComponentProbe::Present)),
+            build_scrcpy_args("SER", &phone)
+        );
+        phone.hide_virtual_taskbar = true;
+        let phone_hidden = build_scrcpy_args_for_home("SER", &phone, Some(ComponentProbe::Present));
+        assert_eq!(phone_hidden, build_scrcpy_args("SER", &phone));
+        assert_eq!(
+            phone_hidden
+                .iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+
+        // Present and the old taskbar flag both set: still once.
+        let mut flex_hidden = base_settings();
+        flex_hidden.flex_display = true;
+        flex_hidden.flex_home = FlexHome::Anyflex;
+        flex_hidden.hide_virtual_taskbar = true;
+        let once = build_scrcpy_args_for_home("SER", &flex_hidden, Some(ComponentProbe::Present));
+        assert_eq!(
+            once.iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn old_settings_without_flex_home_load_as_anyflex() {
+        let old = r#"{
+            "maxSize": 0, "videoBitRate": 0, "maxFps": 0, "videoCodec": "",
+            "stayAwake": false, "turnScreenOff": false, "fullscreen": false,
+            "showTouches": false, "noAudio": false, "noControl": false,
+            "noKeyboardIme": false, "flexDisplay": true, "flexDisplaySize": "",
+            "noWindowAspectRatioLock": false, "renderFit": ""
+        }"#;
+        let parsed: CoreSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
+        let unknown = old.trim_end_matches('}');
+        let with_unknown = format!(r#"{unknown}, "flexHome": "something-else"}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_unknown).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
+        let with_phone = format!(r#"{unknown}, "flexHome": "phone"}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_phone).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Phone);
     }
 
     #[test]
@@ -5609,6 +5775,7 @@ pub(crate) async fn spawn_app_window(
         false,
         WakeOpts::default(),
         window,
+        None,
     )
     .await
 }
@@ -6078,9 +6245,11 @@ mod spec20_tests {
             render_fit: "letterbox".into(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -6111,9 +6280,11 @@ mod spec20_tests {
             render_fit: "letterbox".into(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));
@@ -6802,5 +6973,35 @@ mod reconnect_loop_tests {
         let (result, steps) = run(1, &[1, 2], &[], &answers, Duration::ZERO).await;
         assert_eq!(result.status, "needs_repair");
         assert_eq!(steps, ["connect 1"]);
+    }
+
+    #[test]
+    fn keep_flex_on_adds_keep_active_to_flex_sessions_only() {
+        let json = r#"{"maxSize":0,"videoBitRate":0,"maxFps":0,"videoCodec":"h264",
+            "stayAwake":false,"turnScreenOff":false,"fullscreen":false,"showTouches":false,
+            "noAudio":true,"noControl":false,"noKeyboardIme":false,"flexDisplay":true,
+            "flexDisplaySize":"","noWindowAspectRatioLock":false,"renderFit":""}"#;
+        let mut s: CoreSettings = serde_json::from_str(json).unwrap();
+        assert!(s.keep_flex_on, "old settings files default to on");
+        let launched = |s: &CoreSettings| build_scrcpy_args_for_home("S1", s, None);
+        let count = |a: &[String]| a.iter().filter(|x| *x == "--keep-active").count();
+
+        assert_eq!(count(&launched(&s)), 1);
+        // App windows keep today's arguments.
+        assert_eq!(count(&build_app_window_args("S1", &s, "a.b", "P")), 0);
+        let on = launched(&s);
+        s.keep_flex_on = false;
+        let off = launched(&s);
+        assert_eq!(off, build_scrcpy_args("S1", &s));
+        assert_eq!(
+            off,
+            on.into_iter()
+                .filter(|a| a != "--keep-active")
+                .collect::<Vec<_>>()
+        );
+        // Mirror sessions never get it.
+        s.keep_flex_on = true;
+        s.flex_display = false;
+        assert_eq!(count(&launched(&s)), 0);
     }
 }

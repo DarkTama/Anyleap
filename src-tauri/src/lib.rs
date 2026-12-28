@@ -4,6 +4,7 @@ mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_home;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
@@ -124,6 +125,7 @@ pub fn run() {
             commands::start_mirror,
             commands::stop_mirror,
             commands::list_sessions,
+            flex_home::flex_home_state,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,

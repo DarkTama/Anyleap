@@ -1,5 +1,6 @@
 package dev.anyleap.companion.platform
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -54,8 +55,11 @@ fun nextAppList(
     return next.takeIf { it != current }
 }
 
+/** A launcher activity found on the phone. [component] is the flattened component name. */
+data class LauncherEntry(val packageName: String, val component: String, val label: String)
+
 @Suppress("DEPRECATION")
-fun launcherApps(context: Context): List<Pair<String, String>> {
+fun launcherEntries(context: Context): List<LauncherEntry> {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     // The `<queries>` entry for launcher apps is what makes these visible.
@@ -66,8 +70,14 @@ fun launcherApps(context: Context): List<Pair<String, String>> {
             pm.queryIntentActivities(intent, 0)
         }
     }.getOrNull() ?: return emptyList()
-    return found.map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+    return found.map { info ->
+        val component = ComponentName(info.activityInfo.packageName, info.activityInfo.name).flattenToString()
+        LauncherEntry(info.activityInfo.packageName, component, info.loadLabel(pm).toString())
+    }
 }
+
+fun launcherApps(context: Context): List<Pair<String, String>> =
+    launcherEntries(context).map { it.packageName to it.label }
 
 /**
  * Keeps the PCs' notifications and app list in step with the user's choices. [sync] runs on one

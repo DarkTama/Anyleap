@@ -60,6 +60,14 @@ export interface CompanionInfo {
   } | null;
 }
 
+/** What the Flex window says about AnyFlex (SPEC-46). */
+export type FlexHomeState = "opening" | "missingCompanion" | "refused" | "failed" | "ready";
+
+export interface FlexHomeStateEvent {
+  sessionId: string;
+  state: FlexHomeState;
+}
+
 export interface SessionInfo {
   id: string;
   serial: string;
@@ -94,6 +102,9 @@ export type Codec = "h264" | "h265" | "av1";
 
 export type AudioBufferSetting = "auto" | 50 | 100 | 200;
 
+/** The home of the Flex display: AnyLeap's own AnyFlex, or the phone's launcher. */
+export type FlexHome = "anyflex" | "phone";
+
 export interface CoreSettings {
   maxSize: number; // --max-size; 0 = native
   videoBitRate: number; // bits/sec
@@ -111,13 +122,15 @@ export interface CoreSettings {
   noWindowAspectRatioLock: boolean; // --no-window-aspect-ratio-lock
   renderFit: "letterbox" | "unscaled" | "stretched"; // --render-fit
   embedded?: boolean; // Win32 embedded mirror container mode
-  hideVirtualTaskbar?: boolean; // --no-vd-system-decorations
+  hideVirtualTaskbar?: boolean; // --no-vd-system-decorations (phone's own home only)
+  flexHome?: FlexHome; // AnyFlex (default) or the phone's own home on the Flex display
   audioBuffer?: AudioBufferSetting; // --audio-buffer (default "auto")
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `secure_detection`. */
   secureDetection?: boolean;
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
   wakeOnSecure?: boolean;
   restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
+  keepFlexOn?: boolean; // Flex display stays on while the phone is locked
   keepMirrorOnPowerPress?: boolean; // Mirror mode: wake + screen-off when phone power is pressed
 }
 
@@ -152,10 +165,12 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   renderFit: "letterbox",
   embedded: false,
   hideVirtualTaskbar: false,
+  flexHome: "anyflex",
   audioBuffer: "auto",
   secureDetection: true,
   wakeOnSecure: true,
   restoreLauncherAfterFlex: true,
+  keepFlexOn: true,
   keepMirrorOnPowerPress: true,
 };
 

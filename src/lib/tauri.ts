@@ -17,6 +17,8 @@ import type {
   ReconnectTarget,
   SessionExited,
   SessionInfo,
+  FlexHomeState,
+  FlexHomeStateEvent,
 } from "./types";
 
 // --- Commands ---
@@ -82,6 +84,13 @@ export const onSessionExited = (cb: EventCallback<SessionExited>): Promise<Unlis
 
 export const onSessionReplaced = (cb: EventCallback<string>): Promise<UnlistenFn> =>
   listen<string>("session-replaced", cb);
+
+/** SPEC-46: what the Flex window says about AnyFlex for a session. */
+export const flexHomeState = (sessionId: string) =>
+  invoke<FlexHomeState | null>("flex_home_state", { sessionId });
+
+export const onFlexHomeState = (cb: EventCallback<FlexHomeStateEvent>): Promise<UnlistenFn> =>
+  listen<FlexHomeStateEvent>("flex-home-state", cb);
 
 export interface SessionRestarting {
   id: string;

@@ -4,6 +4,7 @@ import type {
   AudioBufferSetting,
   CameraSettings,
   CoreSettings,
+  FlexHome,
   PresetVideo,
   QualityBundleId,
 } from "./types";
@@ -235,6 +236,10 @@ export function normalizeAudioBuffer(
   return raw === "auto" || raw === 50 || raw === 100 || raw === 200 ? raw : fallback;
 }
 
+export function normalizeFlexHome(raw: unknown, fallback: FlexHome = "anyflex"): FlexHome {
+  return raw === "phone" ? "phone" : raw === "anyflex" ? "anyflex" : fallback;
+}
+
 function normalizeScrollSettings(raw: unknown, fallback: ScrollSettings): ScrollSettings {
   if (!raw || typeof raw !== "object") return { ...fallback };
   const r = raw as Partial<ScrollSettings>;
@@ -263,6 +268,7 @@ function pickModeSettings(raw: unknown, fallback: ModeSettings): ModeSettings {
   const merged = { ...fallback, ...rawObj };
   return {
     ...stripFlex({ ...merged, flexDisplay: false }),
+    flexHome: normalizeFlexHome(rawObj.flexHome, fallback.flexHome ?? "anyflex"),
     audioBuffer: normalizeAudioBuffer(rawObj.audioBuffer, fallback.audioBuffer ?? "auto"),
     scroll: normalizeScrollSettings(rawObj.scroll, fallback.scroll),
   };
@@ -368,7 +374,7 @@ export function migrateLegacy(
       : "medium";
 
   // 1. Base copy: every mode starts as a copy of S minus flexDisplay.
-  const base = stripFlex(S);
+  const base = { ...stripFlex(S), flexHome: normalizeFlexHome(S.flexHome) };
   const mirror: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.mirror } };
   const flex: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.flex } };
   const hifi: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.hifi } };

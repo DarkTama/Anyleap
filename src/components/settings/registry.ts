@@ -72,8 +72,9 @@ export const REGISTRY: SettingEntry[] = [
   e("M-14", "phone", "Show phone in one AnyLeap window", "Keeps the phone view and its toolbar together.", ["embedded", "sidebar", "integrated"]),
   e("M-15", "phone", "Virtual display size", "Match this PC's monitor for a desktop-like layout. Format 1920x1080/240 (pixels / dpi). Empty means automatic.", ["flex", "dpi", "desktop mode"]),
   e("M-16", "phone", "Use this PC's resolution", "Detects this PC's main monitor.", ["flex", "monitor"]),
+  e("M-17", "phone", "Flex home", "AnyFlex is AnyLeap's own home for the Flex display. Phone's own home uses the phone's launcher.", ["flex", "launcher", "home", "anyflex", "taskbar"]),
   e("M-18", "phone", "Size presets", undefined, ["flex", "compact", "hidpi"]),
-  e("M-19", "phone", "Hide Android taskbar", "Hides the navigation bar on the virtual display.", ["flex", "navigation bar"]),
+  e("M-19", "phone", "Hide Android taskbar", "Hides the navigation bar for the phone's own home on the Flex display.", ["flex", "navigation bar"]),
   e(
     "M-19b",
     "phone",
@@ -81,6 +82,7 @@ export const REGISTRY: SettingEntry[] = [
     "Resets the phone's home screen layout when Flex ends so icons return to normal size.",
     ["flex", "launcher", "home", "icon", "density", "restore"],
   ),
+  e("M-19c", "phone", "Keep Flex on when the phone is locked", "The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery.", ["flex", "lock", "screen off", "battery", "black"]),
   e("M-20", "phone", "Keep phone aspect ratio", "Off: the window can be resized to any shape.", ["resize", "lock"]),
   e("M-20b", "phone", "Picture fit", "Letterbox keeps proportions. Stretched fills the window.", ["letterbox", "unscaled", "stretched"]),
   e("M-21", "phone", "Scroll style", "Smooth scrolls like a normal page. Paged turns each wheel notch into a swipe, for short-video feeds.", ["scroll", "wheel", "smooth", "paged", "reading", "short videos"]),

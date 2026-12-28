@@ -262,6 +262,8 @@ pub struct Session {
     pub mode: String, // "display" or "camera"
     /// What its window is opened with; a restart in place keeps it.
     pub(crate) window: crate::session_windows::WindowSpec,
+    /// SPEC-46: AnyFlex home state for this Flex session.
+    pub flex_home: Option<Arc<crate::flex_home::FlexHomeRuntime>>,
     /// A Flex session without a known display id already ran its one `dumpsys` lookup.
     pub display_lookup_done: bool,
     /// The "phone blocks input from the PC" guidance was already shown for this session.

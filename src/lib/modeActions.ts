@@ -63,6 +63,23 @@ export function editMode<M extends MirrorMode>(
   }
 }
 
+export interface OpenPhoneTabPayload {
+  serial: string;
+  tab: "overview" | "apps";
+}
+
+/** Opens the Phone tab of a phone, bringing the main window to front. */
+export function openPhoneTab(serial: string, tab: OpenPhoneTabPayload["tab"]): void {
+  const payload: OpenPhoneTabPayload = { serial, tab };
+  safeEmit("open-phone-tab", payload);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<OpenPhoneTabPayload>("anyleap:open-phone-tab", { detail: payload }),
+    );
+  }
+  void showMainWindow().catch(() => {});
+}
+
 export interface OpenSettingsPayload {
   section: "phone";
   mode: DisplayMode;
