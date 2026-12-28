@@ -86,6 +86,21 @@
             android:taskAffinity=""
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|fontScale" />
 
+        <!--
+            AnyFlex: the home activity for a Flex virtual display (SPEC-46).
+            Exported only for callers holding INJECT_EVENTS (the shell), never ordinary apps.
+            Default launchMode lets two displays each keep their own instance when started with
+            MULTIPLE_TASK; taskAffinity and excludeFromRecents keep it off the phone's Recents
+            and separate from MainActivity. Not a HOME or LAUNCHER activity.
+        -->
+        <activity
+            android:name=".ui.flex.FlexActivity"
+            android:exported="true"
+            android:permission="android.permission.INJECT_EVENTS"
+            android:taskAffinity="dev.anyleap.companion.flex"
+            android:excludeFromRecents="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|touchscreen" />
+
         <!-- Exported for the system only: the bind permission is held by nothing else. -->
         <service
             android:name=".platform.ClipboardTile"

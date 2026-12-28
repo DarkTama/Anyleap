@@ -1,0 +1,283 @@
+package dev.anyleap.companion.ui.flex
+
+import android.app.ActivityOptions
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.view.Display
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import dev.anyleap.companion.CompanionApp
+import dev.anyleap.companion.data.Direction
+import dev.anyleap.companion.data.FlexApp
+import dev.anyleap.companion.data.FlexInput
+import dev.anyleap.companion.data.FlexState
+import dev.anyleap.companion.data.favouriteApps
+import dev.anyleap.companion.data.isSheetVisible
+import dev.anyleap.companion.data.on
+import dev.anyleap.companion.data.sortApps
+import dev.anyleap.companion.platform.launcherEntries
+import dev.anyleap.companion.ui.theme.AnyLeapTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * AnyFlex: the launcher activity for a Flex virtual display (SPEC-46).
+ * Started only by the shell (guarded by INJECT_EVENTS). Takes key events directly without a text
+ * field so no soft keyboard opens on the phone's screen. One instance runs per virtual display;
+ * all instances share [CompanionApp.favouriteStore].
+ */
+class FlexActivity : ComponentActivity() {
+    private val app get() = application as CompanionApp
+
+    private var state by mutableStateOf(FlexState())
+    private var apps by mutableStateOf<List<FlexApp>>(emptyList())
+    private var configVersion by mutableIntStateOf(0)
+    private var launchError by mutableStateOf<String?>(null)
+    private var homeColumns = 1
+    private var sheetColumns = 1
+    private lateinit var iconCache: FlexIconCache
+
+    private var backCallback: OnBackInvokedCallback? = null
+    private var packageReceiverRegistered = false
+
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            iconCache.clear()
+            reloadApps()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val bars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+        super.onCreate(savedInstanceState)
+
+        // Never sit on the phone's own display.
+        if (currentDisplayId() == Display.DEFAULT_DISPLAY) {
+            finish()
+            return
+        }
+
+        window.isNavigationBarContrastEnforced = false
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        iconCache = FlexIconCache(applicationContext)
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cb = OnBackInvokedCallback { applyInput(FlexInput.Back) }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+            backCallback = cb
+        }
+
+        reloadApps()
+
+        setContent {
+            AnyLeapTheme {
+                val favourites by app.favouriteStore.favourites.collectAsStateWithLifecycle()
+                LaunchedEffect(launchError) {
+                    if (launchError != null) {
+                        delay(4_000L)
+                        launchError = null
+                    }
+                }
+                FlexScreen(
+                    apps = apps,
+                    favourites = favourites,
+                    state = state,
+                    iconCache = iconCache,
+                    configVersion = configVersion,
+                    launchError = launchError,
+                    onDismissError = { launchError = null },
+                    onInput = ::applyInput,
+                    onLaunch = ::launchApp,
+                    onToggleFavourite = { component ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            app.favouriteStore.toggle(component)
+                        }
+                    },
+                    onHomeColumnsChanged = { homeColumns = it },
+                    onSheetColumnsChanged = { sheetColumns = it },
+                )
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!packageReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addAction(Intent.ACTION_PACKAGE_CHANGED)
+                addDataScheme("package")
+            }
+            ContextCompat.registerReceiver(this, packageReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            packageReceiverRegistered = true
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        configVersion++
+        reloadApps()
+    }
+
+    override fun onStop() {
+        if (packageReceiverRegistered) {
+            unregisterReceiver(packageReceiver)
+            packageReceiverRegistered = false
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backCallback = null
+        }
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        configVersion++
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        applyInput(FlexInput.Back)
+    }
+
+    /** Handles typing, Backspace, Enter, Escape, and arrows directly so focus never swallows keys. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        @Suppress("DEPRECATION")
+        if (event.action == KeyEvent.ACTION_MULTIPLE) {
+            val chars = event.characters.orEmpty()
+            if (chars.isNotEmpty()) {
+                applyInput(
+                    FlexInput.Text(
+                        chars,
+                        ctrl = event.isCtrlPressed,
+                        alt = event.isAltPressed,
+                        meta = event.isMetaPressed,
+                    ),
+                )
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        val mapped: Pair<FlexInput, Boolean>? = when (event.keyCode) {
+            KeyEvent.KEYCODE_ESCAPE -> FlexInput.Escape to false
+            KeyEvent.KEYCODE_DEL -> FlexInput.Backspace to true
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> FlexInput.Enter to false
+            KeyEvent.KEYCODE_DPAD_LEFT -> FlexInput.Arrow(Direction.Left) to true
+            KeyEvent.KEYCODE_DPAD_RIGHT -> FlexInput.Arrow(Direction.Right) to true
+            KeyEvent.KEYCODE_DPAD_UP -> FlexInput.Arrow(Direction.Up) to true
+            KeyEvent.KEYCODE_DPAD_DOWN -> FlexInput.Arrow(Direction.Down) to true
+            else -> null
+        }
+        if (mapped != null) {
+            val (input, allowRepeat) = mapped
+            if (event.action == KeyEvent.ACTION_DOWN && (allowRepeat || event.repeatCount == 0)) {
+                applyInput(input)
+            }
+            return true
+        }
+
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            return super.dispatchKeyEvent(event)
+        }
+
+        if (!event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+            val cp = event.getUnicodeChar(event.metaState)
+            if (cp >= 32 && cp != 0x7F && !Character.isISOControl(cp)) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    applyInput(FlexInput.Text(String(Character.toChars(cp))))
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun applyInput(input: FlexInput) {
+        val onHome = !isSheetVisible(state) && (input is FlexInput.Arrow || input is FlexInput.Enter)
+        val targetApps = if (onHome) favouriteApps(apps, app.favouriteStore.favourites.value) else apps
+        val cols = if (onHome) homeColumns else sheetColumns
+        val result = state.on(input, targetApps, cols)
+        if (result.open != null) {
+            launchApp(result.open)
+        } else {
+            state = result.state
+        }
+    }
+
+    private fun launchApp(component: String) {
+        val parsed = ComponentName.unflattenFromString(component)
+        if (parsed == null) {
+            launchError = "Could not open that app."
+            return
+        }
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setComponent(parsed)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        val options = ActivityOptions.makeBasic()
+            .setLaunchDisplayId(currentDisplayId())
+            .toBundle()
+        try {
+            startActivity(intent, options)
+            launchError = null
+            state = FlexState()
+        } catch (_: Exception) {
+            val label = apps.firstOrNull { it.component == component }?.label ?: "That app"
+            launchError = "Could not open $label."
+        }
+    }
+
+    private fun reloadApps() {
+        lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                sortApps(
+                    launcherEntries(applicationContext)
+                        .distinctBy { it.component }
+                        .map { FlexApp(it.component, it.label) },
+                )
+            }
+            apps = loaded
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayId(): Int =
+        if (Build.VERSION.SDK_INT >= 30) {
+            display?.displayId ?: Display.DEFAULT_DISPLAY
+        } else {
+            windowManager.defaultDisplay.displayId
+        }
+}
