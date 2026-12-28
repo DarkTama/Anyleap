@@ -60,6 +60,14 @@ export interface CompanionInfo {
   } | null;
 }
 
+/** What the Flex window says about AnyFlex (SPEC-46). */
+export type FlexHomeState = "opening" | "missingCompanion" | "refused" | "failed" | "ready";
+
+export interface FlexHomeStateEvent {
+  sessionId: string;
+  state: FlexHomeState;
+}
+
 export interface SessionInfo {
   id: string;
   serial: string;

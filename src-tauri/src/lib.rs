@@ -125,6 +125,7 @@ pub fn run() {
             commands::start_mirror,
             commands::stop_mirror,
             commands::list_sessions,
+            flex_home::flex_home_state,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,

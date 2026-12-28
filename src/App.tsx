@@ -58,7 +58,11 @@ import {
   migrateInvalidPerAppEntries,
 } from "@/lib/notificationStorage";
 import { toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
-import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
+import {
+  launchMode,
+  type OpenPhoneTabPayload,
+  type OpenSettingsPayload,
+} from "@/lib/modeActions";
 import {
   isStaleSessionExit,
   lastWindowedSessionEnded,
@@ -296,6 +300,12 @@ function App() {
           tick: (prev?.tick ?? 0) + 1,
         }));
       }),
+      listen<OpenPhoneTabPayload>("open-phone-tab", (e) => {
+        if (!e.payload) return;
+        setSelectedPhoneSerial(e.payload.serial);
+        setPhoneSubTab(e.payload.tab);
+        setActiveTab("phone");
+      }),
       onMirrorNotice((e) => {
         setToast({ text: e.payload.text });
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -336,7 +346,15 @@ function App() {
         tick: (prev?.tick ?? 0) + 1,
       }));
     };
+    const onWindowOpenPhoneTab = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenPhoneTabPayload>).detail;
+      if (!detail) return;
+      setSelectedPhoneSerial(detail.serial);
+      setPhoneSubTab(detail.tab);
+      setActiveTab("phone");
+    };
     window.addEventListener("anyleap:open-settings", onWindowOpenSettings);
+    window.addEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
     listSessions()
       .then((list) => {
         setSessions(list);
@@ -350,6 +368,7 @@ function App() {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       window.removeEventListener("anyleap:open-settings", onWindowOpenSettings);
+      window.removeEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
       unlisteners.forEach((p) => p.then((un) => un()));
     };
   }, [setSessions, upsertSession, removeSession, setError]);

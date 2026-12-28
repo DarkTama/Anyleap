@@ -5,7 +5,7 @@ import { EmbeddedMirrorWindow } from "./EmbeddedMirrorWindow";
 import { useAppStore } from "@/store/useAppStore";
 import { embedMirror, stopMirror, toggleFlexOrientation } from "@/lib/tauri";
 import { defaultModeDefaults } from "@/lib/modeSettings";
-import type { SessionExited, SessionInfo } from "@/lib/types";
+import type { FlexHomeState, SessionExited, SessionInfo } from "@/lib/types";
 
 let startedHandler: ((e: { payload: SessionInfo }) => void) | null = null;
 let restartingHandler: ((e: { payload: { id: string; serial: string; reason: string; embedded?: boolean } }) => void) | null = null;
@@ -15,7 +15,11 @@ let clipboardResultHandler:
   | ((e: { payload: { serial: string; dest?: string; error?: string } }) => void)
   | null = null;
 let scrollStepHandler: ((e: { payload: { serial: string; delta: 1 | -1 } }) => void) | null = null;
+let flexHomeHandler:
+  | ((e: { payload: { sessionId: string; state: FlexHomeState } }) => void)
+  | null = null;
 const mockListSessions = vi.fn<() => Promise<SessionInfo[]>>();
+const mockFlexHomeState = vi.fn<(sessionId: string) => Promise<FlexHomeState | null>>();
 
 const mockWin = {
   label: "mirror-test",
@@ -72,6 +76,14 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
         return Promise.resolve(() => {});
       },
     ),
+    flexHomeState: (sessionId: string) => mockFlexHomeState(sessionId),
+    onFlexHomeState: vi.fn(
+      (cb: (e: { payload: { sessionId: string; state: FlexHomeState } }) => void) => {
+        flexHomeHandler = cb;
+        return Promise.resolve(() => {});
+      },
+    ),
+    startMirror: vi.fn(() => Promise.resolve(null)),
     getScrollMultiplier: vi.fn(() => Promise.resolve(2.75)),
     setScrollFeel: vi.fn(() => Promise.resolve(null)),
     getCallActive: vi.fn(() => Promise.resolve(false)),
@@ -90,6 +102,9 @@ describe("EmbeddedMirrorWindow", () => {
     exitedHandler = null;
     clipboardResultHandler = null;
     scrollStepHandler = null;
+    flexHomeHandler = null;
+    mockFlexHomeState.mockReset();
+    mockFlexHomeState.mockResolvedValue(null);
     mockWin.destroy.mockClear();
     mockWin.close.mockClear();
     vi.mocked(embedMirror).mockClear();
@@ -112,6 +127,33 @@ describe("EmbeddedMirrorWindow", () => {
     act(() => root.unmount());
     host.remove();
     useAppStore.getState().setSessions([]);
+  });
+
+  it("shows Opening AnyFlex on the phone and then why it is missing", async () => {
+    const baseSession: SessionInfo = {
+      id: "sess-flex",
+      serial: "dev-flex",
+      pid: 100,
+      started_at: 1,
+      mode: "display",
+    };
+    mockListSessions.mockResolvedValue([baseSession]);
+    mockFlexHomeState.mockResolvedValue("opening");
+
+    await act(async () => {
+      root.render(<EmbeddedMirrorWindow serial="dev-flex" initialMode="display" flexDisplay={true} />);
+    });
+    await vi.waitFor(() =>
+      expect(host.textContent).toContain("Opening AnyFlex on the phone"),
+    );
+
+    await act(async () => {
+      flexHomeHandler?.({
+        payload: { sessionId: "sess-flex", state: "missingCompanion" },
+      });
+    });
+    expect(host.textContent).toContain("Get the Companion");
+    expect(host.textContent).not.toContain("Opening AnyFlex on the phone");
   });
 
   it("syncs active recording session into useAppStore and switches Flex orientation", async () => {

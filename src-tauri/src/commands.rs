@@ -1318,6 +1318,7 @@ pub(crate) fn spawn_session_inner<'a>(
 
         let flex_home_runtime =
             flex_home.map(|plan| std::sync::Arc::new(crate::flex_home::FlexHomeRuntime::new(plan)));
+        let flex_home_initial = flex_home_runtime.as_ref().map(|runtime| runtime.notice());
         app_state.sessions.lock().map_err(poison_error)?.insert(
             id.clone(),
             Session {
@@ -1375,6 +1376,9 @@ pub(crate) fn spawn_session_inner<'a>(
         }
 
         let _ = app.emit("session-started", info.clone());
+        if let Some(state) = flex_home_initial {
+            crate::flex_home::emit_state(app, &id, state);
+        }
         let started = info.clone();
 
         // Drain the child's event stream; accumulate stderr, clean up + notify on exit.

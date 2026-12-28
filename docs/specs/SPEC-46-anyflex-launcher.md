@@ -1,6 +1,6 @@
 # SPEC-46: AnyFlex, a launcher for the Flex display
 
-Status: In progress (2026-12-28). Plan: `docs/superpowers/plans/2026-12-28-spec46-anyflex.md`. QUEUE item 19e.
+Status: Implemented (2026-12-28), not yet in a release; the block on a real phone is pending. Plan: `docs/superpowers/plans/2026-12-28-spec46-anyflex.md`. QUEUE item 19e.
 
 ## 1. Problem
 
@@ -78,6 +78,13 @@ Then the same on the real phone.
 On a real phone (Android 16, a store launcher as default, 2026-12-28): the shell start works; without decorations the display is empty before and AnyFlex stays after Home, Back and a closed app; keys taken without a text field reach the search after the arrow keys, and no soft keyboard opens; the wheel works. With decorations the Home key covers AnyFlex, as on the emulator. Two displays at once need an instance each: `singleTask` moved the only one and left the first display empty, the default launch mode with a multiple-task start did not. Sleep and lock are left for the first build.
 
 The first picture came 1.2 to 1.7 s after the start command. Until then the window is empty, so it needs a word of its own. An empty display can be told from outside: no task is listed for it.
+
+### Found while building
+
+- The component check uses `adb -s <serial> shell cmd package query-activities --brief -n dev.anyleap.companion/.ui.flex.FlexActivity`, bounded to 2 s. A line with the component means present; "0 activities found" or "does not exist" means absent; an empty or unclear answer is unknown. Present adds `--no-vd-system-decorations` once; absent, unknown, Phone's own home or no answer keeps today's arguments.
+- `am start --display <id> -f 0x18000000 -n dev.anyleap.companion/.ui.flex.FlexActivity` runs when scrcpy announces the display, once per session and display id, off the event loop. A restarted session has fresh state and starts AnyFlex again. An app opened from the Phone tab waits up to 3 s for that start.
+- After the announcement the PC looks at `dumpsys activity activities` 3 s and 8 s later. A task under the display (AnyFlex or the phone's own home) means no message; otherwise the window shows why AnyFlex is not there, with **Choose an app**, **Get the Companion** when the Companion is missing or old, and **Use Mirror instead** when the phone refused the start. Until then it shows "Opening AnyFlex on the phone".
+- A stall restart is held back while the window is still opening AnyFlex, so the first start is not taken for a stall.
 
 ## 6. Decisions
 

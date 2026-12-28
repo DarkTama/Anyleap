@@ -1,6 +1,6 @@
 # Settings Map — scrcpy flags → GUI controls
 
-_Planning doc. Last updated: 2026-06-22._
+_Planning doc. Last updated: 2026-12-28._
 
 Goal: expose scrcpy's options as **typed GUI controls**, never raw command input. Settings are **tiered** so v1 ships a small, friendly "core" set and the full set arrives later behind an "Advanced" view.
 
@@ -78,6 +78,7 @@ The everyday knobs, shown on the main mirror screen.
 | Disable video (audio-only) | `--no-video` | toggle |
 | Virtual display | `--new-display` | text/size |
 | Flex display (desktop mode) | `--new-display[=WxH/dpi] --flex-display` | toggle + text (size) | Android 10+; virtual display continuously resizes to match the window. Implemented. |
+| Flex home | — (not a scrcpy flag; AnyFlex adds `--no-vd-system-decorations` when the Companion has the launcher) | select: AnyFlex (default) / Phone's own home | AnyFlex uses the Companion launcher and does not offer the taskbar switch; Phone's own home keeps today's arguments and the taskbar switch. Implemented (SPEC-46). |
 | Unlock aspect ratio | `--no-window-aspect-ratio-lock` | toggle | Allow any window shape. Implemented. |
 | Render fit | `--render-fit` | select: letterbox / unscaled / stretched | Always passed explicitly (scrcpy defaults to unscaled under --flex-display). Implemented. |
 

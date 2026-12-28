@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::state::AppState;
@@ -25,6 +25,11 @@ pub const START_FLAGS: &str = "0x18000000";
 pub const PROBE_LIMIT: Duration = Duration::from_secs(2);
 /// Upper bound for the `am start` command.
 pub const AM_START_LIMIT: Duration = Duration::from_secs(4);
+/// Upper bound for the `dumpsys activity activities` check.
+pub const DISPLAY_CHECK_LIMIT: Duration = Duration::from_secs(2);
+/// The two looks at the display after its announcement (3 s and 8 s).
+pub const FIRST_DISPLAY_CHECK: Duration = Duration::from_secs(3);
+pub const SECOND_DISPLAY_CHECK: Duration = Duration::from_secs(8);
 /// How long an app opened from the Phone tab waits for AnyFlex to start.
 pub const APP_OPEN_WAIT: Duration = Duration::from_secs(3);
 
@@ -86,10 +91,80 @@ pub enum StartStatus {
     Failed(StartFailure),
 }
 
+/// What the session shows over the Flex window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FlexHomeNotice {
+    Opening,
+    MissingCompanion,
+    Refused,
+    Failed,
+    Ready,
+}
+
+/// What one look at `dumpsys activity activities` saw on the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayObservation {
+    HasTask,
+    NoTask,
+    Unknown,
+}
+
+/// The pure decision: given what is known about the start and the two looks at
+/// the display, what does the window say?
+pub fn decide_home_notice(
+    anyflex: bool,
+    attempt: StartStatus,
+    at_3s: DisplayObservation,
+    at_8s: Option<DisplayObservation>,
+) -> FlexHomeNotice {
+    if !anyflex {
+        return FlexHomeNotice::Ready;
+    }
+    if at_3s == DisplayObservation::HasTask {
+        return FlexHomeNotice::Ready;
+    }
+    let Some(at_8s) = at_8s else {
+        return FlexHomeNotice::Opening;
+    };
+    if at_8s == DisplayObservation::HasTask {
+        return FlexHomeNotice::Ready;
+    }
+    match attempt {
+        StartStatus::Idle | StartStatus::Opening => FlexHomeNotice::Opening,
+        StartStatus::Started => FlexHomeNotice::Failed,
+        StartStatus::Failed(StartFailure::Missing) => FlexHomeNotice::MissingCompanion,
+        StartStatus::Failed(StartFailure::Refused) => FlexHomeNotice::Refused,
+        StartStatus::Failed(StartFailure::Failed | StartFailure::Timeout) => FlexHomeNotice::Failed,
+    }
+}
+
+/// True when `dumpsys activity activities` lists a task under `Display #N`.
+pub fn display_has_task(dump: &str, display_id: u32) -> bool {
+    let mut inside = false;
+    for line in dump.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("Display #") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            inside = digits.parse::<u32>().ok() == Some(display_id);
+            continue;
+        }
+        if inside
+            && (line.contains("Task{")
+                || line.contains("Hist #")
+                || line.contains("ActivityRecord{"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct HomeState {
     /// One entry per announced display id of this session.
     displays: HashMap<u32, StartStatus>,
+    notice: Option<FlexHomeNotice>,
 }
 
 /// Per-session AnyFlex state: one start per display id, and a gate an app
@@ -102,15 +177,49 @@ pub struct FlexHomeRuntime {
 
 impl FlexHomeRuntime {
     pub fn new(plan: AnyFlexPlan) -> Self {
+        let notice = if plan.enabled {
+            FlexHomeNotice::Opening
+        } else {
+            FlexHomeNotice::Ready
+        };
         Self {
             plan,
-            state: Mutex::new(HomeState::default()),
+            state: Mutex::new(HomeState {
+                displays: HashMap::new(),
+                notice: Some(notice),
+            }),
             notify: Notify::new(),
         }
     }
 
     pub fn plan(&self) -> AnyFlexPlan {
         self.plan
+    }
+
+    pub fn notice(&self) -> FlexHomeNotice {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.notice)
+            .unwrap_or(FlexHomeNotice::Ready)
+    }
+
+    /// Changes the notice; returns true when it actually changed.
+    pub fn set_notice(&self, notice: FlexHomeNotice) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let changed = state.notice != Some(notice);
+        state.notice = Some(notice);
+        changed
+    }
+
+    /// The start status of one display, if it was announced.
+    pub fn display_status(&self, display_id: u32) -> Option<StartStatus> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.displays.get(&display_id).copied())
     }
 
     /// Claims the one AnyFlex start for `display_id` in this session.
@@ -142,19 +251,10 @@ impl FlexHomeRuntime {
         self.notify.notify_waiters();
     }
 
-    /// True until every announced display's start settled, and while no display
-    /// was announced yet. A stall restart must not take this start for a stall.
+    /// True until the window no longer says "Opening AnyFlex on the phone". A
+    /// stall restart must not take this start for a stall.
     pub fn is_starting(&self) -> bool {
-        let Ok(state) = self.state.lock() else {
-            return false;
-        };
-        if state.displays.is_empty() {
-            return true;
-        }
-        state
-            .displays
-            .values()
-            .any(|status| matches!(status, StartStatus::Opening))
+        self.notice() == FlexHomeNotice::Opening
     }
 
     /// Waits until the AnyFlex start of `display_id` settled or `limit` passed.
@@ -251,7 +351,7 @@ pub fn classify_am_start(output: &str) -> StartStatus {
         return StartStatus::Started;
     }
     let low = output.to_ascii_lowercase();
-    if low.contains("permission denial")
+    if low.contains("permission")
         || low.contains("securityexception")
         || low.contains("requires android.permission")
         || low.contains("not exported")
@@ -332,6 +432,77 @@ async fn run_am_start(app: &AppHandle, serial: &str, display_id: u32) -> StartSt
     }
 }
 
+/// The `adb` arguments for reading the tasks of the phone's displays.
+pub fn display_task_args(serial: &str) -> Vec<String> {
+    ["-s", serial, "shell", "dumpsys", "activity", "activities"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+async fn check_display_task(app: &AppHandle, serial: &str, display_id: u32) -> DisplayObservation {
+    let fut = async {
+        let cmd = crate::commands::adb_cmd(app).await.ok()?;
+        let out = cmd.args(display_task_args(serial)).output().await.ok()?;
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some((out.status.success(), text))
+    };
+    match tokio::time::timeout(DISPLAY_CHECK_LIMIT, fut).await {
+        Ok(Some((_, text))) if !text.trim().is_empty() => {
+            if display_has_task(&text, display_id) {
+                DisplayObservation::HasTask
+            } else if text.contains("Display #") {
+                DisplayObservation::NoTask
+            } else {
+                DisplayObservation::Unknown
+            }
+        }
+        _ => DisplayObservation::Unknown,
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct FlexHomeEvent {
+    session_id: String,
+    state: FlexHomeNotice,
+}
+
+/// Sends the session's notice to every window.
+pub fn emit_state(app: &AppHandle, session_id: &str, state: FlexHomeNotice) {
+    let _ = app.emit(
+        "flex-home-state",
+        FlexHomeEvent {
+            session_id: session_id.to_string(),
+            state,
+        },
+    );
+}
+
+fn set_notice(
+    app: &AppHandle,
+    session_id: &str,
+    runtime: &FlexHomeRuntime,
+    notice: FlexHomeNotice,
+) {
+    if runtime.set_notice(notice) {
+        emit_state(app, session_id, notice);
+    }
+}
+
+/// Current notice of a session, for a window that opened after the event.
+#[tauri::command]
+pub fn flex_home_state(app: AppHandle, session_id: String) -> Option<FlexHomeNotice> {
+    let state = app.try_state::<AppState>()?;
+    let sessions = state.sessions.lock().ok()?;
+    let runtime = sessions.get(&session_id)?.flex_home.as_ref()?;
+    Some(runtime.notice())
+}
+
 fn session_flex_home(app: &AppHandle, session_id: &str) -> Option<(String, Arc<FlexHomeRuntime>)> {
     let state = app.try_state::<AppState>()?;
     let map = state.sessions.lock().ok()?;
@@ -353,7 +524,8 @@ fn session_exists(app: &AppHandle, session_id: &str) -> bool {
 }
 
 /// Called from the scrcpy event loop when `New display ... (id=N)` was read.
-/// Spawns the start off the event loop; at most one start per session and display id.
+/// Spawns the start and the two display looks off the event loop; at most one
+/// start per session and display id.
 pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) {
     let Some((serial, runtime)) = session_flex_home(app, session_id) else {
         return;
@@ -361,18 +533,53 @@ pub fn on_display_announced(app: &AppHandle, session_id: &str, display_id: u32) 
     if !runtime.claim_display(display_id) {
         return;
     }
+    let announced = tokio::time::Instant::now();
     if runtime.plan().probe == ComponentProbe::Absent {
         runtime.mark_failed(display_id, StartFailure::Missing);
-        return;
+    } else {
+        let app_start = app.clone();
+        let session_start = session_id.to_string();
+        let serial_start = serial.clone();
+        let runtime_start = Arc::clone(&runtime);
+        tauri::async_runtime::spawn(async move {
+            if !session_exists(&app_start, &session_start) {
+                return;
+            }
+            let status = run_am_start(&app_start, &serial_start, display_id).await;
+            runtime_start.finish_start(display_id, status);
+        });
     }
-    let app = app.clone();
-    let session_id = session_id.to_string();
+
+    let app_check = app.clone();
+    let session_check = session_id.to_string();
     tauri::async_runtime::spawn(async move {
-        if !session_exists(&app, &session_id) {
+        tokio::time::sleep_until(announced + FIRST_DISPLAY_CHECK).await;
+        if !session_exists(&app_check, &session_check) {
             return;
         }
-        let status = run_am_start(&app, &serial, display_id).await;
-        runtime.finish_start(display_id, status);
+        let at_3s = check_display_task(&app_check, &serial, display_id).await;
+        if !session_exists(&app_check, &session_check) {
+            return;
+        }
+        let decided = decide_home_notice(true, StartStatus::Idle, at_3s, None);
+        if decided != FlexHomeNotice::Opening {
+            set_notice(&app_check, &session_check, &runtime, decided);
+            return;
+        }
+
+        tokio::time::sleep_until(announced + SECOND_DISPLAY_CHECK).await;
+        if !session_exists(&app_check, &session_check) {
+            return;
+        }
+        let at_8s = check_display_task(&app_check, &serial, display_id).await;
+        if !session_exists(&app_check, &session_check) {
+            return;
+        }
+        let attempt = runtime
+            .display_status(display_id)
+            .unwrap_or(StartStatus::Idle);
+        let notice = decide_home_notice(true, attempt, at_3s, Some(at_8s));
+        set_notice(&app_check, &session_check, &runtime, notice);
     });
 }
 
@@ -474,12 +681,118 @@ mod tests {
         assert!(runtime.claim_display(7));
         assert!(runtime.is_starting());
         runtime.finish_start(7, StartStatus::Started);
+        // Still opening until a look at the display saw the task.
+        assert!(runtime.is_starting());
+        assert!(runtime.set_notice(FlexHomeNotice::Ready));
         assert!(!runtime.is_starting());
 
         let failed = present_runtime();
         assert!(failed.claim_display(9));
         failed.mark_failed(9, StartFailure::Missing);
+        assert!(failed.is_starting());
+        assert!(failed.set_notice(FlexHomeNotice::MissingCompanion));
         assert!(!failed.is_starting());
+    }
+
+    #[test]
+    fn notice_decision_reads_the_two_looks_and_the_start_result() {
+        use DisplayObservation::{HasTask, NoTask, Unknown};
+        // Phone's own home: always nothing.
+        assert_eq!(
+            decide_home_notice(
+                false,
+                StartStatus::Failed(StartFailure::Failed),
+                NoTask,
+                Some(NoTask)
+            ),
+            FlexHomeNotice::Ready
+        );
+        // While the 8 s look has not happened yet, no message yet.
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Refused),
+                NoTask,
+                None
+            ),
+            FlexHomeNotice::Opening
+        );
+        // Any task (AnyFlex or the phone's own home) means no message.
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Missing),
+                HasTask,
+                None
+            ),
+            FlexHomeNotice::Ready
+        );
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Missing),
+                NoTask,
+                Some(HasTask)
+            ),
+            FlexHomeNotice::Ready
+        );
+        // Still empty after the 8 s look: what is known decides the reason.
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Missing),
+                NoTask,
+                Some(NoTask)
+            ),
+            FlexHomeNotice::MissingCompanion
+        );
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Refused),
+                Unknown,
+                Some(NoTask)
+            ),
+            FlexHomeNotice::Refused
+        );
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Failed),
+                NoTask,
+                Some(NoTask)
+            ),
+            FlexHomeNotice::Failed
+        );
+        assert_eq!(
+            decide_home_notice(
+                true,
+                StartStatus::Failed(StartFailure::Timeout),
+                NoTask,
+                Some(NoTask)
+            ),
+            FlexHomeNotice::Failed
+        );
+        assert_eq!(
+            decide_home_notice(true, StartStatus::Started, NoTask, Some(NoTask)),
+            FlexHomeNotice::Failed
+        );
+    }
+
+    #[test]
+    fn display_task_detection_reads_display_sections() {
+        let dump = "Display #0 (activities from top to bottom):\n\
+  * Task{abc #1 type=home}\n\
+Display #7 (activities from top to bottom):\n\
+  * Hist #0: ActivityRecord{123 u0 com.example/.Main t2}\n\
+Display #12 (activities from top to bottom):\n";
+        assert!(display_has_task(dump, 0));
+        assert!(display_has_task(dump, 7));
+        assert!(!display_has_task(dump, 12));
+        assert!(!display_has_task(dump, 1));
+        let empty = "Display #7 (activities from top to bottom):\n";
+        assert!(!display_has_task(empty, 7));
+        assert!(!display_has_task("", 7));
     }
 
     #[tokio::test]
