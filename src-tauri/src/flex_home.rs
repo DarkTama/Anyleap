@@ -150,6 +150,9 @@ pub fn display_lines(dump: &str, display_id: u32) -> Option<Vec<&str>> {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             inside = digits.parse::<u32>().ok() == Some(display_id);
             listed |= inside;
+        } else if !line.starts_with([' ', '\t']) && !line.is_empty() {
+            // The next part of the dump starts in column 0.
+            inside = false;
         } else if inside {
             lines.push(line);
         }
@@ -205,9 +208,9 @@ pub async fn go_home(app: &AppHandle, serial: &str, display_id: u32) -> bool {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            adb_shell(app, args, AM_START_LIMIT)
+            adb_shell_status(app, args, AM_START_LIMIT)
                 .await
-                .is_some_and(|out| !crate::phone_hub::apps::am_start_failed(&out))
+                .is_some_and(|(ok, out)| !crate::phone_hub::apps::am_command_failed(ok, &out))
         }
     }
 }
@@ -509,14 +512,24 @@ pub(crate) async fn adb_shell(
     args: Vec<String>,
     limit: Duration,
 ) -> Option<String> {
+    Some(adb_shell_status(app, args, limit).await?.1)
+}
+
+/// Like [`adb_shell`], with whether adb exited with 0.
+async fn adb_shell_status(
+    app: &AppHandle,
+    args: Vec<String>,
+    limit: Duration,
+) -> Option<(bool, String)> {
     let fut = async {
         let cmd = crate::commands::adb_cmd(app).await.ok()?;
         let out = cmd.args(args).output().await.ok()?;
-        Some(format!(
+        let text = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
-        ))
+        );
+        Some((out.status.success(), text))
     };
     tokio::time::timeout(limit, fut).await.ok().flatten()
 }
@@ -530,8 +543,13 @@ pub async fn probe_component(app: &AppHandle, serial: &str) -> ComponentProbe {
 }
 
 async fn run_am_start(app: &AppHandle, serial: &str, display_id: u32) -> StartStatus {
-    match adb_shell(app, start_args(serial, display_id), AM_START_LIMIT).await {
-        Some(text) => classify_am_start(&text),
+    match adb_shell_status(app, start_args(serial, display_id), AM_START_LIMIT).await {
+        Some((ok, text)) => match classify_am_start(&text) {
+            StartStatus::Started if crate::phone_hub::apps::am_command_failed(ok, &text) => {
+                StartStatus::Failed(StartFailure::Failed)
+            }
+            status => status,
+        },
         None => StartStatus::Failed(StartFailure::Timeout),
     }
 }
@@ -960,12 +978,12 @@ mod tests {
     fn display_task_detection_reads_display_sections() {
         // Measured on a real phone (Android 16): headings and `* Task{` lines.
         let dump = "Display #0 (activities from top to bottom):\n\
-  * Task{abc #1 type=home}\n\
+\x20\x20* Task{abc #1 type=home}\n\
 Display #7 (activities from top to bottom):\n\
 Display #8 (activities from top to bottom):\n\
-  * Task{def #2 type=standard}\n\
+\x20\x20* Task{def #2 type=standard}\n\
 Display #12 (activities from top to bottom):\n\
-  * Hist #0: ActivityRecord{123 u0 com.example/.Main t2}\n";
+\x20\x20* Hist #0: ActivityRecord{123 u0 com.example/.Main t2}\n";
         assert!(display_has_task(dump, 0));
         // An empty section followed by another display with a task stays empty.
         assert!(!display_has_task(dump, 7));
@@ -975,6 +993,22 @@ Display #12 (activities from top to bottom):\n\
         let empty = "Display #7 (activities from top to bottom):\n";
         assert!(!display_has_task(empty, 7));
         assert!(!display_has_task("", 7));
+    }
+
+    #[test]
+    fn a_display_section_ends_at_the_next_unindented_line() {
+        // Section layout as measured on a real phone (Android 16).
+        let dump = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n\
+Display #50 (activities from top to bottom):\n\
+\x20 * Task{a1 #33400 type=standard}\n\
+\n\
+\x20   * Hist  #0: ActivityRecord{165354628 u0 pkg/.Main t33400}\n\
+Display #36 (activities from top to bottom):\n\
+\x20 mPreferredTopFocusableStack=null\n\
+ActivityTaskSupervisor state:\n\
+\x20       (fullscreen) Task{a4f0aeb #33355 type=standard A=10332:pkg}\n";
+        assert!(!display_has_task(dump, 36));
+        assert!(display_has_task(dump, 50));
     }
 
     #[tokio::test]
@@ -1048,15 +1082,15 @@ Display #12 (activities from top to bottom):\n\
     #[test]
     fn home_focuses_the_anyflex_task_of_its_own_display_only() {
         let dump = "Display #7 (activities from top to bottom):\n\
-  * Task{aa #21 type=standard}\n\
-      * Hist  #0: ActivityRecord{1 u0 app.one/.Main t21}\n\
-  * Task{bb #19 type=standard}\n\
-      * Hist  #0: ActivityRecord{2 u0 dev.anyleap.companion/.ui.flex.FlexActivity t19}\n\
+\x20\x20* Task{aa #21 type=standard}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{1 u0 app.one/.Main t21}\n\
+\x20\x20* Task{bb #19 type=standard}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{2 u0 dev.anyleap.companion/.ui.flex.FlexActivity t19}\n\
 Display #8 (activities from top to bottom):\n\
-      * Hist  #0: ActivityRecord{3 u0 dev.anyleap.companion/.ui.flex.FlexActivity t30}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{3 u0 dev.anyleap.companion/.ui.flex.FlexActivity t30}\n\
 Display #9 (activities from top to bottom):\n\
-      * Hist  #1: ActivityRecord{4 u0 dev.anyleap.companion/.ui.flex.FlexActivity t40 f}\n\
-      * Hist  #0: ActivityRecord{5 u0 app.two/.Main t41}\n";
+\x20\x20\x20\x20\x20\x20* Hist  #1: ActivityRecord{4 u0 dev.anyleap.companion/.ui.flex.FlexActivity t40 f}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{5 u0 app.two/.Main t41}\n";
         assert_eq!(plan_home(dump, 7), HomeAction::Focus(19));
         assert_eq!(plan_home(dump, 8), HomeAction::Focus(30));
         // A finishing instance, and one on another display, do not count.

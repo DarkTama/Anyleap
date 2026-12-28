@@ -137,14 +137,16 @@ function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
       <DpiVisualizer dpi={dpi} onChange={setDpi} />
       <FlexHomeChoice value={flexHome} onChange={(v) => editMode("flex", { flexHome: v })} />
       <div className={GRID}>
-        {flexHome === "phone" && (
-          <Toggle
-            title="Hide Android taskbar"
-            hint="For the phone's own home on the Flex display."
-            checked={flex.hideVirtualTaskbar ?? false}
-            onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
-          />
-        )}
+        <Toggle
+          title="Hide Android taskbar"
+          hint={
+            flexHome === "phone"
+              ? "For the phone's own home on the Flex display."
+              : "Used when Flex opens on the phone's own home."
+          }
+          checked={flex.hideVirtualTaskbar ?? false}
+          onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+        />
         <Toggle
           title="Keep Flex on when the phone is locked"
           hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."

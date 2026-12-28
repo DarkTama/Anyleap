@@ -139,6 +139,18 @@ pub fn record_restart_for_serial(serial: &str, at_ms: u64) -> u32 {
     1
 }
 
+/// The frame detector restarted the watched session: the dark-display check must
+/// not restart again in the same wake.
+fn mark_wake_restarted(serial: &str, session_id: &str) {
+    if let Ok(mut map) = backoff_map().lock() {
+        if let Some(record) = map.get_mut(serial) {
+            if record.dark.session_id == session_id {
+                record.dark.restarted = true;
+            }
+        }
+    }
+}
+
 /// Ends the back-off. The dark-display state stays: a process exiting during a
 /// restart must not allow a second restart in the same wake.
 pub fn reset_backoff_for_serial(serial: &str) {
@@ -444,6 +456,10 @@ pub fn take_display_off_restart(
         return false;
     };
     let record = map.entry(serial.to_string()).or_default();
+    // Only the watched window has a say: any other one changes nothing.
+    if record.dark.session_id != session_id {
+        return false;
+    }
     if power != PhonePowerState::Active {
         record.dark.off_reads = 0;
         if power != PhonePowerState::Unknown {
@@ -455,11 +471,7 @@ pub fn take_display_off_restart(
     let cooling = record
         .last_restart_ms
         .is_some_and(|last| now_ms.saturating_sub(last) < cooldown_ms);
-    if record.dark.session_id != session_id
-        || record.dark.off_reads < DISPLAY_OFF_READS
-        || record.dark.restarted
-        || cooling
-    {
+    if record.dark.off_reads < DISPLAY_OFF_READS || record.dark.restarted || cooling {
         return false;
     }
     record.dark.off_reads = 0;
@@ -544,6 +556,7 @@ pub fn spawn_flex_watcher(
                             break;
                         }
                         record_restart_for_serial(&serial, ts);
+                        mark_wake_restarted(&serial, &session_id);
                         let _ = crate::commands::restart_flex_session_in_place(&app, &session_id).await;
                         break;
                     }
@@ -567,6 +580,7 @@ pub fn spawn_flex_watcher(
                         detector.on_power_state(power, ts) == StallDecision::RestartInPlace;
                     if stalled {
                         record_restart_for_serial(&serial, ts);
+                        mark_wake_restarted(&serial, &session_id);
                     }
                     if stalled || take_display_off_restart(&serial, &session_id, power, ts) {
                         let _ = crate::commands::restart_flex_session_in_place(&app, &session_id).await;
@@ -822,17 +836,51 @@ mod tests {
             1_100
         ));
         note_display_state(s, "a", Some(false), 2_500);
-        assert!(!take_display_off_restart(
-            s,
-            "other",
+        for power in [
             PhonePowerState::Active,
-            2_600
-        ));
+            PhonePowerState::Unknown,
+            PhonePowerState::Locked,
+        ] {
+            assert!(!take_display_off_restart(s, "other", power, 2_600));
+        }
         assert!(take_display_off_restart(
             s,
             "a",
             PhonePowerState::Active,
             3_000
+        ));
+    }
+
+    #[test]
+    fn a_frame_restart_counts_as_the_restart_of_this_wake() {
+        let s = "off-after-frame-restart";
+        note_display_state(s, "a", Some(false), 1_000);
+        // An app window of the same phone marks nothing.
+        mark_wake_restarted(s, "other");
+        note_display_state(s, "a", Some(false), 2_500);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            3_000
+        ));
+        note_display_state(s, "b", Some(true), 20_000);
+        mark_wake_restarted(s, "b");
+        off_twice(s, "c", 100_000);
+        assert!(!take_display_off_restart(
+            s,
+            "c",
+            PhonePowerState::Active,
+            102_000
+        ));
+        // The display reading ON arms it again.
+        note_display_state(s, "c", Some(true), 103_000);
+        off_twice(s, "c", 104_000);
+        assert!(take_display_off_restart(
+            s,
+            "c",
+            PhonePowerState::Active,
+            106_000
         ));
     }
 

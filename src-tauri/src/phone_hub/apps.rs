@@ -243,7 +243,25 @@ pub(crate) fn am_start_failed(output: &str) -> bool {
         || output.contains("does not exist")
 }
 
+/// For a command that starts or focuses something: adb's own failures count too.
+pub(crate) fn am_command_failed(exit_ok: bool, output: &str) -> bool {
+    !exit_ok
+        || am_start_failed(output)
+        || output
+            .lines()
+            .any(|line| line.starts_with("error:") || line.starts_with("Unknown command"))
+}
+
 async fn adb_shell_text(app: &AppHandle, serial: &str, args: &[&str]) -> Result<String, String> {
+    Ok(adb_shell_status(app, serial, args).await?.1)
+}
+
+/// Like [`adb_shell_text`], with whether adb exited with 0.
+async fn adb_shell_status(
+    app: &AppHandle,
+    serial: &str,
+    args: &[&str],
+) -> Result<(bool, String), String> {
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         adb_cmd(app)
             .await?
@@ -255,11 +273,12 @@ async fn adb_shell_text(app: &AppHandle, serial: &str, args: &[&str]) -> Result<
     })
     .await
     .map_err(|_| "The phone did not answer in time".to_string())??;
-    Ok(format!(
+    let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    ))
+    );
+    Ok((output.status.success(), text))
 }
 
 async fn resolve_launcher_activity(app: &AppHandle, serial: &str, package: &str) -> Option<String> {
@@ -325,22 +344,23 @@ async fn start_on_device(
     display_id: Option<u32>,
 ) -> Result<(), String> {
     let component = resolve_launcher_activity(app, serial, package).await;
-    let text = match (&component, display_id) {
+    let (exit_ok, text) = match (&component, display_id) {
         (Some(c), Some(d)) => {
             let d = d.to_string();
             let fill = launcher_is_portrait(app, serial, package).await;
-            let text = adb_shell_text(app, serial, &display_start_args(c, &d, fill)).await?;
+            let (exit_ok, text) =
+                adb_shell_status(app, serial, &display_start_args(c, &d, fill)).await?;
             // A refused windowing mode falls back to the plain start, once.
-            if fill && am_start_failed(&text) {
-                adb_shell_text(app, serial, &display_start_args(c, &d, false)).await?
+            if fill && am_command_failed(exit_ok, &text) {
+                adb_shell_status(app, serial, &display_start_args(c, &d, false)).await?
             } else {
-                text
+                (exit_ok, text)
             }
         }
-        (Some(c), None) => adb_shell_text(app, serial, &["am", "start", "-n", c]).await?,
+        (Some(c), None) => adb_shell_status(app, serial, &["am", "start", "-n", c]).await?,
         // monkey cannot target a display, so it is only a main-display fallback.
         (None, None) => {
-            adb_shell_text(
+            let text = adb_shell_text(
                 app,
                 serial,
                 &[
@@ -352,13 +372,15 @@ async fn start_on_device(
                     "1",
                 ],
             )
-            .await?
+            .await?;
+            // monkey keeps the text-only check.
+            (true, text)
         }
         (None, Some(_)) => {
             return Err(format!("No launcher activity found for {package}"));
         }
     };
-    if am_start_failed(&text) || text.contains("No activities found") {
+    if am_command_failed(exit_ok, &text) || text.contains("No activities found") {
         let msg = text.trim();
         return Err(if msg.is_empty() {
             "Failed to open app on device".into()
@@ -562,6 +584,22 @@ mod tests {
         ));
         assert!(!am_start_failed(
             "Starting: Intent { cmp=a.b/.C }\nWarning: Activity not started, intent has been delivered to currently running top-most instance."
+        ));
+    }
+
+    #[test]
+    fn a_failed_adb_command_is_not_a_started_app() {
+        assert!(am_command_failed(true, "\nerror: device offline\n"));
+        assert!(am_command_failed(true, "\nerror: closed\n"));
+        assert!(am_command_failed(true, "Unknown command: task\n"));
+        assert!(am_command_failed(false, "\n"));
+        assert!(am_command_failed(
+            true,
+            "Error: Activity class {x/y} does not exist."
+        ));
+        assert!(!am_command_failed(
+            true,
+            "Starting: Intent { cmp=a.b/.C }\nWarning: Activity not started, its current task has been brought to the front"
         ));
     }
 

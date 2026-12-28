@@ -1131,13 +1131,13 @@ mod tests {
     #[test]
     fn top_app_parser_reads_only_the_asked_display() {
         let dump = "Display #0 (activities from top to bottom):\n\
-    topResumedActivity=ActivityRecord{1 u0 phone.app/.Main t1}\n\
+\x20\x20\x20\x20topResumedActivity=ActivityRecord{1 u0 phone.app/.Main t1}\n\
 Display #7 (activities from top to bottom):\n\
-  * Task{abc #9 type=standard}\n\
-      * Hist  #0: ActivityRecord{2 u10 app.one/.Main t9}\n\
+\x20\x20* Task{abc #9 type=standard}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{2 u10 app.one/.Main t9}\n\
 Display #8 (activities from top to bottom):\n\
-    topResumedActivity=ActivityRecord{3 u0 app.two/app.two.Main t12}\n\
-      * Hist  #0: ActivityRecord{4 u0 app.below/.Main t12}\n\
+\x20\x20\x20\x20topResumedActivity=ActivityRecord{3 u0 app.two/app.two.Main t12}\n\
+\x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{4 u0 app.below/.Main t12}\n\
 Display #9 (activities from top to bottom):\n";
         assert_eq!(parse_top_app(dump, 7).as_deref(), Some("app.one"));
         assert_eq!(parse_top_app(dump, 8).as_deref(), Some("app.two"));

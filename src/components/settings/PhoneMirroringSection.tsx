@@ -579,14 +579,16 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         value={s.flexHome ?? "anyflex"}
         onChange={(flexHome) => editMode("flex", { flexHome })}
       />
-      {(s.flexHome ?? "anyflex") === "phone" && (
-        <SwitchRow
-          label="Hide Android taskbar"
-          hint="Hides the navigation bar for the phone's own home on the Flex display."
-          checked={s.hideVirtualTaskbar ?? false}
-          onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
-        />
-      )}
+      <SwitchRow
+        label="Hide Android taskbar"
+        hint={
+          (s.flexHome ?? "anyflex") === "phone"
+            ? "Hides the navigation bar for the phone's own home on the Flex display."
+            : "Used when Flex opens on the phone's own home."
+        }
+        checked={s.hideVirtualTaskbar ?? false}
+        onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+      />
       <SwitchRow
         label="Keep Flex on when the phone is locked"
         hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."

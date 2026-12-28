@@ -139,7 +139,7 @@ describe("PhoneMirroringSection", () => {
     expect(saveModeDefaults).toHaveBeenCalledTimes(1);
   });
 
-  it("Flex display controls exist on the Flex tab only; Flex home hides the taskbar switch for AnyFlex", async () => {
+  it("Flex display controls exist on the Flex tab only; the taskbar switch shows with both Flex homes", async () => {
     await mount();
     expect(el.textContent).not.toContain("Virtual display size");
     expect(el.textContent).not.toContain("Quality preset");
@@ -149,7 +149,8 @@ describe("PhoneMirroringSection", () => {
     expect(el.textContent).toContain("Flex home");
     expect(el.textContent).toContain("AnyFlex");
     expect(el.textContent).toContain("Phone's own home");
-    expect(el.textContent).not.toContain("Hide Android taskbar");
+    expect(el.textContent).toContain("Hide Android taskbar");
+    expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
     expect(el.textContent).toContain("Restore phone home screen after Flex");
     expect(sw("Restore phone home screen after Flex").getAttribute("aria-checked")).toBe("true");
     await act(async () => sw("Restore phone home screen after Flex").click());
@@ -164,11 +165,12 @@ describe("PhoneMirroringSection", () => {
     expect(useAppStore.getState().modeDefaults.mirror.flexHome).toBe("anyflex");
     expect(el.textContent).toContain("Hide Android taskbar");
     expect(el.textContent).toMatch(/for the phone's own home/i);
+    expect(el.textContent).not.toContain("Used when Flex opens on the phone's own home.");
     await act(async () => sw("Hide Android taskbar").click());
     expect(useAppStore.getState().modeDefaults.flex.hideVirtualTaskbar).toBe(true);
 
     await act(async () => radio("AnyFlex").click());
-    expect(el.textContent).not.toContain("Hide Android taskbar");
+    expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
     await act(async () => tab("High fidelity").click());
     expect(el.textContent).not.toContain("Virtual display size");
     expect(el.textContent).not.toContain("Flex home");

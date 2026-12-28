@@ -79,11 +79,7 @@ class FlexActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         super.onCreate(savedInstanceState)
 
-        // Never sit on the phone's own display.
-        if (currentDisplayId() == Display.DEFAULT_DISPLAY) {
-            finish()
-            return
-        }
+        if (finishOnDefaultDisplay()) return
 
         window.isNavigationBarContrastEnforced = false
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
@@ -145,6 +141,7 @@ class FlexActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (finishOnDefaultDisplay()) return
         configVersion++
         reloadApps()
     }
@@ -167,6 +164,7 @@ class FlexActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (finishOnDefaultDisplay()) return
         configVersion++
     }
 
@@ -284,6 +282,13 @@ class FlexActivity : ComponentActivity() {
             }
             apps = loaded
         }
+    }
+
+    /** AnyFlex never sits on the phone's own display, also not after the system moved it there. */
+    private fun finishOnDefaultDisplay(): Boolean {
+        if (currentDisplayId() != Display.DEFAULT_DISPLAY) return false
+        finish()
+        return true
     }
 
     @Suppress("DEPRECATION")
