@@ -91,3 +91,14 @@ The first picture came 1.2 to 1.7 s after the start command. Until then the wind
 - Name **AnyFlex**, opened only for Flex: decided 2026-12-27.
 - The look is the **desktop** (§3): decided 2026-12-27.
 - Built for v2: decided 2026-12-28. The taskbar switch is hidden while AnyFlex is the home; the phone's own home stays available as a setting of Flex, with AnyFlex as the default.
+
+## 7. Lock, Home and portrait-only apps
+
+Measured on a real phone with Android 16.
+
+### Keep Flex on
+
+- The Flex display has its own power group. After the phone's Power button Android powers that group off, and a wake brings back only the phone's own group; only a new session brings the Flex display back.
+- **Keep Flex on when the phone is locked** (`keepFlexOn`, default on, also for older settings files) adds `--keep-active` to Flex sessions only. The phone's screen can be off; anyone at this PC can go on using the open Flex window; it uses more battery.
+- When the display reads `state OFF` twice while the phone is awake and unlocked (setting off, older Android), the session restarts in place: once per wake, with the existing back-off. A display that stays on for 30 s ends the back-off.
+- A still picture gives no frames, so a display kept on is not restarted for `0 fps` after a lock: only when every reading since the lock said `state ON`, one of them taken while the phone was locked. Any reading that was OFF, unreadable or missing keeps the restart.

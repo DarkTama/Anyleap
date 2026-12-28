@@ -82,6 +82,7 @@ export const REGISTRY: SettingEntry[] = [
     "Resets the phone's home screen layout when Flex ends so icons return to normal size.",
     ["flex", "launcher", "home", "icon", "density", "restore"],
   ),
+  e("M-19c", "phone", "Keep Flex on when the phone is locked", "The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery.", ["flex", "lock", "screen off", "battery", "black"]),
   e("M-20", "phone", "Keep phone aspect ratio", "Off: the window can be resized to any shape.", ["resize", "lock"]),
   e("M-20b", "phone", "Picture fit", "Letterbox keeps proportions. Stretched fills the window.", ["letterbox", "unscaled", "stretched"]),
   e("M-21", "phone", "Scroll style", "Smooth scrolls like a normal page. Paged turns each wheel notch into a swipe, for short-video feeds.", ["scroll", "wheel", "smooth", "paged", "reading", "short videos"]),

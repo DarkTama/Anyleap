@@ -277,6 +277,8 @@ pub struct CoreSettings {
     pub restore_launcher_after_flex: bool,
     #[serde(default = "default_true")]
     pub keep_mirror_on_power_press: bool,
+    #[serde(default = "default_true")]
+    pub keep_flex_on: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -578,6 +580,10 @@ fn build_scrcpy_args_for_home(
     probe: Option<ComponentProbe>,
 ) -> Vec<String> {
     let mut a = build_scrcpy_args(serial, s);
+    // Flex sessions only: the display stays on while the phone is locked.
+    if s.flex_display && s.keep_flex_on {
+        a.push("--keep-active".into());
+    }
     let anyflex = s.flex_display
         && s.flex_home == FlexHome::Anyflex
         && probe == Some(ComponentProbe::Present);
@@ -4042,6 +4048,7 @@ other _weird._tcp 10.0.0.6:1234\n";
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         }
     }
 
@@ -4095,6 +4102,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
     fn anyflex_arguments_need_the_component_and_keep_today_otherwise() {
         let mut flex = base_settings();
         flex.flex_display = true;
+        flex.keep_flex_on = false; // covered by its own test
         flex.flex_home = FlexHome::Anyflex;
 
         let present = build_scrcpy_args_for_home("SER", &flex, Some(ComponentProbe::Present));
@@ -4120,6 +4128,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         // Phone's own home: exactly today's arguments, also with the taskbar flag.
         let mut phone = base_settings();
         phone.flex_display = true;
+        phone.keep_flex_on = false; // covered by its own test
         phone.flex_home = FlexHome::Phone;
         assert_eq!(
             build_scrcpy_args_for_home("SER", &phone, Some(ComponentProbe::Present)),
@@ -6227,6 +6236,7 @@ mod spec20_tests {
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -6261,6 +6271,7 @@ mod spec20_tests {
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));
@@ -6949,5 +6960,35 @@ mod reconnect_loop_tests {
         let (result, steps) = run(1, &[1, 2], &[], &answers, Duration::ZERO).await;
         assert_eq!(result.status, "needs_repair");
         assert_eq!(steps, ["connect 1"]);
+    }
+
+    #[test]
+    fn keep_flex_on_adds_keep_active_to_flex_sessions_only() {
+        let json = r#"{"maxSize":0,"videoBitRate":0,"maxFps":0,"videoCodec":"h264",
+            "stayAwake":false,"turnScreenOff":false,"fullscreen":false,"showTouches":false,
+            "noAudio":true,"noControl":false,"noKeyboardIme":false,"flexDisplay":true,
+            "flexDisplaySize":"","noWindowAspectRatioLock":false,"renderFit":""}"#;
+        let mut s: CoreSettings = serde_json::from_str(json).unwrap();
+        assert!(s.keep_flex_on, "old settings files default to on");
+        let launched = |s: &CoreSettings| build_scrcpy_args_for_home("S1", s, None);
+        let count = |a: &[String]| a.iter().filter(|x| *x == "--keep-active").count();
+
+        assert_eq!(count(&launched(&s)), 1);
+        // App windows keep today's arguments.
+        assert_eq!(count(&build_app_window_args("S1", &s, "a.b", "P")), 0);
+        let on = launched(&s);
+        s.keep_flex_on = false;
+        let off = launched(&s);
+        assert_eq!(off, build_scrcpy_args("S1", &s));
+        assert_eq!(
+            off,
+            on.into_iter()
+                .filter(|a| a != "--keep-active")
+                .collect::<Vec<_>>()
+        );
+        // Mirror sessions never get it.
+        s.keep_flex_on = true;
+        s.flex_display = false;
+        assert_eq!(count(&launched(&s)), 0);
     }
 }

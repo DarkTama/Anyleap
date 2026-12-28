@@ -146,6 +146,12 @@ function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
           />
         )}
         <Toggle
+          title="Keep Flex on when the phone is locked"
+          hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."
+          checked={flex.keepFlexOn ?? true}
+          onChange={(v) => editMode("flex", { keepFlexOn: v })}
+        />
+        <Toggle
           title="Turn phone screen off"
           hint="Saves battery and protects the display."
           checked={flex.turnScreenOff}

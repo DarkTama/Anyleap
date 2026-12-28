@@ -130,6 +130,7 @@ export interface CoreSettings {
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
   wakeOnSecure?: boolean;
   restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
+  keepFlexOn?: boolean; // Flex display stays on while the phone is locked
   keepMirrorOnPowerPress?: boolean; // Mirror mode: wake + screen-off when phone power is pressed
 }
 
@@ -169,6 +170,7 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   secureDetection: true,
   wakeOnSecure: true,
   restoreLauncherAfterFlex: true,
+  keepFlexOn: true,
   keepMirrorOnPowerPress: true,
 };
 

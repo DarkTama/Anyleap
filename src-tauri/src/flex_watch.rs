@@ -8,6 +8,10 @@
 //! power/keyguard probes so stalled Flex sessions restart in place once per
 //! sleep/lock -> awake+unlocked transition, never restarting on static screens
 //! and applying exponential back-off across repeated wake stalls.
+//!
+//! A display that reads `state OFF` twice while the phone is awake and unlocked
+//! is restarted too, without needing to have seen the sleep or any frame. A
+//! display that read ON all through the lock is not restarted for `0 fps`.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +33,10 @@ pub const HEALTHY_FRAMES_TO_RESET_BACKOFF: u32 = 3;
 /// Poll cadence for phone power/keyguard state while a Flex session is active.
 pub const SCREEN_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const POWER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive `state OFF` readings of the Flex display before a restart.
+const DISPLAY_OFF_READS: u32 = 2;
+/// A display that stayed on this long ends the restart back-off.
+const DISPLAY_ON_RESETS_BACKOFF_MS: u64 = 30_000;
 
 pub(crate) const POWER_PROBE_SCRIPT: &str = concat!(
     "dumpsys power | grep -E 'mWakefulness=|Display Power: state='; ",
@@ -65,10 +73,34 @@ pub enum FpsWatchEvent {
     FpsSample(u32),
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct BackoffRecord {
     consecutive_restarts: u32,
     last_restart_ms: Option<u64>,
+    dark: DisplayOff,
+}
+
+/// A Flex display that stays off. Kept per serial because a restart makes a new
+/// session, and "once per wake" has to outlive it.
+#[derive(Debug, Clone, Default)]
+struct DisplayOff {
+    session_id: String,
+    off_reads: u32,
+    on_since_ms: Option<u64>,
+    restarted: bool,
+    /// Running totals for the frame detector: `state ON`, and OFF or unreadable.
+    on_total: u64,
+    bad_total: u64,
+}
+
+impl DisplayOff {
+    fn follow(&mut self, session_id: &str) {
+        if self.session_id != session_id {
+            self.session_id = session_id.to_string();
+            self.off_reads = 0;
+            self.on_since_ms = None;
+        }
+    }
 }
 
 static BACKOFF_STATE: OnceLock<Mutex<HashMap<String, BackoffRecord>>> = OnceLock::new();
@@ -88,8 +120,10 @@ pub fn get_backoff_for_serial(serial: &str) -> (u32, Option<u64>) {
     backoff_map()
         .lock()
         .ok()
-        .and_then(|m| m.get(serial).copied())
-        .map(|r| (r.consecutive_restarts, r.last_restart_ms))
+        .and_then(|m| {
+            m.get(serial)
+                .map(|r| (r.consecutive_restarts, r.last_restart_ms))
+        })
         .unwrap_or((0, None))
 }
 
@@ -103,9 +137,14 @@ pub fn record_restart_for_serial(serial: &str, at_ms: u64) -> u32 {
     1
 }
 
+/// Ends the back-off. The dark-display state stays: a process exiting during a
+/// restart must not allow a second restart in the same wake.
 pub fn reset_backoff_for_serial(serial: &str) {
     if let Ok(mut map) = backoff_map().lock() {
-        map.remove(serial);
+        if let Some(record) = map.get_mut(serial) {
+            record.consecutive_restarts = 0;
+            record.last_restart_ms = None;
+        }
     }
 }
 
@@ -212,6 +251,14 @@ pub struct FlexStallDetector {
     pub consecutive_nonzero_fps: u32,
     pub consecutive_restarts: u32,
     pub last_restart_ms: Option<u64>,
+    /// Display reading totals already seen.
+    seen_on: u64,
+    seen_bad: u64,
+    /// Since the phone was last awake and unused: an ON read waiting for a probe
+    /// that still says asleep, one confirmed so, and any read that was not ON.
+    on_pending: bool,
+    on_while_asleep: bool,
+    read_not_on: bool,
 }
 
 impl FlexStallDetector {
@@ -224,6 +271,11 @@ impl FlexStallDetector {
             consecutive_nonzero_fps: 0,
             consecutive_restarts,
             last_restart_ms,
+            seen_on: 0,
+            seen_bad: 0,
+            on_pending: false,
+            on_while_asleep: false,
+            read_not_on: false,
         }
     }
 
@@ -233,6 +285,19 @@ impl FlexStallDetector {
 
     /// Update the phone power state and re-evaluate whether a stall restart should fire.
     pub fn on_power_state(&mut self, next: PhonePowerState, now_ms: u64) -> StallDecision {
+        let asleep = |p| matches!(p, PhonePowerState::Asleep | PhonePowerState::Locked);
+        if asleep(next) {
+            // Read between two probes that both say asleep: read while asleep.
+            if asleep(self.power) {
+                self.on_while_asleep |= self.on_pending;
+            } else {
+                self.on_pending = false;
+            }
+        } else if !self.saw_sleep_or_lock {
+            self.on_pending = false;
+            self.on_while_asleep = false;
+            self.read_not_on = false;
+        }
         self.power = next;
         match next {
             PhonePowerState::Asleep | PhonePowerState::Locked => {
@@ -277,6 +342,21 @@ impl FlexStallDetector {
         }
     }
 
+    /// Running totals of the display readings: `state ON`, and OFF or unreadable.
+    pub fn on_display_reads(&mut self, on_total: u64, bad_total: u64) {
+        if on_total > self.seen_on
+            && matches!(
+                self.power,
+                PhonePowerState::Asleep | PhonePowerState::Locked
+            )
+        {
+            self.on_pending = true;
+        }
+        self.read_not_on |= bad_total > self.seen_bad;
+        self.seen_on = on_total;
+        self.seen_bad = bad_total;
+    }
+
     fn evaluate(&mut self, now_ms: u64) -> StallDecision {
         if !self.fps_started
             || self.power != PhonePowerState::Active
@@ -294,8 +374,92 @@ impl FlexStallDetector {
         // Consume the wake cycle so at most one automatic restart fires per wake transition.
         self.saw_sleep_or_lock = false;
         self.active_zero_fps = 0;
+        // A display that stayed on all along is only showing a still picture.
+        if self.on_while_asleep && !self.read_not_on {
+            return StallDecision::KeepAlive;
+        }
         StallDecision::RestartInPlace
     }
+}
+
+/// The Flex window itself, not an app window on a display of its own.
+pub fn is_flex_session(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--flex-display")
+        && !args.iter().any(|a| a.starts_with("--start-app="))
+}
+
+/// Readings so far for this phone: `state ON`, and OFF or unreadable.
+pub fn display_read_totals(serial: &str) -> (u64, u64) {
+    backoff_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(serial).map(|r| (r.dark.on_total, r.dark.bad_total)))
+        .unwrap_or((0, 0))
+}
+
+/// One `dumpsys display` reading of a Flex session's display. `None` = it could
+/// not be read.
+pub fn note_display_state(serial: &str, session_id: &str, on: Option<bool>, now_ms: u64) {
+    let Ok(mut map) = backoff_map().lock() else {
+        return;
+    };
+    let record = map.entry(serial.to_string()).or_default();
+    record.dark.follow(session_id);
+    if on != Some(true) {
+        record.dark.bad_total += 1;
+        record.dark.on_since_ms = None;
+        // An unreadable reading breaks the row of OFF readings.
+        record.dark.off_reads = match on {
+            Some(_) => record.dark.off_reads.saturating_add(1),
+            None => 0,
+        };
+        return;
+    }
+    record.dark.on_total += 1;
+    record.dark.off_reads = 0;
+    record.dark.restarted = false;
+    let since = *record.dark.on_since_ms.get_or_insert(now_ms);
+    if now_ms.saturating_sub(since) >= DISPLAY_ON_RESETS_BACKOFF_MS {
+        record.consecutive_restarts = 0;
+        record.last_restart_ms = None;
+    }
+}
+
+/// Right after a power probe: whether a display that stayed off needs a restart.
+/// A `true` answer is already counted as a restart.
+pub fn take_display_off_restart(
+    serial: &str,
+    session_id: &str,
+    power: PhonePowerState,
+    now_ms: u64,
+) -> bool {
+    let Ok(mut map) = backoff_map().lock() else {
+        return false;
+    };
+    let record = map.entry(serial.to_string()).or_default();
+    if power != PhonePowerState::Active {
+        record.dark.off_reads = 0;
+        if power != PhonePowerState::Unknown {
+            record.dark.restarted = false;
+        }
+        return false;
+    }
+    let cooldown_ms = restart_backoff_secs(record.consecutive_restarts).saturating_mul(1000);
+    let cooling = record
+        .last_restart_ms
+        .is_some_and(|last| now_ms.saturating_sub(last) < cooldown_ms);
+    if record.dark.session_id != session_id
+        || record.dark.off_reads < DISPLAY_OFF_READS
+        || record.dark.restarted
+        || cooling
+    {
+        return false;
+    }
+    record.dark.off_reads = 0;
+    record.dark.restarted = true;
+    record.consecutive_restarts = record.consecutive_restarts.saturating_add(1);
+    record.last_restart_ms = Some(now_ms);
+    true
 }
 
 async fn query_phone_power_state(
@@ -353,6 +517,8 @@ pub fn spawn_flex_watcher(
                         break;
                     };
                     let ts = now_ms();
+                    let (on, bad) = display_read_totals(&serial);
+                    detector.on_display_reads(on, bad);
                     let decision = match ev {
                         FpsWatchEvent::FpsCounterStarted => {
                             detector.on_fps_started();
@@ -384,8 +550,18 @@ pub fn spawn_flex_watcher(
                         break;
                     }
                     let ts = now_ms();
-                    if detector.on_power_state(power, ts) == StallDecision::RestartInPlace {
+                    // Readings so far were taken under the previous power state.
+                    let (on, bad) = display_read_totals(&serial);
+                    detector.on_display_reads(on, bad);
+                    // A long stretch with the display on may have ended the back-off.
+                    (detector.consecutive_restarts, detector.last_restart_ms) =
+                        get_backoff_for_serial(&serial);
+                    let stalled =
+                        detector.on_power_state(power, ts) == StallDecision::RestartInPlace;
+                    if stalled {
                         record_restart_for_serial(&serial, ts);
+                    }
+                    if stalled || take_display_off_restart(&serial, &session_id, power, ts) {
                         let _ = crate::commands::restart_flex_session_in_place(&app, &session_id).await;
                         break;
                     }
@@ -400,6 +576,268 @@ pub fn spawn_flex_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock and unlock with a still picture; `reads` are the display readings
+    /// (`true` = ON) taken while the phone was locked.
+    fn locked_then_still(reads: &[bool]) -> (FlexStallDetector, StallDecision) {
+        let mut d = FlexStallDetector::new(0, None);
+        d.on_fps_started();
+        d.on_power_state(PhonePowerState::Active, 1_000);
+        let (mut on, mut bad) = (0, 0);
+        d.on_power_state(PhonePowerState::Locked, 4_000);
+        for &lit in reads {
+            if lit {
+                on += 1;
+            } else {
+                bad += 1;
+            }
+            d.on_display_reads(on, bad);
+        }
+        d.on_power_state(PhonePowerState::Locked, 7_000);
+        d.on_power_state(PhonePowerState::Active, 10_000);
+        // ON again after the wake.
+        d.on_display_reads(on + 1, bad);
+        d.on_fps_sample(0, 11_000);
+        d.on_fps_sample(0, 12_000);
+        let last = d.on_fps_sample(0, 13_000).0;
+        (d, last)
+    }
+
+    #[test]
+    fn a_display_on_throughout_the_lock_is_not_restarted_for_a_still_picture() {
+        let (mut d, decision) = locked_then_still(&[true, true]);
+        assert_eq!(decision, StallDecision::KeepAlive);
+        assert!(!d.saw_sleep_or_lock, "it must not fire later either");
+        d.on_display_reads(3, 1);
+        assert_eq!(d.on_fps_sample(0, 14_000).0, StallDecision::KeepAlive);
+    }
+
+    #[test]
+    fn a_display_read_off_or_unreadable_keeps_the_frame_restart() {
+        for reads in [&[false, true][..], &[true, false, true][..]] {
+            assert_eq!(locked_then_still(reads).1, StallDecision::RestartInPlace);
+        }
+    }
+
+    #[test]
+    fn a_lock_without_any_display_read_restarts_as_before() {
+        assert_eq!(locked_then_still(&[]).1, StallDecision::RestartInPlace);
+    }
+
+    #[test]
+    fn readings_are_counted_as_on_or_not() {
+        let s = "read-totals";
+        note_display_state(s, "a", Some(true), 1_000);
+        note_display_state(s, "a", Some(false), 2_000);
+        note_display_state(s, "a", None, 3_000);
+        assert_eq!(display_read_totals(s), (1, 2));
+    }
+
+    #[test]
+    fn an_unreadable_reading_breaks_the_row_of_off_readings() {
+        let s = "off-gap";
+        note_display_state(s, "a", Some(false), 1_000);
+        note_display_state(s, "a", None, 2_500);
+        note_display_state(s, "a", Some(false), 4_000);
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            5_000
+        ));
+    }
+
+    fn off_twice(serial: &str, session: &str, at: u64) {
+        note_display_state(serial, session, Some(false), at);
+        note_display_state(serial, session, Some(false), at + 1_500);
+    }
+
+    #[test]
+    fn a_display_left_off_restarts_once_even_without_a_seen_lock() {
+        let s = "off-no-lock";
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            1_000
+        ));
+        note_display_state(s, "a", Some(false), 2_000);
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            2_500
+        ));
+        note_display_state(s, "a", Some(false), 3_500);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            4_000
+        ));
+        // The new session's display is off too: one restart per wake.
+        off_twice(s, "b", 100_000);
+        assert!(!take_display_off_restart(
+            s,
+            "b",
+            PhonePowerState::Active,
+            102_000
+        ));
+        // A new wake allows one more.
+        assert!(!take_display_off_restart(
+            s,
+            "b",
+            PhonePowerState::Locked,
+            103_000
+        ));
+        off_twice(s, "b", 104_000);
+        assert!(take_display_off_restart(
+            s,
+            "b",
+            PhonePowerState::Active,
+            106_000
+        ));
+    }
+
+    #[test]
+    fn a_frame_after_the_wake_does_not_hide_the_dark_display() {
+        let s = "off-after-frame";
+        let mut frames = FlexStallDetector::new(0, None);
+        frames.on_power_state(PhonePowerState::Asleep, 1_000);
+        frames.on_power_state(PhonePowerState::Active, 2_000);
+        frames.on_fps_sample(30, 2_500);
+        assert!(!frames.saw_sleep_or_lock);
+        off_twice(s, "a", 3_000);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            5_000
+        ));
+    }
+
+    #[test]
+    fn a_display_on_for_30s_resets_the_back_off() {
+        let s = "off-backoff";
+        off_twice(s, "a", 1_000);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            3_000
+        ));
+        // A still picture gives no frames: only the display state can tell.
+        note_display_state(s, "b", Some(true), 4_000);
+        note_display_state(s, "b", Some(true), 33_999);
+        assert_eq!(get_backoff_for_serial(s).0, 1);
+        note_display_state(s, "b", Some(true), 34_000);
+        assert_eq!(get_backoff_for_serial(s), (0, None));
+    }
+
+    #[test]
+    fn a_dark_display_waits_for_the_back_off() {
+        let s = "off-waits";
+        record_restart_for_serial(s, 1_000);
+        off_twice(s, "a", 2_000);
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            5_000
+        ));
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            11_000
+        ));
+    }
+
+    #[test]
+    fn a_fresh_locked_probe_stops_a_restart_after_two_off_reads() {
+        let s = "off-locking";
+        off_twice(s, "a", 1_000);
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Locked,
+            3_000
+        ));
+        // Those reads belong to the lock: two new ones are needed.
+        assert!(!take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            4_000
+        ));
+        off_twice(s, "a", 5_000);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            7_000
+        ));
+    }
+
+    #[test]
+    fn a_back_off_reset_does_not_forget_the_restart_of_this_wake() {
+        let s = "off-reset";
+        off_twice(s, "a", 1_000);
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            3_000
+        ));
+        // The old process exiting resets the back-off.
+        reset_backoff_for_serial(s);
+        assert_eq!(get_backoff_for_serial(s), (0, None));
+        off_twice(s, "b", 4_000);
+        assert!(!take_display_off_restart(
+            s,
+            "b",
+            PhonePowerState::Active,
+            6_000
+        ));
+    }
+
+    #[test]
+    fn another_window_of_the_phone_does_not_disturb_a_dark_display() {
+        let s = "off-two-windows";
+        note_display_state(s, "a", Some(false), 1_000);
+        // An app window's watcher probes between the two readings.
+        assert!(!take_display_off_restart(
+            s,
+            "other",
+            PhonePowerState::Active,
+            1_100
+        ));
+        note_display_state(s, "a", Some(false), 2_500);
+        assert!(!take_display_off_restart(
+            s,
+            "other",
+            PhonePowerState::Active,
+            2_600
+        ));
+        assert!(take_display_off_restart(
+            s,
+            "a",
+            PhonePowerState::Active,
+            3_000
+        ));
+    }
+
+    #[test]
+    fn only_the_flex_session_itself_is_watched_for_a_dark_display() {
+        let args = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(is_flex_session(&args(&["--new-display", "--flex-display"])));
+        assert!(!is_flex_session(&args(&["--new-display"])));
+        assert!(!is_flex_session(&args(&[
+            "--new-display",
+            "--flex-display",
+            "--start-app=a.b"
+        ])));
+    }
 
     #[test]
     fn parses_scrcpy_print_fps_lines() {

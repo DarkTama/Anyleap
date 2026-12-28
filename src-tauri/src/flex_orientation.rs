@@ -193,6 +193,32 @@ pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
     listed.then(String::new)
 }
 
+/// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.
+pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> {
+    let mut base = None;
+    for line in dumpsys.lines() {
+        let Some((info, is_override)) = parse_display_info_line(line) else {
+            continue;
+        };
+        if info.display_id != display_id {
+            continue;
+        }
+        let on = line.split_once(", state ").and_then(|(_, rest)| {
+            match rest.split([',', '}']).next().unwrap_or("").trim() {
+                "ON" => Some(true),
+                "OFF" => Some(false),
+                _ => None,
+            }
+        });
+        // The override line is the live one.
+        if is_override {
+            return on;
+        }
+        base = base.or(on);
+    }
+    base
+}
+
 /// Consecutive matching reads required before acting on follow/mismatch.
 pub const REQUIRED_ORIENTATION_READS: u32 = 2;
 /// Cooldown after an automatic follow window swap (ms).
@@ -1128,6 +1154,20 @@ Display #9 (activities from top to bottom):\n";
         assert_eq!(parse_top_app(dump, 9).as_deref(), Some(""));
         assert_eq!(parse_top_app(dump, 3), None);
         assert_eq!(parse_top_app("", 7), None);
+    }
+
+    #[test]
+    fn display_state_is_read_for_the_asked_scrcpy_display_only() {
+        let dump = r#"
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state ON, committedState ON, real 1280 x 720, rotation 0}
+    mOverrideDisplayInfo=DisplayInfo{"scrcpy", displayId 42, state OFF, committedState ON, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 43, state ON, committedState OFF, real 1280 x 720, rotation 0}
+    mBaseDisplayInfo=DisplayInfo{"scrcpy", displayId 44, state DOZE, real 1280 x 720, rotation 0}
+"#;
+        assert_eq!(parse_virtual_display_on(dump, 42), Some(false));
+        assert_eq!(parse_virtual_display_on(dump, 43), Some(true));
+        assert_eq!(parse_virtual_display_on(dump, 44), None);
+        assert_eq!(parse_virtual_display_on(dump, 9), None);
     }
 
     #[test]

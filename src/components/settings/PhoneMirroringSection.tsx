@@ -588,6 +588,12 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         />
       )}
       <SwitchRow
+        label="Keep Flex on when the phone is locked"
+        hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."
+        checked={s.keepFlexOn ?? true}
+        onChange={(v) => editMode("flex", { keepFlexOn: v })}
+      />
+      <SwitchRow
         label="Restore phone home screen after Flex"
         hint="Resets the phone's home screen layout when Flex ends so icons return to normal size."
         checked={s.restoreLauncherAfterFlex ?? true}
