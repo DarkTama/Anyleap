@@ -1,0 +1,63 @@
+package dev.anyleap.companion.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HelperPageTest {
+    private fun page(state: HelperState, leftover: Boolean = true, canNotify: Boolean = true) =
+        helperPage(state, leftover, canNotify)
+
+    private fun actions(page: HelperPage) = page.action to page.other
+
+    private fun failed(reason: Reason) = HelperState.Failed(reason)
+
+    @Test
+    fun every_state_and_reason_has_its_own_text() {
+        val pages = Reason.entries.map { page(failed(it)) } + Step.entries.map { page(HelperState.Working(it)) } +
+            listOf(HelperState.Unsupported, HelperState.WaitingForCode, HelperState.Ready).map { page(it) } +
+            page(HelperState.Off, leftover = false) + page(HelperState.Off, leftover = true)
+        assertTrue(pages.all { it.status.isNotBlank() })
+        assertEquals(pages.size, pages.map { it.status }.toSet().size)
+    }
+
+    @Test
+    fun each_state_has_one_next_action() {
+        assertEquals(null to null, actions(page(HelperState.Unsupported)))
+        assertEquals(HelperAction.SetUp to null, actions(page(HelperState.Off, leftover = false)))
+        assertEquals(HelperAction.SetUpAgain to HelperAction.TurnOff, actions(page(HelperState.Off, leftover = true)))
+        assertEquals(HelperAction.DeveloperOptions to HelperAction.TurnOff, actions(page(HelperState.WaitingForCode)))
+        for (step in listOf(Step.Pairing, Step.Finding, Step.Starting)) {
+            assertEquals(HelperAction.TurnOff to null, actions(page(HelperState.Working(step))))
+        }
+        assertEquals(null to null, actions(page(HelperState.Working(Step.TurningOff))))
+        assertEquals(HelperAction.TurnOff to null, actions(page(HelperState.Ready)))
+    }
+
+    @Test
+    fun each_failure_has_its_next_action() {
+        for (reason in Reason.entries - Reason.NotifyBlocked - Reason.NotTurnedOff) {
+            assertEquals(HelperAction.TryAgain to HelperAction.TurnOff, actions(page(failed(reason))))
+        }
+        assertEquals(HelperAction.SetUpAgain to HelperAction.TurnOff, actions(page(failed(Reason.NotTurnedOff), leftover = false)))
+    }
+
+    @Test
+    fun blocked_notifications_are_asked_for_until_they_are_allowed() {
+        val blocked = failed(Reason.NotifyBlocked)
+        assertEquals(HelperAction.AllowNotifications to null, actions(page(blocked, leftover = false, canNotify = false)))
+        assertEquals(HelperAction.AllowNotifications to HelperAction.TurnOff, actions(page(blocked, canNotify = false)))
+        assertEquals(HelperAction.SetUp to null, actions(page(blocked, leftover = false, canNotify = true)))
+    }
+
+    @Test
+    fun nothing_promises_what_this_version_cannot_do() {
+        assertTrue("cannot show or control" in page(HelperState.Ready).status)
+        assertTrue("restarts" in page(HelperState.Ready).status)
+    }
+
+    @Test
+    fun not_turned_off_says_how_to_finish_without_a_computer() {
+        assertTrue("set up again, then tap Turn off" in page(failed(Reason.NotTurnedOff)).status)
+    }
+}
