@@ -28,13 +28,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dev.anyleap.companion.CompanionApp
-import dev.anyleap.companion.data.Direction
 import dev.anyleap.companion.data.FlexApp
 import dev.anyleap.companion.data.FlexInput
+import dev.anyleap.companion.data.FlexKeyAction
+import dev.anyleap.companion.data.FlexKeyCode
 import dev.anyleap.companion.data.FlexState
 import dev.anyleap.companion.data.favouriteApps
 import dev.anyleap.companion.data.isSheetVisible
 import dev.anyleap.companion.data.on
+import dev.anyleap.companion.data.routeKey
 import dev.anyleap.companion.data.sortApps
 import dev.anyleap.companion.platform.launcherEntries
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
@@ -172,57 +174,59 @@ class FlexActivity : ComponentActivity() {
         applyInput(FlexInput.Back)
     }
 
-    /** Handles typing, Backspace, Enter, Escape, and arrows directly so focus never swallows keys. */
+    /**
+     * Routes typing, Backspace, Enter, Escape, and arrows directly so focus never swallows typing,
+     * while Tab hands Enter and Space to the focused control until the next typing or arrow key.
+     */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         @Suppress("DEPRECATION")
-        if (event.action == KeyEvent.ACTION_MULTIPLE) {
-            val chars = event.characters.orEmpty()
-            if (chars.isNotEmpty()) {
-                applyInput(
-                    FlexInput.Text(
-                        chars,
-                        ctrl = event.isCtrlPressed,
-                        alt = event.isAltPressed,
-                        meta = event.isMetaPressed,
-                    ),
-                )
-                return true
-            }
-            return super.dispatchKeyEvent(event)
-        }
-
-        val mapped: Pair<FlexInput, Boolean>? = when (event.keyCode) {
-            KeyEvent.KEYCODE_ESCAPE -> FlexInput.Escape to false
-            KeyEvent.KEYCODE_DEL -> FlexInput.Backspace to true
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> FlexInput.Enter to false
-            KeyEvent.KEYCODE_DPAD_LEFT -> FlexInput.Arrow(Direction.Left) to true
-            KeyEvent.KEYCODE_DPAD_RIGHT -> FlexInput.Arrow(Direction.Right) to true
-            KeyEvent.KEYCODE_DPAD_UP -> FlexInput.Arrow(Direction.Up) to true
-            KeyEvent.KEYCODE_DPAD_DOWN -> FlexInput.Arrow(Direction.Down) to true
-            else -> null
-        }
-        if (mapped != null) {
-            val (input, allowRepeat) = mapped
-            if (event.action == KeyEvent.ACTION_DOWN && (allowRepeat || event.repeatCount == 0)) {
-                applyInput(input)
-            }
-            return true
-        }
-
-        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-            return super.dispatchKeyEvent(event)
-        }
-
-        if (!event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+        val isMultiple = event.action == KeyEvent.ACTION_MULTIPLE
+        val text = if (isMultiple) {
+            @Suppress("DEPRECATION")
+            event.characters.orEmpty()
+        } else {
             val cp = event.getUnicodeChar(event.metaState)
-            if (cp >= 32 && cp != 0x7F && !Character.isISOControl(cp)) {
+            if (cp >= 32 && cp != 0x7F && !Character.isISOControl(cp)) String(Character.toChars(cp)) else ""
+        }
+        val key = when {
+            isMultiple && text == " " -> FlexKeyCode.Space
+            isMultiple -> FlexKeyCode.Other
+            event.keyCode == KeyEvent.KEYCODE_TAB -> FlexKeyCode.Tab
+            event.keyCode == KeyEvent.KEYCODE_ESCAPE -> FlexKeyCode.Escape
+            event.keyCode == KeyEvent.KEYCODE_BACK -> FlexKeyCode.Back
+            event.keyCode == KeyEvent.KEYCODE_DEL -> FlexKeyCode.Backspace
+            event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> FlexKeyCode.Enter
+            event.keyCode == KeyEvent.KEYCODE_SPACE -> FlexKeyCode.Space
+            event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> FlexKeyCode.Left
+            event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> FlexKeyCode.Right
+            event.keyCode == KeyEvent.KEYCODE_DPAD_UP -> FlexKeyCode.Up
+            event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> FlexKeyCode.Down
+            else -> FlexKeyCode.Other
+        }
+        val action = routeKey(
+            key = key,
+            text = text,
+            tabFocus = state.tabFocus,
+            ctrl = event.isCtrlPressed,
+            alt = event.isAltPressed,
+            meta = event.isMetaPressed,
+        )
+        return when (action) {
+            FlexKeyAction.PassThrough -> super.dispatchKeyEvent(event)
+            is FlexKeyAction.PassAndHandle -> {
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    applyInput(FlexInput.Text(String(Character.toChars(cp))))
+                    applyInput(action.input)
                 }
-                return true
+                super.dispatchKeyEvent(event)
+            }
+            is FlexKeyAction.Handle -> {
+                val allowRepeat = action.input != FlexInput.Enter && action.input != FlexInput.Escape
+                if ((event.action == KeyEvent.ACTION_DOWN || isMultiple) && (allowRepeat || event.repeatCount == 0)) {
+                    applyInput(action.input)
+                }
+                true
             }
         }
-        return super.dispatchKeyEvent(event)
     }
 
     private fun applyInput(input: FlexInput) {

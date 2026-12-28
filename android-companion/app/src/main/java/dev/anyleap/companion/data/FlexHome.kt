@@ -11,9 +11,26 @@ data class FlexState(
     val query: String = "",
     val sheetOpen: Boolean = false,
     val selected: String? = null,
+    val tabFocus: Boolean = false,
 )
 
 enum class Direction { Left, Right, Up, Down }
+
+enum class FlexKeyCode {
+    Tab, Escape, Back, Backspace, Enter, Space,
+    Left, Right, Up, Down, Other,
+}
+
+sealed interface FlexKeyAction {
+    /** Pass the event through to Compose/Android (shortcuts, Back, or Enter/Space on a focused control). */
+    data object PassThrough : FlexKeyAction
+
+    /** Consume the event and apply [input] to [FlexState.on]. */
+    data class Handle(val input: FlexInput) : FlexKeyAction
+
+    /** Apply [input] on key-down and still pass the event through so focus moves. */
+    data class PassAndHandle(val input: FlexInput) : FlexKeyAction
+}
 
 sealed interface FlexInput {
     data class Text(
@@ -27,6 +44,7 @@ sealed interface FlexInput {
     data object Escape : FlexInput
     data object Back : FlexInput
     data object Enter : FlexInput
+    data object Tab : FlexInput
     data class Arrow(val direction: Direction) : FlexInput
     data object DismissSheet : FlexInput
     data object ToggleSheet : FlexInput
@@ -109,6 +127,39 @@ private fun isPrintable(text: String): Boolean {
 }
 
 /**
+ * Routes a keyboard event based on whether Tab focus traversal is active.
+ * After Tab (or Shift+Tab), Enter and Space go to the focused control; typing or arrows take them back.
+ */
+fun routeKey(
+    key: FlexKeyCode,
+    text: String,
+    tabFocus: Boolean,
+    ctrl: Boolean = false,
+    alt: Boolean = false,
+    meta: Boolean = false,
+): FlexKeyAction {
+    val hasModifier = ctrl || alt || meta
+    return when (key) {
+        FlexKeyCode.Tab -> if (hasModifier) FlexKeyAction.PassThrough else FlexKeyAction.PassAndHandle(FlexInput.Tab)
+        FlexKeyCode.Enter -> if (tabFocus) FlexKeyAction.PassThrough else FlexKeyAction.Handle(FlexInput.Enter)
+        FlexKeyCode.Space -> if (hasModifier || tabFocus) FlexKeyAction.PassThrough else FlexKeyAction.Handle(FlexInput.Text(" "))
+        FlexKeyCode.Escape -> FlexKeyAction.Handle(FlexInput.Escape)
+        FlexKeyCode.Back -> FlexKeyAction.PassThrough
+        FlexKeyCode.Backspace -> FlexKeyAction.Handle(FlexInput.Backspace)
+        FlexKeyCode.Left -> FlexKeyAction.Handle(FlexInput.Arrow(Direction.Left))
+        FlexKeyCode.Right -> FlexKeyAction.Handle(FlexInput.Arrow(Direction.Right))
+        FlexKeyCode.Up -> FlexKeyAction.Handle(FlexInput.Arrow(Direction.Up))
+        FlexKeyCode.Down -> FlexKeyAction.Handle(FlexInput.Arrow(Direction.Down))
+        FlexKeyCode.Other -> when {
+            hasModifier || text.isEmpty() -> FlexKeyAction.PassThrough
+            tabFocus && text == " " -> FlexKeyAction.PassThrough
+            isPrintable(text) -> FlexKeyAction.Handle(FlexInput.Text(text))
+            else -> FlexKeyAction.PassThrough
+        }
+    }
+}
+
+/**
  * Pure state transition for AnyFlex.
  * [apps] is the list of candidate apps for the current interaction (all apps when searching or sheet is open).
  * [columns] is the rendered column count for arrow navigation.
@@ -121,7 +172,7 @@ fun FlexState.on(input: FlexInput, apps: List<FlexApp>, columns: Int): FlexResul
             }
             val nextQuery = query + input.text
             val nextSelected = searchApps(apps, nextQuery).firstOrNull()?.component
-            FlexResult(FlexState(query = nextQuery, sheetOpen = true, selected = nextSelected))
+            FlexResult(FlexState(query = nextQuery, sheetOpen = true, selected = nextSelected, tabFocus = false))
         }
         FlexInput.Backspace -> {
             if (query.isEmpty()) return FlexResult(this)
@@ -132,16 +183,19 @@ fun FlexState.on(input: FlexInput, apps: List<FlexApp>, columns: Int): FlexResul
             } else {
                 selected?.takeIf { sel -> visible.any { it.component == sel } }
             }
-            FlexResult(copy(query = nextQuery, selected = nextSelected))
+            FlexResult(copy(query = nextQuery, selected = nextSelected, tabFocus = false))
+        }
+        FlexInput.Tab -> {
+            FlexResult(copy(tabFocus = true))
         }
         FlexInput.Escape, FlexInput.Back, FlexInput.DismissSheet -> {
             FlexResult(FlexState())
         }
         FlexInput.ToggleSheet -> {
             if (isSheetVisible(this)) {
-                FlexResult(FlexState())
+                FlexResult(FlexState(tabFocus = tabFocus))
             } else {
-                FlexResult(FlexState(query = "", sheetOpen = true, selected = null))
+                FlexResult(FlexState(query = "", sheetOpen = true, selected = null, tabFocus = tabFocus))
             }
         }
         FlexInput.Enter -> {
@@ -151,14 +205,14 @@ fun FlexState.on(input: FlexInput, apps: List<FlexApp>, columns: Int): FlexResul
         }
         is FlexInput.Arrow -> {
             val visible = if (query.isNotBlank()) searchApps(apps, query) else apps
-            if (visible.isEmpty()) return FlexResult(this)
+            if (visible.isEmpty()) return FlexResult(copy(tabFocus = false))
             val cols = columns.coerceAtLeast(1)
             val currentIdx = visible.indexOfFirst { it.component == selected }
             if (currentIdx < 0) {
-                return FlexResult(copy(selected = visible.first().component))
+                return FlexResult(copy(selected = visible.first().component, tabFocus = false))
             }
             val nextIdx = moveIndex(currentIdx, visible.size, cols, input.direction)
-            FlexResult(copy(selected = visible[nextIdx].component))
+            FlexResult(copy(selected = visible[nextIdx].component, tabFocus = false))
         }
     }
 }

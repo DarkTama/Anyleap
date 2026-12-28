@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,7 +46,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -142,6 +147,9 @@ private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
 private fun gridColumns(width: Dp, minCell: Dp, gap: Dp): Int =
     ((width.value + gap.value) / (minCell.value + gap.value)).toInt().coerceAtLeast(1)
 
+private fun Modifier.flexFocusRing(focused: Boolean, cornerRadius: Dp): Modifier =
+    if (focused) border(2.dp, rgb(InkGold.GOLD_400), RoundedCornerShape(cornerRadius)) else this
+
 @Composable
 fun FlexScreen(
     apps: List<FlexApp>,
@@ -208,56 +216,66 @@ fun FlexScreen(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Home layer: clock, date, and favourites. Clicking beside the open sheet closes it.
-            Column(
+            // Home layer: clock, date, and favourites. Centred when it fits, scrolls when taller.
+            val homeScrollState = rememberScrollState()
+            BoxWithConstraints(
                 Modifier
                     .fillMaxSize()
-                    .padding(bottom = 76.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        enabled = sheetVisible,
-                    ) { onInput(FlexInput.DismissSheet) }
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .padding(bottom = 76.dp),
             ) {
-                ClockBlock(clockSize = clockSize, configVersion = configVersion)
-                if (favApps.isEmpty()) {
-                    Text(
-                        text = "Open All apps and tap the star to add favourites.",
-                        color = rgb(InkGold.TEXT_MUTED),
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
-                } else {
-                    BoxWithConstraints(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
-                        val homeCols = gridColumns(maxWidth, TileMinWidth, GridGap).coerceAtMost(favApps.size)
-                        LaunchedEffect(homeCols) { onHomeColumnsChanged(homeCols) }
-                        val cellWidth = ((maxWidth - GridGap * (homeCols - 1)) / homeCols)
-                            .coerceIn(TileMinWidth, FavTileMaxWidth)
-                        val rows = remember(favApps, homeCols) { favApps.chunked(homeCols) }
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(GridGap),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            for (row in rows) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(GridGap, Alignment.CenterHorizontally),
-                                ) {
-                                    for (app in row) {
-                                        AppTile(
-                                            app = app,
-                                            isFav = app.component in favSet,
-                                            isSelected = !sheetVisible && selected == app.component,
-                                            touchOnly = !hasHoverPointer,
-                                            iconCache = iconCache,
-                                            onOpen = { onLaunch(app.component) },
-                                            onToggleFav = { onToggleFavourite(app.component) },
-                                            modifier = Modifier.width(cellWidth),
-                                        )
+                val minHomeHeight = maxHeight
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(homeScrollState)
+                        .heightIn(min = minHomeHeight)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = sheetVisible,
+                        ) { onInput(FlexInput.DismissSheet) }
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    ClockBlock(clockSize = clockSize, configVersion = configVersion)
+                    if (favApps.isEmpty()) {
+                        Text(
+                            text = "Open All apps and tap the star to add favourites.",
+                            color = rgb(InkGold.TEXT_MUTED),
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    } else {
+                        BoxWithConstraints(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
+                            val homeCols = gridColumns(maxWidth, TileMinWidth, GridGap).coerceAtMost(favApps.size)
+                            LaunchedEffect(homeCols) { onHomeColumnsChanged(homeCols) }
+                            val cellWidth = ((maxWidth - GridGap * (homeCols - 1)) / homeCols)
+                                .coerceIn(TileMinWidth, FavTileMaxWidth)
+                            val rows = remember(favApps, homeCols) { favApps.chunked(homeCols) }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(GridGap),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                for (row in rows) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(GridGap, Alignment.CenterHorizontally),
+                                    ) {
+                                        for (app in row) {
+                                            AppTile(
+                                                app = app,
+                                                isFav = app.component in favSet,
+                                                isSelected = !sheetVisible && selected == app.component,
+                                                touchOnly = !hasHoverPointer,
+                                                iconCache = iconCache,
+                                                onOpen = { onLaunch(app.component) },
+                                                onToggleFav = { onToggleFavourite(app.component) },
+                                                bringSelectedIntoView = true,
+                                                modifier = Modifier.width(cellWidth),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -505,6 +523,7 @@ private fun AppTile(
     iconCache: FlexIconCache,
     onOpen: () -> Unit,
     onToggleFav: () -> Unit,
+    bringSelectedIntoView: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val tileInteraction = remember { MutableInteractionSource() }
@@ -516,6 +535,13 @@ private fun AppTile(
     val openPressed by openInteraction.collectIsPressedAsState()
     val starHovered by starInteraction.collectIsHoveredAsState()
     val starFocused by starInteraction.collectIsFocusedAsState()
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(isSelected, bringSelectedIntoView) {
+        if (bringSelectedIntoView && isSelected) {
+            bringIntoViewRequester.bringIntoView()
+        }
+    }
 
     val highlighted = isSelected || openHovered || openFocused
     val starVisible = touchOnly || tileHovered || openHovered || openFocused || starHovered || starFocused
@@ -532,6 +558,7 @@ private fun AppTile(
 
     Box(
         modifier
+            .bringIntoViewRequester(bringIntoViewRequester)
             .hoverable(tileInteraction)
             .clip(RoundedCornerShape(14.dp)),
     ) {
@@ -540,6 +567,7 @@ private fun AppTile(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
                 .background(if (highlighted) rgb(InkGold.INK_800) else Color.Transparent)
+                .flexFocusRing(openFocused, 14.dp)
                 .hoverable(openInteraction)
                 .clickable(
                     interactionSource = openInteraction,
@@ -589,6 +617,7 @@ private fun AppTile(
                 .graphicsLayer { alpha = if (starVisible) 1f else 0f }
                 .clip(RoundedCornerShape(10.dp))
                 .background(if (starHovered) rgb(InkGold.INK_700) else Color.Transparent)
+                .flexFocusRing(starFocused, 10.dp)
                 .hoverable(starInteraction)
                 .clickable(
                     interactionSource = starInteraction,
@@ -617,16 +646,24 @@ private fun AppTile(
 
 @Composable
 private fun AllAppsButton(narrow: Boolean, open: Boolean, onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     val shape = RoundedCornerShape(14.dp)
-    val borderColor = if (open) rgb(InkGold.GOLD_400) else rgb(InkGold.INK_700)
+    val borderColor = if (focused || open) rgb(InkGold.GOLD_400) else rgb(InkGold.INK_700)
+    val borderWidth = if (focused) 2.dp else 1.dp
     Row(
         Modifier
             .height(48.dp)
             .then(if (narrow) Modifier.width(48.dp) else Modifier)
             .clip(shape)
             .background(rgb(InkGold.INK_900))
-            .border(1.dp, borderColor, shape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .border(borderWidth, borderColor, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .semantics { contentDescription = "All apps" }
             .padding(horizontal = if (narrow) 0.dp else 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -657,16 +694,19 @@ private fun SearchBar(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     val shape = RoundedCornerShape(14.dp)
-    val borderColor = if (active) rgb(InkGold.GOLD_400) else rgb(InkGold.INK_700)
+    val borderColor = if (focused || active) rgb(InkGold.GOLD_400) else rgb(InkGold.INK_700)
+    val borderWidth = if (focused) 2.dp else 1.dp
     Row(
         modifier
             .height(48.dp)
             .clip(shape)
             .background(rgb(InkGold.INK_900).copy(alpha = 0.90f))
-            .border(1.dp, borderColor, shape)
+            .border(borderWidth, borderColor, shape)
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick,
             )

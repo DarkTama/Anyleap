@@ -198,4 +198,55 @@ class FlexHomeTest {
             favouriteApps(apps, favs).map { it.component },
         )
     }
+
+    @Test
+    fun tab_passes_focus_through_and_routes_enter_and_space_to_focused_element() {
+        // Tab (and Shift+Tab) pass through to focus traversal and enter tab-focus mode.
+        val tabAction = routeKey(FlexKeyCode.Tab, text = "", tabFocus = false)
+        assertEquals(FlexKeyAction.PassAndHandle(FlexInput.Tab), tabAction)
+        val tabbed = FlexState(selected = "a.cam/.Main").on(FlexInput.Tab, apps, 3).state
+        assertTrue(tabbed.tabFocus)
+
+        // Modifier combos with Tab (e.g. Ctrl+Tab, Alt+Tab) just pass through without entering tab-focus mode.
+        assertEquals(FlexKeyAction.PassThrough, routeKey(FlexKeyCode.Tab, text = "", tabFocus = false, ctrl = true))
+        assertEquals(FlexKeyAction.PassThrough, routeKey(FlexKeyCode.Tab, text = "", tabFocus = false, alt = true))
+
+        // While tab-focus is active, Enter and Space pass through to the focused control.
+        assertEquals(FlexKeyAction.PassThrough, routeKey(FlexKeyCode.Enter, text = "", tabFocus = true))
+        assertEquals(FlexKeyAction.PassThrough, routeKey(FlexKeyCode.Space, text = " ", tabFocus = true))
+        assertEquals(FlexKeyAction.PassThrough, routeKey(FlexKeyCode.Other, text = " ", tabFocus = true))
+
+        // Without tab-focus, Enter opens selection and Space appends to search.
+        assertEquals(FlexKeyAction.Handle(FlexInput.Enter), routeKey(FlexKeyCode.Enter, text = "", tabFocus = false))
+        assertEquals(FlexKeyAction.Handle(FlexInput.Text(" ")), routeKey(FlexKeyCode.Space, text = " ", tabFocus = false))
+    }
+
+    @Test
+    fun typing_or_arrows_after_tab_return_enter_and_space_to_search_and_selection() {
+        val tabbed = FlexState(query = "ca", sheetOpen = true, selected = "a.cam/.Main", tabFocus = true)
+
+        // Typing a non-space printable char exits tab-focus mode.
+        val typeAction = routeKey(FlexKeyCode.Other, text = "l", tabFocus = true)
+        assertEquals(FlexKeyAction.Handle(FlexInput.Text("l")), typeAction)
+        val afterType = tabbed.on(FlexInput.Text("l"), apps, 3).state
+        assertFalse(afterType.tabFocus)
+        assertEquals("cal", afterType.query)
+        assertEquals(FlexKeyAction.Handle(FlexInput.Enter), routeKey(FlexKeyCode.Enter, text = "", tabFocus = afterType.tabFocus))
+        assertEquals(FlexKeyAction.Handle(FlexInput.Text(" ")), routeKey(FlexKeyCode.Space, text = " ", tabFocus = afterType.tabFocus))
+
+        // Arrow keys also exit tab-focus mode.
+        val arrowAction = routeKey(FlexKeyCode.Down, text = "", tabFocus = true)
+        assertEquals(FlexKeyAction.Handle(FlexInput.Arrow(Direction.Down)), arrowAction)
+        val afterArrow = tabbed.on(FlexInput.Arrow(Direction.Down), apps, 3).state
+        assertFalse(afterArrow.tabFocus)
+        assertEquals(FlexKeyAction.Handle(FlexInput.Enter), routeKey(FlexKeyCode.Enter, text = "", tabFocus = afterArrow.tabFocus))
+
+        // Escape clears tab-focus mode too.
+        assertFalse(tabbed.on(FlexInput.Escape, apps, 3).state.tabFocus)
+
+        // Toggling the sheet open preserves tab-focus so pressing Enter again can close it.
+        val openedByButton = FlexState(tabFocus = true).on(FlexInput.ToggleSheet, apps, 3).state
+        assertTrue(openedByButton.sheetOpen)
+        assertTrue(openedByButton.tabFocus)
+    }
 }
