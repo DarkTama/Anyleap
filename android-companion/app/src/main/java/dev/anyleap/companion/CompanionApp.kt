@@ -14,6 +14,7 @@ import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.platform.CompanionNotificationListener
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Forwarding
+import dev.anyleap.companion.platform.HelperControl
 import dev.anyleap.companion.platform.KeystoreKeyWrapper
 import dev.anyleap.companion.platform.BookLedger
 import dev.anyleap.companion.platform.CameraControl
@@ -30,6 +31,7 @@ import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
 import dev.anyleap.companion.ui.money.LockSession
 import java.io.File
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -132,6 +134,9 @@ class CompanionApp : Application() {
     }
     val forwarding by lazy { Forwarding(this, forwardingStore, link) }
 
+    /** The phone helper (SPEC-45); only touched with the build flag. */
+    val helper by lazy { HelperControl(this) }
+
     /** A PC to stay linked to, or one still to be told it was removed. */
     val hasLinkWork get() = pcStore.list().isNotEmpty() || unpairStore.list().isNotEmpty()
 
@@ -152,6 +157,8 @@ class CompanionApp : Application() {
             override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
             override fun onActivityDestroyed(activity: android.app.Activity) {}
         })
+        // A helper may have outlived the last process: only its own answer says so.
+        if (BuildConfig.HELPER) thread { helper.setup.check() }
         // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
         runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
         // Likewise a camera or screen question of a killed process: nobody waits for its answer.

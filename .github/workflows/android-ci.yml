@@ -113,6 +113,19 @@ jobs:
           grep -q '^dev.anyleap.companion.ui.Screen -> dev.anyleap.companion.ui.Screen:' app/build/outputs/mapping/release/mapping.txt
           unzip -p app/build/outputs/apk/release/app-release-unsigned.apk classes.dex > /tmp/classes.dex
           for name in Off All Chosen; do strings -n 3 /tmp/classes.dex | grep -qx "$name"; done
+          # The phone helper (SPEC-45): app_process starts it by name, so the class and its main stay.
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          rm -rf /tmp/dex && mkdir /tmp/dex && unzip -q "$apk" 'classes*.dex' -d /tmp/dex
+          for dex in /tmp/dex/*.dex; do "$tools/dexdump" "$dex"; done > /tmp/dexdump.txt
+          awk '/Class descriptor/ { helper = index($0, "Ldev/anyleap/companion/shell/Helper;") }
+               helper && /name +: \047main\047/ { found = 1 }
+               END { exit !found }' /tmp/dexdump.txt
+          # The debug trigger is in no release build, and without ANYLEAP_HELPER the helper is off.
+          if grep -q "Ldev/anyleap/companion/debug/" /tmp/dexdump.txt; then exit 1; fi
+          "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > /tmp/manifest.txt
+          if grep -q DebugHelper /tmp/manifest.txt; then exit 1; fi
+          grep -q 'HELPER = false' app/build/generated/source/buildConfig/release/dev/anyleap/companion/BuildConfig.java
         working-directory: android-companion
 
       - name: Upload Companion APK
@@ -120,6 +133,13 @@ jobs:
         with:
           name: anyleap-companion-debug-apk
           path: android-companion/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Companion release APK (unsigned)
+        uses: actions/upload-artifact@v7
+        with:
+          name: anyleap-companion-release-unsigned-apk
+          path: android-companion/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
 
       - name: Upload library and bindings

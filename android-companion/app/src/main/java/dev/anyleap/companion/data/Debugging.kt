@@ -13,7 +13,7 @@ enum class DebugVerdict { Quiet, Info, Foreign }
  * without one, a PC that cannot say so over the link would look foreign.
  */
 // ponytail: one PC claiming adb hides any further debugger; the phone cannot count connections.
-class ForeignWatch {
+class ForeignWatch(private val own: OwnAdb = OwnAdb()) {
     /** Since when the connection has been unclaimed; also identifies one occurrence. */
     var unclaimedSinceMs: Long? = null
         private set
@@ -23,7 +23,9 @@ class ForeignWatch {
             unclaimedSinceMs = null
             return if (notice && onlinePcs == 0) DebugVerdict.Info else DebugVerdict.Quiet
         }
-        val since = unclaimedSinceMs ?: nowMs.also { unclaimedSinceMs = it }
+        // The Companion's own connection restarts the grace; that time may still lie ahead.
+        val since = maxOf(unclaimedSinceMs ?: nowMs, own.claimedUntil(nowMs))
+        unclaimedSinceMs = since
         return if (nowMs - since >= ADB_GRACE_MS) DebugVerdict.Foreign else DebugVerdict.Quiet
     }
 }

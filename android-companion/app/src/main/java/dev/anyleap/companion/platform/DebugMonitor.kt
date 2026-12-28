@@ -9,6 +9,7 @@ import android.provider.Settings
 import dev.anyleap.companion.data.ADB_GRACE_MS
 import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.ForeignWatch
+import dev.anyleap.companion.data.OwnAdb
 import dev.anyleap.companion.data.noticeActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,7 +45,7 @@ class DebugMonitor(
     private val settings = MutableStateFlow(read())
     private val port = MutableStateFlow<Int?>(null)
     private val portFinder = DebugPortFinder(context) { port.value = it }
-    private val watch = ForeignWatch()
+    private val watch = ForeignWatch(OwnAdb.shared)
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
