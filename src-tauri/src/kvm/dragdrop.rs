@@ -2640,8 +2640,9 @@ mod win_ole {
                 BUTTON_DOWN_SEEN.set(false); // only the injected click counts
                 let (sent, err) = super::super::injector::inject_mouse_button(button, true);
                 guard.injected_down = sent > 0;
-                let received =
-                    wait_for_button_down(Duration::from_millis(TARGET_DRAG_CLICK_WAIT_MS));
+                // Nothing sent means no click to wait for under the covering window.
+                let received = sent > 0
+                    && wait_for_button_down(Duration::from_millis(TARGET_DRAG_CLICK_WAIT_MS));
                 let vk = vk_for_mouse_button(button) as i32;
                 let thread_key_down = (GetKeyState(vk) as u16 & 0x8000) != 0;
                 crate::kvm::debug_log::note(|| {
@@ -2683,10 +2684,12 @@ mod win_ole {
                 });
 
                 let ex = GetWindowLongW(h, GWL_EXSTYLE);
-                let _ = SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32);
+                // 0 is a failure only when the old style was not 0.
+                let styled =
+                    SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32) != 0 || ex == 0;
                 // Click-through now, and back to the small size at the cursor.
                 let (x, y) = super::super::injector::get_cursor_pos().unwrap_or((cx, cy));
-                let _ = SetWindowPos(
+                let shrunk = SetWindowPos(
                     h,
                     None,
                     x - 32,
@@ -2695,6 +2698,19 @@ mod win_ole {
                     64,
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
+                if !styled || shrunk.is_err() {
+                    // Never drag with a window that still covers or catches the drop.
+                    crate::kvm::debug_log::note(|| {
+                        format!(
+                            "TARGET_DND_SHRINK_FAIL id={} click_through={styled} shrunk={}",
+                            ctrl.drag_id,
+                            shrunk.is_ok(),
+                        )
+                    });
+                    guard.reason = "click_not_received";
+                    guard.run_cleanup();
+                    return;
+                }
                 guard.timer_armed = SetTimer(Some(h), DRAG_WATCHDOG_TIMER_ID, 50, None) != 0;
             }
 
