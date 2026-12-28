@@ -654,6 +654,30 @@ pub fn redact_paths_in_text(s: &str) -> String {
     out
 }
 
+/// Class, process, ownership and elevation of a window. No titles, no paths.
+#[cfg(windows)]
+pub(crate) fn window_summary(hwnd_raw: isize) -> String {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+
+    let mut buf = [0u16; 128];
+    let mut pid = 0u32;
+    let len = unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetClassNameW(hwnd, &mut buf)
+    };
+    let class = sanitize_log_str(&String::from_utf16_lossy(&buf[..len.max(0) as usize]));
+    let details = resolve_window_details(hwnd_raw, true);
+    format!(
+        "class={} proc={} ours={} elevated={}",
+        if class.is_empty() { "none" } else { &class },
+        details.proc_name,
+        pid == std::process::id(),
+        details.elevation.format_val(),
+    )
+}
+
 #[cfg(windows)]
 fn query_process_elevation(handle: windows::Win32::Foundation::HANDLE) -> ElevationState {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
