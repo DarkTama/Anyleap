@@ -135,6 +135,8 @@ pub struct PhoneControl {
     pub allowed: bool,
     /// The phone helper is running.
     pub helper: bool,
+    /// This phone can do Flex through the helper; an older one says nothing of it.
+    pub flex: bool,
 }
 
 /// How long a request waits for a free transfer slot, for the stream to open, for the answer.
@@ -911,13 +913,21 @@ impl LinkServer {
                         device_id: device_id.clone(),
                         mode,
                     },
-                    PhoneMsg::Control { allowed, helper } => {
+                    PhoneMsg::Control {
+                        allowed,
+                        helper,
+                        flex,
+                    } => {
                         let mut connected = self.connected.lock().unwrap();
                         if let Some(peer) = connected
                             .get_mut(&device_id)
                             .filter(|p| p.conn.stable_id() == conn.stable_id())
                         {
-                            peer.control = Some(PhoneControl { allowed, helper });
+                            peer.control = Some(PhoneControl {
+                                allowed,
+                                helper,
+                                flex,
+                            });
                         }
                         ServerEvent::Control {
                             device_id: device_id.clone(),

@@ -109,10 +109,25 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
      * The mirror server's packets on a connection of their own, or null. Closing it ends the
      * server.
      */
-    fun mirror(want: MirrorWant, answerMs: Long = ANSWER_MS): Socket? {
+    fun mirror(want: MirrorWant, answerMs: Long = ANSWER_MS): Socket? = stream(want.words(), answerMs)
+
+    /** The same for the Flex of [ask]. */
+    fun flex(ask: FlexAsk, answerMs: Long = ANSWER_MS): Socket? = stream(ask.words(), answerMs)
+
+    /** What the helper says to a command for its Flex: `OK`, `GONE`, `NO`, or null. */
+    fun flexDo(command: FlexCommand, answerMs: Long = ANSWER_MS): String? = signedIn()?.use { socket ->
+        try {
+            socket.writeLine(command.words())
+            socket.readLineBy(deadlineIn(answerMs))
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    private fun stream(line: String, answerMs: Long): Socket? {
         val socket = signedIn() ?: return null
         try {
-            socket.writeLine(want.words())
+            socket.writeLine(line)
             if (socket.readLineBy(deadlineIn(answerMs)) == "OK") {
                 // A still screen sends nothing for as long as it is still.
                 socket.soTimeout = 0

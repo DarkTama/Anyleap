@@ -50,6 +50,7 @@ private fun read(bytes: ByteArray): List<String> {
             10 -> "display ${data.readBoolean()}"
             11 -> "rotate"
             17 -> "key frame"
+            21 -> "resize ${data.readUnsignedShort()}x${data.readUnsignedShort()}"
             else -> error("type $type")
         }
     }.toList()
@@ -264,6 +265,21 @@ class InputWriterTest {
         pasting.tick()
         pasting.end()
         assertTrue(wrote().isEmpty())
+    }
+
+    @Test fun aFlexDisplayIsResizedAndTheMirrorIsNot() {
+        send(ScreenInput.Resize(800u, 4096u))
+        assertTrue(wrote().isEmpty())
+        val flex = InputWriter(out, replies, { now }, { slept.add(it) }, flex = true)
+        fun toFlex(vararg inputs: ScreenInput) = inputs.forEach { flex.apply(inputLine(it)!!) }
+        toFlex(ScreenInput.Resize(800u, 4096u))
+        assertEquals(listOf("resize 800x4096"), wrote())
+        // Nothing that acts on the phone itself, and Back is the key.
+        toFlex(ScreenInput.Screen(false), ScreenInput.Panel(InputPanel.NOTIFICATIONS), key(26))
+        assertTrue(wrote().isEmpty())
+        toFlex(ScreenInput.Back(true))
+        flex.end()
+        assertEquals(listOf("key down 4", "key up 4"), wrote())
     }
 
     @Test fun whatTheServerAnswersIsRead() {

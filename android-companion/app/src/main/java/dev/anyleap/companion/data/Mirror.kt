@@ -62,11 +62,17 @@ data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int) {
  * The command that starts the mirror server of [version] on the main display: an argument list, no
  * shell line. It listens on a socket named after [scid]; its `CLASSPATH` is the server's file.
  */
-fun serverCommand(want: MirrorWant, version: String, scid: Int): List<String> = listOf(
+fun serverCommand(want: MirrorWant, version: String, scid: Int): List<String> = serverList(
+    version, scid, "error",
+    listOf("max_size=${want.maxSide}", "max_fps=${want.fps}", "video_bit_rate=${want.bitRate}"),
+)
+
+/** The server's arguments, with [own] as what the two kinds of server do not share. */
+fun serverList(version: String, scid: Int, logLevel: String, own: List<String>): List<String> = listOf(
     "app_process", "/", "--nice-name=$SERVER_PROCESS", SERVER_CLASS, version,
-    "scid=%08x".format(scid), "log_level=error", "tunnel_forward=true", "audio=false", "control=true",
+    "scid=%08x".format(scid), "log_level=$logLevel", "tunnel_forward=true", "audio=false", "control=true",
     "video_codec=h264", "video_codec_options=i-frame-interval=1",
-    "max_size=${want.maxSide}", "max_fps=${want.fps}", "video_bit_rate=${want.bitRate}",
+) + own + listOf(
     "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=true", "send_frame_meta=true",
     // No second process to clean up after it, no waking of the screen, nothing of the clipboard.
     "cleanup=false", "power_on=false", "clipboard_autosync=false",

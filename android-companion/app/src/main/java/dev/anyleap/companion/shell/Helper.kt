@@ -8,6 +8,10 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.data.FLEXDO_WORD
+import dev.anyleap.companion.data.FLEX_WORD
+import dev.anyleap.companion.data.FlexAsk
+import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.MIRROR_WORD
 import dev.anyleap.companion.data.MirrorWant
@@ -25,6 +29,7 @@ import dev.anyleap.companion.data.writeLine
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -42,6 +47,8 @@ private const val LOOK_EVERY_MS = 30_000L
 private const val MAX_WAITING = 8
 /** Of one `pm` or `settings`; the app waits 10 s for its answer. */
 private const val COMMAND_MS = 8_000L
+/** Of what one command prints and is kept; `dumpsys` of the activities is the longest. */
+private const val MAX_OUTPUT = 4 shl 20
 
 private const val PACKAGE = "dev.anyleap.companion"
 private const val RIGHT = "android.permission.WRITE_SECURE_SETTINGS"
@@ -68,7 +75,7 @@ class HelperServer(
     private val packagePresent: () -> Boolean,
     private val signInMs: Long = SIGN_IN_MS,
     private val log: (String) -> Unit = {},
-    /** Null: no screen is shown. */
+    /** Null: no screen is shown and there is no Flex. */
     private val mirror: MirrorHost? = null,
 ) {
     @Volatile
@@ -101,9 +108,10 @@ class HelperServer(
 
     /**
      * The package was removed or updated, or the Companion has not signed in for an hour. A screen
-     * that is shown counts as use.
+     * or a Flex that is shown counts as use, and so does a launcher that is still to be put back.
      */
-    fun expired(): Boolean = !packagePresent() || !showsScreen && clock() - lastSignIn >= IDLE_LIMIT_MS
+    fun expired(): Boolean = !packagePresent() ||
+        !showsScreen && mirror?.restorePending != true && clock() - lastSignIn >= IDLE_LIMIT_MS
 
     private fun handle(socket: Socket) {
         var waiting = true
@@ -142,13 +150,11 @@ class HelperServer(
         return socket.readLineBy(deadline)
     }
 
-    /** The screen, for as long as the connection lasts. */
-    private fun showScreen(socket: Socket, line: String) {
-        val want = MirrorWant.parse(line)
-        if (want == null || mirror == null) return socket.writeLine("NO")
+    /** The screen or a Flex, for as long as the connection lasts. */
+    private fun show(serve: () -> Unit) {
         screens.incrementAndGet()
         try {
-            mirror.serve(socket, want)
+            serve()
         } finally {
             // Before the count goes down: the hour starts where the screen ends.
             lastSignIn = clock()
@@ -157,7 +163,22 @@ class HelperServer(
     }
 
     private fun answer(socket: Socket, word: String) {
-        if (word.substringBefore(' ') == MIRROR_WORD) return showScreen(socket, word)
+        when (word.substringBefore(' ')) {
+            MIRROR_WORD -> {
+                val want = MirrorWant.parse(word)
+                if (want == null || mirror == null) return socket.writeLine("NO")
+                return show { mirror.serve(socket, want) }
+            }
+            FLEX_WORD -> {
+                val ask = FlexAsk.parse(word)
+                if (ask == null || mirror == null) return socket.writeLine("NO")
+                return show { mirror.serveFlex(socket, ask) }
+            }
+            FLEXDO_WORD -> {
+                val command = FlexCommand.parse(word)
+                return socket.writeLine(if (command == null || mirror == null) "NO" else mirror.command(command))
+            }
+        }
         when (HelperWord.entries.find { it.name == word }) {
             HelperWord.Ping -> socket.writeLine("PONG")
             HelperWord.Grant -> synchronized(rights) {
@@ -263,6 +284,17 @@ fun exitCode(process: java.lang.Process, ms: Long): Int {
     return -1
 }
 
+/** The first [max] bytes as text; the rest is read away, so that nothing blocks on it. */
+fun InputStream.readCapped(max: Int): String {
+    val kept = java.io.ByteArrayOutputStream()
+    val piece = ByteArray(8192)
+    while (true) {
+        val read = read(piece)
+        if (read < 0) return kept.toString("UTF-8")
+        kept.write(piece, 0, minOf(read, max - kept.size()))
+    }
+}
+
 private object DeviceActions : HelperActions {
     override fun grant() = run("pm", "grant", PACKAGE, RIGHT)
     override fun revoke() = run("pm", "revoke", PACKAGE, RIGHT)
@@ -296,10 +328,24 @@ private class DeviceMirror(private val apk: File) : MirrorPlatform {
         }
     }
 
-    override fun start(command: List<String>, classpath: File): java.lang.Process =
-        ProcessBuilder(command).redirectErrorStream(true).redirectOutput(File("/dev/null"))
-            .apply { environment()["CLASSPATH"] = classpath.path }
+    override fun start(command: List<String>, classpath: File, talks: Boolean): java.lang.Process =
+        ProcessBuilder(command).redirectErrorStream(true)
+            .apply {
+                if (!talks) redirectOutput(File("/dev/null"))
+                environment()["CLASSPATH"] = classpath.path
+            }
             .start()
+
+    override fun run(command: List<String>): CommandResult = runCatching {
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        var output = ""
+        val reader = thread(isDaemon = true) {
+            output = runCatching { process.inputStream.readCapped(MAX_OUTPUT) }.getOrDefault("")
+        }
+        val exit = exitCode(process, COMMAND_MS)
+        reader.join(COMMAND_MS)
+        CommandResult(exit, output)
+    }.getOrDefault(CommandResult(-1, ""))
 
     override fun connect(name: String): MirrorLink? {
         val socket = LocalSocket()

@@ -259,6 +259,7 @@ class LinkService : Service() {
         // No link, no camera, no screen, and no PC sound.
         app.camera.on(SessionEvent.Ended(null))
         app.screen.on(SessionEvent.Ended(null))
+        app.flex.on(SessionEvent.Ended(null))
         app.sound.on(SoundEvent.Ended(null))
         scope.cancel()
         super.onDestroy()

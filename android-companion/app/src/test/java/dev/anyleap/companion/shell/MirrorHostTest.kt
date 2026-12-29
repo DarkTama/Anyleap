@@ -39,14 +39,14 @@ import org.junit.rules.TemporaryFolder
 
 private const val START = 1_000L
 
-private class FakeProcess : java.lang.Process() {
+internal class FakeProcess(private val printed: String = "") : java.lang.Process() {
     val dead = CountDownLatch(1)
 
     override fun destroy() = dead.countDown()
     override fun destroyForcibly(): java.lang.Process = apply { destroy() }
     override fun isAlive() = dead.count > 0
     override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
-    override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+    override fun getInputStream(): InputStream = ByteArrayInputStream(printed.toByteArray())
     override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
     override fun waitFor(): Int = 0.also { dead.await() }
     override fun exitValue(): Int = if (isAlive()) throw IllegalThreadStateException() else 0
@@ -55,7 +55,7 @@ private class FakeProcess : java.lang.Process() {
 }
 
 /** The server's socket is one on loopback. */
-private class FakePhone : MirrorPlatform {
+internal class FakePhone : MirrorPlatform {
     val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 3000 }
     val bytes = "server".toByteArray()
     @Volatile var listening = true
@@ -63,6 +63,11 @@ private class FakePhone : MirrorPlatform {
     val starting = CountDownLatch(1)
     var mayStart = CountDownLatch(0)
     val commands: MutableList<List<String>> = Collections.synchronizedList(mutableListOf())
+    /** What a server with a display of its own prints. */
+    @Volatile var printed = "[server] INFO: New display: 1280x720/160 (id=12)\n"
+    /** The commands of the phone that were run, and what they answer. */
+    val ran: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    @Volatile var answer: (String) -> CommandResult = { CommandResult(0, "") }
 
     override fun serverBytes() = bytes
 
@@ -71,11 +76,17 @@ private class FakePhone : MirrorPlatform {
         file.writeBytes(bytes)
     }
 
-    override fun start(command: List<String>, classpath: File): java.lang.Process {
+    override fun run(command: List<String>): CommandResult {
+        val line = command.joinToString(" ")
+        ran.add(line)
+        return answer(line)
+    }
+
+    override fun start(command: List<String>, classpath: File, talks: Boolean): java.lang.Process {
         starting.countDown()
         mayStart.await(3, TimeUnit.SECONDS)
         commands.add(command)
-        return FakeProcess().also { process = it }
+        return FakeProcess(if (talks) printed else "").also { process = it }
     }
 
     override fun connect(name: String): MirrorLink? {

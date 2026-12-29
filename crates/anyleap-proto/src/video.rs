@@ -151,6 +151,11 @@ pub enum ScreenInput {
     Lift {},
     /// Something is still held down.
     Held {},
+    /// The size of a Flex display (SPEC-45 §4.6). A phone takes it on a Flex only.
+    Resize {
+        width: u32,
+        height: u32,
+    },
     #[serde(other)]
     Other,
 }
@@ -167,6 +172,67 @@ impl std::fmt::Debug for ScreenInput {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum MirrorCodec {
     H264,
+}
+
+/// The home of a Flex display: a fixed word.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum FlexHomeWant {
+    /// AnyFlex (SPEC-46).
+    Anyflex,
+    /// The phone's own home.
+    Phone,
+}
+
+/// The display and the settings of a Flex through the phone helper (SPEC-45 §4.6).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct FlexWant {
+    pub width: u32,
+    pub height: u32,
+    /// 0: the mirror server's own for a Flex.
+    pub density: u32,
+    pub fps: u32,
+    pub bit_rate: u32,
+    pub codec: MirrorCodec,
+    pub home: FlexHomeWant,
+    /// The system's decorations on the phone's own home.
+    pub taskbar: bool,
+    /// The display stays on while the phone is locked.
+    pub keep_on: bool,
+    /// The phone's launcher is restarted when the Flex ends.
+    pub restore_launcher: bool,
+}
+
+/// What a PC does in its running Flex, besides input. It names no display, task or process.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "act", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum FlexAct {
+    Home {},
+    Open { package: String },
+}
+
+/// The sides of a Flex display.
+pub const FLEX_SIDE: std::ops::RangeInclusive<u32> = 320..=4096;
+
+/// `None`: refuse it.
+pub fn check_flex(want: FlexWant) -> Option<FlexWant> {
+    let ok = FLEX_SIDE.contains(&want.width)
+        && FLEX_SIDE.contains(&want.height)
+        && (want.density == 0 || (72..=640).contains(&want.density))
+        && (1..=60).contains(&want.fps)
+        && (500_000..=20_000_000).contains(&want.bit_rate);
+    ok.then_some(want)
+}
+
+/// The one text of a Flex command: a package name (SPEC-45 §4.6).
+pub fn is_package(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1404,6 +1470,78 @@ pub(crate) mod tests {
             want(1600, 60, 20_000_001),
         ] {
             assert_eq!(check_screen(bad), None, "{bad:?}");
+        }
+    }
+
+    pub(crate) fn flex_want() -> FlexWant {
+        FlexWant {
+            width: 1280,
+            height: 720,
+            density: 0,
+            fps: 60,
+            bit_rate: 8_000_000,
+            codec: MirrorCodec::H264,
+            home: FlexHomeWant::Anyflex,
+            taskbar: true,
+            keep_on: true,
+            restore_launcher: true,
+        }
+    }
+
+    #[test]
+    fn every_number_of_a_flex_is_held_to_its_limits() {
+        type Field = fn(&mut FlexWant) -> &mut u32;
+        let fields: [(Field, u32, u32); 5] = [
+            (|w| &mut w.width, 320, 4096),
+            (|w| &mut w.height, 320, 4096),
+            (|w| &mut w.density, 72, 640),
+            (|w| &mut w.fps, 1, 60),
+            (|w| &mut w.bit_rate, 500_000, 20_000_000),
+        ];
+        for (i, (field, low, high)) in fields.into_iter().enumerate() {
+            let with = |value: u32| {
+                let mut want = flex_want();
+                *field(&mut want) = value;
+                check_flex(want)
+            };
+            for ok in [low, low + 1, high - 1, high] {
+                assert!(with(ok).is_some(), "field {i} at {ok}");
+            }
+            for bad in [low - 1, high + 1, u32::MAX] {
+                // 0 is the density that was not named.
+                if bad != 0 {
+                    assert_eq!(with(bad), None, "field {i} at {bad}");
+                }
+            }
+        }
+        let mut none = flex_want();
+        none.density = 0;
+        assert!(check_flex(none).is_some());
+        none.fps = 0;
+        assert_eq!(check_flex(none), None);
+    }
+
+    #[test]
+    fn a_package_name_is_letters_digits_underscores_and_dots() {
+        assert!(is_package("com.example.app_2"));
+        assert!(is_package(&"a".repeat(255)));
+        for bad in [
+            "",
+            &"a".repeat(256),
+            "a b",
+            "a;reboot",
+            "a|b",
+            "a&b",
+            "$(id)",
+            "a`b`",
+            "a\nb",
+            "a/b",
+            "a'b",
+            "a$b",
+            "-n",
+            "é.app",
+        ] {
+            assert!(!is_package(bad), "{bad:?}");
         }
     }
 

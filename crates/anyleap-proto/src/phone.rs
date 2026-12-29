@@ -177,6 +177,10 @@ pub enum PhoneMsg {
     Control {
         allowed: bool,
         helper: bool,
+        /// This phone can do Flex through its helper (SPEC-45 §4.6). Absent: it cannot, and it
+        /// is sent nothing of that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flex: bool,
     },
 }
 
@@ -803,6 +807,36 @@ mod tests {
             ),
             (14, 14, 13, 10)
         );
+    }
+
+    /// `flex` is optional both ways (SPEC-45 §4.6).
+    #[test]
+    fn control_reads_with_and_without_the_word_of_flex() {
+        let old = r#"{"kind":"control","allowed":true,"helper":true}"#;
+        let read: PhoneMsg = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            read,
+            PhoneMsg::Control {
+                allowed: true,
+                helper: true,
+                flex: false
+            }
+        );
+        // And so it is written when there is none: an older PC sees what it knows.
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Control { allowed: bool, helper: bool },
+        }
+        let new = serde_json::to_string(&PhoneMsg::Control {
+            allowed: true,
+            helper: false,
+            flex: true,
+        })
+        .unwrap();
+        let Before::Control { allowed, helper } = serde_json::from_str(&new).unwrap();
+        assert!(allowed && !helper);
     }
 
     #[tokio::test]

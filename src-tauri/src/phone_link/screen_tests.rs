@@ -645,6 +645,7 @@ async fn allow(rig: &Rig, phone: &mut Phone) {
     let said = PhoneMsg::Control {
         allowed: true,
         helper: true,
+        flex: true,
     };
     write_frame(&mut phone.control.0, &said).await.unwrap();
     timeout(WAIT, async {

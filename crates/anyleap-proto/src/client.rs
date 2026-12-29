@@ -22,7 +22,8 @@ use crate::transfer::{
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
 use crate::video::{
-    self, cap_cameras, check_screen, check_want, CameraWire, ScreenInput, VideoEnd, MIRROR_PROTO,
+    self, cap_cameras, check_flex, check_screen, check_want, is_package, CameraWire, FlexAct,
+    ScreenInput, VideoEnd, MIRROR_PROTO,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -718,7 +719,11 @@ impl Dialer {
                     // An older PC does not know the message.
                     if now != told_control && session.proto >= MIRROR_PROTO {
                         told_control = now;
-                        now.map(|(allowed, helper)| PhoneMsg::Control { allowed, helper })
+                        now.map(|(allowed, helper)| PhoneMsg::Control {
+                            allowed,
+                            helper,
+                            flex: true,
+                        })
                     } else {
                         None
                     }
@@ -1264,6 +1269,19 @@ impl Dialer {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
             return;
         }
+        // A Flex names a session, and its one text is a package name (SPEC-45 §4.6).
+        let bad = match &head {
+            FromPc::Flex { session, want, .. } => *session == 0 || check_flex(*want).is_none(),
+            FromPc::FlexDo {
+                act: FlexAct::Open { package },
+                ..
+            } => !is_package(package),
+            _ => false,
+        };
+        if bad {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
         if matches!(
             &head,
             FromPc::PcSound {
@@ -1302,10 +1320,14 @@ impl Dialer {
         let media = is_media(&head);
         let video = matches!(
             head,
-            FromPc::Camera { .. } | FromPc::Screen { .. } | FromPc::Mirror { .. }
+            FromPc::Camera { .. }
+                | FromPc::Screen { .. }
+                | FromPc::Mirror { .. }
+                | FromPc::Flex { .. }
         );
         let sound = matches!(head, FromPc::PcSound { .. });
-        let mirror = matches!(head, FromPc::Mirror { .. });
+        // The streams that may take input: the phone's screen through the helper, and a Flex.
+        let mirror = matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -2255,7 +2277,13 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
-        let control = |allowed, helper| Some(PhoneMsg::Control { allowed, helper });
+        let control = |allowed, helper| {
+            Some(PhoneMsg::Control {
+                allowed,
+                helper,
+                flex: true,
+            })
+        };
         assert_eq!(told_control(&rt, &mut ra), control(true, false));
         assert_eq!(told_control(&rt, &mut rb), control(false, false));
         link.set_control(vec!["a".into()], true);
@@ -2334,6 +2362,62 @@ mod tests {
         for (head, mime) in [(mirror(screen_want()), "video/h264"), (screen, control)] {
             assert_eq!(input_through(head, mime), (answer("video/h264"), false));
         }
+    }
+
+    fn flex(session: u32, width: u32) -> FromPc {
+        FromPc::Flex {
+            session,
+            want: video::FlexWant {
+                width,
+                ..video::tests::flex_want()
+            },
+            retry: false,
+        }
+    }
+
+    #[test]
+    fn input_reaches_the_app_for_a_flex_it_answered_with_control() {
+        let answer = TransferAnswer::Bytes {
+            size: None,
+            mime: video::CONTROL_MIME.into(),
+        };
+        assert_eq!(
+            input_through(flex(1, 1280), video::CONTROL_MIME),
+            (answer, true)
+        );
+    }
+
+    #[test]
+    fn a_flex_outside_the_limits_never_reaches_the_app() {
+        let open = |package: &str| FromPc::FlexDo {
+            session: 1,
+            act: FlexAct::Open {
+                package: package.into(),
+            },
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        for head in [flex(0, 1280), flex(1, 319), open("a;reboot"), open("")] {
+            let answer = rt.block_on(async {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_frame(&mut send, &head).await.unwrap();
+                transfer::read_answer(&mut recv).await
+            });
+            assert_eq!(answer, Some(TransferAnswer::Failed), "{head:?}");
+        }
+        // The next one that is within them is the first the app hears of.
+        rt.block_on(async {
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &open("com.example.app"))
+                .await
+                .unwrap();
+            send
+        });
+        assert_eq!(pc_request(&asked).1, open("com.example.app"));
+        link.shutdown();
     }
 
     #[test]

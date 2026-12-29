@@ -1,6 +1,7 @@
 package dev.anyleap.companion.shell
 
 import dev.anyleap.companion.data.MAX_FINGERS
+import dev.anyleap.companion.data.inputFor
 import dev.anyleap.companion.data.parseInput
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -32,6 +33,8 @@ private const val DISPLAY_POWER = 10
 private const val ROTATE = 11
 /** Makes the encoder start over, with a key frame. */
 private const val RESET_VIDEO = 17
+/** Of the server's own display only (`flex_display`). */
+private const val RESIZE_DISPLAY = 21
 
 private const val DOWN = 0
 private const val UP = 1
@@ -76,13 +79,14 @@ fun DataInputStream.readDeviceReply(): DeviceReply? = when (read()) {
 /**
  * Turns the Companion's lines into the server's messages and keeps what they hold down, so that
  * nothing stays pressed however the session ends. [replies]: what the server said back. [now] in
- * milliseconds.
+ * milliseconds. [flex]: the server has a display of its own ([inputFor]).
  */
 class InputWriter(
     private val out: OutputStream,
     private val replies: BlockingQueue<DeviceReply>,
     private val now: () -> Long,
     private val sleep: (Long) -> Unit = Thread::sleep,
+    private val flex: Boolean = false,
 ) {
     private val fingers = LinkedHashMap<Int, InputPoint>()
     private var buttons = 0
@@ -117,7 +121,8 @@ class InputWriter(
     @Synchronized
     fun apply(line: String) {
         if (ended) return
-        val input = parseInput(line) ?: return
+        // Checked here too: this is where the server's bytes are written.
+        val input = inputFor(flex, parseInput(line) ?: return) ?: return
         heard = now()
         val at = when (input) {
             is ScreenInput.Touch -> input.at
@@ -145,6 +150,10 @@ class InputWriter(
             is ScreenInput.Screen -> {
                 dark = !input.on
                 display(input.on)
+            }
+            is ScreenInput.Resize -> send(RESIZE_DISPLAY) {
+                writeShort(input.width.toInt())
+                writeShort(input.height.toInt())
             }
             ScreenInput.Lift -> lift()
             ScreenInput.Held, ScreenInput.Other -> Unit

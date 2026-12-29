@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.data.FlexAsk
+import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.HelperFiles
 import dev.anyleap.companion.data.HelperPhone
 import dev.anyleap.companion.data.HelperSession
@@ -96,6 +98,14 @@ class HelperControl(private val context: Context) : HelperPhone {
     /** The mirror server's packets on a connection that ends it when closed, or null. Blocks. */
     fun openScreen(want: MirrorWant): Socket? =
         setup.running()?.let { (port, token) -> HelperSession(port, token).mirror(want) }
+
+    /** The same for a Flex. Blocks. */
+    fun openFlex(ask: FlexAsk): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).flex(ask) }
+
+    /** What the helper says to a command for its Flex, or null without one. Blocks. */
+    fun flexDo(command: FlexCommand): String? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).flexDo(command) }
 
     /** After a stream that failed or ended by itself: the state follows. Returns at once. */
     fun lookAgain() {

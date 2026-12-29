@@ -12,7 +12,7 @@
 //! Logs carry counts, sizes and result codes only: never names or text.
 
 use crate::framing::{read_frame_capped, write_frame};
-use crate::video::{CameraWant, MirrorCodec, ScreenWant};
+use crate::video::{CameraWant, FlexAct, FlexWant, MirrorCodec, ScreenWant};
 use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -124,6 +124,26 @@ pub enum FromPc {
         /// As on `Camera`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         retry: bool,
+    },
+    /// Flex through the phone helper (SPEC-45 §4.6): answered like `Mirror`, with `NotAllowed`
+    /// for a PC that may not control. Only for a phone whose `Control` names `flex`. `session`
+    /// is the PC's number for it, never 0.
+    Flex {
+        session: u32,
+        want: FlexWant,
+        /// As on `Camera`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
+    /// Something in that Flex: answered `Saved` when done, else `Gone`, `NotAllowed` or
+    /// `Failed`.
+    FlexDo {
+        session: u32,
+        act: FlexAct,
+    },
+    /// The user closed that Flex on the PC.
+    FlexEnd {
+        session: u32,
     },
 }
 
@@ -1477,6 +1497,31 @@ pub(crate) mod tests {
         assert!(serde_json::from_str::<FromPc>(&other).is_err());
     }
 
+    #[test]
+    fn a_flex_head_and_its_commands_name_a_session_and_fixed_words_only() {
+        let head = FromPc::Flex {
+            session: 7,
+            want: crate::video::tests::flex_want(),
+            retry: false,
+        };
+        let text = serde_json::to_string(&head).unwrap();
+        assert_eq!(serde_json::from_str::<FromPc>(&text).unwrap(), head);
+        for (word, other) in [("h264", "h265"), ("anyflex", "/system/bin/sh")] {
+            let changed = text.replace(word, other);
+            assert!(serde_json::from_str::<FromPc>(&changed).is_err(), "{other}");
+        }
+        let home = FromPc::FlexDo {
+            session: 7,
+            act: FlexAct::Home {},
+        };
+        assert_eq!(
+            serde_json::to_string(&home).unwrap(),
+            r#"{"kind":"flex_do","session":7,"act":{"act":"home"}}"#
+        );
+        let other = r#"{"kind":"flex_do","session":7,"act":{"act":"shell","line":"id"}}"#;
+        assert!(serde_json::from_str::<FromPc>(other).is_err());
+    }
+
     #[tokio::test]
     async fn an_older_phone_refuses_the_camera_heads_and_stays_connected() {
         let p = pair().await;
@@ -1510,6 +1555,16 @@ pub(crate) mod tests {
                 codec: MirrorCodec::H264,
                 retry: false,
             },
+            FromPc::Flex {
+                session: 1,
+                want: crate::video::tests::flex_want(),
+                retry: false,
+            },
+            FromPc::FlexDo {
+                session: 1,
+                act: FlexAct::Home {},
+            },
+            FromPc::FlexEnd { session: 1 },
         ] {
             let (mut send, mut recv) = p.client.open_bi().await.unwrap();
             write_frame(&mut send, &head).await.unwrap();

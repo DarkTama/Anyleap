@@ -50,6 +50,7 @@ class PcRequests(
     private val camera: () -> CameraControl,
     private val screen: () -> ScreenControl,
     private val sound: () -> SoundControl,
+    private val flex: () -> FlexControl,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
@@ -81,6 +82,10 @@ class PcRequests(
         }
         if (what is FromPc.Mirror) {
             screen().askedMirror(pcId, request, what.want, what.retry)
+            return
+        }
+        if (what is FromPc.Flex) {
+            flex().asked(pcId, request, what.session, what.want, what.retry)
             return
         }
         if (what is FromPc.File) fileRequests += request
@@ -129,8 +134,14 @@ class PcRequests(
             sound().on(dev.anyleap.companion.data.SoundEvent.Ended(pcId))
             Reply.Not(TransferAnswer.Saved)
         }
+        is FromPc.FlexDo -> Reply.Not(flex().act(pcId, what.session, what.act))
+        is FromPc.FlexEnd -> {
+            flex().end(pcId, what.session)
+            Reply.Not(TransferAnswer.Saved)
+        }
         // Handed over in [handle].
-        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound, is FromPc.Mirror -> Reply.Not(TransferAnswer.Failed)
+        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound, is FromPc.Mirror, is FromPc.Flex ->
+            Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -169,16 +180,27 @@ class PcRequests(
         scope.launch { port.confirmFile(request, downloads.finish(request.toLong(), complete)) }
     }
 
-    fun videoBehind(request: ULong) = screen().behind(request)
+    // The mirror and the Flex each know their own request.
+    fun videoBehind(request: ULong) {
+        screen().behind(request)
+        flex().behind(request)
+    }
 
-    fun videoLost(request: ULong) = screen().lost(request)
+    fun videoLost(request: ULong) {
+        screen().lost(request)
+        flex().lost(request)
+    }
 
-    fun screenInput(request: ULong, input: ScreenInput) = screen().input(request, input)
+    fun screenInput(request: ULong, input: ScreenInput) {
+        screen().input(request, input)
+        flex().input(request, input)
+    }
 
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {
         camera().on(SessionEvent.Gone(request))
         screen().on(SessionEvent.Gone(request))
+        flex().on(SessionEvent.Gone(request))
         sound().on(dev.anyleap.companion.data.SoundEvent.Gone(request))
         jobs.remove(request)?.cancel()
         if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }

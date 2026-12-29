@@ -27,6 +27,7 @@ import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MediaAccess
 import dev.anyleap.companion.platform.MediaServer
 import dev.anyleap.companion.platform.PcRequests
+import dev.anyleap.companion.platform.FlexControl
 import dev.anyleap.companion.platform.ScreenControl
 import dev.anyleap.companion.platform.ScreenNotices
 import dev.anyleap.companion.platform.SoundControl
@@ -91,10 +92,14 @@ class CompanionApp : Application() {
             lazy { pcRequests },
             lazy { mediaAccess },
             historyStore,
-            controlOff = { screen.controlOff(it) },
+            controlOff = {
+                screen.controlOff(it)
+                flex.controlOff(it)
+            },
             pcGone = {
                 camera.on(SessionEvent.Ended(it))
                 screen.on(SessionEvent.Ended(it))
+                flex.on(SessionEvent.Ended(it))
                 sound.on(SoundEvent.Ended(it))
             },
             pcSoundRevoked = { sound.on(SoundEvent.PermissionRevoked(it)) },
@@ -109,6 +114,16 @@ class CompanionApp : Application() {
     /** The one screen session of this process. */
     val screen: ScreenControl by lazy {
         ScreenControl(
+            this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+        ) {
+            if (BuildConfig.HELPER) helper else null
+        }
+    }
+
+    /** The one Flex through the phone helper, beside a screen session (SPEC-45). */
+    val flex: FlexControl by lazy {
+        FlexControl(
             this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
             mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
         ) {
@@ -131,7 +146,7 @@ class CompanionApp : Application() {
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
     val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
-    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }) { sound } }
+    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }, { sound }) { flex } }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
     private val startedActivities = java.util.concurrent.atomic.AtomicInteger()

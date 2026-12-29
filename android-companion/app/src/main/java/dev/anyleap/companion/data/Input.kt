@@ -17,6 +17,11 @@ const val MAX_INPUT_LINE = 6000
 const val MAX_FINGERS = 10
 private const val MAX_TEXT_BYTES = 4000
 private const val MAX_SCROLL = 16f
+/** Of a side of a Flex display (`FLEX_SIDE` in `video.rs`). */
+private val RESIZE_SIDE = 320u..4096u
+/** Home, Screenshot, Power and Recents act on the whole phone: a Flex display has none. */
+private val PHONE_KEYS = setOf(3u, 26u, 120u, 187u)
+private const val BACK_KEY = 4u
 
 /** Lift everything that is held. */
 private const val LIFT_LINE = "L"
@@ -50,6 +55,7 @@ fun validInput(input: ScreenInput): Boolean = when (input) {
     is ScreenInput.Key -> input.code.toInt() in KEYS && input.repeat <= 999u &&
         input.meta.toInt() and META_BITS.inv() == 0
     is ScreenInput.Text -> '\u0000' !in input.text && input.text.toByteArray().size in 1..MAX_TEXT_BYTES
+    is ScreenInput.Resize -> input.width in RESIZE_SIDE && input.height in RESIZE_SIDE
     is ScreenInput.Back, is ScreenInput.Panel, is ScreenInput.Screen -> true
     ScreenInput.Lift, ScreenInput.Held -> true
     ScreenInput.Other -> false
@@ -63,6 +69,19 @@ private fun ScreenInput.releases() = when (this) {
     is ScreenInput.Key -> !down
     ScreenInput.Lift -> true
     else -> false
+}
+
+/**
+ * [input] as it goes to the server, null when it does not. Only a Flex display is resized. It gets
+ * nothing that acts on the phone itself: no panel, no screen off, none of the phone's own buttons;
+ * Back is the key, because the server's own Back may press Power on a dark screen.
+ */
+fun inputFor(flex: Boolean, input: ScreenInput): ScreenInput? = when {
+    !flex -> input.takeIf { it !is ScreenInput.Resize }
+    input is ScreenInput.Panel || input is ScreenInput.Screen -> null
+    input is ScreenInput.Key && input.code in PHONE_KEYS -> null
+    input is ScreenInput.Back -> ScreenInput.Key(input.down, BACK_KEY, 0u, 0u)
+    else -> input
 }
 
 private val ACTIONS = mapOf(InputAction.DOWN to "d", InputAction.UP to "u", InputAction.MOVE to "m", InputAction.HOVER to "h")
@@ -80,6 +99,7 @@ fun inputLine(input: ScreenInput): String? = when (input) {
     is ScreenInput.Text -> "X " + Base64.getEncoder().encodeToString(input.text.toByteArray())
     is ScreenInput.Panel -> if (input.what == InputPanel.NOTIFICATIONS) "P n" else "P r"
     is ScreenInput.Screen -> "S ${input.on.word()}"
+    is ScreenInput.Resize -> "R ${input.width} ${input.height}"
     ScreenInput.Lift -> LIFT_LINE
     ScreenInput.Held -> "H"
     ScreenInput.Other -> null
@@ -102,6 +122,7 @@ fun parseInput(line: String): ScreenInput? {
             "X" -> ScreenInput.Text(String(Base64.getDecoder().decode(words[1])))
             "P" -> ScreenInput.Panel(if (words[1] == "n") InputPanel.NOTIFICATIONS else InputPanel.ROTATE)
             "S" -> ScreenInput.Screen(flag(1))
+            "R" -> ScreenInput.Resize(number(1), number(2))
             LIFT_LINE -> ScreenInput.Lift
             "H" -> ScreenInput.Held
             else -> null
@@ -133,19 +154,25 @@ private class Bucket(private val size: Int, private val perSecond: Int) {
 /**
  * What of a PC's input goes on to the helper: of the kinds above, within their limits and rates,
  * and only while [allowed] says the PC may still control the phone, asked at every one. [now] in
- * milliseconds.
+ * milliseconds. [flex]: the input is for a Flex display ([inputFor]).
  */
-class InputGate(private val now: () -> Long, private val allowed: () -> Boolean) {
+class InputGate(
+    private val now: () -> Long,
+    private val allowed: () -> Boolean,
+    private val flex: Boolean = false,
+) {
     var dropped = 0
         private set
     private val all = Bucket(500, 1000)
     private val texts = Bucket(20, 20)
     private val turns = Bucket(5, 5)
+    private val sizes = Bucket(10, 10)
 
     /** The helper's line, or null: dropped, and the session goes on. */
     @Synchronized
-    fun line(input: ScreenInput): String? {
+    fun line(sent: ScreenInput): String? {
         if (!allowed()) return drop()
+        val input = inputFor(flex, sent) ?: return drop()
         val release = input.releases()
         if (!validInput(input)) {
             drop()
@@ -157,6 +184,7 @@ class InputGate(private val now: () -> Long, private val allowed: () -> Boolean)
             val own = when (input) {
                 is ScreenInput.Text -> texts
                 is ScreenInput.Panel, is ScreenInput.Screen -> turns
+                is ScreenInput.Resize -> sizes
                 else -> null
             }
             if (own != null && !own.take(time) || !all.take(time)) return drop()

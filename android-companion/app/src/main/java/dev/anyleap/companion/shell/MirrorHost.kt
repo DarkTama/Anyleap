@@ -1,12 +1,28 @@
 package dev.anyleap.companion.shell
 
+import dev.anyleap.companion.data.FLEX_LOOK_MS
+import dev.anyleap.companion.data.FlexAsk
+import dev.anyleap.companion.data.FlexCommand
+import dev.anyleap.companion.data.FlexWatch
+import dev.anyleap.companion.data.HomeAction
 import dev.anyleap.companion.data.KEY_LINE
 import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
+import dev.anyleap.companion.data.PhonePower
+import dev.anyleap.companion.data.amFailed
+import dev.anyleap.companion.data.flexServerCommand
+import dev.anyleap.companion.data.homeCommand
+import dev.anyleap.companion.data.homePackage
+import dev.anyleap.companion.data.newDisplayId
 import dev.anyleap.companion.data.passVideo
+import dev.anyleap.companion.data.phonePower
+import dev.anyleap.companion.data.planHome
 import dev.anyleap.companion.data.randomBytes
 import dev.anyleap.companion.data.serverCommand
+import dev.anyleap.companion.data.startAppCommand
+import dev.anyleap.companion.data.startHomeCommand
 import dev.anyleap.companion.data.toHex
+import dev.anyleap.companion.data.virtualDisplayOn
 import dev.anyleap.companion.data.writeLine
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -17,11 +33,13 @@ import java.io.OutputStream
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import uniffi.anyleap_proto.FlexHomeWant
 
-/** From the start of the server to its first byte. */
+/** From the start of the server to its first byte, and to the line about its display. */
 const val MIRROR_START_MS = 5_000L
 /** The server's file in the package. */
 const val SERVER_ASSET = "mirror-server.bin"
@@ -49,21 +67,29 @@ class MirrorLink(
     val close: () -> Unit,
 )
 
-/** What the helper's mirror needs of the phone. */
+/** What a command of the phone said. [exit] -1: not run, or not in time. */
+class CommandResult(val exit: Int, val output: String)
+
+/** What the helper's mirror and Flex need of the phone. */
 interface MirrorPlatform {
     /** The server's file as the package holds it. */
     fun serverBytes(): ByteArray
     /** A new file that only its owner, `shell`, reads. Fails when it exists. */
     fun create(file: File, bytes: ByteArray)
-    fun start(command: List<String>, classpath: File): java.lang.Process
+    /** [talks]: what it prints is read, to the end. */
+    fun start(command: List<String>, classpath: File, talks: Boolean): java.lang.Process
     /** A connection to the server's socket [name], held by `shell`; null: nothing listens yet. */
     fun connect(name: String): MirrorLink?
+    /** Runs [command] as an argument list, no shell, for a bounded time. */
+    fun run(command: List<String>): CommandResult
 }
 
 /**
- * The mirror server, run for one connection of the Companion at a time (SPEC-45 §8). Its file is
- * written, checked against [hash], started, and deleted once the server answers. The protocol of
- * the connection is in `data/Mirror.kt`. [log] takes words only.
+ * The mirror server, run for one connection of the Companion at a time (SPEC-45 §8), and the same
+ * server with a display of its own for a Flex, one beside it. Its file is written, checked against
+ * [hash], started, and deleted once the server answers. The protocol of a connection is in
+ * `data/Mirror.kt` and `data/Flex.kt`. [log] takes words and result codes only: nothing that the
+ * server or a command prints.
  */
 class MirrorHost(
     private val dir: File,
@@ -72,32 +98,64 @@ class MirrorHost(
     private val platform: MirrorPlatform,
     private val startMs: Long = MIRROR_START_MS,
     private val log: (String) -> Unit = {},
+    /** For the watch over a Flex, in milliseconds, and how often it looks. */
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val lookMs: Long = FLEX_LOOK_MS,
 ) {
-    private var current: Run? = null
+    private var mirrorRun: Run? = null
+    private var flexRun: Run? = null
     private var closed = false
 
+    /** The phone's launcher is still to be put back after a Flex. */
+    @Volatile
+    var restorePending = false
+        private set
+    private val restoring = Any()
+    private var waiting = false
+
     /** Serves [app] until either side ends. Blocks. A new one ends the one before. */
-    fun serve(app: Socket, want: MirrorWant) {
-        val run = Run(app)
+    fun serve(app: Socket, want: MirrorWant) = hold(Run(app, null) { serverCommand(want, version, it) })
+
+    /** The same for a Flex. A mirror that runs beside it goes on. */
+    fun serveFlex(app: Socket, ask: FlexAsk) =
+        hold(Run(app, ask) { flexServerCommand(ask.want, version, it) })
+
+    private fun hold(run: Run) {
         synchronized(this) {
-            if (closed) return app.writeLine("NO")
-            current?.end()
-            current = run
+            if (closed) return run.app.writeLine("NO")
+            if (run.flex == null) {
+                mirrorRun?.end()
+                mirrorRun = run
+            } else {
+                // The one that takes its place puts the launcher back at its own end.
+                flexRun?.let {
+                    it.replaced = true
+                    it.end()
+                }
+                flexRun = run
+            }
         }
         try {
-            run.serve(want)
+            run.serve()
         } finally {
             run.end()
-            synchronized(this) { if (current === run) current = null }
+            synchronized(this) {
+                if (mirrorRun === run) mirrorRun = null
+                if (flexRun === run) flexRun = null
+            }
+            restoreLauncher()
         }
     }
 
-    /** Ends the running server and starts no other. */
+    /** Ends the running servers and starts no other. */
     fun close() {
         synchronized(this) {
             closed = true
-            current?.end()
+            mirrorRun?.end()
+            flexRun?.end()
         }
+        // Now, or not at all: the helper goes. A locked phone keeps its launcher as it is.
+        restore()
     }
 
     /** Deletes the server files a crash left. */
@@ -107,53 +165,240 @@ class MirrorHost(
             .forEach { it.delete() }
     }
 
-    private inner class Run(private val app: Socket) {
-        private var ended = false
+    /** A command of the Companion for its Flex: `OK`, `GONE` or `NO`. */
+    fun command(command: FlexCommand): String {
+        val run = synchronized(this) { flexRun }
+        val ask = run?.flex
+        val display = run?.display ?: 0
+        if (ask == null || ask.session != command.session || display == 0) return "GONE"
+        val result = when (command) {
+            is FlexCommand.Home -> {
+                val action = if (ask.want.home == FlexHomeWant.ANYFLEX) {
+                    planHome(platform.run(listOf("dumpsys", "activity", "activities")).output, display)
+                } else {
+                    HomeAction.Key
+                }
+                platform.run(homeCommand(action, display))
+            }
+            is FlexCommand.App -> {
+                val first = platform.run(startAppCommand(command.component, display, command.fill))
+                // A refused windowing mode falls back to the plain start, once.
+                if (command.fill && amFailed(first.exit, first.output)) {
+                    platform.run(startAppCommand(command.component, display, false))
+                } else {
+                    first
+                }
+            }
+        }
+        val done = !amFailed(result.exit, result.output)
+        log("flex command ${if (done) "done" else "failed exit=${result.exit}"}")
+        return if (done) "OK" else "NO"
+    }
+
+    private fun power(): PhonePower = phonePower(
+        platform.run(listOf("dumpsys", "power")).output,
+        platform.run(listOf("dumpsys", "window", "policy")).output,
+    )
+
+    /** Puts the launcher back when it is due and the phone is awake and unlocked; else later. */
+    private fun restoreLauncher() {
+        if (restore()) return
+        synchronized(restoring) {
+            if (waiting) return
+            waiting = true
+        }
+        thread(isDaemon = true, name = "flex-restore") {
+            while (true) {
+                Thread.sleep(lookMs)
+                synchronized(restoring) {
+                    if (restore()) {
+                        waiting = false
+                        return@thread
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * As after a Flex over `adb`: the phone's home is stopped and shown again. It wakes and unlocks
+     * nothing. False: it is still due.
+     */
+    private fun restore(): Boolean = synchronized(restoring) { restoreNow() }
+
+    private fun restoreNow(): Boolean {
+        if (!restorePending) return true
+        // A Flex is up again: after that one.
+        if (synchronized(this) { flexRun?.ended == false }) return false
+        if (power() != PhonePower.Active) return false
+        val home = platform.run(
+            listOf(
+                "cmd", "package", "resolve-activity", "--brief",
+                "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
+            ),
+        )
+        val name = homePackage(home.output)
+        if (home.exit == 0 && name != null) {
+            val stopped = platform.run(listOf("am", "force-stop", name)).exit
+            val shown = platform.run(listOf("input", "-d", "0", "keyevent", "3")).exit
+            log("launcher restore exit=$stopped,$shown")
+        } else {
+            log("launcher restore without a home")
+        }
+        restorePending = false
+        return true
+    }
+
+    private inner class Run(
+        val app: Socket,
+        val flex: FlexAsk?,
+        private val arguments: (scid: Int) -> List<String>,
+    ) {
+        @Volatile
+        var ended = false
+            private set
+        /** Another Flex takes its place. */
+        var replaced = false
+        /** The display of the running server; 0: none. */
+        @Volatile
+        var display = 0
+            private set
+        /** A display of this Flex was there. */
+        private var shown = false
+        /** The server is being replaced by a new one. */
+        private var again = false
         private var file: File? = null
         private var process: java.lang.Process? = null
         private var video: MirrorLink? = null
         private var control: MirrorLink? = null
+        @Volatile
         private var writer: InputWriter? = null
 
-        fun serve(want: MirrorWant) {
+        fun serve() {
             var said = false
             try {
-                val jar = File(dir, FILE_PREFIX + randomBytes(4).toHex() + FILE_SUFFIX)
-                val bytes = platform.serverBytes()
-                platform.create(jar, bytes)
-                keep({ jar.delete() }) { file = jar }
-                if (MessageDigest.getInstance("SHA-256").digest(jar.readBytes()).toHex() != hash) {
-                    throw IOException("hash")
+                val watch = flex?.let { FlexWatch(now) }
+                while (true) {
+                    val picture = startServer()
+                    val input = writer ?: throw IOException("ended")
+                    if (!said) {
+                        app.writeLine("OK")
+                        said = true
+                        app.soTimeout = 0
+                        thread(isDaemon = true, name = "mirror-app") { fromApp() }
+                        watch?.let { thread(isDaemon = true, name = "flex-watch") { look(it) } }
+                    }
+                    watch?.served()
+                    startHome()
+                    try {
+                        passVideo(picture.input, app.getOutputStream()) { w, h -> input.size(w.toUInt(), h.toUInt()) }
+                    } catch (e: IOException) {
+                        if (!synchronized(this) { again }) throw e
+                    }
+                    val next = synchronized(this) {
+                        val wanted = again && !ended
+                        again = false
+                        wanted
+                    }
+                    if (!next) break
+                    log("flex server again")
                 }
-                // 31 bits: the server reads it as a signed number.
-                val scid = ByteBuffer.wrap(randomBytes(4)).int and Int.MAX_VALUE
-                val started = platform.start(serverCommand(want, version, scid), jar)
-                keep({ started.destroyForcibly() }) { process = started }
-                val name = "scrcpy_%08x".format(scid)
-                val deadline = System.nanoTime() + startMs * 1_000_000
-                val picture = connect(name, deadline)
-                keep(picture.close) { video = picture }
-                // The first byte says that the server is at work.
-                picture.timeout(((deadline - System.nanoTime()) / 1_000_000).toInt().coerceAtLeast(1))
-                if (picture.input.read() < 0) throw IOException("server gone")
-                val keys = connect(name, deadline)
-                keep(keys.close) { control = keys }
-                jar.delete()
-                app.writeLine("OK")
-                said = true
-                app.soTimeout = 0
-                picture.timeout(0)
-                val replies = LinkedBlockingQueue<DeviceReply>(REPLIES)
-                val input = InputWriter(keys.output, replies, { System.nanoTime() / 1_000_000 })
-                keep(input::end) { writer = input }
-                thread(isDaemon = true, name = "mirror-replies") { fromServer(keys.input, replies) }
-                thread(isDaemon = true, name = "mirror-tick") { tick(input) }
-                thread(isDaemon = true, name = "mirror-app") { fromApp(input) }
-                passVideo(picture.input, app.getOutputStream()) { w, h -> input.size(w.toUInt(), h.toUInt()) }
                 log("mirror server ended")
             } catch (e: Exception) {
                 log("mirror ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
                 if (!said) runCatching { app.writeLine("NO") }
+            }
+        }
+
+        /** Starts a server and both connections to it; the one for the pictures is returned. */
+        private fun startServer(): MirrorLink {
+            val jar = File(dir, FILE_PREFIX + randomBytes(4).toHex() + FILE_SUFFIX)
+            val bytes = platform.serverBytes()
+            platform.create(jar, bytes)
+            keep({ jar.delete() }) { file = jar }
+            if (MessageDigest.getInstance("SHA-256").digest(jar.readBytes()).toHex() != hash) {
+                throw IOException("hash")
+            }
+            // 31 bits: the server reads it as a signed number.
+            val scid = ByteBuffer.wrap(randomBytes(4)).int and Int.MAX_VALUE
+            val started = platform.start(arguments(scid), jar, flex != null)
+            keep({ started.destroyForcibly() }) { process = started }
+            val printed = flex?.let { displayOf(started) }
+            val name = "scrcpy_%08x".format(scid)
+            val deadline = System.nanoTime() + startMs * 1_000_000
+            fun left() = ((deadline - System.nanoTime()) / 1_000_000).coerceAtLeast(1)
+            val picture = connect(name, deadline)
+            keep(picture.close) { video = picture }
+            // The first byte says that the server is at work.
+            picture.timeout(left().toInt())
+            if (picture.input.read() < 0) throw IOException("server gone")
+            val keys = connect(name, deadline)
+            keep(keys.close) { control = keys }
+            // It makes its display once both are connected, and then says which one it is.
+            if (printed != null) {
+                val id = printed.poll(left(), TimeUnit.MILLISECONDS) ?: 0
+                if (id == 0) throw IOException("no display")
+                synchronized(this) {
+                    display = id
+                    shown = true
+                }
+            }
+            jar.delete()
+            picture.timeout(0)
+            val replies = LinkedBlockingQueue<DeviceReply>(REPLIES)
+            val input = InputWriter(keys.output, replies, { System.nanoTime() / 1_000_000 }, flex = flex != null)
+            keep(input::end) { writer = input }
+            thread(isDaemon = true, name = "mirror-replies") { fromServer(keys.input, replies) }
+            thread(isDaemon = true, name = "mirror-tick") { tick(input) }
+            return picture
+        }
+
+        /** The display of the server's line about it, or 0 at the end; the rest is read away. */
+        private fun displayOf(server: java.lang.Process): BlockingQueue<Int> {
+            val found = LinkedBlockingQueue<Int>(1)
+            thread(isDaemon = true, name = "flex-server-out") {
+                runCatching {
+                    server.inputStream.bufferedReader().forEachLine { line ->
+                        newDisplayId(line)?.let { found.offer(it) }
+                    }
+                }
+                found.offer(0)
+            }
+            return found
+        }
+
+        /** AnyFlex on a new display; without it the display shows what the phone puts there. */
+        private fun startHome() {
+            val id = display
+            if (flex?.want?.home != FlexHomeWant.ANYFLEX || id == 0) return
+            thread(isDaemon = true, name = "flex-home") {
+                log("flex home exit=${platform.run(startHomeCommand(id)).exit}")
+            }
+        }
+
+        /** While the Flex runs: what would leave its picture black ([FlexWatch]). */
+        private fun look(watch: FlexWatch) {
+            while (true) {
+                Thread.sleep(lookMs)
+                if (ended) return
+                val id = display
+                if (id == 0) continue
+                val power = power()
+                val on = if (power == PhonePower.Active) {
+                    virtualDisplayOn(platform.run(listOf("dumpsys", "display")).output, id)
+                } else {
+                    null
+                }
+                when (watch.read(power, on)) {
+                    FlexWatch.Step.Video -> runCatching { writer?.keyFrame() }
+                    FlexWatch.Step.Server -> synchronized(this) {
+                        if (!ended) {
+                            again = true
+                            stopServer()
+                        }
+                    }
+                    FlexWatch.Step.Nothing -> Unit
+                }
             }
         }
 
@@ -191,12 +436,12 @@ class MirrorHost(
 
         private fun tick(input: InputWriter) {
             try {
-                while (!synchronized(this) { ended }) {
+                while (!ended && writer === input) {
                     input.tick()
                     Thread.sleep(TICK_MS)
                 }
             } catch (e: IOException) {
-                end()
+                if (writer === input) end()
             }
         }
 
@@ -204,7 +449,7 @@ class MirrorHost(
          * The Companion's lines while pictures go: `KEY`, at most once a second, and input. A
          * line that is too long is left out whole, not cut into another one.
          */
-        private fun fromApp(server: InputWriter) {
+        private fun fromApp() {
             var asked = System.nanoTime() - KEY_EVERY_NS
             try {
                 val input = BufferedInputStream(app.getInputStream())
@@ -218,15 +463,24 @@ class MirrorHost(
                         continue
                     }
                     val said = line.toString()
+                    line.clear()
                     if (tooLong) {
                         tooLong = false
-                    } else if (said != KEY_LINE) {
-                        server.apply(said)
-                    } else if (System.nanoTime() - asked >= KEY_EVERY_NS) {
-                        asked = System.nanoTime()
-                        server.keyFrame()
+                        continue
                     }
-                    line.clear()
+                    // Null between two servers: what comes then is for nobody.
+                    val server = writer ?: continue
+                    try {
+                        if (said != KEY_LINE) {
+                            server.apply(said)
+                        } else if (System.nanoTime() - asked >= KEY_EVERY_NS) {
+                            asked = System.nanoTime()
+                            server.keyFrame()
+                        }
+                    } catch (e: IOException) {
+                        // A server that is being replaced takes nothing; any other has ended.
+                        if (writer === server) throw e
+                    }
                 }
             } catch (e: IOException) {
                 // The connection is gone, like an end.
@@ -234,22 +488,34 @@ class MirrorHost(
             end()
         }
 
+        /** Ends the running server; the connection of the Companion stays. Holds the lock. */
+        private fun stopServer() {
+            // Before the server goes: what is held is let go and what was changed is put back. A
+            // server that takes nothing is not waited for.
+            writer?.let { input ->
+                thread(isDaemon = true, name = "mirror-lift") { input.end() }.join(LIFT_WAIT_MS)
+                control?.let { runCatching(it.closeOutput) }
+                process?.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
+            }
+            writer = null
+            display = 0
+            process?.destroyForcibly()
+            control?.let { runCatching(it.close) }
+            video?.let { runCatching(it.close) }
+            file?.delete()
+            process = null
+            control = null
+            video = null
+            file = null
+        }
+
         fun end() {
             synchronized(this) {
                 if (ended) return
+                stopServer()
+                if (shown && !replaced && flex?.want?.restoreLauncher == true) restorePending = true
                 ended = true
-                // Before the server goes: what is held is let go and what was changed is put
-                // back. A server that takes nothing is not waited for.
-                writer?.let { input ->
-                    thread(isDaemon = true, name = "mirror-lift") { input.end() }.join(LIFT_WAIT_MS)
-                    control?.let { runCatching(it.closeOutput) }
-                    process?.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
-                }
-                process?.destroyForcibly()
-                control?.let { runCatching(it.close) }
-                video?.let { runCatching(it.close) }
                 runCatching { app.close() }
-                file?.delete()
             }
         }
     }
