@@ -155,6 +155,10 @@ pub const RETRY_SECS: [u64; 4] = [2, 5, 10, 20];
 /// How long telling the phone that the camera or the screen was stopped may hold things up.
 const VIDEO_END_WAIT: Duration = Duration::from_secs(1);
 const MAX_CAMERA_LIST: usize = 256 * 1024;
+/// A command of the Flex taskbar or load panel: the phone takes 8 s at most, its helper's
+/// caller 10 s. And the longest answer, as the helper's caller takes it.
+const FLEX_WAIT: Duration = Duration::from_secs(15);
+const MAX_FLEX_REPLY: usize = 32 * 1024;
 
 /// The PC sound stream after the phone accepted. PC writes audio frames on `send`;
 /// phone keeps `send` open until Stop, then closes it cleanly.
@@ -450,6 +454,27 @@ impl LinkServer {
         self.request(device_id, head)
             .await
             .map(|(answer, _, _)| answer)
+    }
+
+    /// A command of the taskbar or the load panel: the JSON the phone answered, or the word for
+    /// why there is none.
+    pub(crate) async fn flex_read(
+        &self,
+        device_id: &str,
+        session: u32,
+        act: FlexAct,
+    ) -> Result<Result<Vec<u8>, TransferAnswer>, String> {
+        self.speaks_flex(device_id)
+            .map_err(|_| "This phone cannot do that without debugging.".to_string())?;
+        let head = FromPc::FlexDo { session, act };
+        let (answer, mut recv, _permit) = self.request_within(device_id, head, FLEX_WAIT).await?;
+        if !matches!(answer, TransferAnswer::Bytes { .. }) {
+            return Ok(Err(answer));
+        }
+        match timeout(FLEX_WAIT, recv.read_to_end(MAX_FLEX_REPLY)).await {
+            Ok(Ok(bytes)) => Ok(Ok(bytes)),
+            _ => Err("The phone's answer could not be read.".to_string()),
+        }
     }
 
     /// The user closed the Flex window. Best effort, like `end_screen`.

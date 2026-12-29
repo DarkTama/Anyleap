@@ -102,8 +102,8 @@ pub fn flex_link_start(
     Ok(())
 }
 
-// SPEC-47's `FlexControl` over this way: Home and Open app. The list of tasks, switching,
-// closing and the load come with the taskbar.
+// SPEC-47's `FlexControl` over this way: Home and Open app here, the taskbar's and the load
+// panel's in `flex_apps.rs`.
 
 pub(crate) async fn home(app: &AppHandle, device_id: &str) -> Result<(), FlexError> {
     send(app, device_id, FlexAct::Home {}).await
@@ -212,9 +212,14 @@ fn portrait((width, height): (u32, u32)) -> bool {
 }
 
 /// The rules of `flex_orientation.rs`, unchanged, on what this PC can see: the display's size is
-/// the picture's, and it counts as turned when its shape is not the one last asked for. Which app
-/// is on top is not known, so the way back is the next turn.
-fn follow(flex: &FlexState, picture: (u32, u32), area: (u32, u32), now_ms: u64) -> FlexFollow {
+/// the picture's, and it counts as turned when its shape is not the one last asked for.
+fn follow(
+    flex: &FlexState,
+    picture: (u32, u32),
+    area: (u32, u32),
+    top_app: Option<&str>,
+    now_ms: u64,
+) -> FlexFollow {
     let asked = *flex.want.lock().unwrap();
     let turned = portrait(picture) != portrait((asked.width, asked.height));
     let seen = OrientationObs {
@@ -223,7 +228,7 @@ fn follow(flex: &FlexState, picture: (u32, u32), area: (u32, u32), now_ms: u64) 
         rotation: u8::from(turned),
         window_w: area.0,
         window_h: area.1,
-        top_app: None,
+        top_app,
     };
     match flex.tracker.lock().unwrap().step(seen, now_ms) {
         OrientationAction::None => FlexFollow::None,
@@ -236,22 +241,38 @@ fn follow(flex: &FlexState, picture: (u32, u32), area: (u32, u32), now_ms: u64) 
     }
 }
 
-fn now_ms(flex: &FlexState) -> u64 {
+pub(super) fn now_ms(flex: &FlexState) -> u64 {
     flex.born.elapsed().as_millis() as u64
 }
 
 /// Looked at by the window every few seconds; sizes in the display's pixels.
 #[tauri::command]
-pub fn flex_link_follow(
+pub async fn flex_link_follow(
     app: AppHandle,
     device_id: String,
     picture: (u32, u32),
     area: (u32, u32),
 ) -> FlexFollow {
-    match app.state::<Screens>().flex(&flex_label(&device_id)) {
-        Some(flex) => follow(&flex, picture, area, now_ms(&flex)),
-        None => FlexFollow::None,
+    let Some(flex) = app.state::<Screens>().flex(&flex_label(&device_id)) else {
+        return FlexFollow::None;
+    };
+    // Only a follow needs to know the top app: it is what says when the window goes back.
+    let following = || flex.tracker.lock().unwrap().follow_active();
+    let top = if following() {
+        super::flex_apps::top_app(&app, &device_id).await
+    } else {
+        None
+    };
+    let action = follow(&flex, picture, area, top.as_deref(), now_ms(&flex));
+    if matches!(action, FlexFollow::Swap { .. }) && following() {
+        // This is the app that asked.
+        let asking = super::flex_apps::top_app(&app, &device_id).await;
+        flex.tracker
+            .lock()
+            .unwrap()
+            .note_follow_app(asking.as_deref());
     }
+    action
 }
 
 /// The user swapped portrait and landscape: follow stands back for a while.
@@ -294,10 +315,16 @@ mod tests {
     fn an_app_that_turns_the_display_swaps_the_window_after_two_looks() {
         let flex = flex(800, 1200);
         let area = (800, 1200);
-        assert_eq!(follow(&flex, (800, 1200), area, 3_000), FlexFollow::None);
-        assert_eq!(follow(&flex, (1200, 800), area, 6_000), FlexFollow::None);
         assert_eq!(
-            follow(&flex, (1200, 800), area, 9_000),
+            follow(&flex, (800, 1200), area, None, 3_000),
+            FlexFollow::None
+        );
+        assert_eq!(
+            follow(&flex, (1200, 800), area, None, 6_000),
+            FlexFollow::None
+        );
+        assert_eq!(
+            follow(&flex, (1200, 800), area, None, 9_000),
             FlexFollow::Swap {
                 width: 1200,
                 height: 800
@@ -309,7 +336,7 @@ mod tests {
     fn a_picture_that_keeps_another_shape_is_asked_again_then_started_again() {
         let flex = flex(1200, 800);
         // The window is upright, the display did not follow, and nothing was turned.
-        let look = |at| follow(&flex, (1200, 800), (800, 1200), at);
+        let look = |at| follow(&flex, (1200, 800), (800, 1200), None, at);
         assert_eq!(look(3_000), FlexFollow::None);
         assert_eq!(look(6_000), FlexFollow::Resize);
         assert_eq!(look(9_000), FlexFollow::Restart);
@@ -318,14 +345,14 @@ mod tests {
     #[test]
     fn the_resize_that_follows_a_turn_does_not_swap_back() {
         let flex = flex(800, 1200);
-        let turned = |at| follow(&flex, (1200, 800), (800, 1200), at);
+        let turned = |at| follow(&flex, (1200, 800), (800, 1200), None, at);
         assert_eq!(turned(3_000), FlexFollow::None);
         assert!(matches!(turned(6_000), FlexFollow::Swap { .. }));
         // The window took the shape, and the display was asked for it.
         flex.resized(1200, 800);
         for at in [9_000, 12_000, 15_000] {
             assert_eq!(
-                follow(&flex, (1200, 800), (1200, 800), at),
+                follow(&flex, (1200, 800), (1200, 800), None, at),
                 FlexFollow::None
             );
         }
@@ -337,10 +364,34 @@ mod tests {
         flex.tracker.lock().unwrap().notify_manual_switch(0, 1_000);
         for at in [2_000, 5_000, 8_000] {
             assert_eq!(
-                follow(&flex, (1200, 800), (800, 1200), at),
+                follow(&flex, (1200, 800), (800, 1200), None, at),
                 FlexFollow::None
             );
         }
+    }
+
+    #[test]
+    fn the_window_goes_back_when_the_app_that_turned_it_leaves_the_top() {
+        let flex = flex(800, 1200);
+        let area = (800, 1200);
+        for at in [3_000, 6_000] {
+            follow(&flex, (1200, 800), area, None, at);
+        }
+        flex.tracker
+            .lock()
+            .unwrap()
+            .note_follow_app(Some("app.video"));
+        flex.resized(1200, 800);
+        let look = |top, at| follow(&flex, (1200, 800), (1200, 800), Some(top), at);
+        assert_eq!(look("app.video", 20_000), FlexFollow::None);
+        assert_eq!(look("app.home", 23_000), FlexFollow::None);
+        assert_eq!(
+            look("app.home", 26_000),
+            FlexFollow::Swap {
+                width: 800,
+                height: 1200
+            }
+        );
     }
 
     #[test]

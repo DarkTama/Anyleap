@@ -16,6 +16,8 @@ const win = {
 };
 let follow: unknown = { action: "none" };
 let settings: Record<string, unknown> = {};
+/** What the other commands answer. */
+let answers: Record<string, unknown> = {};
 /** The picture's place in the window, in CSS pixels. */
 let place = { width: 960, height: 600 };
 let resized: () => void = () => {};
@@ -25,6 +27,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     calls.push([cmd, args]);
     if (cmd === "flex_link_start") channels.push(args.channel as Channel);
     if (cmd === "flex_link_follow") return follow;
+    return answers[cmd];
   }),
   Channel: class {
     onmessage = () => {};
@@ -106,6 +109,7 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     Object.assign(win, { maximized: false, minimized: false, fullscreen: false, closed: 0, sizes: [] });
     follow = { action: "none" };
     settings = {};
+    answers = {};
     place = { width: 960, height: 600 };
     vi.stubGlobal("VideoDecoder", FakeDecoder);
     vi.stubGlobal("EncodedVideoChunk", class {});
@@ -372,6 +376,76 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     expect(sent("flex_link_start")).toHaveLength(2);
     await press("Close");
     expect(win.closed).toBe(1);
+  });
+
+  const maps = { task: 7, package: "com.example.maps", front: true };
+  const bar = () => container.querySelector('[aria-label="Flex taskbar"]');
+  const panel = () => container.querySelector('[aria-label="Phone load"]');
+  const meter = () =>
+    [...container.querySelectorAll("button")].find((b) =>
+      b.getAttribute("aria-label")?.startsWith("Phone load:"),
+    )!;
+
+  it("lists, switches, closes and goes home by this window's session (SPEC-45 §4.6)", async () => {
+    const apps = [{ package: "com.example.maps", label: "Maps" }];
+    answers = { flex_list_tasks: [maps], flex_close_task: [], flex_all_apps: "openPhoneApps", phone_list_apps: apps };
+    await render();
+    // Nothing to ask before the Flex takes input.
+    expect(bar()).toBeNull();
+    expect(sent("flex_list_tasks")).toEqual([]);
+    await live();
+    expect(bar()).toBeTruthy();
+    const sessionId = "flexlink-abc";
+    expect(sent("flex_list_tasks")).toContainEqual({ sessionId });
+    await press("Maps");
+    expect(sent("flex_switch_task")).toEqual([{ sessionId, task: 7 }]);
+    // The control bar has a Home of its own, by another way.
+    await act(async () => bar()!.querySelector<HTMLButtonElement>('[aria-label="Home"]')!.click());
+    await settle();
+    expect(sent("flex_go_home")).toEqual([{ sessionId }]);
+    await press("All apps");
+    expect(sent("flex_all_apps")).toEqual([{ sessionId }]);
+    await press("Close Maps");
+    expect(sent("flex_close_task")).toEqual([{ sessionId, task: 7 }]);
+  });
+
+  it("has no taskbar and reads nothing when Show taskbar is off", async () => {
+    settings = { showTaskbar: false };
+    await render();
+    await live();
+    await rest(5000);
+    expect(bar()).toBeNull();
+    expect(sent("flex_list_tasks")).toEqual([]);
+    expect(sent("flex_load_sample")).toEqual([]);
+  });
+
+  it("keeps the load panel open for an Escape typed to the phone", async () => {
+    await render();
+    await live();
+    await act(async () => meter().click());
+    await settle();
+    expect(sent("set_flex_load_panel_open")).toEqual([
+      expect.objectContaining({ windowLabel: "flexlink-abc", open: true }),
+    ]);
+    expect(panel()).toBeTruthy();
+    const field = container.querySelector("textarea")!;
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    });
+    await settle();
+    expect(panel()).toBeTruthy();
+    expect(inputs().some((i) => i.kind === "key" && i.down)).toBe(true);
+  });
+
+  it("asks the phone for nothing while the window is minimized", async () => {
+    await render();
+    await live();
+    win.minimized = true;
+    await rest(2000);
+    calls.length = 0;
+    await rest(12_000);
+    expect(sent("flex_list_tasks")).toEqual([]);
+    expect(sent("flex_load_sample")).toEqual([]);
   });
 
   it("shows why a start was refused", async () => {

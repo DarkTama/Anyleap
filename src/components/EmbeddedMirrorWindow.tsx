@@ -17,29 +17,16 @@ import {
   onMirrorScrollStep,
   flexHomeState,
   onFlexHomeState,
-  flexListTasks,
-  flexSwitchTask,
-  flexCloseTask,
-  flexGoHome,
-  flexAllApps,
-  flexLoadSample,
-  setFlexLoadPanelOpen,
   setFlexLoadPanelSize,
   setFlexTaskbarHeight,
   focusEmbeddedMirror,
   startMirror,
 } from "@/lib/tauri";
-import { phoneListApps } from "@/services/phoneHubService";
-import { appIcons as iconLoader } from "./phone/useAppIcon";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
 import { FlexHomeNotice } from "./FlexHomeNotice";
-import { FlexTaskbar, FLEX_COMPACT_WIDTH, FLEX_TASKBAR_HEIGHT } from "./FlexTaskbar";
-import {
-  FlexLoadMeterButton,
-  FlexLoadPanel,
-  FLEX_LOAD_PANEL_WIDTH,
-} from "./FlexLoadPanel";
-import { createLoadPoller } from "@/lib/flexLoad";
+import { FlexTaskbar, FLEX_TASKBAR_HEIGHT } from "./FlexTaskbar";
+import { FlexLoadMeterButton, FlexLoadPanel } from "./FlexLoadPanel";
+import { useFlexTaskbar } from "./useFlexTaskbar";
 import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
@@ -55,16 +42,7 @@ import {
 } from "@/lib/modeSettings";
 import { loadModeDefaults } from "@/lib/persist";
 import { useAppStore } from "@/store/useAppStore";
-import type {
-  FlexHomeState,
-  FlexLoadSample,
-  FlexTask,
-  SessionInfo,
-  SessionMode,
-} from "@/lib/types";
-
-/** How long a missing app icon waits before it is asked for again. */
-const ICON_RETRY_MS = 30_000;
+import type { FlexHomeState, SessionInfo, SessionMode } from "@/lib/types";
 
 export function EmbeddedMirrorWindow({
   serial,
@@ -83,19 +61,6 @@ export function EmbeddedMirrorWindow({
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [notice, setNotice] = useState<ControlBarNotice | null>(null);
-  const [taskbarError, setTaskbarError] = useState<string | null>(null);
-  const [tasks, setTasks] = useState<FlexTask[]>([]);
-  const [appLabels, setAppLabels] = useState<Record<string, string>>({});
-  const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
-  const iconAskedAtRef = useRef(new Map<string, number>());
-  const tasksInFlightRef = useRef<symbol | null>(null);
-  const tasksEpochRef = useRef(0);
-  const wakeLoadPollRef = useRef<(() => void) | null>(null);
-  const [narrowWindow, setNarrowWindow] = useState(false);
-  const [loadPanelOpen, setLoadPanelOpen] = useState(false);
-  const loadPanelOpenRef = useRef(false);
-  loadPanelOpenRef.current = loadPanelOpen;
-  const [loadSample, setLoadSample] = useState<FlexLoadSample | null>(null);
   const minimizedRef = useRef(false);
   const showTaskbarSetting = useAppStore((s) => s.modeDefaults.flex.showTaskbar ?? true);
   const [session, setSession] = useState<SessionInfo | null>(null);
@@ -128,113 +93,11 @@ export function EmbeddedMirrorWindow({
     setFlexHome(state ?? null);
   }, []);
 
-  const refreshTasks = useCallback(async (sessionId: string, force = false) => {
-    if (!force && tasksInFlightRef.current) return;
-    const epoch = force ? ++tasksEpochRef.current : tasksEpochRef.current;
-    const read = Symbol();
-    tasksInFlightRef.current = read;
-    try {
-      const next = await flexListTasks(sessionId);
-      const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-      if (epoch === tasksEpochRef.current && sessionId === currentId && Array.isArray(next)) {
-        setTasks(next);
-      }
-    } catch {
-      // Keep the last confirmed task list on transient read failure.
-    } finally {
-      // By the read, not the epoch: a command raises the epoch, and this must still be cleared.
-      if (tasksInFlightRef.current === read) {
-        tasksInFlightRef.current = null;
-      }
-    }
-  }, []);
-
-  // Track narrow width for compact taskbar mode.
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-    const check = () => setNarrowWindow(el.getBoundingClientRect().width <= FLEX_COMPACT_WIDTH);
-    check();
-    const ro = new ResizeObserver(check);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Load app labels once per serial for the Flex taskbar.
-  useEffect(() => {
-    if (!isFlexWindow) return;
-    let active = true;
-    if (typeof phoneListApps !== "function") return;
-    Promise.resolve(phoneListApps(serial))
-      .then((apps) => {
-        if (!active || !Array.isArray(apps)) return;
-        const map: Record<string, string> = {};
-        for (const a of apps) map[a.package] = a.label;
-        setAppLabels(map);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [isFlexWindow, serial]);
-
-  // Lazily fetch icons for packages shown on the Flex taskbar. Every read of the
-  // list comes through here, which is what asks again for a missing one.
-  useEffect(() => {
-    if (!isFlexWindow) return;
-    for (const { package: pkg } of tasks) {
-      const asked = iconAskedAtRef.current.get(pkg);
-      if (asked !== undefined && Date.now() - asked < ICON_RETRY_MS) continue;
-      iconAskedAtRef.current.set(pkg, Date.now());
-      void iconLoader.load(serial, pkg).then((url) => {
-        if (!url) return;
-        setAppIcons((prev) => (prev[pkg] === url ? prev : { ...prev, [pkg]: url }));
-      });
-    }
-  }, [isFlexWindow, serial, tasks]);
-
   // Keep the backend informed of the taskbar height for orientation calculations.
   useEffect(() => {
     if (typeof setFlexTaskbarHeight !== "function") return;
     void setFlexTaskbarHeight(win.label, showTaskbar ? FLEX_TASKBAR_HEIGHT : 0).catch(() => {});
   }, [win.label, showTaskbar]);
-
-  // If the user turns Show taskbar off while the panel is open, close it and give width back.
-  useEffect(() => {
-    if (!showTaskbar && loadPanelOpenRef.current) {
-      setLoadPanelOpen(false);
-      if (typeof setFlexLoadPanelOpen === "function") {
-        void setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => {});
-      }
-    }
-  }, [showTaskbar, win.label]);
-
-  const toggleLoadPanel = useCallback(async () => {
-    const next = !loadPanelOpenRef.current;
-    if (next) {
-      // Grow the window first so the picture keeps its size when the screen has room.
-      if (typeof setFlexLoadPanelOpen === "function") {
-        await setFlexLoadPanelOpen(win.label, true, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
-      }
-      setLoadPanelOpen(true);
-      wakeLoadPollRef.current?.();
-    } else {
-      setLoadPanelOpen(false);
-      if (typeof setFlexLoadPanelOpen === "function") {
-        await setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
-      }
-      wakeLoadPollRef.current?.();
-    }
-  }, [win.label]);
-
-  const closeLoadPanel = useCallback(() => {
-    if (!loadPanelOpenRef.current) return;
-    setLoadPanelOpen(false);
-    if (typeof setFlexLoadPanelOpen === "function") {
-      void setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
-    }
-    wakeLoadPollRef.current?.();
-  }, [win.label]);
 
   const reportPanelSize = useCallback(
     (widthPx: number, heightPx: number) => {
@@ -244,159 +107,22 @@ export function EmbeddedMirrorWindow({
     [win.label],
   );
 
-  // One poller per session: opening or closing the panel keeps the last sample
-  // and only changes the pacing timer so readings never overlap.
-  useEffect(() => {
-    setLoadSample(null);
-    if (!showTaskbar || !session?.id || typeof flexLoadSample !== "function") {
-      wakeLoadPollRef.current = null;
-      return;
-    }
-    const sid = session.id;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const poller = createLoadPoller({
-      getSnapshot: () => ({
-        panelOpen: loadPanelOpenRef.current,
-        hidden: document.hidden,
-        minimized: minimizedRef.current,
-      }),
-      readLoad: (includeMemory) => flexLoadSample(sid, includeMemory),
-      onSample: (sample) => {
-        if (!active) return;
-        const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-        if (sid === currentId) setLoadSample(sample);
-      },
-    });
-    const schedule = () => {
-      if (!active) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (!active) return;
-        void poller.tick(false).finally(schedule);
-      }, poller.delayMs());
-    };
-    wakeLoadPollRef.current = () => {
-      if (!active) return;
-      if (timer) clearTimeout(timer);
-      void poller.tick(false).finally(schedule);
-    };
-    void poller.tick(true).finally(schedule);
-    return () => {
-      active = false;
-      wakeLoadPollRef.current = null;
-      if (timer) clearTimeout(timer);
-    };
-  }, [showTaskbar, session?.id]);
-
-  // Reset and poll the open apps list for the active Flex session.
-  useEffect(() => {
-    setTasks([]);
-    setTaskbarError(null);
-    if (!showTaskbar || !session?.id || typeof flexListTasks !== "function") return;
-    const sid = session.id;
-    let active = true;
-    const poll = () => {
-      if (!active || minimizedRef.current || document.hidden) return;
-      void refreshTasks(sid);
-    };
-    poll();
-    const timer = setInterval(() => {
-      poll();
-    }, 1500);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [showTaskbar, session?.id, refreshTasks]);
-
   const focusPictureIfMouse = useCallback((fromMouse: boolean) => {
     if (!fromMouse || typeof focusEmbeddedMirror !== "function") return;
     void focusEmbeddedMirror().catch(() => {});
   }, []);
 
-  // A command that fails after its session is gone has nothing to say here.
-  const reportTaskbarError = useCallback((sessionId: string, err: unknown) => {
-    const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-    if (sessionId === currentId) setTaskbarError(String(err));
-  }, []);
-
-  const handleTaskHome = useCallback(
-    async (fromMouse: boolean) => {
-      const sid = sessionRef.current?.id;
-      if (!sid) return;
-      setTaskbarError(null);
-      tasksEpochRef.current += 1;
-      try {
-        await flexGoHome(sid);
-        focusPictureIfMouse(fromMouse);
-        await refreshTasks(sid, true);
-      } catch (err) {
-        reportTaskbarError(sid, err);
-      }
-    },
-    [refreshTasks, focusPictureIfMouse, reportTaskbarError],
-  );
-
-  const handleTaskAllApps = useCallback(
-    async (fromMouse: boolean) => {
-      const sid = sessionRef.current?.id;
-      if (!sid) return;
-      setTaskbarError(null);
-      tasksEpochRef.current += 1;
-      try {
-        const outcome = await flexAllApps(sid);
-        if (outcome === "openPhoneApps") {
-          openPhoneTab(serial, "apps");
-        } else {
-          focusPictureIfMouse(fromMouse);
-        }
-        await refreshTasks(sid, true);
-      } catch (err) {
-        reportTaskbarError(sid, err);
-      }
-    },
-    [serial, refreshTasks, focusPictureIfMouse, reportTaskbarError],
-  );
-
-  const handleTaskSwitch = useCallback(
-    async (task: number, fromMouse: boolean) => {
-      const sid = sessionRef.current?.id;
-      if (!sid) return;
-      setTaskbarError(null);
-      tasksEpochRef.current += 1;
-      try {
-        await flexSwitchTask(sid, task);
-        focusPictureIfMouse(fromMouse);
-        await refreshTasks(sid, true);
-      } catch (err) {
-        reportTaskbarError(sid, err);
-        await refreshTasks(sid, true);
-      }
-    },
-    [refreshTasks, focusPictureIfMouse, reportTaskbarError],
-  );
-
-  const handleTaskClose = useCallback(
-    async (task: number) => {
-      const sid = sessionRef.current?.id;
-      if (!sid) return;
-      setTaskbarError(null);
-      const epoch = ++tasksEpochRef.current;
-      try {
-        // Never remove optimistically: only replace after the phone confirms it is gone.
-        const updated = await flexCloseTask(sid, task);
-        const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-        if (epoch === tasksEpochRef.current && sid === currentId && Array.isArray(updated)) {
-          setTasks(updated);
-        }
-      } catch (err) {
-        reportTaskbarError(sid, err);
-        await refreshTasks(sid, true);
-      }
-    },
-    [refreshTasks, reportTaskbarError],
-  );
+  const taskbar = useFlexTaskbar({
+    sessionId: session?.id,
+    currentId: () => latestSessionIdRef.current ?? sessionRef.current?.id,
+    serial,
+    isFlex: isFlexWindow,
+    shown: showTaskbar,
+    label: win.label,
+    rootRef,
+    minimizedRef,
+    focusPicture: focusPictureIfMouse,
+  });
 
   const useMirrorInstead = useCallback(() => {
     const store = useAppStore.getState();
@@ -831,7 +557,7 @@ export function EmbeddedMirrorWindow({
           ref={containerRef}
           id="mirror-viewport"
           className={
-            showTaskbar && loadPanelOpen && narrowWindow
+            showTaskbar && taskbar.panelOpen && taskbar.narrow
               ? "flex-1 basis-[calc(100%-60px)] h-[45%] bg-black relative min-w-0"
               : "flex-1 h-full bg-black relative min-w-0"
           }
@@ -848,15 +574,15 @@ export function EmbeddedMirrorWindow({
           )}
         </div>
 
-        {showTaskbar && loadPanelOpen && (
+        {showTaskbar && taskbar.panelOpen && (
           <FlexLoadPanel
-            sample={loadSample}
-            tasks={tasks}
-            labels={appLabels}
-            icons={appIcons}
-            narrow={narrowWindow}
-            onClosePanel={closeLoadPanel}
-            onCloseApp={(task) => void handleTaskClose(task)}
+            sample={taskbar.sample}
+            tasks={taskbar.tasks}
+            labels={taskbar.labels}
+            icons={taskbar.icons}
+            narrow={taskbar.narrow}
+            onClosePanel={taskbar.closePanel}
+            onCloseApp={(task) => void taskbar.close(task)}
             onSize={reportPanelSize}
           />
         )}
@@ -864,7 +590,7 @@ export function EmbeddedMirrorWindow({
         {/* Flush Right Toolbar Sidebar */}
         <div
           className={
-            showTaskbar && loadPanelOpen && narrowWindow
+            showTaskbar && taskbar.panelOpen && taskbar.narrow
               ? "w-[60px] h-[45%] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
               : "w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
           }
@@ -884,16 +610,16 @@ export function EmbeddedMirrorWindow({
           />
         </div>
       </div>
-      {showTaskbar && taskbarError && (
+      {showTaskbar && taskbar.error && (
         <div
           role="alert"
           className="flex shrink-0 items-center justify-between gap-3 border-t border-ink-700 bg-status-warning-bg px-3 py-1.5 text-xs text-status-warning"
         >
-          <span className="min-w-0 truncate">{taskbarError}</span>
+          <span className="min-w-0 truncate">{taskbar.error}</span>
           <button
             type="button"
             aria-label="Dismiss taskbar message"
-            onClick={() => setTaskbarError(null)}
+            onClick={taskbar.dismissError}
             className="btn-tactile shrink-0 cursor-pointer rounded border border-status-warning/40 px-2 py-0.5 text-[11px] font-medium text-status-warning hover:bg-ink-800"
           >
             Dismiss
@@ -902,20 +628,20 @@ export function EmbeddedMirrorWindow({
       )}
       {showTaskbar && (
         <FlexTaskbar
-          tasks={tasks}
-          labels={appLabels}
-          icons={appIcons}
-          narrow={narrowWindow}
-          onHome={(fromMouse) => void handleTaskHome(fromMouse)}
-          onAllApps={(fromMouse) => void handleTaskAllApps(fromMouse)}
-          onSwitch={(task, fromMouse) => void handleTaskSwitch(task, fromMouse)}
-          onClose={(task) => void handleTaskClose(task)}
+          tasks={taskbar.tasks}
+          labels={taskbar.labels}
+          icons={taskbar.icons}
+          narrow={taskbar.narrow}
+          onHome={(fromMouse) => void taskbar.home(fromMouse)}
+          onAllApps={(fromMouse) => void taskbar.allApps(fromMouse)}
+          onSwitch={(task, fromMouse) => void taskbar.switchTo(task, fromMouse)}
+          onClose={(task) => void taskbar.close(task)}
           rightSlot={
             <FlexLoadMeterButton
-              sample={loadSample}
-              open={loadPanelOpen}
-              narrow={narrowWindow}
-              onToggle={() => void toggleLoadPanel()}
+              sample={taskbar.sample}
+              open={taskbar.panelOpen}
+              narrow={taskbar.narrow}
+              onToggle={() => void taskbar.togglePanel()}
             />
           }
         />

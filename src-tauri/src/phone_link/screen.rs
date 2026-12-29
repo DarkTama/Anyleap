@@ -266,6 +266,8 @@ pub(crate) struct FlexState {
     pub(crate) tracker: Mutex<OrientationTracker>,
     pub(crate) born: Instant,
     pub(crate) shown: watch::Sender<FlexShown>,
+    /// What the taskbar and the load panel keep of it.
+    pub(crate) seen: Mutex<super::flex_apps::Seen>,
 }
 
 impl FlexState {
@@ -276,6 +278,7 @@ impl FlexState {
             tracker: Mutex::default(),
             born: Instant::now(),
             shown: watch::Sender::new(FlexShown::Asking),
+            seen: Mutex::default(),
         })
     }
 

@@ -149,7 +149,8 @@ export function FlexLoadPanel({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      // Typed into a Flex through the phone helper, it is the phone's key.
+      if (e.key === "Escape" && !(e.target instanceof HTMLTextAreaElement)) {
         e.preventDefault();
         onClosePanel();
       }

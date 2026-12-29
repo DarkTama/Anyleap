@@ -793,6 +793,12 @@ async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
     assert_eq!(got.err(), Some(VideoRefusal::TooOld));
     let act = FlexAct::Home {};
     assert!(rig.server.flex_do(&phone.device_id, 7, act).await.is_err());
+    let act = FlexAct::Tasks {};
+    assert!(rig
+        .server
+        .flex_read(&phone.device_id, 7, act)
+        .await
+        .is_err());
     rig.server.end_flex(&phone.device_id, 7).await;
     nothing_more(&phone).await;
 }
