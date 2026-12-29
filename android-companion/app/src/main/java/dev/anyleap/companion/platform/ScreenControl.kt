@@ -224,7 +224,7 @@ class ScreenControl(
         mirrorPc = pc
         mirrorControl = ask.control
         mirrorGate = if (ask.control && pc != null) {
-            InputGate(SystemClock::elapsedRealtime) { mayControl(pc) }
+            InputGate(SystemClock::elapsedRealtime, { mayControl(pc) })
         } else {
             null
         }
