@@ -26,6 +26,7 @@ import {
   flexLoadSample,
   setFlexLoadPanelOpen,
   setFlexTaskbarHeight,
+  focusEmbeddedMirror,
   phoneListApps,
   phoneAppIcon,
   startMirror,
@@ -85,6 +86,8 @@ export function EmbeddedMirrorWindow({
   const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
   const requestedIconsRef = useRef<Set<string>>(new Set());
   const tasksInFlightRef = useRef(false);
+  const tasksEpochRef = useRef(0);
+  const wakeLoadPollRef = useRef<(() => void) | null>(null);
   const [narrowWindow, setNarrowWindow] = useState(false);
   const [loadPanelOpen, setLoadPanelOpen] = useState(false);
   const loadPanelOpenRef = useRef(false);
@@ -122,19 +125,22 @@ export function EmbeddedMirrorWindow({
     setFlexHome(state ?? null);
   }, []);
 
-  const refreshTasks = useCallback(async (sessionId: string) => {
-    if (tasksInFlightRef.current) return;
+  const refreshTasks = useCallback(async (sessionId: string, force = false) => {
+    if (!force && tasksInFlightRef.current) return;
+    const epoch = force ? ++tasksEpochRef.current : tasksEpochRef.current;
     tasksInFlightRef.current = true;
     try {
       const next = await flexListTasks(sessionId);
       const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-      if (sessionId === currentId && Array.isArray(next)) {
+      if (epoch === tasksEpochRef.current && sessionId === currentId && Array.isArray(next)) {
         setTasks(next);
       }
     } catch {
       // Keep the last confirmed task list on transient read failure.
     } finally {
-      tasksInFlightRef.current = false;
+      if (epoch === tasksEpochRef.current) {
+        tasksInFlightRef.current = false;
+      }
     }
   }, []);
 
@@ -213,11 +219,13 @@ export function EmbeddedMirrorWindow({
         await setFlexLoadPanelOpen(win.label, true, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
       }
       setLoadPanelOpen(true);
+      wakeLoadPollRef.current?.();
     } else {
       setLoadPanelOpen(false);
       if (typeof setFlexLoadPanelOpen === "function") {
         await setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
       }
+      wakeLoadPollRef.current?.();
     }
   }, [win.label]);
 
@@ -227,9 +235,11 @@ export function EmbeddedMirrorWindow({
     if (typeof setFlexLoadPanelOpen === "function") {
       void setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
     }
+    wakeLoadPollRef.current?.();
   }, [win.label]);
 
-  // Reset and poll phone load according to SPEC-47 §3 pacing.
+  // One poller per session: opening or closing the panel keeps the last sample
+  // and only changes the pacing timer so readings never overlap.
   useEffect(() => {
     setLoadSample(null);
     if (
@@ -238,10 +248,12 @@ export function EmbeddedMirrorWindow({
       typeof flexLoadSample !== "function" ||
       typeof flexDisplayState !== "function"
     ) {
+      wakeLoadPollRef.current = null;
       return;
     }
     const sid = session.id;
     let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const poller = createLoadPoller({
       getSnapshot: () => ({
         panelOpen: loadPanelOpenRef.current,
@@ -257,16 +269,26 @@ export function EmbeddedMirrorWindow({
         if (sid === currentId) setLoadSample(sample);
       },
     });
-    void poller.tick(true);
-    const interval = setInterval(() => {
+    const schedule = () => {
       if (!active) return;
-      void poller.tick(false);
-    }, nextLoadIntervalMs(loadPanelOpen));
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!active) return;
+        void poller.tick(false).finally(schedule);
+      }, nextLoadIntervalMs(loadPanelOpenRef.current));
+    };
+    wakeLoadPollRef.current = () => {
+      if (!active) return;
+      if (timer) clearTimeout(timer);
+      void poller.tick(false).finally(schedule);
+    };
+    void poller.tick(true).finally(schedule);
     return () => {
       active = false;
-      clearInterval(interval);
+      wakeLoadPollRef.current = null;
+      if (timer) clearTimeout(timer);
     };
-  }, [showTaskbar, session?.id, loadPanelOpen]);
+  }, [showTaskbar, session?.id]);
 
   // Reset and poll the open apps list for the active Flex session.
   useEffect(() => {
@@ -289,47 +311,65 @@ export function EmbeddedMirrorWindow({
     };
   }, [showTaskbar, session?.id, refreshTasks]);
 
-  const handleTaskHome = useCallback(async () => {
-    const sid = sessionRef.current?.id;
-    if (!sid) return;
-    setTaskbarError(null);
-    try {
-      await flexGoHome(sid);
-      await refreshTasks(sid);
-    } catch (err) {
-      setTaskbarError(String(err));
-    }
-  }, [refreshTasks]);
+  const focusPictureIfMouse = useCallback((fromMouse: boolean) => {
+    if (!fromMouse || typeof focusEmbeddedMirror !== "function") return;
+    void focusEmbeddedMirror().catch(() => {});
+  }, []);
 
-  const handleTaskAllApps = useCallback(async () => {
-    const sid = sessionRef.current?.id;
-    if (!sid) return;
-    setTaskbarError(null);
-    try {
-      const outcome = await flexAllApps(sid);
-      if (outcome === "openPhoneApps") {
-        openPhoneTab(serial, "apps");
-      }
-      await refreshTasks(sid);
-    } catch (err) {
-      setTaskbarError(String(err));
-    }
-  }, [serial, refreshTasks]);
-
-  const handleTaskSwitch = useCallback(
-    async (task: number) => {
+  const handleTaskHome = useCallback(
+    async (fromMouse: boolean) => {
       const sid = sessionRef.current?.id;
       if (!sid) return;
       setTaskbarError(null);
+      tasksEpochRef.current += 1;
       try {
-        await flexSwitchTask(sid, task);
-        await refreshTasks(sid);
+        await flexGoHome(sid);
+        focusPictureIfMouse(fromMouse);
+        await refreshTasks(sid, true);
       } catch (err) {
         setTaskbarError(String(err));
-        await refreshTasks(sid);
       }
     },
-    [refreshTasks],
+    [refreshTasks, focusPictureIfMouse],
+  );
+
+  const handleTaskAllApps = useCallback(
+    async (fromMouse: boolean) => {
+      const sid = sessionRef.current?.id;
+      if (!sid) return;
+      setTaskbarError(null);
+      tasksEpochRef.current += 1;
+      try {
+        const outcome = await flexAllApps(sid);
+        if (outcome === "openPhoneApps") {
+          openPhoneTab(serial, "apps");
+        } else {
+          focusPictureIfMouse(fromMouse);
+        }
+        await refreshTasks(sid, true);
+      } catch (err) {
+        setTaskbarError(String(err));
+      }
+    },
+    [serial, refreshTasks, focusPictureIfMouse],
+  );
+
+  const handleTaskSwitch = useCallback(
+    async (task: number, fromMouse: boolean) => {
+      const sid = sessionRef.current?.id;
+      if (!sid) return;
+      setTaskbarError(null);
+      tasksEpochRef.current += 1;
+      try {
+        await flexSwitchTask(sid, task);
+        focusPictureIfMouse(fromMouse);
+        await refreshTasks(sid, true);
+      } catch (err) {
+        setTaskbarError(String(err));
+        await refreshTasks(sid, true);
+      }
+    },
+    [refreshTasks, focusPictureIfMouse],
   );
 
   const handleTaskClose = useCallback(
@@ -337,16 +377,17 @@ export function EmbeddedMirrorWindow({
       const sid = sessionRef.current?.id;
       if (!sid) return;
       setTaskbarError(null);
+      const epoch = ++tasksEpochRef.current;
       try {
         // Never remove optimistically: only replace after the phone confirms it is gone.
         const updated = await flexCloseTask(sid, task);
         const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
-        if (sid === currentId && Array.isArray(updated)) {
+        if (epoch === tasksEpochRef.current && sid === currentId && Array.isArray(updated)) {
           setTasks(updated);
         }
       } catch (err) {
         setTaskbarError(String(err));
-        await refreshTasks(sid);
+        await refreshTasks(sid, true);
       }
     },
     [refreshTasks],
@@ -859,9 +900,9 @@ export function EmbeddedMirrorWindow({
           labels={appLabels}
           icons={appIcons}
           narrow={narrowWindow}
-          onHome={() => void handleTaskHome()}
-          onAllApps={() => void handleTaskAllApps()}
-          onSwitch={(task) => void handleTaskSwitch(task)}
+          onHome={(fromMouse) => void handleTaskHome(fromMouse)}
+          onAllApps={(fromMouse) => void handleTaskAllApps(fromMouse)}
+          onSwitch={(task, fromMouse) => void handleTaskSwitch(task, fromMouse)}
           onClose={(task) => void handleTaskClose(task)}
           rightSlot={
             <FlexLoadMeterButton

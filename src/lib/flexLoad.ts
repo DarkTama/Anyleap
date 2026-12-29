@@ -20,12 +20,21 @@ export function formatMemoryMb(value: number | null | undefined): string {
 export function formatBatteryLine(
   level: number | null | undefined,
   currentMa: number | null | undefined,
+  status?: string | null,
 ): string {
   if (level === null || level === undefined) return DASH;
-  if (currentMa === null || currentMa === undefined || !Number.isFinite(currentMa)) {
-    return `${level}%`;
+  if (status === "charging") {
+    return `${level}%, charging`;
   }
-  return `${level}%, using ${Math.round(Math.abs(currentMa))} mA`;
+  if (
+    status === "discharging" &&
+    currentMa !== null &&
+    currentMa !== undefined &&
+    Number.isFinite(currentMa)
+  ) {
+    return `${level}%, using ${Math.round(Math.abs(currentMa))} mA`;
+  }
+  return `${level}%`;
 }
 
 export function formatTemperatureLine(
@@ -118,9 +127,5 @@ export function createLoadPoller(deps: LoadPollerDeps) {
 
   return {
     tick,
-    isInFlight: () => inFlight,
-    resetMemoryClock: () => {
-      lastMemAt = -Infinity;
-    },
   };
 }

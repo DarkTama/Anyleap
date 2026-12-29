@@ -308,7 +308,11 @@ export function FlexLoadPanel({
       <dl className="mt-3 grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 border-t border-ink-700 pt-2.5 text-xs">
         <dt className="text-text-muted">Battery</dt>
         <dd className="m-0 text-text">
-          {formatBatteryLine(sample?.batteryLevel, sample?.batteryCurrentMa)}
+          {formatBatteryLine(
+            sample?.batteryLevel,
+            sample?.batteryCurrentMa,
+            sample?.batteryStatus,
+          )}
         </dd>
         <dt className="text-text-muted">Temperature</dt>
         <dd className="m-0 text-text">

@@ -29,6 +29,7 @@ const emptySample: FlexLoadSample = {
   anyleapCpuPercent: null,
   anyleapMemMb: null,
   batteryLevel: null,
+  batteryStatus: null,
   batteryCurrentMa: null,
   temperatureC: null,
   thermalStatus: null,
@@ -48,9 +49,13 @@ describe("flexLoad helpers", () => {
     expect(formatMemoryMb(265)).toBe("265 MB");
     expect(formatMemoryMb(1536)).toBe("1.5 GB");
 
-    expect(formatBatteryLine(null, 750)).toBe("–");
-    expect(formatBatteryLine(69, null)).toBe("69%");
-    expect(formatBatteryLine(69, -750)).toBe("69%, using 750 mA");
+    expect(formatBatteryLine(null, 750, "discharging")).toBe("–");
+    expect(formatBatteryLine(69, null, "discharging")).toBe("69%");
+    expect(formatBatteryLine(69, -750, "discharging")).toBe("69%, using 750 mA");
+    expect(formatBatteryLine(69, 1500, "charging")).toBe("69%, charging");
+    expect(formatBatteryLine(69, -1500, "charging")).toBe("69%, charging");
+    expect(formatBatteryLine(100, 100, "full")).toBe("100%");
+    expect(formatBatteryLine(69, 750, null)).toBe("69%");
 
     expect(formatTemperatureLine(null, "normal")).toBe("–");
     expect(formatTemperatureLine(36, null)).toBe("36 °C");

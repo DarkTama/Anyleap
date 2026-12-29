@@ -256,11 +256,12 @@ pub(crate) fn parse_display_tasks(dump: &str, display_id: u32) -> Option<Display
             if let Some(ref mut root) = current_root {
                 if trimmed.starts_with("* Hist") {
                     if let Some((pkg, comp, rec_task, finishing)) = parse_activity_record(trimmed) {
-                        if !finishing && rec_task.is_none_or(|tid| tid == root.task) {
-                            if root.package.is_none() {
-                                root.package = Some(pkg);
-                                root.component = Some(comp);
-                            }
+                        if !finishing
+                            && rec_task.is_none_or(|tid| tid == root.task)
+                            && root.package.is_none()
+                        {
+                            root.package = Some(pkg);
+                            root.component = Some(comp);
                         }
                     }
                 } else if root.process_name.is_none() && trimmed.contains("ProcessRecord{") {
@@ -334,14 +335,10 @@ impl ActivityDumpCache {
         }
     }
 
-    /// Shared helper for synchronous callers (such as the orientation watch thread)
-    /// that want to reuse the cached activity dump read.
-    pub(crate) fn read_activity_dump_shared_blocking(
-        app: &AppHandle,
-        serial: &str,
-        force_fresh: bool,
-    ) -> Option<String> {
-        tauri::async_runtime::block_on(read_activity_dump_shared(app, serial, force_fresh))
+    pub fn invalidate(&self, serial: &str) {
+        if let Ok(mut map) = self.by_serial.lock() {
+            map.remove(serial);
+        }
     }
 
     #[cfg(test)]
@@ -350,6 +347,21 @@ impl ActivityDumpCache {
             map.clear();
         }
     }
+}
+
+/// Shared helper for synchronous callers (such as the orientation watch thread)
+/// that want to reuse the cached activity dump read.
+pub(crate) fn read_activity_dump_shared_blocking(
+    app: &AppHandle,
+    serial: &str,
+    force_fresh: bool,
+) -> Option<String> {
+    tauri::async_runtime::block_on(read_activity_dump_shared(app, serial, force_fresh))
+}
+
+/// Drops any cached activity dump for `serial` after a command changes what is in front.
+pub(crate) fn invalidate_activity_dump(serial: &str) {
+    dump_cache().invalidate(serial);
 }
 
 fn dump_cache() -> &'static ActivityDumpCache {
@@ -390,6 +402,11 @@ pub(crate) struct ResolvedFlexSession {
     pub component_present: bool,
 }
 
+/// True only for a Flex window session, never for a mirror or a single app window.
+pub(crate) fn is_flex_taskbar_session(args: &[String]) -> bool {
+    crate::flex_watch::is_flex_session(args)
+}
+
 fn resolve_flex_session(
     app: &AppHandle,
     session_id: &str,
@@ -402,7 +419,7 @@ fn resolve_flex_session(
         .lock()
         .map_err(|_| FlexError::Unavailable("Session state unavailable.".into()))?;
     let session = sessions.get(session_id).ok_or(FlexError::SessionNotFound)?;
-    if !crate::commands::args_is_flex(&session.args) && session.display_id.is_none() {
+    if !is_flex_taskbar_session(&session.args) {
         return Err(FlexError::NotFlex);
     }
     let display_id = session.display_id.ok_or(FlexError::DisplayNotReady)?;
@@ -555,6 +572,7 @@ impl FlexControl for AdbFlexControl {
                     "Could not switch to that app.".into(),
                 ));
             }
+            invalidate_activity_dump(&target.serial);
             Ok(())
         })
     }
@@ -588,7 +606,7 @@ impl FlexControl for AdbFlexControl {
         Box::pin(async move {
             validate_app_package(package).map_err(|_| FlexError::InvalidPackage)?;
             let target = resolve_flex_session(&self.app, session_id)?;
-            crate::phone_hub::apps::open_app_on_flex_session(
+            let res = crate::phone_hub::apps::open_app_on_flex_session(
                 &self.app,
                 session_id,
                 &target.serial,
@@ -596,29 +614,39 @@ impl FlexControl for AdbFlexControl {
                 package,
             )
             .await
-            .map_err(FlexError::Unavailable)
+            .map_err(FlexError::Unavailable);
+            if res.is_ok() {
+                invalidate_activity_dump(&target.serial);
+            }
+            res
         })
     }
 
     fn home<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, ()> {
         Box::pin(async move {
             let target = resolve_flex_session(&self.app, session_id)?;
-            if target.anyflex_enabled && target.component_present {
-                if matches!(
+            if target.anyflex_enabled
+                && target.component_present
+                && matches!(
                     focus_or_start_anyflex(&self.app, &target.serial, target.display_id).await,
                     Ok(true)
-                ) {
-                    return Ok(());
-                }
+                )
+            {
+                invalidate_activity_dump(&target.serial);
+                return Ok(());
             }
-            crate::commands::send_keyevent(
+            let res = crate::commands::send_keyevent(
                 self.app.clone(),
-                target.serial,
+                target.serial.clone(),
                 3,
                 Some(session_id.to_string()),
             )
             .await
-            .map_err(FlexError::Unavailable)
+            .map_err(FlexError::Unavailable);
+            if res.is_ok() {
+                invalidate_activity_dump(&target.serial);
+            }
+            res
         })
     }
 
@@ -629,7 +657,7 @@ impl FlexControl for AdbFlexControl {
             let app = self.app.clone();
             let serial = target.serial.clone();
             let display_id = target.display_id;
-            run_all_apps_flow(
+            let res = run_all_apps_flow(
                 anyflex_active,
                 || focus_or_start_anyflex(&self.app, &target.serial, display_id),
                 || read_activity_dump_shared(&self.app, &target.serial, true),
@@ -647,7 +675,11 @@ impl FlexControl for AdbFlexControl {
                 ALL_APPS_FRONT_WAIT,
                 ALL_APPS_POLL_STEP,
             )
-            .await
+            .await;
+            if matches!(res, Ok(AllAppsOutcome::Opened)) {
+                invalidate_activity_dump(&target.serial);
+            }
+            res
         })
     }
 
@@ -760,16 +792,6 @@ pub async fn flex_load_sample(
         .load(&session_id, include_memory)
         .await
         .map_err(|e| e.to_string())
-}
-
-/// Shared helper for synchronous callers (such as the orientation watch thread)
-/// that want to reuse the cached activity dump read.
-pub(crate) fn read_activity_dump_shared_blocking(
-    app: &AppHandle,
-    serial: &str,
-    force_fresh: bool,
-) -> Option<String> {
-    tauri::async_runtime::block_on(read_activity_dump_shared(app, serial, force_fresh))
 }
 
 #[cfg(test)]
@@ -1068,6 +1090,34 @@ Display #7 (activities from top to bottom):
             cache.get_fresh("SER2", t0 + Duration::from_millis(100), ACTIVITY_DUMP_TTL),
             None
         );
+        cache.invalidate("SER1");
+        assert_eq!(
+            cache.get_fresh("SER1", t0 + Duration::from_millis(100), ACTIVITY_DUMP_TTL),
+            None
+        );
+    }
+
+    #[test]
+    fn single_app_window_with_display_id_is_not_a_flex_taskbar_session() {
+        let flex = vec![
+            "--new-display=1920x1080/240".into(),
+            "--flex-display".into(),
+        ];
+        let app_window = vec![
+            "--new-display=1280x720/240".into(),
+            "--start-app=com.example.chat".into(),
+        ];
+        let app_with_flex_flag = vec![
+            "--new-display=1280x720/240".into(),
+            "--flex-display".into(),
+            "--start-app=com.example.chat".into(),
+        ];
+        let mirror = vec!["--max-size=1280".into()];
+
+        assert!(is_flex_taskbar_session(&flex));
+        assert!(!is_flex_taskbar_session(&app_window));
+        assert!(!is_flex_taskbar_session(&app_with_flex_flag));
+        assert!(!is_flex_taskbar_session(&mirror));
     }
 
     #[test]

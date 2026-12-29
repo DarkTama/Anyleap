@@ -163,27 +163,6 @@ pub fn parse_virtual_display_info(
     Some(chosen)
 }
 
-/// The package on top of `Display #N` in `dumpsys activity activities`: the
-/// first `topResumedActivity` or `* Hist` line of that section. `Some("")` when
-/// the section lists no activity, `None` when the display is not listed.
-pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
-    for line in crate::flex_home::display_lines(dump, display_id)? {
-        let trimmed = line.trim_start();
-        if !(trimmed.starts_with("* Hist")
-            || trimmed.starts_with("topResumedActivity=ActivityRecord{"))
-        {
-            continue;
-        }
-        let package = trimmed
-            .split_once("ActivityRecord{")
-            .and_then(|(_, record)| record.split_whitespace().find_map(|t| t.split_once('/')));
-        if let Some((package, _)) = package {
-            return Some(package.to_string());
-        }
-    }
-    Some(String::new())
-}
-
 /// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.
 pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> {
     let mut base = None;
@@ -891,9 +870,29 @@ fn follow_active(session_id: &str) -> bool {
         .is_ok_and(|map| map.get(session_id).is_some_and(|t| t.follow_active()))
 }
 
+/// Only the session that owns the phone's embedded window may read or resize it.
+pub fn session_owns_embedded_window(embedded: bool) -> bool {
+    embedded
+}
+
+fn session_is_embedded(app: &AppHandle, session_id: &str) -> bool {
+    use tauri::Manager;
+    app.try_state::<crate::state::AppState>()
+        .and_then(|state| {
+            state.sessions.lock().ok().and_then(|map| {
+                map.get(session_id)
+                    .map(|s| session_owns_embedded_window(s.window.embedded))
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Feed a fresh `dumpsys display` Flex observation into the per-session orientation tracker
 /// and execute any follow / self-heal action outside locks.
 pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: VirtualDisplayInfo) {
+    if !session_is_embedded(app, session_id) {
+        return;
+    }
     let Some((win_w, win_h)) = get_flex_window_viewport_size(app, serial) else {
         return;
     };
@@ -943,6 +942,13 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
                 let _ = crate::commands::restart_flex_session_in_place(&app_c, &sid).await;
             });
         }
+    }
+}
+
+/// Drops any saved taskbar/panel chrome state when its window is destroyed.
+pub fn remove_window_chrome(window_label: &str) {
+    if let Ok(mut map) = chrome_map().lock() {
+        map.remove(window_label);
     }
 }
 
@@ -999,6 +1005,10 @@ pub async fn toggle_flex_orientation(
             session_id.as_deref(),
         )?;
         let did = map.get(&picked).and_then(|s| s.display_id);
+        let embedded = map.get(&picked).is_some_and(|s| s.window.embedded);
+        if session_id.is_some() && !session_owns_embedded_window(embedded) {
+            return Err("This Flex session does not own the embedded window".to_string());
+        }
         (picked, did)
     };
     let (cur_w, cur_h) = get_flex_window_viewport_size(&app, &serial)
@@ -1377,6 +1387,7 @@ mod tests {
 
     #[test]
     fn top_app_parser_reads_only_the_asked_display() {
+        // Uses the shared `parse_display_tasks` parser (`* Hist` lines only, never `topResumedActivity`).
         let dump = "Display #0 (activities from top to bottom):\n\
 \x20\x20\x20\x20topResumedActivity=ActivityRecord{1 u0 phone.app/.Main t1}\n\
 Display #7 (activities from top to bottom):\n\
@@ -1384,14 +1395,53 @@ Display #7 (activities from top to bottom):\n\
 \x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{2 u10 app.one/.Main t9}\n\
 Display #8 (activities from top to bottom):\n\
 \x20\x20\x20\x20topResumedActivity=ActivityRecord{3 u0 app.two/app.two.Main t12}\n\
+\x20\x20* Task{def #12 type=standard}\n\
 \x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{4 u0 app.below/.Main t12}\n\
 Display #9 (activities from top to bottom):\n";
-        assert_eq!(parse_top_app(dump, 7).as_deref(), Some("app.one"));
-        assert_eq!(parse_top_app(dump, 8).as_deref(), Some("app.two"));
+        let top = |id| crate::flex_adb::parse_display_tasks(dump, id).map(|d| d.top_package());
+        assert_eq!(top(7).as_deref(), Some("app.one"));
+        assert_eq!(top(8).as_deref(), Some("app.below"));
         // Listed but empty: nothing is on top, which is a readable answer.
-        assert_eq!(parse_top_app(dump, 9).as_deref(), Some(""));
-        assert_eq!(parse_top_app(dump, 3), None);
-        assert_eq!(parse_top_app("", 7), None);
+        assert_eq!(top(9).as_deref(), Some(""));
+        assert_eq!(top(3), None);
+        assert_eq!(crate::flex_adb::parse_display_tasks("", 7), None);
+    }
+
+    #[test]
+    fn floating_flex_session_cannot_control_the_embedded_window() {
+        assert!(session_owns_embedded_window(true));
+        assert!(!session_owns_embedded_window(false));
+    }
+
+    #[test]
+    fn window_chrome_is_removed_when_its_window_is_destroyed() {
+        let label = "mirror-chrome-cleanup-test";
+        {
+            let mut map = chrome_map().lock().unwrap();
+            map.insert(
+                label.to_string(),
+                FlexChrome {
+                    taskbar_logical_h: 52,
+                    panel_logical_w: 290,
+                    saved_panel: Some(PanelGeometry {
+                        grew_by: 290,
+                        expected: WindowBounds {
+                            x: 0,
+                            y: 0,
+                            w: 1290,
+                            h: 700,
+                        },
+                    }),
+                },
+            );
+        }
+        assert_eq!(chrome_for(label).panel_logical_w, 290);
+        assert!(chrome_for(label).saved_panel.is_some());
+        remove_window_chrome(label);
+        let cleared = chrome_for(label);
+        assert_eq!(cleared.panel_logical_w, 0);
+        assert_eq!(cleared.taskbar_logical_h, 0);
+        assert_eq!(cleared.saved_panel, None);
     }
 
     #[test]

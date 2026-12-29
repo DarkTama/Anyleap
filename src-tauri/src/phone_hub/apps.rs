@@ -434,8 +434,11 @@ where
 {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
+        // Check restarting FIRST so a restart finishing between the two reads
+        // can never return a stale pre-restart snapshot as NewWindow.
+        let restarting = is_restarting();
         let plan = plan_open_app(&snapshot()?);
-        if matches!(plan, OpenAppPlan::Flex { .. }) || !is_restarting() {
+        if matches!(plan, OpenAppPlan::Flex { .. }) || !restarting {
             return Ok(plan);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -804,5 +807,38 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(failed_restart, OpenAppPlan::NewWindow);
+
+        // If the restart ends BETWEEN is_restarting() and snapshot(), we must retry
+        // instead of returning a stale empty snapshot as NewWindow.
+        let race_tick = Arc::new(AtomicUsize::new(0));
+        let r_flag = Arc::clone(&race_tick);
+        let s_flag = Arc::clone(&race_tick);
+        let raced = resolve_open_app_plan(
+            move || r_flag.load(Ordering::SeqCst) == 0,
+            move || {
+                let n = s_flag.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Restart ended right before this old empty snapshot.
+                    Ok(vec![])
+                } else {
+                    Ok(vec![view(
+                        "display",
+                        &["--new-display=1920x1080/240", "--flex-display"],
+                        Some(21),
+                    )])
+                }
+            },
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            raced,
+            OpenAppPlan::Flex {
+                session_id: "s1".into(),
+                display_id: Some(21),
+            }
+        );
     }
 }

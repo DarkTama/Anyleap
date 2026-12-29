@@ -311,4 +311,32 @@ describe("ControlBar screenOff toggle", () => {
     expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 3, "flex-1");
     expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 187, "flex-1");
   });
+
+  it("does not toggle camera screenOff when the power keyevent fails", async () => {
+    vi.mocked(sendKeyevent).mockRejectedValueOnce(new Error("key failed"));
+    useAppStore.setState({
+      sessions: [
+        { id: "cam-1", serial: "ACME-1", pid: 3, started_at: 1, mode: "camera" },
+      ],
+      deviceToggles: { "ACME-1": { screenOff: false } },
+      error: null,
+    });
+    await act(async () => {
+      root.render(
+        <ControlBar
+          serial="ACME-1"
+          sessionId="cam-1"
+          config={DEFAULT_CONTROL_CONFIG}
+          orientation="vertical"
+          sessionMode="camera"
+        />,
+      );
+    });
+    await act(async () => {
+      screenOffBtn().click();
+    });
+    expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 26, "cam-1");
+    expect(useAppStore.getState().deviceToggles["ACME-1"]?.screenOff).toBe(false);
+    expect(useAppStore.getState().error).toContain("key failed");
+  });
 });

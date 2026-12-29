@@ -66,6 +66,7 @@ describe("FlexLoadPanel", () => {
       anyleapCpuPercent: 3.7,
       anyleapMemMb: 265,
       batteryLevel: 69,
+      batteryStatus: "discharging",
       batteryCurrentMa: 1180,
       temperatureC: 41,
       thermalStatus: "moderate",

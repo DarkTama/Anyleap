@@ -180,6 +180,7 @@ pub fn run() {
             embed::embed_mirror,
             embed::resize_embedded_mirror,
             embed::set_mirror_overlay_hole,
+            embed::focus_embedded_mirror,
             kvm::commands::kvm_get_status,
             kvm::commands::kvm_start_server,
             kvm::commands::kvm_stop_server,
@@ -464,6 +465,7 @@ pub fn run() {
                         .set_pairing_open(false);
                 }
                 phone_link::screen::window_destroyed(window.app_handle(), label);
+                flex_orientation::remove_window_chrome(label);
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app

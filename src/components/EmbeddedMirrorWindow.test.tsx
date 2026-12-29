@@ -106,6 +106,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
         anyleapCpuPercent: null,
         anyleapMemMb: null,
         batteryLevel: null,
+        batteryStatus: null,
         batteryCurrentMa: null,
         temperatureC: null,
         thermalStatus: null,
@@ -115,6 +116,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     ),
     setFlexLoadPanelOpen: vi.fn(() => Promise.resolve(false)),
     setFlexTaskbarHeight: vi.fn(() => Promise.resolve()),
+    focusEmbeddedMirror: vi.fn(() => Promise.resolve()),
     phoneListApps: vi.fn(() => Promise.resolve([])),
     phoneAppIcon: vi.fn(() => Promise.resolve(null)),
     onFlexHomeState: vi.fn(
@@ -588,5 +590,111 @@ describe("EmbeddedMirrorWindow", () => {
       useAppStore.getState().updateMode("flex", { showTaskbar: false });
     });
     expect(host.querySelector('nav[aria-label="Flex taskbar"]')).toBeNull();
+  });
+
+  it("keeps the last load sample when opening the panel and ignores stale task reads after switch", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    const loadMock = vi.mocked(tauri.flexLoadSample);
+    const focusMock = vi.mocked(tauri.focusEmbeddedMirror);
+    listTasksMock.mockReset();
+    loadMock.mockReset();
+    focusMock.mockClear();
+
+    const sample = {
+      cpuAppsPercent: 10,
+      cpuAnyleapPercent: 4,
+      cpuRestPercent: 20,
+      cpuTotalPercent: 34,
+      memAppsMb: 500,
+      memAnyleapMb: 250,
+      memRestMb: 3000,
+      memFreeMb: 3000,
+      memTotalMb: 6750,
+      apps: [{ package: "com.example.docs", cpuPercent: 10, memMb: 500 }],
+      anyleapCpuPercent: 4,
+      anyleapMemMb: 250,
+      batteryLevel: 70,
+      batteryStatus: "charging",
+      batteryCurrentMa: 1500,
+      temperatureC: 35,
+      thermalStatus: "normal",
+      memoryWarning: false,
+      topMemoryApp: "com.example.docs",
+    };
+
+    let releaseSecondLoad!: (v: typeof sample) => void;
+    loadMock
+      .mockResolvedValueOnce(sample)
+      .mockImplementationOnce(() => new Promise((res) => { releaseSecondLoad = res; }));
+
+    let resolveStaleList!: (v: Array<{ task: number; package: string; front: boolean }>) => void;
+    let staleStarted = false;
+    listTasksMock
+      .mockResolvedValueOnce([
+        { task: 1, package: "com.example.docs", front: true },
+        { task: 2, package: "com.example.mail", front: false },
+      ])
+      .mockImplementationOnce(() => {
+        staleStarted = true;
+        return new Promise((res) => { resolveStaleList = res; });
+      })
+      .mockResolvedValueOnce([
+        { task: 1, package: "com.example.docs", front: false },
+        { task: 2, package: "com.example.mail", front: true },
+      ]);
+
+    mockListSessions.mockResolvedValue([
+      { id: "sess-r2", serial: "dev-r2", pid: 400, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-r2" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("14%");
+      expect(host.querySelector('button[aria-label="Mail"]')).not.toBeNull();
+    });
+
+    // Open the panel: sample stays visible immediately (never cleared to "–").
+    const meter = host.querySelector<HTMLButtonElement>('button[title="Load of Flex on the phone"]')!;
+    await act(async () => {
+      meter.click();
+    });
+    expect(host.querySelector('aside[aria-label="Phone load"]')?.textContent).toContain("70%, charging");
+    expect(host.querySelector('aside[aria-label="Phone load"]')?.textContent).not.toContain("using 1500 mA");
+    if (typeof releaseSecondLoad === "function") {
+      await act(async () => {
+        releaseSecondLoad(sample);
+      });
+    }
+
+    // Wait for the next background poll to start (returns a delayed stale snapshot).
+    await vi.waitFor(() => {
+      expect(staleStarted).toBe(true);
+    }, { timeout: 2500 });
+
+    // Click Mail with mouse (detail=1) -> focuses mirror, bumps epoch, forces fresh read.
+    await act(async () => {
+      host
+        .querySelector<HTMLButtonElement>('button[aria-label="Mail"]')!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    });
+    await vi.waitFor(() => {
+      expect(focusMock).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('button[aria-label="Mail"]')?.getAttribute("aria-current")).toBe("true");
+    });
+
+    // Stale read from before the switch resolves last and must be ignored.
+    await act(async () => {
+      resolveStaleList([
+        { task: 1, package: "com.example.docs", front: true },
+        { task: 2, package: "com.example.mail", front: false },
+      ]);
+    });
+    expect(host.querySelector('button[aria-label="Mail"]')?.getAttribute("aria-current")).toBe("true");
   });
 });

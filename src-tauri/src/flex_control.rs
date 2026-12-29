@@ -59,6 +59,7 @@ pub struct FlexLoadSample {
     pub anyleap_cpu_percent: Option<f64>,
     pub anyleap_mem_mb: Option<f64>,
     pub battery_level: Option<u8>,
+    pub battery_status: Option<String>,
     pub battery_current_ma: Option<i32>,
     pub temperature_c: Option<f64>,
     pub thermal_status: Option<String>,
@@ -147,15 +148,6 @@ impl SessionTaskCache {
             .lock()
             .ok()
             .and_then(|map| map.get(session_id).cloned())
-    }
-
-    pub fn find_task(&self, session_id: &str, task: u32) -> Option<FlexTask> {
-        self.by_session.lock().ok().and_then(|map| {
-            map.get(session_id)?
-                .iter()
-                .find(|entry| entry.task == task)
-                .cloned()
-        })
     }
 
     pub fn remove_session(&self, session_id: &str) {
@@ -273,11 +265,11 @@ mod tests {
         cache.set("flex-old", vec![task(42, "app.old", true)]);
         cache.set("flex-new", vec![task(42, "app.new", true)]);
 
-        assert_eq!(cache.find_task("flex-old", 42).unwrap().package, "app.old");
-        assert_eq!(cache.find_task("flex-new", 42).unwrap().package, "app.new");
+        assert_eq!(cache.get("flex-old").unwrap()[0].package, "app.old");
+        assert_eq!(cache.get("flex-new").unwrap()[0].package, "app.new");
 
         // A fresh session with no list yet must never inherit old session ids.
-        assert_eq!(cache.find_task("flex-restarted", 42), None);
+        assert_eq!(cache.get("flex-restarted"), None);
         assert_eq!(
             verify_switch_target(&cache.get("flex-restarted").unwrap_or_default(), 42),
             Err(FlexError::TaskGone)

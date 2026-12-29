@@ -112,9 +112,6 @@ export const flexGoHome = (sessionId: string) =>
 export const flexAllApps = (sessionId: string) =>
   invoke<AllAppsOutcome>("flex_all_apps", { sessionId });
 
-export const flexOpenApp = (sessionId: string, pkg: string) =>
-  invoke<void>("flex_open_app", { sessionId, package: pkg });
-
 export const flexDisplayState = (sessionId: string) =>
   invoke<FlexDisplayState>("flex_display_state", { sessionId });
 
@@ -350,6 +347,8 @@ export interface OverlayHoleRect {
 
 export const setMirrorOverlayHole = (rect: OverlayHoleRect | null) =>
   invoke<void>("set_mirror_overlay_hole", { rect });
+
+export const focusEmbeddedMirror = () => invoke<void>("focus_embedded_mirror");
 
 export const resetDeviceDisplay = (serial: string) =>
   invoke<void>("reset_device_display", { serial });

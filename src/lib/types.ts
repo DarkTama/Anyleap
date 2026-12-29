@@ -107,6 +107,7 @@ export interface FlexLoadSample {
   anyleapCpuPercent: number | null;
   anyleapMemMb: number | null;
   batteryLevel: number | null;
+  batteryStatus: string | null;
   batteryCurrentMa: number | null;
   temperatureC: number | null;
   thermalStatus: string | null;

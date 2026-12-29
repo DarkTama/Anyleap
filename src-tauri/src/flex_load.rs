@@ -187,18 +187,82 @@ pub(crate) fn parse_dumpsys_meminfo_pss_mb(text: &str) -> Option<f64> {
 }
 
 /// Parses battery level (%) and temperature (°C) from `dumpsys battery`.
-pub(crate) fn parse_dumpsys_battery(text: &str) -> (Option<u8>, Option<f64>) {
+/// Parses battery level (%), status word, and temperature (°C) from `dumpsys battery`.
+/// Status codes follow Android's `BatteryManager`: 2 = charging, 3 = discharging, 5 = full.
+pub(crate) fn parse_dumpsys_battery(text: &str) -> (Option<u8>, Option<String>, Option<f64>) {
     let mut level = None;
+    let mut status = None;
     let mut temp_c = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("level:") {
             level = v.trim().parse::<u8>().ok().filter(|&n| n <= 100);
+        } else if let Some(v) = trimmed.strip_prefix("status:") {
+            status = match v.trim() {
+                "2" => Some("charging".to_string()),
+                "3" => Some("discharging".to_string()),
+                "5" => Some("full".to_string()),
+                _ => None,
+            };
         } else if let Some(v) = trimmed.strip_prefix("temperature:") {
             temp_c = v.trim().parse::<f64>().ok().map(|t| t / 10.0);
         }
     }
-    (level, temp_c)
+    (level, status, temp_c)
+}
+
+/// Splits a combined shell output on exact marker lines.
+fn split_section<'a>(raw: &'a str, start_marker: &str, end_marker: Option<&str>) -> &'a str {
+    let after = raw
+        .split_once(start_marker)
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    match end_marker {
+        Some(end) => after.split_once(end).map(|(s, _)| s).unwrap_or(after),
+        None => after,
+    }
+}
+
+/// Combines `ps` and `/proc/stat` output into one shell command so 3 s CPU ticks
+/// avoid spawning separate processes for each file.
+pub(crate) fn parse_fast_probe(raw: &str) -> (Option<Vec<ProcEntry>>, Option<(u64, u64)>) {
+    let ps_text = split_section(raw, "__AL_PS__", Some("__AL_STAT__"));
+    let stat_text = split_section(raw, "__AL_STAT__", None);
+    let procs = parse_ps_output(ps_text);
+    let ps = (!procs.is_empty()).then_some(procs);
+    let stat = parse_proc_stat_total_and_idle(stat_text);
+    (ps, stat)
+}
+
+/// Parses the combined 15 s slow probe (`/proc/meminfo`, battery, current, thermal).
+pub(crate) fn parse_slow_probe(
+    raw: &str,
+) -> (
+    Option<f64>,
+    Option<f64>,
+    Option<u8>,
+    Option<String>,
+    Option<i32>,
+    Option<f64>,
+    Option<String>,
+) {
+    let mem_text = split_section(raw, "__AL_MEM__", Some("__AL_BAT__"));
+    let bat_text = split_section(raw, "__AL_BAT__", Some("__AL_CUR__"));
+    let cur_text = split_section(raw, "__AL_CUR__", Some("__AL_THM__"));
+    let thm_text = split_section(raw, "__AL_THM__", None);
+    let (mem_total, mem_free) = parse_meminfo(mem_text);
+    let (bat_level, bat_status, temp_c) = parse_dumpsys_battery(bat_text);
+    let bat_current = parse_current_now_ma(cur_text);
+    let thermal = parse_thermal_status(thm_text);
+    (
+        mem_total,
+        mem_free,
+        bat_level,
+        bat_status,
+        bat_current,
+        temp_c,
+        thermal,
+    )
 }
 
 /// Parses battery current in mA from `/sys/class/power_supply/battery/current_now`.
@@ -256,19 +320,24 @@ struct CpuBaseline {
     by_pid: HashMap<u32, u64>,
 }
 
-/// Per-session cached memory snapshot reused between 15 s memory refreshes.
+/// Per-session cached slow metrics (memory, battery, thermal) reused between 15 s refreshes.
 #[derive(Default, Clone)]
-struct MemoryCache {
+pub(crate) struct SlowMetricsCache {
     mem_total_mb: Option<f64>,
     mem_free_mb: Option<f64>,
     anyleap_mem_mb: Option<f64>,
     app_mem_mb: HashMap<String, Option<f64>>,
+    battery_level: Option<u8>,
+    battery_status: Option<String>,
+    battery_current_ma: Option<i32>,
+    temperature_c: Option<f64>,
+    thermal_status: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct LoadSamplerState {
     cpu: HashMap<String, CpuBaseline>,
-    mem: HashMap<String, MemoryCache>,
+    slow: HashMap<String, SlowMetricsCache>,
 }
 
 /// Parses aggregate `(total, idle)` jiffies from `/proc/stat`.
@@ -333,18 +402,18 @@ impl LoadSamplerState {
         (Some(total_pct), out)
     }
 
-    pub fn set_memory(&mut self, session_id: &str, cache: MemoryCache) {
-        self.mem.insert(session_id.to_string(), cache);
+    pub fn set_slow(&mut self, session_id: &str, cache: SlowMetricsCache) {
+        self.slow.insert(session_id.to_string(), cache);
     }
 
-    pub fn get_memory(&self, session_id: &str) -> MemoryCache {
-        self.mem.get(session_id).cloned().unwrap_or_default()
+    pub fn get_slow(&self, session_id: &str) -> SlowMetricsCache {
+        self.slow.get(session_id).cloned().unwrap_or_default()
     }
 
     pub fn retain_sessions(&mut self, active_session_ids: &[String]) {
         self.cpu
             .retain(|id, _| active_session_ids.iter().any(|a| a == id));
-        self.mem
+        self.slow
             .retain(|id, _| active_session_ids.iter().any(|a| a == id));
     }
 }
@@ -364,10 +433,7 @@ fn sum_all_known(iter: impl Iterator<Item = Option<f64>>, empty_value: Option<f6
     let mut sum = 0.0;
     let mut count = 0usize;
     for item in iter {
-        let Some(v) = item else {
-            return None;
-        };
-        sum += v;
+        sum += item?;
         count += 1;
     }
     if count == 0 {
@@ -377,9 +443,48 @@ fn sum_all_known(iter: impl Iterator<Item = Option<f64>>, empty_value: Option<f6
     }
 }
 
+/// Computes CPU cost for a group of PIDs.
+///
+/// - Unreadable `ps` or missing CPU baseline -> `None` ("–").
+/// - Valid `ps` with no running process for this app (or PIDs claimed by a sibling
+///   package sharing the same UID) -> `Some(0.0)`.
+pub(crate) fn group_cpu_percent(
+    pids: &[u32],
+    ps_ok: bool,
+    cpu_total_percent: Option<f64>,
+    per_pid_cpu: &HashMap<u32, Option<f64>>,
+) -> Option<f64> {
+    if !ps_ok || cpu_total_percent.is_none() {
+        return None;
+    }
+    if pids.is_empty() {
+        return Some(0.0);
+    }
+    sum_all_known(
+        pids.iter()
+            .map(|pid| per_pid_cpu.get(pid).copied().flatten()),
+        Some(0.0),
+    )
+}
+
+/// Deduplicates parsed tasks by package so each app is measured once per sample.
+pub(crate) fn dedup_tasks_by_package(
+    tasks: Vec<crate::flex_adb::ParsedTask>,
+) -> Vec<crate::flex_adb::ParsedTask> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        if seen.insert(task.package.clone()) {
+            out.push(task);
+        }
+    }
+    out
+}
+
 /// Combines per-app and AnyLeap measurements honestly: missing pieces stay `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_load_sample(
+    tasks_known: bool,
     cpu_total_percent: Option<f64>,
     apps: Vec<FlexAppLoad>,
     anyleap_cpu_percent: Option<f64>,
@@ -387,20 +492,29 @@ pub(crate) fn build_load_sample(
     mem_total_mb: Option<f64>,
     mem_free_mb: Option<f64>,
     battery_level: Option<u8>,
+    battery_status: Option<String>,
     battery_current_ma: Option<i32>,
     temperature_c: Option<f64>,
     thermal_status: Option<String>,
 ) -> FlexLoadSample {
-    let cpu_apps_percent = sum_all_known(
-        apps.iter().map(|a| a.cpu_percent),
-        cpu_total_percent.map(|_| 0.0),
-    );
+    let cpu_apps_percent = if tasks_known {
+        sum_all_known(
+            apps.iter().map(|a| a.cpu_percent),
+            cpu_total_percent.map(|_| 0.0),
+        )
+    } else {
+        None
+    };
     let cpu_rest_percent = match (cpu_total_percent, cpu_apps_percent, anyleap_cpu_percent) {
         (Some(total), Some(apps_c), Some(own_c)) => Some((total - apps_c - own_c).max(0.0)),
         _ => None,
     };
 
-    let mem_apps_mb = sum_all_known(apps.iter().map(|a| a.mem_mb), mem_total_mb.map(|_| 0.0));
+    let mem_apps_mb = if tasks_known {
+        sum_all_known(apps.iter().map(|a| a.mem_mb), mem_total_mb.map(|_| 0.0))
+    } else {
+        None
+    };
     let mem_rest_mb = match (mem_total_mb, mem_free_mb, mem_apps_mb, anyleap_mem_mb) {
         (Some(total), Some(free), Some(apps_m), Some(own_m)) => {
             Some((total - free - apps_m - own_m).max(0.0))
@@ -430,6 +544,7 @@ pub(crate) fn build_load_sample(
         anyleap_cpu_percent,
         anyleap_mem_mb,
         battery_level,
+        battery_status,
         battery_current_ma,
         temperature_c,
         thermal_status,
@@ -525,9 +640,17 @@ async fn read_pid_jiffies(app: &AppHandle, serial: &str, pids: &[u32]) -> HashMa
     out
 }
 
-async fn read_group_pss_mb(app: &AppHandle, serial: &str, pids: &[u32]) -> Option<f64> {
-    if pids.is_empty() {
+async fn read_group_pss_mb(
+    app: &AppHandle,
+    serial: &str,
+    pids: &[u32],
+    ps_ok: bool,
+) -> Option<f64> {
+    if !ps_ok {
         return None;
+    }
+    if pids.is_empty() {
+        return Some(0.0);
     }
     let mut total = 0.0;
     for pid in pids {
@@ -553,7 +676,7 @@ async fn read_group_pss_mb(app: &AppHandle, serial: &str, pids: &[u32]) -> Optio
     Some(total)
 }
 
-/// Measures CPU (and optionally memory, one app after the other) for one Flex session.
+/// Measures CPU (and optionally memory, battery, thermal) for one Flex session.
 pub(crate) async fn read_load_sample(
     app: &AppHandle,
     session_id: &str,
@@ -562,6 +685,7 @@ pub(crate) async fn read_load_sample(
     include_memory: bool,
 ) -> Result<FlexLoadSample, FlexError> {
     // 1. Read tasks for this Flex display (sharing the cached activity dump).
+    //    `None` means the dump was unreadable or this display was missing.
     let dump = crate::flex_adb::read_activity_dump_shared(app, serial, false).await;
     let parsed_tasks = dump
         .as_deref()
@@ -573,35 +697,47 @@ pub(crate) async fn read_load_sample(
                 .filter(|t| !t.is_anyflex && !t.is_home)
                 .collect();
             apps.sort_by_key(|t| t.task);
-            apps
-        })
-        .unwrap_or_default();
+            dedup_tasks_by_package(apps)
+        });
+    let tasks_known = parsed_tasks.is_some();
 
-    // 2. Read process table + /proc/stat + optional /proc/meminfo + battery + thermal.
-    let ps_raw = adb_shell(
+    // 2. Fast probe (3 s): combine `ps` and `/proc/stat` into one shell call.
+    let fast_raw = adb_shell(
         app,
-        ["-s", serial, "shell", "ps", "-A", "-o", "USER,UID,PID,NAME"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+        [
+            "-s",
+            serial,
+            "shell",
+            "echo __AL_PS__; ps -A -o USER,UID,PID,NAME; echo __AL_STAT__; cat /proc/stat",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
         LOAD_CMD_TIMEOUT,
     )
     .await;
-    let procs = ps_raw.as_deref().map(parse_ps_output).unwrap_or_default();
+    let (procs_opt, total_and_idle) = fast_raw
+        .as_deref()
+        .map(parse_fast_probe)
+        .unwrap_or((None, None));
+    let ps_ok = procs_opt.is_some();
+    let procs = procs_opt.unwrap_or_default();
 
     let mut claimed: HashSet<u32> = HashSet::new();
-    let mut app_pids: Vec<(String, Vec<u32>)> = Vec::with_capacity(parsed_tasks.len());
-    for task in &parsed_tasks {
-        let pids = attribute_app_pids(
-            &task.package,
-            task.uid,
-            task.process_name.as_deref(),
-            &procs,
-        )
-        .into_iter()
-        .filter(|pid| claimed.insert(*pid))
-        .collect::<Vec<_>>();
-        app_pids.push((task.package.clone(), pids));
+    let mut app_pids: Vec<(String, Vec<u32>)> = Vec::new();
+    if let Some(tasks) = &parsed_tasks {
+        for task in tasks {
+            let pids = attribute_app_pids(
+                &task.package,
+                task.uid,
+                task.process_name.as_deref(),
+                &procs,
+            )
+            .into_iter()
+            .filter(|pid| claimed.insert(*pid))
+            .collect::<Vec<_>>();
+            app_pids.push((task.package.clone(), pids));
+        }
     }
     let anyleap_pids = attribute_anyleap_pids(&procs, &claimed);
 
@@ -613,16 +749,6 @@ pub(crate) async fn read_load_sample(
     all_pids.sort_unstable();
     all_pids.dedup();
 
-    let stat_raw = adb_shell(
-        app,
-        ["-s", serial, "shell", "cat", "/proc/stat"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-    let total_and_idle = stat_raw.as_deref().and_then(parse_proc_stat_total_and_idle);
     let pid_jiffies = read_pid_jiffies(app, serial, &all_pids).await;
 
     let (cpu_total_percent, per_pid_cpu) = {
@@ -632,97 +758,68 @@ pub(crate) async fn read_load_sample(
         st.sample_cpu(session_id, total_and_idle, pid_jiffies)
     };
 
-    let group_cpu = |pids: &[u32]| -> Option<f64> {
-        if pids.is_empty() {
-            return None;
-        }
-        sum_all_known(
-            pids.iter()
-                .map(|pid| per_pid_cpu.get(pid).copied().flatten()),
-            None,
-        )
-    };
-
-    // 3. Memory: refresh one app after the other every 15 s; reuse cached snapshot otherwise.
-    let mem_cache = if include_memory {
-        let meminfo_raw = adb_shell(
+    // 3. Slow probe (15 s): combine meminfo, battery, current, and thermal into one
+    //    shell call, then read per-app PSS one after the other. Reused on 3 s ticks.
+    let slow = if include_memory {
+        let slow_raw = adb_shell(
             app,
-            ["-s", serial, "shell", "cat", "/proc/meminfo"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            [
+                "-s",
+                serial,
+                "shell",
+                concat!(
+                    "echo __AL_MEM__; cat /proc/meminfo 2>/dev/null; ",
+                    "echo __AL_BAT__; dumpsys battery 2>/dev/null; ",
+                    "echo __AL_CUR__; cat /sys/class/power_supply/battery/current_now 2>/dev/null; ",
+                    "echo __AL_THM__; dumpsys thermalservice 2>/dev/null",
+                ),
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             LOAD_CMD_TIMEOUT,
         )
         .await;
-        let (mem_total_mb, mem_free_mb) = meminfo_raw
+        let (
+            mem_total_mb,
+            mem_free_mb,
+            battery_level,
+            battery_status,
+            battery_current_ma,
+            temperature_c,
+            thermal_status,
+        ) = slow_raw
             .as_deref()
-            .map(parse_meminfo)
-            .unwrap_or((None, None));
+            .map(parse_slow_probe)
+            .unwrap_or((None, None, None, None, None, None, None));
+
         let mut app_mem_mb = HashMap::new();
         for (pkg, pids) in &app_pids {
-            let pss = read_group_pss_mb(app, serial, pids).await;
+            let pss = read_group_pss_mb(app, serial, pids, ps_ok).await;
             app_mem_mb.insert(pkg.clone(), pss);
         }
-        let anyleap_mem_mb = read_group_pss_mb(app, serial, &anyleap_pids).await;
-        let next = MemoryCache {
+        let anyleap_mem_mb = read_group_pss_mb(app, serial, &anyleap_pids, ps_ok).await;
+        let next = SlowMetricsCache {
             mem_total_mb,
             mem_free_mb,
             anyleap_mem_mb,
             app_mem_mb,
+            battery_level,
+            battery_status,
+            battery_current_ma,
+            temperature_c,
+            thermal_status,
         };
         if let Ok(mut st) = sampler_state().lock() {
-            st.set_memory(session_id, next.clone());
+            st.set_slow(session_id, next.clone());
         }
         next
     } else {
         sampler_state()
             .lock()
-            .map(|st| st.get_memory(session_id))
+            .map(|st| st.get_slow(session_id))
             .unwrap_or_default()
     };
-
-    // 4. Battery and thermal status.
-    let battery_raw = adb_shell(
-        app,
-        ["-s", serial, "shell", "dumpsys", "battery"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-    let (battery_level, temperature_c) = battery_raw
-        .as_deref()
-        .map(parse_dumpsys_battery)
-        .unwrap_or((None, None));
-
-    let current_raw = adb_shell(
-        app,
-        [
-            "-s",
-            serial,
-            "shell",
-            "cat",
-            "/sys/class/power_supply/battery/current_now",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-    let battery_current_ma = current_raw.as_deref().and_then(parse_current_now_ma);
-
-    let thermal_raw = adb_shell(
-        app,
-        ["-s", serial, "shell", "dumpsys", "thermalservice"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-    let thermal_status = thermal_raw.as_deref().and_then(parse_thermal_status);
 
     // Confirm session still exists before returning (never leak values after stop).
     let still_running = app
@@ -737,23 +834,26 @@ pub(crate) async fn read_load_sample(
         .iter()
         .map(|(pkg, pids)| FlexAppLoad {
             package: pkg.clone(),
-            cpu_percent: group_cpu(pids),
-            mem_mb: mem_cache.app_mem_mb.get(pkg).copied().flatten(),
+            cpu_percent: group_cpu_percent(pids, ps_ok, cpu_total_percent, &per_pid_cpu),
+            mem_mb: slow.app_mem_mb.get(pkg).copied().flatten(),
         })
         .collect();
-    let anyleap_cpu_percent = group_cpu(&anyleap_pids);
+    let anyleap_cpu_percent =
+        group_cpu_percent(&anyleap_pids, ps_ok, cpu_total_percent, &per_pid_cpu);
 
     Ok(build_load_sample(
+        tasks_known,
         cpu_total_percent,
         apps,
         anyleap_cpu_percent,
-        mem_cache.anyleap_mem_mb,
-        mem_cache.mem_total_mb,
-        mem_cache.mem_free_mb,
-        battery_level,
-        battery_current_ma,
-        temperature_c,
-        thermal_status,
+        slow.anyleap_mem_mb,
+        slow.mem_total_mb,
+        slow.mem_free_mb,
+        slow.battery_level,
+        slow.battery_status,
+        slow.battery_current_ma,
+        slow.temperature_c,
+        slow.thermal_status,
     ))
 }
 
@@ -852,8 +952,16 @@ shell     2000  6200 app_process_scrcpy
             Some(265.0)
         );
         assert_eq!(
-            parse_dumpsys_battery("  level: 69\n  temperature: 360\n"),
-            (Some(69), Some(36.0))
+            parse_dumpsys_battery("  status: 3\n  level: 69\n  temperature: 360\n"),
+            (Some(69), Some("discharging".to_string()), Some(36.0))
+        );
+        assert_eq!(
+            parse_dumpsys_battery("  status: 2\n  level: 80\n  temperature: 380\n"),
+            (Some(80), Some("charging".to_string()), Some(38.0))
+        );
+        assert_eq!(
+            parse_dumpsys_battery("  status: 5\n  level: 100\n"),
+            (Some(100), Some("full".to_string()), None)
         );
         assert_eq!(parse_current_now_ma("-750000\n"), Some(750));
         assert_eq!(parse_current_now_ma("bad"), None);
@@ -869,6 +977,7 @@ shell     2000  6200 app_process_scrcpy
 
         // Missing app CPU leaves apps/rest as None (never 0).
         let sample = build_load_sample(
+            true,
             Some(40.0),
             vec![
                 FlexAppLoad {
@@ -887,6 +996,7 @@ shell     2000  6200 app_process_scrcpy
             Some(7460.0),
             Some(800.0),
             Some(69),
+            Some("discharging".into()),
             Some(750),
             Some(36.0),
             Some("normal".into()),
@@ -896,5 +1006,98 @@ shell     2000  6200 app_process_scrcpy
         assert_eq!(sample.mem_apps_mb, Some(700.0));
         assert!(sample.memory_warning);
         assert_eq!(sample.top_memory_app.as_deref(), Some("app.a"));
+        assert_eq!(sample.battery_status.as_deref(), Some("discharging"));
+    }
+
+    #[test]
+    fn ended_process_is_zero_only_when_ps_ok_and_missing_dump_is_none() {
+        let per_pid = HashMap::from([(10u32, Some(5.0))]);
+        // Task alive in list but process ended while ps succeeded -> measured 0.
+        assert_eq!(
+            group_cpu_percent(&[], true, Some(20.0), &per_pid),
+            Some(0.0)
+        );
+        // ps failed/empty -> None ("–"), never 0.
+        assert_eq!(group_cpu_percent(&[], false, Some(20.0), &per_pid), None);
+        // No CPU baseline yet -> None even when ps succeeded.
+        assert_eq!(group_cpu_percent(&[], true, None, &per_pid), None);
+
+        // Unreadable activity dump / missing display -> apps & rest stay None, never 0.
+        let unread = build_load_sample(
+            false,
+            Some(40.0),
+            vec![],
+            Some(3.0),
+            Some(265.0),
+            Some(7460.0),
+            Some(3000.0),
+            Some(80),
+            Some("charging".into()),
+            Some(1200),
+            Some(35.0),
+            Some("normal".into()),
+        );
+        assert_eq!(unread.cpu_apps_percent, None);
+        assert_eq!(unread.cpu_rest_percent, None);
+        assert_eq!(unread.mem_apps_mb, None);
+        assert_eq!(unread.mem_rest_mb, None);
+    }
+
+    #[test]
+    fn duplicate_package_tasks_are_measured_once() {
+        let mk = |task: u32, pkg: &str| crate::flex_adb::ParsedTask {
+            task,
+            package: pkg.to_string(),
+            component: format!("{pkg}/.Main"),
+            front: false,
+            is_anyflex: false,
+            is_home: false,
+            process_name: None,
+            uid: Some(10_200),
+        };
+        let deduped =
+            dedup_tasks_by_package(vec![mk(1, "app.one"), mk(2, "app.one"), mk(3, "app.two")]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].package, "app.one");
+        assert_eq!(deduped[1].package, "app.two");
+    }
+
+    #[test]
+    fn combined_fast_and_slow_probes_parse_cleanly() {
+        let fast = "\
+__AL_PS__
+USER       UID   PID NAME
+u0_a332  10332  4100 com.example.browser
+__AL_STAT__
+cpu  100 0 100 800 0 0 0 0 0 0
+";
+        let (ps, stat) = parse_fast_probe(fast);
+        assert_eq!(ps.unwrap().len(), 1);
+        assert_eq!(stat, Some((1000, 800)));
+
+        let (ps_empty, _) = parse_fast_probe("__AL_PS__\n__AL_STAT__\ncpu 1 2 3 4\n");
+        assert!(ps_empty.is_none());
+
+        let slow = "\
+__AL_MEM__
+MemTotal:       7639040 kB
+MemAvailable:   2048000 kB
+__AL_BAT__
+  status: 2
+  level: 74
+  temperature: 345
+__AL_CUR__
+1500000
+__AL_THM__
+Thermal Status: 0
+";
+        let (tot, free, lvl, st, ma, temp, thm) = parse_slow_probe(slow);
+        assert!((tot.unwrap() - 7460.0).abs() < 0.01);
+        assert!((free.unwrap() - 2000.0).abs() < 0.01);
+        assert_eq!(lvl, Some(74));
+        assert_eq!(st.as_deref(), Some("charging"));
+        assert_eq!(ma, Some(1500));
+        assert_eq!(temp, Some(34.5));
+        assert_eq!(thm.as_deref(), Some("normal"));
     }
 }

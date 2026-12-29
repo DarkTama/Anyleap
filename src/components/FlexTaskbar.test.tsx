@@ -78,7 +78,7 @@ describe("FlexTaskbar", () => {
     )!;
     expect(closeBtn).not.toBeNull();
     act(() => appBtn.click());
-    expect(onSwitch).toHaveBeenCalledWith(7);
+    expect(onSwitch).toHaveBeenCalledWith(7, false);
     act(() => closeBtn.click());
     expect(onClose).toHaveBeenCalledWith(7);
   });
@@ -162,5 +162,34 @@ describe("FlexTaskbar", () => {
     expect(displayAppName("com.example.notes", { "com.example.notes": "My Notes" })).toBe(
       "My Notes",
     );
+  });
+
+  it("reports whether Home, All apps, or Switch was triggered by mouse or keyboard", () => {
+    const onHome = vi.fn();
+    const onAllApps = vi.fn();
+    const onSwitch = vi.fn();
+    act(() => {
+      root.render(
+        <FlexTaskbar
+          tasks={makeTasks(1, 0)}
+          labels={{ "com.example.app1": "Docs" }}
+          onHome={onHome}
+          onAllApps={onAllApps}
+          onSwitch={onSwitch}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    const home = host.querySelector<HTMLButtonElement>('button[aria-label="Home"]')!;
+    const allApps = host.querySelector<HTMLButtonElement>('button[aria-label="All apps"]')!;
+    const docs = host.querySelector<HTMLButtonElement>('button[aria-label="Docs"]')!;
+    act(() => {
+      home.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      allApps.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+      docs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    });
+    expect(onHome).toHaveBeenCalledWith(true);
+    expect(onAllApps).toHaveBeenCalledWith(false);
+    expect(onSwitch).toHaveBeenCalledWith(1, true);
   });
 });

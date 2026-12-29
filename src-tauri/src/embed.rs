@@ -1786,6 +1786,45 @@ mod win_embed {
             })
             .map_err(|e| e.to_string())
     }
+
+    pub fn focus_embedded_mirror_impl(window: &WebviewWindow) -> Result<(), String> {
+        let tauri_hwnd_raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let state = get_host_states()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tauri_hwnd_raw).cloned());
+        let Some(state) = state else {
+            return Ok(());
+        };
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = win_clone;
+                let tauri_hwnd = HWND(tauri_hwnd_raw as *mut _);
+                let scrcpy_hwnd = HWND(state.scrcpy_hwnd.load(Ordering::Acquire) as *mut _);
+                if scrcpy_hwnd.0.is_null() {
+                    return;
+                }
+                state.prefer_scrcpy_focus.store(true, Ordering::Release);
+                unsafe {
+                    focus_scrcpy_child(tauri_hwnd, scrcpy_hwnd, &state, true);
+                }
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn focus_embedded_mirror(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_embed::focus_embedded_mirror_impl(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(())
+    }
 }
 
 #[tauri::command]

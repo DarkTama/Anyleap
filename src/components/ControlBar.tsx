@@ -312,7 +312,10 @@ export function ControlBar({
   const toggleScreenOff = () => {
     const next = !screenOff;
     if (camera) {
-      void key(KEYCODE.POWER).then(() => setDeviceToggle(serial, "screenOff", next));
+      void named()
+        .then((id) => sendKeyevent(serial, KEYCODE.POWER, ...id))
+        .then(() => setDeviceToggle(serial, "screenOff", next))
+        .catch(err);
     } else {
       named()
         .then((id) => restartWithScreenOff(serial, next, ...id))

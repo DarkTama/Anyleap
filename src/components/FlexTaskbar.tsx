@@ -81,9 +81,9 @@ export interface FlexTaskbarProps {
   labels?: Record<string, string>;
   icons?: Record<string, string | null>;
   narrow?: boolean;
-  onHome: () => void;
-  onAllApps: () => void;
-  onSwitch: (task: number) => void;
+  onHome: (fromMouse: boolean) => void;
+  onAllApps: (fromMouse: boolean) => void;
+  onSwitch: (task: number, fromMouse: boolean) => void;
   onClose: (task: number) => void;
   rightSlot?: ReactNode;
 }
@@ -112,7 +112,7 @@ export function FlexTaskbar({
         type="button"
         aria-label="Home"
         title="Home"
-        onClick={onHome}
+        onClick={(e) => onHome(e.detail > 0)}
         className={cn(
           "btn-tactile grid h-10 w-10 shrink-0 cursor-pointer place-items-center rounded-[10px] hover:bg-ink-800 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gold-400",
           !anyFront ? "text-gold-400" : "text-text",
@@ -125,7 +125,7 @@ export function FlexTaskbar({
         type="button"
         aria-label="All apps"
         title="All apps"
-        onClick={onAllApps}
+        onClick={(e) => onAllApps(e.detail > 0)}
         className="btn-tactile grid h-10 w-10 shrink-0 cursor-pointer place-items-center rounded-[10px] text-text hover:bg-ink-800 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gold-400"
       >
         <LayoutGrid className="h-[18px] w-[18px]" aria-hidden="true" />
@@ -168,7 +168,7 @@ export function FlexTaskbar({
                   aria-label={name}
                   aria-current={t.front ? "true" : undefined}
                   title={name}
-                  onClick={() => onSwitch(t.task)}
+                  onClick={(e) => onSwitch(t.task, e.detail > 0)}
                   className={cn(
                     "flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[10px] text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gold-400",
                     compact ? "px-1.5" : "pl-1.5",
