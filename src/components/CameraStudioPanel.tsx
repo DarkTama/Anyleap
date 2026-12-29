@@ -165,6 +165,8 @@ export function CameraStudioPanel({
       .catch(() => {});
   }, []);
 
+  // The Companion names lenses and rates that adb does not.
+  const listKey = `${overLink ? "link" : "adb"}:${serial}`;
   const fetchLenses = useCallback(
     (force = false) => {
       if (!serial || typeof listDeviceCameras !== "function") {
@@ -172,7 +174,7 @@ export function CameraStudioPanel({
         return;
       }
       if (!force) {
-        const cached = cameraListCache.get(serial);
+        const cached = cameraListCache.get(listKey);
         if (cached) {
           setCameras(cached);
           return;
@@ -183,14 +185,14 @@ export function CameraStudioPanel({
         .then((cams) => {
           const list = cams ?? [];
           if (list.length > 0) {
-            cameraListCache.set(serial, list);
+            cameraListCache.set(listKey, list);
           }
           setCameras(list);
         })
         .catch(() => setCameras([]))
         .finally(() => setLoadingLenses(false));
     },
-    [serial],
+    [serial, listKey],
   );
 
   useEffect(() => {
