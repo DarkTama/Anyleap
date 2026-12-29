@@ -206,6 +206,8 @@ class FlexAppsTest {
     @Test
     fun an_ended_flex_is_told_nothing_and_a_new_one_starts_empty() {
         apps.tasks(12)
+        apps.load(12, false)
+        phone.files["/proc/stat"] = "cpu  200 0 200 1600"
         live = false
         assertEquals("GONE", apps.tasks(12))
         val next = FlexApps(phone, clock::get, SELF) { true }
