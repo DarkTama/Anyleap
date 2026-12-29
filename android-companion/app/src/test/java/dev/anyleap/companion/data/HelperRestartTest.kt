@@ -885,9 +885,11 @@ class HelperRestartTest {
         assertEquals(listOf("write true", "connect", "refresh 2222", "write false"), phone.calls)
         assertEquals(wall, record().keyUsedAtMs)
         wall += DAY - 1
+        now += DAY - 1
         helper.refreshKey()
         assertEquals(4, phone.calls.size)
         wall += 1
+        now += 1
         helper.refreshKey()
         assertEquals(8, phone.calls.size)
         assertEquals(HelperState.Ready, helper.state.value)
