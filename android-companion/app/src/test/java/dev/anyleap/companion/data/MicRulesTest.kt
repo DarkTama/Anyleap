@@ -50,7 +50,7 @@ class MicRulesTest {
         assertIs<MicState.Starting>(rig.session.state)
 
         // A wrong token changes nothing.
-        assertEquals(emptyList(), rig.allow(token = ask.token + 99))
+        assertEquals(emptyList<MicEffect>(), rig.allow(token = ask.token + 99))
 
         val opened = rig.on(MicEvent.Opened(start.gen))
         assertEquals(listOf(MicEffect.Stream(10u)), opened)

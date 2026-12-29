@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
@@ -200,8 +199,8 @@ async fn play_stream(
             return Played::Stopped;
         }
         match recv.read(&mut buf).await {
-            Ok(0) => return Played::Clean,
-            Ok(n) => {
+            Ok(None) | Ok(Some(0)) => return Played::Clean,
+            Ok(Some(n)) => {
                 let cut = framer.push(&buf[..n]);
                 if !cut.is_empty() {
                     frames = true;
@@ -375,7 +374,7 @@ fn check_can_start(app: &AppHandle, device_id: &str) -> Result<(), &'static str>
         .try_state::<super::sound::PcSounds>()
         .is_some_and(|p| p.is_active(device_id));
     check_mic_conflict(pc_sound)?;
-    let server = super::state(app).ok().map(|s| s.server());
+    let server = super::state(app).ok().and_then(|s| s.server());
     let Some(server) = server else {
         return Err(OFFLINE);
     };
