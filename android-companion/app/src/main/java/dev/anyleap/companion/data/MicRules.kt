@@ -190,6 +190,7 @@ class MicSession(private val now: () -> Long) {
 
     private fun waitOver(g: Int): List<MicEffect> {
         if ((state as? MicState.Waiting)?.gen != g) return emptyList()
+        if (now() < waitEnds) return emptyList()
         state = MicState.Idle
         return listOf(MicEffect.Stop)
     }

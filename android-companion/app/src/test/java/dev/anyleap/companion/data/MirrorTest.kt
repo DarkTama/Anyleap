@@ -168,7 +168,6 @@ class MirrorNotesTest {
         val bytes = clipboardNote("made up é") + packet(KEY or 7_000L, byteArrayOf(1, 2))
         val notes = mutableListOf<String>()
         val input = inPieces(bytes)
-        input.readMirrorFrame { notes.add(it) }
         val packet = input.readMirrorFrame { notes.add(it) }!!
         assertTrue(packet.key)
         assertEquals(7_000L, packet.ptsUs)

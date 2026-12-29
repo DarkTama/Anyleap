@@ -432,6 +432,7 @@ impl Screens {
         self.start_with_sound(device_id, lookup, sink, false);
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_sound(
         &self,
         device_id: &str,
@@ -505,6 +506,7 @@ impl Screens {
         self.all.lock().unwrap().remove(key);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &self,
         key: String,

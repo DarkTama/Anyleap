@@ -409,7 +409,7 @@ class MirrorHostTest {
         val bytes = ByteArray(size).also { from.readFully(it) }
         assertEquals(secret, String(bytes))
         host.close()
-        assertTrue(logs.none { secret in it })
+        synchronized(logs) { assertTrue(logs.none { secret in it }) }
     }
 
     @Test

@@ -304,10 +304,10 @@ class InputWriterTest {
             override fun write(b: Int) = Unit
             override fun write(b: ByteArray) {
                 out.write(b)
+                if (b[0].toInt() == 8) replies.add(DeviceReply.Clipboard("before"))
                 if (b[0].toInt() == 9) replies.add(DeviceReply.Ack(1))
             }
         }
-        replies.add(DeviceReply.Clipboard("before"))
         val pasting = InputWriter(
             server, replies, { now }, { slept.add(it); now += it },
             wroteClipboard = { wroteTexts.add(it) },

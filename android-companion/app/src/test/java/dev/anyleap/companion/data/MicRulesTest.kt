@@ -155,6 +155,7 @@ class MicRulesTest {
         rig.on(MicEvent.Opened(restarted.gen))
         rig.on(MicEvent.Broke(restarted.gen))
         assertIs<MicState.Waiting>(rig.session.state)
+        rig.now += MIC_WAIT_MS
         assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.WaitOver(restarted.gen)))
         assertIs<MicState.Idle>(rig.session.state)
     }
