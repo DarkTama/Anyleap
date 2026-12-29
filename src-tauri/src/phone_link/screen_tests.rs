@@ -5,8 +5,11 @@ use super::screen::{play, session, Lookup, Played, Screens, Sink, WANT};
 use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
 use anyleap_proto::framing::write_frame;
+use anyleap_proto::phone::PhoneMsg;
 use anyleap_proto::transfer::{FromPc, TransferAnswer};
-use anyleap_proto::video::{serve_video, MirrorCodec, MIRROR_PROTO, SCREEN_PROTO};
+use anyleap_proto::video::{
+    serve_video, InputAction, InputPoint, MirrorCodec, ScreenInput, MIRROR_PROTO, SCREEN_PROTO,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -429,7 +432,7 @@ async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
     let screens = Screens::default();
     let (mut rx, send, recv) = started(&screens, &rig, &phone).await;
     let (mut pipe, body) = tokio::io::duplex(64 * 1024);
-    let serving = tokio::spawn(serve_video(send, recv, body, || ()));
+    let serving = tokio::spawn(serve_video(send, recv, body, || (), false, |_| {}));
     assert_eq!(next(&mut rx).await, state("live"));
     let start = Instant::now();
     record(&mut pipe, start, 0..25).await;
@@ -611,4 +614,128 @@ async fn a_clean_end_through_the_helper_says_so() {
             ended("The screen is no longer shared. It was stopped on the phone, or the phone helper stopped.")
         ]
     );
+}
+
+// Control (SPEC-45 §8).
+
+fn click() -> ScreenInput {
+    ScreenInput::Mouse {
+        action: InputAction::Down,
+        button: 1,
+        buttons: 1,
+        at: InputPoint {
+            x: 10,
+            y: 20,
+            w: 720,
+            h: 1600,
+        },
+    }
+}
+
+/// The phone says it lets this PC control it, and the PC has heard it.
+async fn allow(rig: &Rig, phone: &mut Phone) {
+    let said = PhoneMsg::Control {
+        allowed: true,
+        helper: true,
+    };
+    write_frame(&mut phone.control.0, &said).await.unwrap();
+    timeout(WAIT, async {
+        while rig.server.control(&phone.device_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("told");
+}
+
+/// Answers the request with a stream of this kind and gives what input arrives on it.
+fn serve(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    control: bool,
+) -> (
+    DuplexStream,
+    mpsc::UnboundedReceiver<ScreenInput>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (pipe, body) = tokio::io::duplex(64 * 1024);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let serving = tokio::spawn(async move {
+        let input = move |i| {
+            let _ = tx.send(i);
+        };
+        serve_video(send, recv, body, || (), control, input).await;
+    });
+    (pipe, rx, serving)
+}
+
+/// A session with a phone that lets this PC control it, up to the request.
+async fn asked_to_control(
+    screens: &Screens,
+    rig: &Rig,
+    phone: &mut Phone,
+) -> (
+    mpsc::UnboundedReceiver<Out>,
+    quinn::SendStream,
+    quinn::RecvStream,
+) {
+    allow(rig, phone).await;
+    let (sink, mut rx) = sink();
+    screens.start(&phone.device_id, lookup(rig), sink);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, send, recv) = asked(phone).await;
+    assert_eq!(head, mirror(false));
+    (rx, send, recv)
+}
+
+#[tokio::test]
+async fn an_allowed_phone_is_asked_without_a_question_and_takes_input() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, send, recv) = asked_to_control(&screens, &rig, &mut phone).await;
+    let (_pipe, mut inputs, serving) = serve(send, recv, true);
+    assert_eq!(next(&mut rx).await, state("live"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("live".into(), Some("control".into()))
+    );
+    screens.input(&phone.device_id, click());
+    assert_eq!(timeout(WAIT, inputs.recv()).await.unwrap(), Some(click()));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_stream_that_takes_no_input_is_sent_none() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, send, recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    // The phone answers `video/h264`: the screen only.
+    let (_pipe, mut inputs, serving) = serve(send, recv, false);
+    assert_eq!(next(&mut rx).await, state("live"));
+    screens.input(&phone.device_id, click());
+    assert!(timeout(Duration::from_millis(500), inputs.recv())
+        .await
+        .is_err());
+    assert!(drain(&mut rx).is_empty());
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_no_from_a_phone_that_lets_this_pc_control_it_speaks_of_stop() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_to_control(&screens, &rig, &mut phone).await;
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("The phone did not allow it. It may have been stopped there, or its notifications are off. Check on the phone, then ask again.")
+    );
+    nothing_more(&phone).await;
 }

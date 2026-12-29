@@ -17,6 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     onmessage = () => {};
   },
 }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     isMaximized: async () => win.maximized,
@@ -229,6 +230,175 @@ describe("screen window", () => {
     win.maximized = true;
     await act(async () => decoders[0].show(720, 1600));
     expect(win.sizes).toHaveLength(2);
+  });
+
+  describe("a phone that lets this PC control it", () => {
+    /** The picture at its own size on screen, so a pointer's place is the phone's. */
+    const controlled = async () => {
+      await render();
+      await state("live");
+      await state("live", "control");
+      await picture(720, 1600);
+      const canvas = container.querySelector("canvas")!;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 720, 1600));
+    };
+    const surface = () => container.querySelector<HTMLElement>('[aria-label="Control Test Phone"]')!;
+    const sent = () => calls.filter((c) => c[0] === "screen_input").map((c) => c[1].input);
+    const pointer = async (type: string, init: MouseEventInit & { pointerType?: string; pointerId?: number }) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: -1, ...init });
+      Object.defineProperties(event, {
+        pointerType: { value: init.pointerType ?? "mouse" },
+        pointerId: { value: init.pointerId ?? 1 },
+        pressure: { value: 0.5 },
+      });
+      await act(async () => void surface().dispatchEvent(event));
+    };
+    const keyboard = async (type: "keydown" | "keyup", init: KeyboardEventInit) => {
+      await act(async () => void window.dispatchEvent(new KeyboardEvent(type, { cancelable: true, ...init })));
+    };
+    const at = (x: number, y: number) => ({ x, y, w: 720, h: 1600 });
+
+    it("says nothing of a tap on the phone while asking", async () => {
+      await render();
+      await state("asking", "control");
+      expect(text()).toContain("Waiting for Test Phone…");
+      expect(text()).not.toContain("Tap");
+    });
+
+    it("sends no input before the phone takes it", async () => {
+      await render();
+      await state("live");
+      await picture();
+      expect(surface()).toBeNull();
+      await keyboard("keydown", { key: "a", code: "KeyA" });
+      await act(async () => void window.dispatchEvent(new Event("blur")));
+      expect(sent()).toEqual([]);
+      expect(text()).toContain("View only");
+    });
+
+    it("sends clicks, drags and hovering as the mouse, and right click as Back", async () => {
+      await controlled();
+      await pointer("pointermove", { clientX: 5, clientY: 6 });
+      await pointer("pointerdown", { button: 0, buttons: 1, clientX: 10, clientY: 20 });
+      await pointer("pointermove", { buttons: 1, clientX: 11, clientY: 21 });
+      await pointer("pointerup", { button: 0, buttons: 0, clientX: 11, clientY: 21 });
+      await pointer("pointerdown", { button: 2, buttons: 2, clientX: 10, clientY: 20 });
+      await pointer("pointerup", { button: 2, buttons: 0, clientX: 10, clientY: 20 });
+      expect(sent()).toEqual([
+        { kind: "mouse", action: "hover", button: 0, buttons: 0, at: at(5, 6) },
+        { kind: "mouse", action: "down", button: 1, buttons: 1, at: at(10, 20) },
+        { kind: "mouse", action: "move", button: 0, buttons: 1, at: at(11, 21) },
+        { kind: "mouse", action: "up", button: 1, buttons: 0, at: at(11, 21) },
+        { kind: "back", down: true },
+        { kind: "back", down: false },
+      ]);
+    });
+
+    it("sends touches as fingers, and Ctrl and drag as a pinch", async () => {
+      await controlled();
+      await pointer("pointerdown", { pointerType: "touch", pointerId: 7, button: 0, clientX: 1, clientY: 2 });
+      await pointer("pointerup", { pointerType: "touch", pointerId: 7, button: 0, clientX: 1, clientY: 2 });
+      await pointer("pointerdown", { button: 0, buttons: 1, ctrlKey: true, clientX: 100, clientY: 200 });
+      await pointer("pointerup", { button: 0, clientX: 100, clientY: 200 });
+      const touch = (finger: number, action: string, x: number, y: number, pressure: number) => ({
+        kind: "touch",
+        finger,
+        action,
+        at: at(x, y),
+        pressure,
+      });
+      expect(sent()).toEqual([
+        touch(0, "down", 1, 2, 500),
+        touch(0, "up", 1, 2, 0),
+        touch(0, "down", 100, 200, 1000),
+        touch(1, "down", 619, 1399, 1000),
+        touch(0, "up", 100, 200, 0),
+        touch(1, "up", 619, 1399, 0),
+      ]);
+    });
+
+    it("sends the wheel", async () => {
+      await controlled();
+      const event = new WheelEvent("wheel", { bubbles: true, deltaY: 200, clientX: 10, clientY: 20 });
+      await act(async () => void surface().dispatchEvent(event));
+      expect(sent()).toEqual([{ kind: "wheel", at: at(10, 20), dx: 0, dy: -2, buttons: 0 }]);
+    });
+
+    it("sends keys, typed characters and the pasted clipboard", async () => {
+      await controlled();
+      await keyboard("keydown", { key: "a", code: "KeyA" });
+      await keyboard("keyup", { key: "a", code: "KeyA" });
+      await keyboard("keydown", { key: "!", code: "Digit1", shiftKey: true });
+      await keyboard("keydown", { key: "v", code: "KeyV", ctrlKey: true });
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: { getData: () => "made up" } });
+      await act(async () => void container.querySelector("textarea")!.dispatchEvent(paste));
+      expect(sent()).toEqual([
+        { kind: "key", down: true, code: 29, repeat: 0, meta: 0 },
+        { kind: "key", down: false, code: 29, repeat: 0, meta: 0 },
+        { kind: "text", text: "!" },
+        { kind: "text", text: "made up" },
+      ]);
+    });
+
+    it("takes Right Ctrl with a letter as its own button", async () => {
+      await controlled();
+      await keyboard("keydown", { key: "Control", code: "ControlRight" });
+      await keyboard("keydown", { key: "h", code: "KeyH", ctrlKey: true });
+      await keyboard("keyup", { key: "Control", code: "ControlRight" });
+      expect(sent()).toEqual([
+        { kind: "key", down: true, code: 3, repeat: 0, meta: 0 },
+        { kind: "key", down: false, code: 3, repeat: 0, meta: 0 },
+      ]);
+    });
+
+    it("says that it holds something, and lifts all when the window loses the focus", async () => {
+      await controlled();
+      await pointer("pointerdown", { button: 0, buttons: 1, clientX: 10, clientY: 20 });
+      await act(async () => vi.advanceTimersByTime(1100));
+      expect(sent().slice(1)).toEqual([{ kind: "held" }, { kind: "held" }]);
+      await act(async () => void window.dispatchEvent(new Event("blur")));
+      expect(sent().slice(3)).toEqual([{ kind: "lift" }]);
+      await act(async () => vi.advanceTimersByTime(1000));
+      await pointer("pointerup", { button: 0, clientX: 10, clientY: 20 });
+      expect(sent()).toHaveLength(4);
+    });
+
+    it("lifts all when the pointer is taken away", async () => {
+      await controlled();
+      await pointer("pointerdown", { button: 0, buttons: 1, clientX: 10, clientY: 20 });
+      await pointer("pointercancel", {});
+      expect(sent().slice(1)).toEqual([{ kind: "lift" }]);
+    });
+
+    it("presses the phone's buttons, without what does not work this way", async () => {
+      await controlled();
+      const labels = [...container.querySelectorAll('[role="toolbar"] button')].map((b) => b.getAttribute("aria-label"));
+      expect(labels).toEqual(expect.arrayContaining(["Back", "Home", "Recent apps", "Notifications"]));
+      expect(labels).not.toContain("Record screen");
+      expect(labels).not.toContain("Scroll");
+      const tap = async (label: string) =>
+        act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+      await tap("Back");
+      await tap("Turn phone screen off (keep mirroring)");
+      await tap("Turn phone screen off (keep mirroring)");
+      await tap("Notifications");
+      expect(sent()).toEqual([
+        { kind: "key", down: true, code: 4, repeat: 0, meta: 0 },
+        { kind: "key", down: false, code: 4, repeat: 0, meta: 0 },
+        { kind: "screen", on: false },
+        { kind: "screen", on: true },
+        { kind: "panel", what: "notifications" },
+      ]);
+    });
+
+    it("has no buttons any more when the session ends", async () => {
+      await controlled();
+      await state("ended", "Stopped on the phone.");
+      expect(surface()).toBeNull();
+      expect(container.querySelector('[role="toolbar"]')).toBeNull();
+      expect(text()).toContain("View only");
+    });
   });
 
   it("says when this PC cannot show the video, and asks the phone nothing", async () => {

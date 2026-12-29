@@ -16,8 +16,8 @@ use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use anyleap_proto::video::{
-    cap_cameras, CameraWant, CameraWire, MirrorCodec, ScreenWant, CAMERA_PROTO, MIRROR_PROTO,
-    SCREEN_PROTO,
+    cap_cameras, CameraWant, CameraWire, MirrorCodec, ScreenWant, CAMERA_PROTO, CONTROL_MIME,
+    MIRROR_PROTO, SCREEN_PROTO,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -121,6 +121,19 @@ pub enum ServerEvent {
         device_id: String,
         rules: DataRulesWire,
     },
+    /// What the phone says of being controlled changed; read it with `LinkServer::control`.
+    Control {
+        device_id: String,
+    },
+}
+
+/// What a phone with a phone helper in it says of this PC controlling it (SPEC-45).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhoneControl {
+    /// **May control this phone** is on for this PC.
+    pub allowed: bool,
+    /// The phone helper is running.
+    pub helper: bool,
 }
 
 /// How long a request waits for a free transfer slot, for the stream to open, for the answer.
@@ -145,6 +158,8 @@ pub struct VideoStream {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
     pub permit: OwnedSemaphorePermit,
+    /// The phone takes this PC's input on this stream (SPEC-45).
+    pub control: bool,
 }
 
 /// Why the phone's camera or screen did not start. `message` speaks of the camera.
@@ -157,6 +172,9 @@ pub enum VideoRefusal {
     Busy,
     /// Only for the screen: the phone has no helper that could show it (SPEC-45).
     NoHelper,
+    /// The phone lets this PC control it and still said no: Stop was tapped there, or it
+    /// cannot show its notification (SPEC-45).
+    ControlRefused,
     Failed,
 }
 
@@ -169,7 +187,7 @@ impl VideoRefusal {
             Self::Declined => "The camera was declined on the phone. Press Start Camera again and tap Start camera on the phone.",
             Self::NobodyTapped => "Nobody tapped Start camera on the phone in time. Press Start Camera to ask again.",
             Self::Busy => "Another computer or app is using the phone's camera. Stop it there, then press Start Camera.",
-            Self::NoHelper | Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
+            Self::NoHelper | Self::ControlRefused | Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
         }
     }
 }
@@ -188,6 +206,8 @@ struct Peer {
     send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
     /// The transfer streams open on this connection, both directions together.
     slots: Slots,
+    /// `None` until told: a phone below 14, or one without the helper in its build.
+    control: Option<PhoneControl>,
 }
 
 pub struct LinkServer {
@@ -384,7 +404,12 @@ impl LinkServer {
             return Err(VideoRefusal::NobodyTapped);
         };
         match answer {
-            Some(TransferAnswer::Bytes { .. }) => Ok(VideoStream { send, recv, permit }),
+            Some(TransferAnswer::Bytes { mime, .. }) => Ok(VideoStream {
+                send,
+                recv,
+                permit,
+                control: matches!(head, FromPc::Mirror { .. }) && mime == CONTROL_MIME,
+            }),
             Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
             Some(TransferAnswer::Gone) if matches!(head, FromPc::Mirror { .. }) => {
@@ -433,6 +458,11 @@ impl LinkServer {
             let end = self.request(device_id, head);
             let _ = timeout(VIDEO_END_WAIT, end).await;
         }
+    }
+
+    /// What a connected phone last said of being controlled by this PC.
+    pub(crate) fn control(&self, device_id: &str) -> Option<PhoneControl> {
+        self.connected.lock().unwrap().get(device_id)?.control
     }
 
     pub(crate) fn speaks(&self, device_id: &str, since: u32) -> Result<(), VideoRefusal> {
@@ -708,6 +738,7 @@ impl LinkServer {
                 app,
                 send: send.clone(),
                 slots: slots.clone(),
+                control: None,
             };
             if let Some(older) = connected.insert(device_id.clone(), peer) {
                 older.conn.close(0u32.into(), b"replaced");
@@ -800,6 +831,18 @@ impl LinkServer {
                         device_id: device_id.clone(),
                         mode,
                     },
+                    PhoneMsg::Control { allowed, helper } => {
+                        let mut connected = self.connected.lock().unwrap();
+                        if let Some(peer) = connected
+                            .get_mut(&device_id)
+                            .filter(|p| p.conn.stable_id() == conn.stable_id())
+                        {
+                            peer.control = Some(PhoneControl { allowed, helper });
+                        }
+                        ServerEvent::Control {
+                            device_id: device_id.clone(),
+                        }
+                    }
                     PhoneMsg::MoneyConfig(cfg) => ServerEvent::MoneyConfig {
                         device_id: device_id.clone(),
                         cfg: Box::new(cap_money_config(cfg)),

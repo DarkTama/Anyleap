@@ -1,11 +1,16 @@
 /** The window that shows a phone's screen (SPEC-43): the picture, its state, Stop and Ask
- * again. Nothing can be touched or typed. */
+ * again. A phone that lets this PC control it (SPEC-45) also takes mouse, touch and keys. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { BAR_KEYS, ScreenBar } from "@/components/screen/ScreenBar";
+import { useScreenInput } from "@/components/screen/useScreenInput";
+import type { ControlItemId } from "@/lib/controlBarModel";
 import { ScreenDecoder } from "@/lib/screenDecoder";
 import { screenStart, screenStop, screenTaken, type ScreenMessage } from "@/lib/tauri";
 
 const BAR_HEIGHT = 48;
+/** With the row of the phone's buttons. */
+const CONTROL_BAR_HEIGHT = 88;
 /** How long without a picture before the window says so. */
 const QUIET_MS = 3000;
 
@@ -24,7 +29,7 @@ export function fitWindow(
   return [Math.round(width * scale), Math.round(height * scale) + bar];
 }
 
-async function takeShape(width: number, height: number) {
+async function takeShape(width: number, height: number, bar: number) {
   const win = getCurrentWindow();
   if (await win.isMaximized()) return;
   const [w, h] = fitWindow(
@@ -32,7 +37,7 @@ async function takeShape(width: number, height: number) {
     height,
     window.screen.availWidth || 1920,
     window.screen.availHeight || 1080,
-    BAR_HEIGHT,
+    bar,
   );
   await win.setSize(new LogicalSize(w, h));
 }
@@ -46,12 +51,30 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const [why, setWhy] = useState<string | null>(null);
   const [shown, setShown] = useState(false);
   const [quiet, setQuiet] = useState(false);
+  /** The phone takes input on the stream shown. */
+  const [control, setControl] = useState(false);
+  const [screenOff, setScreenOff] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   const decoder = useRef<ScreenDecoder | null>(null);
   const size = useRef("");
   const quietTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   /** Counts the sessions, so that one that was replaced or stopped is not heard. */
   const session = useRef(0);
+  const bar = useRef(BAR_HEIGHT);
+  const pressed = useRef<(id: ControlItemId) => void>(() => {});
+  const input = useScreenInput({ deviceId, canvas, active: control, onShortcut: (id) => pressed.current(id) });
+  const { forget: letGo } = input;
+
+  pressed.current = (id) => {
+    const code = BAR_KEYS[id];
+    if (code !== undefined) input.tap(code);
+    else if (id === "notifications") input.send({ kind: "panel", what: "notifications" });
+    else if (id === "orientToggle") input.send({ kind: "panel", what: "rotate" });
+    else if (id === "screenOff") {
+      input.send({ kind: "screen", on: screenOff });
+      setScreenOff(!screenOff);
+    }
+  };
 
   const forget = useCallback(() => {
     clearTimeout(quietTimer.current);
@@ -79,11 +102,13 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
     }
     if (size.current !== `${width}x${height}`) {
       size.current = `${width}x${height}`;
-      takeShape(width, height).catch((e) => console.warn("[screen] resize", e));
+      // The phone lets go of what is held when it turns.
+      letGo();
+      takeShape(width, height, bar.current).catch((e) => console.warn("[screen] resize", e));
     }
     setShown(true);
     listen();
-  }, [listen]);
+  }, [listen, letGo]);
 
   const start = useCallback(() => {
     const mine = ++session.current;
@@ -91,6 +116,8 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
     setState("asking");
     setWhy(null);
     setShown(false);
+    setControl(false);
+    setScreenOff(false);
     screenStart(deviceId, (message: ScreenMessage) => {
       if (mine !== session.current) return;
       if (message instanceof ArrayBuffer || Array.isArray(message)) {
@@ -105,10 +132,18 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
       // A new stream brings its own configuration and starts its own clock.
       if (message.state === "live") listen();
       else forget();
+      const controls = message.state === "live" && message.why === "control";
+      if (message.state !== "live" || controls) {
+        setControl(controls);
+        bar.current = controls ? CONTROL_BAR_HEIGHT : BAR_HEIGHT;
+      }
+      // The phone's display is on again at every end.
+      if (message.state !== "live") setScreenOff(false);
       setState(message.state);
       setWhy(message.why);
     }).catch((e) => {
       if (mine !== session.current) return;
+      setControl(false);
       setState("ended");
       setWhy(String(e));
     });
@@ -126,6 +161,7 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const stop = () => {
     session.current++;
     forget();
+    setControl(false);
     setState("ended");
     setWhy("Stopped.");
     void screenStop(deviceId);
@@ -134,9 +170,11 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const message = !canShow
     ? "This PC cannot show the video."
     : state === "asking"
-      ? why === "helper"
-        ? `Waiting for ${name}. Tap the notification on the phone.`
-        : `Waiting for ${name}. Tap the notification on the phone, then agree to Android's question.`
+      ? why === "control"
+        ? `Waiting for ${name}…`
+        : why === "helper"
+          ? `Waiting for ${name}. Tap the notification on the phone.`
+          : `Waiting for ${name}. Tap the notification on the phone, then agree to Android's question.`
       : state === "lost"
         ? "The connection was lost. Trying again…"
         : state === "ended"
@@ -162,13 +200,35 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
             </p>
           )}
         </div>
+        {control && (
+          <div
+            aria-label={`Control ${name}`}
+            className="absolute inset-0 touch-none"
+            onContextMenu={(e) => e.preventDefault()}
+            {...input.surface}
+          >
+            <textarea
+              {...input.field}
+              aria-label="Type on the phone"
+              className="absolute h-px w-px resize-none opacity-0"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+          </div>
+        )}
       </div>
+      {control && (
+        <div className="shrink-0 border-t border-ink-700 bg-ink-900 py-1">
+          <ScreenBar deviceId={deviceId} screenOff={screenOff} onPress={(id) => pressed.current(id)} />
+        </div>
+      )}
       <div
         className="flex shrink-0 items-center gap-2 border-t border-ink-700 bg-ink-900 px-3"
         style={{ height: BAR_HEIGHT }}
       >
         <p className="min-w-0 flex-1 truncate text-xs text-text-muted">
-          {name} · View only
+          {control ? name : `${name} · View only`}
         </p>
         {canShow && state !== "ended" && (
           <button type="button" className={BUTTON} onClick={stop}>

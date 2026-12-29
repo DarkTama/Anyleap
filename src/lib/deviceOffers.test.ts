@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deviceOffers, runningOn, type PhoneEntry } from "./deviceOffers";
+import { deviceOffers, mirrorWay, NOTE_ALLOW, NOTE_HELPER, runningOn, type PhoneEntry } from "./deviceOffers";
 import type { CompanionInfo, DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
 const companion: CompanionInfo = {
@@ -203,5 +203,61 @@ describe("a saved wireless phone adb does not reach (SPEC-44 §4)", () => {
   it("not while the phone says Wireless debugging is off", () => {
     const off = link({ debug: { wifi_enabled: false } as CompanionInfo["debug"] });
     expect(ids(offers({ device: off, saved: savedPhone }))).toEqual(["screen:start", "camera:start"]);
+  });
+});
+
+describe("which way Mirror goes (SPEC-45 §8)", () => {
+  const way = (patch: Partial<CompanionInfo>, adb = false) => mirrorWay(adb, { ...companion, ...patch });
+  const allowed = { allowed: true, helper: true };
+
+  it("adb when it reaches the phone, whatever the phone allows", () => {
+    expect(way({ control: allowed }, true)).toEqual({ via: "adb" });
+  });
+  it("nothing without a link, or while the link question is open", () => {
+    expect(mirrorWay(false, undefined)).toEqual({ via: "none" });
+    expect(way({ connected: false, control: allowed })).toEqual({ via: "none" });
+    expect(way({ linkQuestion: { hwSerial: "HW1", model: "Model A" }, control: allowed })).toEqual({ via: "none" });
+  });
+  it("an update for a Companion that cannot show the screen", () => {
+    expect(way({ screen: false })).toEqual({ via: "update" });
+  });
+  it("Show screen for a Companion that says nothing of control", () => {
+    expect(way({})).toEqual({ via: "screen" });
+    expect(way({ control: null })).toEqual({ via: "screen" });
+  });
+  it("the helper when the phone allows it and it runs", () => {
+    expect(way({ control: allowed })).toEqual({ via: "helper" });
+  });
+  it("Show screen and what is missing: the permission", () => {
+    expect(way({ control: { allowed: false, helper: true } })).toEqual({ via: "screen", note: NOTE_ALLOW });
+  });
+  it("Show screen and what is missing: the helper", () => {
+    expect(way({ control: { allowed: true, helper: false } })).toEqual({ via: "screen", note: NOTE_HELPER });
+  });
+  it("Show screen and what is missing: both", () => {
+    expect(way({ control: { allowed: false, helper: false } })).toEqual({
+      via: "screen",
+      note: `${NOTE_HELPER} ${NOTE_ALLOW}`,
+    });
+  });
+
+  it("offers Mirror over the link instead of Show screen, also before connecting adb", () => {
+    const device = link({ control: allowed });
+    for (const saved of [null, savedPhone]) {
+      const o = offers({ device, saved });
+      expect(o.ready.find((c) => c.id === "mirror")).toEqual({ id: "mirror", state: "start", link: true });
+      expect(o.ready.some((c) => c.id === "screen")).toBe(false);
+    }
+    expect(ids(offers({ device, saved: savedPhone }))).toEqual([
+      "mirror:start",
+      "camera:start",
+      "flex:connect",
+      "hifi:connect",
+    ]);
+  });
+
+  it("says on Show screen what is missing", () => {
+    const o = offers({ device: link({ control: { allowed: false, helper: true } }) });
+    expect(o.ready.find((c) => c.id === "screen")).toEqual({ id: "screen", state: "start", note: NOTE_ALLOW });
   });
 });

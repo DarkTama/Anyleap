@@ -2,11 +2,13 @@
 //! shows it. It asks the phone, passes the packets to the window, sends back what the
 //! window's decoder has taken, and asks again after a lost stream. A phone with a phone
 //! helper (SPEC-45) is asked for the screen through it, which needs no question of Android's.
+//! If the phone lets this PC control it, the window's input goes back on the same stream.
 //!
 //! On the channel: JSON `{"state", "why"}` for what happens, raw `[pts_flags][Annex-B]` for a
-//! packet. Logs carry states only.
+//! packet. `why` of `live` is `control` when the phone takes input. Logs carry states only,
+//! never input.
 use super::server::{LinkServer, VideoRefusal, VideoStream, RETRY_SECS};
-use anyleap_proto::video::{read_packet, Receipts, ScreenWant, MIRROR_PROTO};
+use anyleap_proto::video::{read_packet, Receipts, ScreenInput, ScreenWant, MIRROR_PROTO};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +52,7 @@ fn refusal_text(why: VideoRefusal, helper: bool) -> &'static str {
         VideoRefusal::Declined => "It was declined on the phone. To see the screen, ask again, tap Show screen on the phone and agree to Android's question.",
         VideoRefusal::NobodyTapped => "Nobody answered on the phone in time. Ask again, then tap the notification on the phone and agree to Android's question.",
         VideoRefusal::Busy => "Another computer is seeing this phone's screen. Stop it there, then ask again.",
+        VideoRefusal::ControlRefused => "The phone did not allow it. It may have been stopped there, or its notifications are off. Check on the phone, then ask again.",
         VideoRefusal::Failed => "The phone could not show its screen. Open AnyLeap Companion on the phone, then ask again.",
     }
 }
@@ -169,9 +172,16 @@ async fn open_way(
     helper: &AtomicBool,
     sink: &Sink,
 ) -> Result<VideoStream, VideoRefusal> {
+    // With the permission the phone asks nothing.
+    let allowed = || {
+        server
+            .control(device_id)
+            .is_some_and(|c| c.allowed && c.helper)
+    };
     if !retry && server.speaks(device_id, MIRROR_PROTO).is_ok() {
         helper.store(true, Ordering::Release);
-        tell(sink, "asking", Some("helper"));
+        let how = if allowed() { "control" } else { "helper" };
+        tell(sink, "asking", Some(how));
     }
     if helper.load(Ordering::Acquire) {
         match server.open_mirror(device_id, WANT, retry).await {
@@ -179,14 +189,16 @@ async fn open_way(
                 helper.store(false, Ordering::Release);
                 tell(sink, "asking", None);
             }
+            Err(VideoRefusal::Declined) if allowed() => return Err(VideoRefusal::ControlRefused),
             other => return other,
         }
     }
     server.open_screen(device_id, WANT, retry).await
 }
 
-/// The receipts of the running stream, for the window's `screen_taken`.
-type Slot = Arc<Mutex<Option<Receipts>>>;
+/// The PC's half of the running stream, for the window's `screen_taken` and `screen_input`,
+/// and whether the phone takes input on it.
+type Slot = Arc<Mutex<Option<(Receipts, bool)>>>;
 
 /// Whether the window takes the pictures it is given.
 #[derive(Default)]
@@ -270,8 +282,18 @@ impl Screens {
         let all = self.all.lock().unwrap();
         if let Some(entry) = all.get(device_id) {
             entry.behind.lock().unwrap().taken(pts_us);
-            if let Some(receipts) = entry.receipts.lock().unwrap().as_ref() {
+            if let Some((receipts, _)) = entry.receipts.lock().unwrap().as_ref() {
                 receipts.note(pts_us);
+            }
+        }
+    }
+
+    /// One input of the window, for a stream the phone takes input on. Never waits.
+    pub(crate) fn input(&self, device_id: &str, input: ScreenInput) {
+        let all = self.all.lock().unwrap();
+        if let Some(entry) = all.get(device_id) {
+            if let Some((receipts, true)) = entry.receipts.lock().unwrap().as_ref() {
+                receipts.input(input);
             }
         }
     }
@@ -341,9 +363,17 @@ async fn run(
             }
         };
         let play_stream = |stream: VideoStream| async {
-            let VideoStream { send, recv, permit } = stream;
+            let VideoStream {
+                send,
+                recv,
+                permit,
+                control,
+            } = stream;
             let _permit = permit;
-            *receipts.lock().unwrap() = Some(Receipts::new(send));
+            *receipts.lock().unwrap() = Some((Receipts::new(send), control));
+            if control {
+                tell(&sink, "live", Some("control"));
+            }
             let given = |pts| behind.lock().unwrap().given(pts);
             let played = play(recv, &sink, given).await;
             *receipts.lock().unwrap() = None;
@@ -422,6 +452,12 @@ pub fn screen_start(app: AppHandle, device_id: String, channel: Channel<InvokeRe
 #[tauri::command]
 pub fn screen_taken(app: AppHandle, device_id: String, pts: u64) {
     app.state::<Screens>().taken(&device_id, pts);
+}
+
+/// Not async: two of these must not pass each other.
+#[tauri::command]
+pub fn screen_input(app: AppHandle, device_id: String, input: ScreenInput) {
+    app.state::<Screens>().input(&device_id, input);
 }
 
 #[tauri::command]

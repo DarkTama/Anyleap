@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadyCards } from "../ReadyCards";
+import { screenOpen } from "@/lib/tauri";
 import type { FlexSupport } from "@/types/phone";
 
 const mockFlex = vi.fn<(serial: string) => Promise<FlexSupport | null>>();
@@ -11,7 +12,7 @@ vi.mock("@/services/phoneHubService", () => ({
   phoneFlexSupport: (serial: string) => mockFlex(serial),
 }));
 vi.mock("@/lib/tauri", () => ({
-  screenOpen: vi.fn(),
+  screenOpen: vi.fn(async () => {}),
   onFlexHomeState: vi.fn(async (cb: typeof flexHome) => {
     flexHome = cb;
     return () => {};
@@ -87,5 +88,29 @@ describe("ReadyCards Flex support", () => {
     await show();
     await act(async () => flexHome!({ payload: { sessionId: "s", state: "ready" } }));
     expect(box.textContent).not.toContain("Not tried yet");
+  });
+
+  it("opens the screen window for Mirror without debugging, and names what it does not have", async () => {
+    mockFlex.mockResolvedValue(null);
+    await act(async () => {
+      root.render(
+        <ReadyCards
+          offers={{ adb: false, ready: [{ id: "mirror", state: "start", link: true }], missing: null } as never}
+          running={[]}
+          adbSerial={null}
+          companionId="abc"
+          openPanel={null}
+          busy={false}
+          onStart={onStart}
+          onStop={vi.fn()}
+          onPanel={vi.fn()}
+        />,
+      );
+    });
+    expect(box.textContent).toContain("No sound and no recording this way.");
+    expect(button("Mirror settings")).toBeNull();
+    act(() => button("Start Mirror")!.click());
+    expect(screenOpen).toHaveBeenCalledWith("abc");
+    expect(onStart).not.toHaveBeenCalled();
   });
 });

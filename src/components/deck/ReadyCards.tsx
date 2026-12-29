@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Zap } from "lucide-react";
 import { useAudioOnly } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
-import type { CardId, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
+import type { CardId, Offer, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
 import { screenOpen } from "@/lib/tauri";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
@@ -16,6 +16,10 @@ const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor 
   camera: { title: "Camera", text: "Use the phone as this PC's webcam.", icon: Video },
   audio: { title: "Audio only", text: "Play the phone's sound on this PC.", icon: Headphones },
 };
+
+/** Mirror without `adb` (SPEC-45): what it does, and what a user of Mirror would miss. */
+const LINK_MIRROR =
+  "See and control the phone with mouse and keyboard, without debugging. No sound and no recording this way.";
 
 interface ReadyCardsProps {
   offers: PhoneOffers;
@@ -41,7 +45,7 @@ export function ReadyCards(props: ReadyCardsProps) {
     screenOpen(companionId!).catch((e) => setError(String(e)));
   };
 
-  const actions = (id: CardId, look: string): ReactNode => {
+  const actions = ({ id, link }: Offer, look: string): ReactNode => {
     const session = running.find((r) => r.kind === id);
     const stop = session && (
       <button
@@ -71,6 +75,9 @@ export function ReadyCards(props: ReadyCardsProps) {
         Settings
       </button>
     );
+
+    // Through the phone helper: the screen window, which has nothing to set here.
+    if (link) return start("Start Mirror", "Start Mirror", showScreen);
 
     switch (id) {
       case "mirror":
@@ -140,7 +147,8 @@ export function ReadyCards(props: ReadyCardsProps) {
         </p>
       )}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-2.5">
-        {offers.ready.map(({ id, state }, index) => {
+        {offers.ready.map((offer, index) => {
+          const { id, state, link, note } = offer;
           const { title, text, icon: Icon } = CARDS[id];
           return (
             <article key={id} aria-label={title} className={`${CARD} flex flex-col gap-2`}>
@@ -149,8 +157,9 @@ export function ReadyCards(props: ReadyCardsProps) {
                 {title}
               </h4>
               <p className={`flex-1 ${NOTE}`}>
-                {id === "camera" && !offers.adb ? `${text} You allow it on the phone.` : text}
+                {link ? LINK_MIRROR : id === "camera" && !offers.adb ? `${text} You allow it on the phone.` : text}
               </p>
+              {note && <p className="text-[11px] font-medium text-status-warning">{note}</p>}
               {id === "flex" && flex === "supported" && (
                 <p className={NOTE}>Should work on this phone. Not tried yet.</p>
               )}
@@ -164,7 +173,7 @@ export function ReadyCards(props: ReadyCardsProps) {
                   Update the Companion on the phone.
                 </p>
               ) : (
-                <div className="flex flex-wrap gap-1.5">{actions(id, index === 0 ? PRIMARY : BUTTON)}</div>
+                <div className="flex flex-wrap gap-1.5">{actions(offer, index === 0 ? PRIMARY : BUTTON)}</div>
               )}
             </article>
           );

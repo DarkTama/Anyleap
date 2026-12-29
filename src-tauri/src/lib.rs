@@ -268,6 +268,7 @@ pub fn run() {
             phone_link::screen::screen_open,
             phone_link::screen::screen_start,
             phone_link::screen::screen_taken,
+            phone_link::screen::screen_input,
             phone_link::screen::screen_stop,
             phone_link::transfers::phone_link_send_files,
             phone_link::transfers::phone_link_cancel_transfer,
