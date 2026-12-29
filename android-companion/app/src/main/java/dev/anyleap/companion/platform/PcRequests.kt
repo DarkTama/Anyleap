@@ -99,7 +99,7 @@ class PcRequests(
         is FromPc.File -> downloads.begin(request.toLong(), pcId, what)?.let { Reply.Accept(it) } ?: Reply.Not(TransferAnswer.Failed)
         is FromPc.Cameras -> Reply.Cameras(
             lenses(context).also { logUnlistedLenses(context) }.map { l ->
-                CameraWire(l.id, l.facing, l.sizes.map { "${it.first}x${it.second}" }, rates(l.fps).map { it.toUInt() }, l.torch)
+                CameraWire(l.id, l.facing, l.sizes.map { "${it.first}x${it.second}" }, rates(l.fps).map { it.toUInt() }, l.torch, l.zoom)
             },
         )
         is FromPc.CameraEnd -> {

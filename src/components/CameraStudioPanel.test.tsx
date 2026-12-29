@@ -503,6 +503,100 @@ describe("CameraStudioPanel over the Companion", () => {
     await render(2);
     expect(startCameraMirror).toHaveBeenCalledTimes(2);
   });
+
+  it("writes Rear 0.6x from the zoom field, sends the synthetic id back as it is, and hides Torch where unavailable", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ active: false, state: "stopped" }));
+    vi.mocked(listDeviceCameras).mockResolvedValue([
+      {
+        id: "0",
+        facing: "back",
+        resolution: "1920x1080",
+        fps: [15, 30],
+        sizes: ["1920x1080", "1280x720"],
+        torch: true,
+      },
+      {
+        id: "0@0.6",
+        facing: "back",
+        resolution: "1920x1080",
+        fps: [15, 30],
+        sizes: ["1920x1080", "1280x720"],
+        zoom: 0.6,
+        torch: true,
+      },
+      {
+        id: "1",
+        facing: "front",
+        resolution: "1280x720",
+        fps: [30],
+        sizes: ["1280x720"],
+        torch: false,
+      },
+    ]);
+    // A stale synthetic id from another phone: the facing decides.
+    useAppStore.setState({
+      modeDefaults: {
+        ...defaultModeDefaults(),
+        camera: { ...defaultModeDefaults().camera, cameraId: "9@0.5", torch: true },
+      },
+      sessions: [],
+    });
+
+    await render();
+
+    const lensSelect = el.querySelector<HTMLSelectElement>("#vcam-lens")!;
+    const labels = Array.from(lensSelect.options).map((o) => o.textContent);
+    expect(labels).toEqual([
+      "Camera 0 (BACK) — 1920x1080",
+      "Rear 0.6x — 1920x1080",
+      "Camera 1 (FRONT) — 1280x720",
+    ]);
+    expect(button("Torch")).toBeTruthy();
+
+    // Selecting Rear 0.6x keeps the phone's synthetic id untouched.
+    await act(async () => {
+      lensSelect.value = "id:0@0.6";
+      lensSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(useAppStore.getState().modeDefaults.camera.cameraId).toBe("0@0.6");
+    expect(button("Torch")).toBeTruthy();
+
+    await act(async () => button("Start Camera")!.click());
+    expect(startCameraMirror).toHaveBeenCalledWith(
+      SERIAL,
+      expect.objectContaining({ cameraId: "0@0.6", facing: "back", torch: true }),
+    );
+
+    // Front camera has torch=false: Torch switch is hidden and torch turns off.
+    await act(async () => {
+      lensSelect.value = "id:1";
+      lensSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(button("Torch")).toBeUndefined();
+    expect(useAppStore.getState().modeDefaults.camera.torch).toBe(false);
+  });
+
+  it("works with an older Companion that sends neither zoom nor torch", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ active: false, state: "stopped" }));
+    vi.mocked(listDeviceCameras).mockResolvedValue([
+      {
+        id: "cam:0",
+        facing: "back",
+        resolution: "1280x720",
+        fps: [30],
+        sizes: ["1280x720"],
+      },
+    ]);
+    await render();
+    const lensSelect = el.querySelector<HTMLSelectElement>("#vcam-lens")!;
+    expect(lensSelect.options[0].textContent).toBe("Camera cam:0 (BACK) — 1280x720");
+    expect(button("Torch")).toBeTruthy();
+    await act(async () => {
+      lensSelect.value = "id:cam:0";
+      lensSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(useAppStore.getState().modeDefaults.camera.cameraId).toBe("cam:0");
+  });
 });
 
 describe("what the badge says while there is no running picture", () => {

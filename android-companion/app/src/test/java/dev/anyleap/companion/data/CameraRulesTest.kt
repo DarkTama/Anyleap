@@ -404,6 +404,110 @@ class CameraChoiceTest {
         assertNull(chooseFps(emptyList(), 30))
         assertEquals(listOf(15, 30, 60), rates(back.fps + listOf(120..120)))
     }
+
+    private fun listed(
+        id: String,
+        facing: String = "back",
+        minZoom: Float? = null,
+        torch: Boolean = true,
+        focal: Float? = null,
+        sensorWidth: Float? = null,
+    ) = ListedCamera(
+        id = id,
+        facing = facing,
+        sizes = listOf(1920 to 1080, 1280 to 720),
+        fps = listOf(15..30, 30..30),
+        torch = torch,
+        minZoom = minZoom,
+        focal = focal,
+        sensorWidth = sensorWidth,
+    )
+
+    @Test fun ultrawideEntriesForHalfPointSixOneAndNone() {
+        val half = expandLenses(listOf(listed("0", minZoom = 0.5f)), sdkInt = 30)
+        assertEquals(listOf("0", "0@0.5"), half.map { it.id })
+        assertEquals(listOf(null, 0.5f), half.map { it.zoom })
+        assertEquals(listOf("0", "0"), half.map { it.cameraId })
+
+        val six = expandLenses(listOf(listed("0", minZoom = 0.6f)), sdkInt = 34)
+        assertEquals(listOf("0", "0@0.6"), six.map { it.id })
+        assertEquals(listOf(null, 0.6f), six.map { it.zoom })
+        assertEquals(listOf("0", "0"), six.map { it.cameraId })
+
+        val one = expandLenses(listOf(listed("0", minZoom = 1.0f)), sdkInt = 34)
+        assertEquals(listOf("0"), one.map { it.id })
+
+        val none = expandLenses(listOf(listed("0", minZoom = null)), sdkInt = 34)
+        assertEquals(listOf("0"), none.map { it.id })
+    }
+
+    @Test fun androidTenGetsNoUltrawideEntry() {
+        val got = expandLenses(listOf(listed("0", minZoom = 0.6f)), sdkInt = 29)
+        assertEquals(listOf("0"), got.map { it.id })
+        assertEquals(listOf(null), got.map { it.zoom })
+    }
+
+    @Test fun noSecondEntryWhenTheUltrawideIsAlreadyListed() {
+        val main = listed("0", minZoom = 0.6f, focal = 4.7f, sensorWidth = 6.4f)
+        val wide = listed("2", minZoom = 1.0f, focal = 2.2f, sensorWidth = 4.71f)
+        val got = expandLenses(listOf(main, wide), sdkInt = 34)
+        assertEquals(listOf("0", "2"), got.map { it.id })
+
+        // A listed telephoto is narrower, not the ultrawide: 0.6x is still added.
+        val tele = listed("3", minZoom = 1.0f, focal = 10.0f, sensorWidth = 4.8f)
+        val withTele = expandLenses(listOf(main, tele), sdkInt = 34)
+        assertEquals(listOf("0", "0@0.6", "3"), withTele.map { it.id })
+    }
+
+    @Test fun idsThatContainTheSeparatorStillResolveCleanly() {
+        val lenses = expandLenses(
+            listOf(
+                listed("cam@0", minZoom = 0.6f),
+                listed("1@0.6", facing = "front", minZoom = 1.0f, torch = false),
+                listed("0", facing = "external", minZoom = 0.6f),
+                listed("0@0.6", facing = "external", minZoom = 1.0f),
+            ),
+            sdkInt = 34,
+        )
+        val normal = chooseLens(lenses, "cam@0", "back")!!
+        assertEquals("cam@0", normal.cameraId)
+        assertNull(normal.zoom)
+
+        val wide = chooseLens(lenses, "cam@0@0.6", "back")!!
+        assertEquals("cam@0", wide.cameraId)
+        assertEquals(0.6f, wide.zoom)
+
+        // A real camera whose own id looks like a synthetic id opens itself at normal zoom.
+        val literal = chooseLens(lenses, "1@0.6", "front")!!
+        assertEquals("1@0.6", literal.cameraId)
+        assertNull(literal.zoom)
+
+        // A real camera keeps its id: the entry that would take it is not offered.
+        val extIds = lenses.filter { it.facing == "external" }.map { it.id }
+        assertEquals(listOf("0", "0@0.6"), extIds)
+        val realExt = chooseLens(lenses, "0@0.6", "external")!!
+        assertEquals("0@0.6", realExt.cameraId)
+        assertNull(realExt.zoom)
+    }
+
+    @Test fun madeUpOrStaleIdsNeverOpenUnlistedCamerasOrInventZoom() {
+        val lenses = expandLenses(
+            listOf(
+                listed("0", facing = "back", minZoom = 0.6f),
+                listed("1", facing = "front", minZoom = 1.0f, torch = false),
+            ),
+            sdkInt = 34,
+        )
+        // "2" is the hidden physical ultrawide id; "0@0.5" is stale from another phone; "0@0.2" is made up.
+        for (bad in listOf("2", "2@0.6", "0@0.5", "0@0.2", "99", "0@abc", "@0.6")) {
+            val chosen = chooseLens(lenses, bad, "back")!!
+            assertEquals(bad, "0", chosen.cameraId)
+            assertNull(bad, chosen.zoom)
+        }
+        val staleFront = chooseLens(lenses, "9@0.5", "front")!!
+        assertEquals("1", staleFront.cameraId)
+        assertNull(staleFront.zoom)
+    }
 }
 
 class UnlistedLensTest {

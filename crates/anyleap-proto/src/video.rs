@@ -56,7 +56,7 @@ pub struct ScreenWant {
     pub bit_rate: u32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct CameraWire {
@@ -65,6 +65,10 @@ pub struct CameraWire {
     pub sizes: Vec<String>,
     pub fps: Vec<u32>,
     pub torch: bool,
+    /// The zoom ratio, below 1, at which this entry opens its camera; absent for the camera
+    /// as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +134,7 @@ pub fn cap_cameras(mut list: Vec<CameraWire>) -> Vec<CameraWire> {
         c.sizes.retain(|s| s.len() <= MAX_WORD);
         c.sizes.truncate(MAX_SIZES);
         c.fps.truncate(MAX_RATES);
+        c.zoom = c.zoom.filter(|&z| z > 0.0 && z < 1.0);
     }
     list
 }
@@ -685,7 +690,46 @@ pub(crate) mod tests {
             sizes: vec!["1280x720".into()],
             fps: vec![30],
             torch: true,
+            zoom: None,
         }
+    }
+
+    #[test]
+    fn zoom_on_a_camera_is_optional_both_ways_and_capped_below_one() {
+        let old_json = r#"{"id":"0","facing":"back","sizes":["1280x720"],"fps":[30],"torch":true}"#;
+        let from_old: CameraWire = serde_json::from_str(old_json).unwrap();
+        assert_eq!(from_old, camera("0"));
+        assert!(!serde_json::to_string(&from_old).unwrap().contains("zoom"));
+
+        let mut wide = camera("0@0.6");
+        wide.zoom = Some(0.6);
+        let json = serde_json::to_string(&wide).unwrap();
+        assert!(json.contains(r#""zoom":0.6"#), "{json}");
+        assert_eq!(serde_json::from_str::<CameraWire>(&json).unwrap(), wide);
+
+        // An older PC reads the synthetic id without knowing `zoom` and sends it back as it is.
+        #[derive(Deserialize)]
+        struct OldCameraWire {
+            id: String,
+            facing: String,
+            sizes: Vec<String>,
+            fps: Vec<u32>,
+            torch: bool,
+        }
+        let seen_by_old: OldCameraWire = serde_json::from_str(&json).unwrap();
+        assert_eq!(seen_by_old.id, "0@0.6");
+        assert_eq!(seen_by_old.facing, "back");
+        assert_eq!(seen_by_old.sizes, ["1280x720"]);
+        assert_eq!(seen_by_old.fps, [30]);
+        assert!(seen_by_old.torch);
+        assert!(checked(|w| w.camera_id = Some(seen_by_old.id)).is_some());
+
+        for bad in [0.0, -0.5, 1.0, 1.5, f32::NAN, f32::INFINITY] {
+            let mut c = camera("0");
+            c.zoom = Some(bad);
+            assert_eq!(cap_cameras(vec![c])[0].zoom, None, "{bad}");
+        }
+        assert_eq!(cap_cameras(vec![wide])[0].zoom, Some(0.6));
     }
 
     #[test]

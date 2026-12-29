@@ -218,7 +218,56 @@ class Session<W>(private val now: () -> Long) {
     }
 }
 
-data class Lens(val id: String, val facing: String, val sizes: List<Pair<Int, Int>>, val fps: List<IntRange>, val torch: Boolean)
+/**
+ * One choice of the PC's camera list: the camera [cameraId] as it is, or at the zoom ratio
+ * [zoom]. [id] is what the PC sends back.
+ */
+data class Lens(
+    val id: String,
+    val facing: String,
+    val sizes: List<Pair<Int, Int>>,
+    val fps: List<IntRange>,
+    val torch: Boolean,
+    val zoom: Float? = null,
+    val cameraId: String = id,
+)
+
+/** A camera of Android's list. [minZoom] is null below Android 11. */
+data class ListedCamera(
+    val id: String,
+    val facing: String,
+    val sizes: List<Pair<Int, Int>>,
+    val fps: List<IntRange>,
+    val torch: Boolean,
+    val minZoom: Float? = null,
+    val focal: Float? = null,
+    val sensorWidth: Float? = null,
+)
+
+/** How wide a camera sees; null when it does not say. */
+private fun ListedCamera.view(): Float? =
+    if (focal != null && focal > 0f && sensorWidth != null) sensorWidth / focal else null
+
+/**
+ * Every listed camera, each followed by its ultrawide entry: a smallest zoom ratio below 1
+ * (Android 11 and newer), and no listed camera of the same side that already sees clearly wider.
+ */
+fun expandLenses(cameras: List<ListedCamera>, sdkInt: Int): List<Lens> {
+    val listed = cameras.map { it.id }.toSet()
+    return cameras.flatMap { c ->
+        val lens = Lens(c.id, c.facing, c.sizes, c.fps, c.torch)
+        val ratio = c.minZoom?.takeIf { sdkInt >= 30 && it > 0f && it < 1f }
+        val own = c.view()
+        val wider = own != null && cameras.any { o ->
+            val view = o.view()
+            o.facing == c.facing && view != null && view > own * 1.25f
+        }
+        val id = "${c.id}@$ratio"
+        // A camera of the list keeps its id.
+        if (ratio == null || wider || id in listed) listOf(lens)
+        else listOf(lens, lens.copy(id = id, zoom = ratio))
+    }
+}
 
 /** By id; an unknown one falls back to the facing, and "" or a missing facing to the back one. */
 fun chooseLens(lenses: List<Lens>, id: String?, facing: String): Lens? =

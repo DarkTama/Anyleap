@@ -90,6 +90,12 @@ function formatResolutionLabel(size: string): string {
   return `${dims[0]}×${dims[1]}`;
 }
 
+function lensLabel(cam: CameraDeviceOption): string {
+  if (!cam.zoom) return `Camera ${cam.id} (${cam.facing.toUpperCase()}) — ${cam.resolution}`;
+  const side = cam.facing === "front" ? "Front" : cam.facing === "external" ? "External" : "Rear";
+  return `${side} ${Math.round(cam.zoom * 100) / 100}x — ${cam.resolution}`;
+}
+
 export function CameraStudioPanel({
   serial,
   deviceName,
@@ -356,6 +362,9 @@ export function CameraStudioPanel({
     cameras.find((c) => c.facing === camera.facing) ??
     null;
 
+  // Only a list that says "no" hides the switch: over `adb` nothing is said.
+  const hasTorch = selectedCamera?.torch !== false;
+
   const resolutionOptions = (() => {
     const rawSizes = selectedCamera?.sizes ?? [];
     const curated = rawSizes.filter((s) => CURATED_WEBCAM_SIZES.has(s));
@@ -401,10 +410,11 @@ export function CameraStudioPanel({
           ? le30[le30.length - 1]
           : fpsOptions[0];
     }
+    if (!hasTorch && camera.torch) patch.torch = false;
     if (Object.keys(patch).length > 0) {
       editMode("camera", patch);
     }
-  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps]);
+  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps, camera.torch, hasTorch]);
 
   const lensValue =
     cameras.length > 0 && cameras.some((c) => c.id === camera.cameraId)
@@ -692,6 +702,7 @@ export function CameraStudioPanel({
             <span>{vcamStatus?.paused ? "Resume" : "Pause"}</span>
           </button>
 
+          {hasTorch && (
           <button
             type="button"
             aria-pressed={camera.torch}
@@ -705,6 +716,7 @@ export function CameraStudioPanel({
             <Zap className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Torch</span>
           </button>
+          )}
 
           {!overLink && (
             <button
@@ -817,7 +829,7 @@ export function CameraStudioPanel({
             {cameras.length > 0 ? (
               cameras.map((cam) => (
                 <option key={cam.id} value={`id:${cam.id}`} className={optionClass}>
-                  Camera {cam.id} ({cam.facing.toUpperCase()}) — {cam.resolution}
+                  {lensLabel(cam)}
                 </option>
               ))
             ) : (

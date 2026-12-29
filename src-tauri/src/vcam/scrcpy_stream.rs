@@ -155,7 +155,7 @@ pub fn build_scrcpy_camera_server_args(
         "control=false".to_string(),
     ];
 
-    if let Some(ref id) = settings.camera_id {
+    if let Some(id) = crate::commands::adb_camera_id(settings.camera_id.as_deref()) {
         if !id.is_empty() {
             args.push(format!("camera_id={id}"));
         }

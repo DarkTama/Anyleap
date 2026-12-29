@@ -79,6 +79,19 @@ Where this differs from §4, this counts.
 - The notification says "Waiting for NAME" meanwhile. The screen session is not touched: it never loses its source this way.
 - A Companion without this change ends the stream cleanly, and the PC ends the session as before.
 
+## The ultrawide lens (QUEUE 19g)
+
+Seen on one phone: the ultrawide has an id of its own that Android leaves out of the camera list, and the listed rear camera reports zoom ratios from 0.6.
+
+- A listed camera whose smallest zoom ratio is below 1 (Android 11 and newer) gets a second entry right after it. Its id is the camera id, `@` and the ratio (`0@0.6`). Opening it opens the listed camera and sets that zoom ratio. The hidden id is never opened.
+- No second entry when a listed camera of the same side already sees more than a quarter wider (sensor width / focal length), or when a listed camera already has that id.
+- The phone never takes the id apart: it looks it up in its own list, so a made-up or stale id ends at the camera of the asked side, at normal zoom.
+- Wire: `CameraWire.zoom` (optional, above 0 and below 1) lets the PC write "Rear 0.6x". No new protocol number. An older PC shows the entry under its id and sends it back as it is. An older Companion sends no field.
+- Over `adb` such an id from the settings is not passed on; the side decides.
+- Torch: the switch is offered only for an entry whose camera has one.
+
+**A real phone still has to show:** that the ratio switches to the ultrawide (a wider picture, not the main lens shrunk), and that the torch works at 0.6x.
+
 ## 5. Privacy and security
 
 - The PC cannot turn the camera on: only the tap can. While it is on, the phone shows AnyLeap's notification and Android's own camera sign.

@@ -97,6 +97,18 @@ pub struct CameraDeviceOption {
     pub zoom_range: Option<(f32, f32)>,
     #[serde(default)]
     pub sizes: Vec<String>,
+    /// Over the link only: the ratio of an ultrawide entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// Over the link only; `None` over `adb`, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torch: Option<bool>,
+}
+
+/// An id `adb` knows: one with `@` is an entry of the Companion's list (SPEC-42), kept in the
+/// settings from a session over the link.
+pub(crate) fn adb_camera_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.contains('@'))
 }
 
 #[derive(Serialize, Clone)]
@@ -603,7 +615,7 @@ pub fn build_scrcpy_camera_args(serial: &str, s: &CameraSettings) -> Vec<String>
         serial.into(),
         "--video-source=camera".into(),
     ];
-    if let Some(ref id) = s.camera_id {
+    if let Some(id) = adb_camera_id(s.camera_id.as_deref()) {
         if !id.is_empty() {
             a.push(format!("--camera-id={}", id));
         }
@@ -746,6 +758,8 @@ pub fn parse_list_cameras_output(stdout: &str) -> Vec<CameraDeviceOption> {
             fps,
             zoom_range,
             sizes: Vec::new(),
+            zoom: None,
+            torch: None,
         });
     }
     results
@@ -1765,6 +1779,8 @@ fn camera_option(camera: CameraWire) -> CameraDeviceOption {
         fps: camera.fps,
         zoom_range: None,
         sizes: camera.sizes,
+        zoom: camera.zoom,
+        torch: Some(camera.torch),
     }
 }
 
@@ -4316,6 +4332,42 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         assert_eq!(cameras[0].fps, vec![15, 24, 30]);
         assert_eq!(cameras[1].sizes, vec!["1280x720", "640x480"]);
         assert_eq!(cameras[1].fps, vec![15, 30]);
+    }
+
+    #[test]
+    fn link_camera_option_carries_zoom_ratio_and_torch() {
+        let wide = camera_option(CameraWire {
+            id: "0@0.6".into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into(), "1920x1080".into()],
+            fps: vec![15, 30],
+            torch: true,
+            zoom: Some(0.6),
+        });
+        assert_eq!(wide.id, "0@0.6");
+        assert_eq!(wide.resolution, "1920x1080");
+        assert_eq!(wide.zoom, Some(0.6));
+        assert_eq!(wide.torch, Some(true));
+
+        let front = camera_option(CameraWire {
+            id: "1".into(),
+            facing: "front".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: false,
+            zoom: None,
+        });
+        assert_eq!(front.zoom, None);
+        assert_eq!(front.torch, Some(false));
+    }
+
+    #[test]
+    fn an_entry_id_of_the_companion_never_reaches_adb() {
+        let s: CameraSettings =
+            serde_json::from_str(r#"{"facing":"back","cameraId":"0@0.6"}"#).unwrap();
+        let args = build_scrcpy_camera_args("SER123", &s);
+        assert!(!args.iter().any(|a| a.starts_with("--camera-id")));
+        assert!(args.contains(&"--camera-facing=back".to_string()));
     }
 
     #[test]

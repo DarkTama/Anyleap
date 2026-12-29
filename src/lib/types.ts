@@ -240,6 +240,10 @@ export interface CameraDeviceOption {
   fps: number[];
   zoomRange?: [number, number];
   sizes?: string[];
+  /** Over the link: the ratio of an ultrawide entry. */
+  zoom?: number;
+  /** Over the link: whether this camera has a torch. */
+  torch?: boolean;
 }
 
 export interface CameraSettings {

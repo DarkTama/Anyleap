@@ -3562,6 +3562,7 @@ mod tests {
             sizes: vec!["1280x720".into()],
             fps: vec![30],
             torch: true,
+            zoom: None,
         };
         link.answer_cameras(request, vec![camera.clone(); 20]);
         let (answer, bytes) = rt.block_on(async {

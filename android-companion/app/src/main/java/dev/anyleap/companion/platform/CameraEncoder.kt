@@ -21,6 +21,8 @@ import android.util.Range
 import android.view.Surface
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.Lens
+import dev.anyleap.companion.data.ListedCamera
+import dev.anyleap.companion.data.expandLenses
 import dev.anyleap.companion.data.PacketWriter
 import dev.anyleap.companion.data.UnlistedLens
 import dev.anyleap.companion.data.chooseFps
@@ -72,21 +74,29 @@ fun logUnlistedLenses(context: Context) {
 /** The phone's cameras. Reading this needs no permission. */
 fun lenses(context: Context): List<Lens> {
     val manager = context.getSystemService(CameraManager::class.java)
-    return manager.cameraIdList.mapNotNull { id ->
+    val listed = manager.cameraIdList.mapNotNull { id ->
         runCatching {
             val c = manager.getCameraCharacteristics(id)
             val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(MediaCodec::class.java).orEmpty()
-            Lens(
+            ListedCamera(
                 id = id,
                 facing = facing(c),
                 sizes = usableSizes(sizes.map { it.width to it.height }),
                 fps = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
                     .map { it.lower..it.upper },
                 torch = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                minZoom = if (Build.VERSION.SDK_INT >= 30) {
+                    c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
+                } else {
+                    null
+                },
+                focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull(),
+                sensorWidth = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width,
             )
         }.getOrNull()
     }
+    return expandLenses(listed, Build.VERSION.SDK_INT)
 }
 
 /**
@@ -142,12 +152,12 @@ class CameraEncoder(
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val input = encoder.createInputSurface().also { surface = it }
         encoder.start()
-        Log.i(CAMERA_TAG, "open ${width}x$height fps=${fps?.last} torch=${want.torch && lens.torch}")
+        Log.i(CAMERA_TAG, "open ${width}x$height fps=${fps?.last} torch=${want.torch && lens.torch} zoom=${lens.zoom ?: "-"}")
         // Without the permission this throws SecurityException.
-        context.getSystemService(CameraManager::class.java).openCamera(lens.id, device(input, fps, want.torch && lens.torch), handler)
+        context.getSystemService(CameraManager::class.java).openCamera(lens.cameraId, device(input, fps, want.torch && lens.torch, lens.zoom), handler)
     }
 
-    private fun device(input: Surface, fps: IntRange?, torch: Boolean) = object : CameraDevice.StateCallback() {
+    private fun device(input: Surface, fps: IntRange?, torch: Boolean, zoom: Float?) = object : CameraDevice.StateCallback() {
         override fun onOpened(d: CameraDevice) {
             if (closed) return d.close()
             camera = d
@@ -156,6 +166,7 @@ class CameraEncoder(
                     addTarget(input)
                     fps?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.last)) }
                     if (torch) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                    if (zoom != null && Build.VERSION.SDK_INT >= 30) set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
                 }.build()
                 val configured = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
