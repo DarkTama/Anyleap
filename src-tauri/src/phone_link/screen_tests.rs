@@ -268,10 +268,10 @@ async fn nothing_more(phone: &Phone) {
 }
 
 #[test]
-fn the_pc_asks_for_1600_at_60() {
+fn the_pc_asks_for_a_1280_picture_at_60() {
     assert_eq!(
         (WANT.max_side, WANT.fps, WANT.bit_rate),
-        (1600, 60, 8_000_000)
+        (1280, 60, 8_000_000)
     );
     assert_eq!(SCREEN_TAP_WAIT, Duration::from_secs(90));
 }

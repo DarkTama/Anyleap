@@ -49,7 +49,9 @@ sealed interface HelperState {
 fun helperText(state: HelperState): String = when (state) {
     HelperState.Unsupported -> "Control from a PC needs Android 11 or newer."
     HelperState.Off -> "Off."
-    HelperState.LeftOn -> "Off. Wireless debugging is still on. Turn it off in Developer options."
+    HelperState.LeftOn ->
+        "Off. Wireless debugging is still on: AnyLeap cannot switch it off automatically. " +
+            "Turn it off in Android settings, under Developer options."
     HelperState.Stopped -> "Not running."
     is HelperState.Held -> when (state.why) {
         Hold.NotSetUp -> "Not running: it is not set up."
@@ -90,7 +92,9 @@ private fun failureText(reason: Reason): String = when (reason) {
             "Not turned off completely: the helper did not answer. To take its right back on this phone, " +
                 "set up again, then tap Turn off. From a computer: adb shell pm revoke dev.anyleap.companion android.permission.WRITE_SECURE_SETTINGS. " +
                 "Uninstalling AnyLeap does the same. Check Wireless debugging in Developer options."
-        Reason.NotTurnedOffStillOn -> failureText(Reason.NotTurnedOff) + " It is still on."
+        Reason.NotTurnedOffStillOn -> failureText(Reason.NotTurnedOff) +
+            " It is still on: AnyLeap cannot switch it off automatically. " +
+            "Turn it off in Android settings, under Developer options."
 }
 
 /**

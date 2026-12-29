@@ -323,11 +323,42 @@ describe("screen window", () => {
       ]);
     });
 
-    it("sends the wheel", async () => {
-      await controlled();
-      const event = new WheelEvent("wheel", { bubbles: true, deltaY: 200, clientX: 10, clientY: 20 });
+    const wheel = async (deltaY: number, clientX = 10, clientY = 20) => {
+      const event = new WheelEvent("wheel", { bubbles: true, deltaY, clientX, clientY });
       await act(async () => void surface().dispatchEvent(event));
+    };
+
+    it("sends the wheel once a picture has passed", async () => {
+      await controlled();
+      await wheel(200);
+      expect(sent()).toEqual([]);
+      await act(async () => vi.advanceTimersByTime(16));
       expect(sent()).toEqual([{ kind: "wheel", at: at(10, 20), dx: 0, dy: -2, buttons: 0 }]);
+    });
+
+    it("sends a burst of the wheel as one input that does not pile up", async () => {
+      await controlled();
+      await wheel(100, 10, 20);
+      await wheel(100, 11, 20);
+      await wheel(100, 12, 20);
+      expect(sent()).toEqual([]);
+      await act(async () => vi.advanceTimersByTime(16));
+      expect(sent()).toEqual([{ kind: "wheel", at: at(12, 20), dx: 0, dy: -3, buttons: 0 }]);
+      // A second burst goes after the next picture, not on top of the first.
+      await act(async () => vi.advanceTimersByTime(100));
+      await wheel(100);
+      await act(async () => vi.advanceTimersByTime(16));
+      expect(sent()).toHaveLength(2);
+    });
+
+    it("clamps a long wheel burst to sixteen notches and flushes it before a click", async () => {
+      await controlled();
+      for (let i = 0; i < 20; i++) await wheel(100);
+      await pointer("pointerdown", { button: 0, buttons: 1, clientX: 10, clientY: 20 });
+      const after = sent();
+      expect(after[0]).toEqual({ kind: "wheel", at: at(10, 20), dx: 0, dy: -16, buttons: 0 });
+      expect((after[1] as { kind: string }).kind).toBe("mouse");
+      await pointer("pointerup", { button: 0, buttons: 0, clientX: 10, clientY: 20 });
     });
 
     it("sends keys, typed characters and the pasted clipboard", async () => {

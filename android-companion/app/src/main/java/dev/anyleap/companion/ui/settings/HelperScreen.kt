@@ -206,6 +206,10 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
                             "Turn off ends the helper, takes back the right to change secure settings, deletes the " +
                                 "key and puts Wireless debugging back as it was.",
                         )
+                        Muted(
+                            "Without the helper, AnyLeap cannot switch Wireless debugging off; turn it off in " +
+                                "Android settings, under Developer options.",
+                        )
                         Muted("The entry in Android's Paired devices stays until you tap Forget there.")
                     }
                 }
