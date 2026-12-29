@@ -31,12 +31,14 @@ export function MissingRow({ offers, unauthorized, adbSerial, phoneName, busy, o
   );
 
   if (missing === "debugging") {
+    // Mirror already works through the phone helper (SPEC-45).
+    const mirrors = offers.ready.some((c) => c.id === "mirror" && c.link);
     const pairs = neverPaired && onOpenPair;
     return (
       <section className="space-y-2" aria-label="Needs debugging">
         <h3 className={HEADING}>Needs debugging</h3>
         {row(
-          "Mirror with control, Flex, High fidelity, Audio only",
+          `${mirrors ? "" : "Mirror with control, "}Flex, High fidelity, Audio only`,
           neverPaired
             ? "Turn on Wireless debugging on the phone, then pair this PC with it once."
             : "Turn on Wireless debugging on the phone. AnyLeap connects by itself.",

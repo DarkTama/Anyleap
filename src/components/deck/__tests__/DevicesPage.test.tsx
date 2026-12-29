@@ -199,6 +199,13 @@ describe("the four states", () => {
     expect(onOpenPhone).toHaveBeenCalledWith("companion-abc");
   });
 
+  it("mirror through the phone helper is not named as missing", async () => {
+    await page({ devices: [overLink({ control: { allowed: true, helper: true } })] });
+    expect(main().textContent).toContain("Needs debugging");
+    expect(main().textContent).toContain("Flex, High fidelity, Audio only");
+    expect(main().textContent).not.toContain("Mirror with control, Flex");
+  });
+
   it("a dead adb entry does not hide the Companion, whichever address is selected", async () => {
     const address = "192.0.2.10:5555";
     const dead: DeviceInfo = {

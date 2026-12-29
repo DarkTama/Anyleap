@@ -258,6 +258,12 @@ describe("screen window", () => {
     };
     const at = (x: number, y: number) => ({ x, y, w: 720, h: 1600 });
 
+    it("does not cover a picture that stands still", async () => {
+      await controlled();
+      await act(async () => vi.advanceTimersByTime(3100));
+      expect(text()).not.toContain("No new picture");
+    });
+
     it("says nothing of a tap on the phone while asking", async () => {
       await render();
       await state("asking", "control");

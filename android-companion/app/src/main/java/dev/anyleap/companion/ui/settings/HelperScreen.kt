@@ -177,8 +177,8 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
                             "and install apps.",
                     )
                     Muted(
-                        "For now it only starts, answers AnyLeap on this phone and turns off. No PC can show or " +
-                            "control this phone with it.",
+                        "A paired PC can see this screen after your tap on the phone. It can control this phone only " +
+                            "if you turn on May control this phone on that PC's page.",
                     )
                     Muted("AnyLeap also gets the right to change secure settings. The key it pairs with stays on this phone.")
                     Muted("Some banking apps refuse to run while debugging is on.")

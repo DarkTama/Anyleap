@@ -302,6 +302,8 @@ struct Pace {
     /// The first and the newest picture let through.
     first: Option<u64>,
     passed: u64,
+    /// The first one let through while the PC had read all before it.
+    since: u64,
     /// The newest one handed to the stream: the PC cannot have read a later one.
     sent: u64,
     read: Option<u64>,
@@ -333,8 +335,12 @@ impl Pace {
         self.newest = pts;
         if let Some(first) = self.first {
             // Without a receipt the first picture counts as the last one read.
-            let anchor = self.read.unwrap_or(first);
             let waiting = self.read.is_none_or(|r| self.passed > r);
+            if !waiting {
+                self.since = pts;
+            }
+            // A source that stood still made no pictures: that time is no delay.
+            let anchor = self.read.unwrap_or(first).max(self.since);
             if !self.dropping {
                 self.dropping = waiting && pts - anchor > DROP_ABOVE_US;
             } else if packet.key
@@ -1323,6 +1329,10 @@ pub(crate) mod tests {
         assert!(feed(&mut pace, 0, true));
         pace.read(0);
         assert!(feed(&mut pace, 5_000, false), "the PC had read everything");
+        // Its receipt takes a moment: the pictures right behind the first one are not late.
+        assert!(feed(&mut pace, 5_016, false));
+        assert!(feed(&mut pace, 5_800, false));
+        assert!(!feed(&mut pace, 5_801, false), "now it is slow");
     }
 
     #[test]

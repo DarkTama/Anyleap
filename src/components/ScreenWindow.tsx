@@ -179,7 +179,7 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
         ? "The connection was lost. Trying again…"
         : state === "ended"
           ? why
-          : quiet
+          : quiet && !control // the helper sends nothing while the screen stands still
             ? "No new picture. The phone's screen may be off, or the app it shares is not in front."
             : !shown
               ? "Waiting for the first picture…"
