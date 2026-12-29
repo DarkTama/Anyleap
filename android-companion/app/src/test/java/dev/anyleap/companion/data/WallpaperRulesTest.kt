@@ -123,7 +123,7 @@ class WallpaperRulesTest {
         val white = IntArray(16) { 0xFFFFFFFF.toInt() }
         val dark = IntArray(16) { 0xFF12141F.toInt() }
         val mostlyDarkWithWhitePatch = IntArray(10) { idx ->
-            if (idx == 9) 0xFFFFFFFF.toInt() else 0xFF12141F.toInt()
+            if (idx >= 8) 0xFFFFFFFF.toInt() else 0xFF12141F.toInt()
         }
 
         // Default look never adds a shade.
