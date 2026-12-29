@@ -1083,6 +1083,23 @@ pub fn restore_mute_from_crash_marker() {
     wasapi::restore_mute_from_crash_marker_win();
 }
 
+/// Plays the 5 ms frames of `jitter` on the Windows default render output and follows a
+/// change of the default output (SPEC-50). `on_open` is told when playback opens and ends.
+/// Blocks until `stop`.
+pub fn run_phone_sound_playback(
+    stop: Arc<AtomicBool>,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    on_open: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+    #[cfg(windows)]
+    wasapi::run_jitter_playback(stop, jitter, on_open);
+    #[cfg(not(windows))]
+    {
+        let _ = (stop, jitter);
+        on_open(false);
+    }
+}
+
 fn ensure_main_playback_started() {
     let c = controller();
     if let Ok(g) = c.playback_stop.lock() {
@@ -2572,6 +2589,171 @@ mod wasapi {
             streaming.store(false, Ordering::Release);
             level_bits.store(0.0f32.to_bits(), Ordering::Release);
             emit_audio_state(false, 0.0);
+        }
+    }
+
+    /// Plays a separate `JitterBuffer` on the default render output, following a change of
+    /// default device (SPEC-50). No speaker mute, no shared volume: the system volume applies.
+    pub fn run_jitter_playback(
+        stop: Arc<AtomicBool>,
+        jitter_buf: Arc<Mutex<JitterBuffer>>,
+        on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    ) {
+        unsafe {
+            let _com = ComGuard::init();
+            let _priority = MmcssGuard::pro_audio();
+            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                on_open(false);
+                return;
+            };
+            let target_fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: AUDIO_CHANNELS,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 2,
+                nBlockAlign: AUDIO_CHANNELS * 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let mut told_open = false;
+            while !stop.load(Ordering::Acquire) {
+                let Ok((device, device_id)) = default_render_device(&enumerator) else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let opened = open_with_rate(
+                    |rate_adjust| {
+                        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+                        let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        if rate_adjust {
+                            flags |= AUDCLNT_STREAMFLAGS_RATEADJUST;
+                        }
+                        client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                flags,
+                                200_000,
+                                0,
+                                &target_fmt,
+                                None,
+                            )
+                            .ok()?;
+                        Some(client)
+                    },
+                    |client| client.GetService::<IAudioClockAdjustment>().ok(),
+                );
+                let Some((audio_client, adjust)) = opened else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let Ok(ev) = CreateEventW(None, false, false, None) else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let ev_guard = HandleGuard(ev);
+                if audio_client.SetEventHandle(ev_guard.0).is_err() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let Ok(buffer_frames) = audio_client.GetBufferSize() else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let Ok(render_client): windows::core::Result<IAudioRenderClient> =
+                    audio_client.GetService()
+                else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let rate = adjust.map(|adjust| RateThread::start(ClockAdjust(adjust)));
+                if let Ok(mut jb) = jitter_buf.lock() {
+                    jb.clear();
+                    jb.set_step_mode(rate.is_none());
+                }
+                if audio_client.Start().is_err() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                if !told_open {
+                    told_open = true;
+                    on_open(true);
+                }
+                let mut pending_pcm: VecDeque<u8> = VecDeque::with_capacity(AUDIO_PACKET_BYTES * 4);
+                let mut last_device_check = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    let wait = WaitForSingleObject(ev_guard.0, 20);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if last_device_check.elapsed() >= DEVICE_POLL_INTERVAL {
+                        last_device_check = Instant::now();
+                        if let Some(cur_id) = default_render_id(&enumerator) {
+                            if cur_id != device_id {
+                                break;
+                            }
+                        }
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        continue;
+                    }
+                    let padding = match audio_client.GetCurrentPadding() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let available = buffer_frames.saturating_sub(padding);
+                    if available == 0 {
+                        continue;
+                    }
+                    let needed_bytes = available as usize * 4;
+                    while pending_pcm.len() < needed_bytes {
+                        let frame = if let Ok(mut jb) = jitter_buf.lock() {
+                            jb.pop(Instant::now())
+                        } else {
+                            vec![0u8; AUDIO_PACKET_BYTES]
+                        };
+                        pending_pcm.extend(frame);
+                    }
+                    if rate
+                        .as_ref()
+                        .is_some_and(|r| r.refused.load(Ordering::Acquire))
+                    {
+                        if let Ok(mut jb) = jitter_buf.lock() {
+                            jb.set_step_mode(true);
+                        }
+                    }
+                    if let (Some(rate), Ok(jb)) = (&rate, jitter_buf.lock()) {
+                        rate.speed.store(jb.speed().to_bits(), Ordering::Relaxed);
+                    }
+                    match render_client.GetBuffer(available) {
+                        Ok(dst_ptr) if !dst_ptr.is_null() => {
+                            let dst = std::slice::from_raw_parts_mut(dst_ptr, needed_bytes);
+                            for b in dst.iter_mut() {
+                                *b = pending_pcm.pop_front().unwrap_or(0);
+                            }
+                            if let Err(e) = render_client.ReleaseBuffer(available, 0) {
+                                if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => break,
+                        _ => {}
+                    }
+                }
+                let _ = audio_client.Stop();
+            }
+            if told_open {
+                on_open(false);
+            }
         }
     }
 

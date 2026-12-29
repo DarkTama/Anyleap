@@ -643,12 +643,17 @@ export type ScreenMessage =
   | ArrayBuffer
   | number[];
 
-export const screenOpen = (deviceId: string) => invoke<void>("screen_open", { deviceId });
+export const screenOpen = (deviceId: string, sound = true) =>
+  invoke<void>("screen_open", { deviceId, sound });
 
-export function screenStart(deviceId: string, onMessage: (message: ScreenMessage) => void) {
+export function screenStart(
+  deviceId: string,
+  onMessage: (message: ScreenMessage) => void,
+  sound = true,
+) {
   const channel = new Channel<ScreenMessage>();
   channel.onmessage = onMessage;
-  return invoke<void>("screen_start", { deviceId, channel });
+  return invoke<void>("screen_start", { deviceId, channel, sound });
 }
 
 export const screenTaken = (deviceId: string, pts: number) =>
@@ -689,6 +694,25 @@ export const pcSoundSetAlsoPlayOnPc = (deviceId: string, alsoPlay: boolean) =>
 
 export const pcSoundState = (deviceId: string) =>
   invoke<PcSoundState>("pc_sound_state", { deviceId });
+
+// SPEC-50: the phone's sound on the PC over the Companion.
+export interface PhoneSoundState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  why: string | null;
+}
+
+export const phoneSoundStart = (deviceId: string) =>
+  invoke<void>("phone_sound_start", { deviceId });
+
+export const phoneSoundStop = (deviceId: string) =>
+  invoke<void>("phone_sound_stop", { deviceId });
+
+export const phoneSoundState = (deviceId: string) =>
+  invoke<PhoneSoundState>("phone_sound_state", { deviceId });
+
+export const onPhoneSoundState = (cb: (state: PhoneSoundState) => void) =>
+  listen<PhoneSoundState>("phone-sound-state", (e) => cb(e.payload));
 
 export const onPcSoundState = (cb: (s: PcSoundState) => void) =>
   listen<PcSoundState>("pc-sound-state", (e) => cb(e.payload));

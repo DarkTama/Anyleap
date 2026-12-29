@@ -46,10 +46,12 @@ private const val SOUND_ASK_CHANNEL = "sound-requests"
 private const val SOUND_USE_CHANNEL = "sound"
 private const val SOUND_ASK_ID = 8
 internal const val SOUND_USE_ID = 9
+internal const val PHONE_SOUND_USE_ID = 11
 
 private const val ACTION_SOUND_ALLOW = "dev.anyleap.companion.SOUND_ALLOW"
 private const val ACTION_SOUND_DECLINE = "dev.anyleap.companion.SOUND_DECLINE"
 private const val ACTION_SOUND_STOP = "dev.anyleap.companion.SOUND_STOP"
+private const val ACTION_PHONE_SOUND_STOP = "dev.anyleap.companion.PHONE_SOUND_STOP"
 
 private const val SAMPLE_RATE = 48_000
 private const val CHUNK_FRAMES = 4u // 4 * 5 ms = 20 ms
@@ -103,6 +105,30 @@ class SoundNotices(private val context: Context) {
 
     fun cancelAsk() = manager.cancel(SOUND_ASK_ID)
 
+    /** Ongoing notice of the phone's sound going to a PC (SPEC-50), with Stop. */
+    fun phoneSound(name: String, waiting: Boolean): Notification {
+        val title = if (waiting) "Waiting for $name" else "Sound sent to $name"
+        return NotificationCompat.Builder(context, SOUND_USE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_pc)
+            .setContentTitle(title)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(
+                0,
+                "Stop",
+                PendingIntent.getBroadcast(
+                    context,
+                    0,
+                    Intent(context, SoundActionReceiver::class.java).setAction(ACTION_PHONE_SOUND_STOP),
+                    PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
     fun inUse(name: String, waiting: Boolean, paused: Boolean): Notification {
         val title = when {
             waiting -> "Waiting for $name"
@@ -137,6 +163,7 @@ class SoundActionReceiver : BroadcastReceiver() {
         val sound = (context.applicationContext as CompanionApp).sound
         when (intent.action) {
             ACTION_SOUND_STOP -> sound.on(SoundEvent.Stop)
+            ACTION_PHONE_SOUND_STOP -> (context.applicationContext as CompanionApp).phoneSound.on(SoundEvent.Stop)
             ACTION_SOUND_ALLOW -> sound.on(
                 SoundEvent.Allowed(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )

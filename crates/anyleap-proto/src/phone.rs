@@ -181,6 +181,10 @@ pub enum PhoneMsg {
         /// is sent nothing of that.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flex: bool,
+        /// This phone can send its sound through the helper (SPEC-50). Absent: it cannot, and
+        /// it is sent nothing of that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sound: bool,
     },
 }
 
@@ -819,7 +823,8 @@ mod tests {
             PhoneMsg::Control {
                 allowed: true,
                 helper: true,
-                flex: false
+                flex: false,
+                sound: false
             }
         );
         // And so it is written when there is none: an older PC sees what it knows.
@@ -833,10 +838,30 @@ mod tests {
             allowed: true,
             helper: false,
             flex: true,
+            sound: true,
         })
         .unwrap();
         let Before::Control { allowed, helper } = serde_json::from_str(&new).unwrap();
         assert!(allowed && !helper);
+        // Sound is optional both ways too (SPEC-50).
+        let sound = r#"{"kind":"control","allowed":false,"helper":true,"sound":true}"#;
+        assert_eq!(
+            serde_json::from_str::<PhoneMsg>(sound).unwrap(),
+            PhoneMsg::Control {
+                allowed: false,
+                helper: true,
+                flex: false,
+                sound: true
+            }
+        );
+        let plain = serde_json::to_string(&PhoneMsg::Control {
+            allowed: false,
+            helper: true,
+            flex: false,
+            sound: false,
+        })
+        .unwrap();
+        assert_eq!(plain, r#"{"kind":"control","allowed":false,"helper":true}"#);
     }
 
     #[tokio::test]

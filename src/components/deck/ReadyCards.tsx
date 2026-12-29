@@ -1,7 +1,7 @@
 /** One card for each thing that can start now (SPEC-44 §4). */
 import { useState, type ReactNode } from "react";
 import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
-import { useAudioOnly } from "@/components/phone/useAudioOnly";
+import { useAudioOnly, usePhoneSound } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
 import type { CardId, Offer, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
@@ -22,7 +22,7 @@ const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor 
 
 /** Mirror without `adb` (SPEC-45): what it does, and what a user of Mirror would miss. */
 const LINK_MIRROR =
-  "See and control the phone with mouse and keyboard, without debugging. No sound and no recording this way.";
+  "See and control the phone with mouse and keyboard, without debugging. No recording this way.";
 
 /** Flex without `adb` (SPEC-45): the same for Flex. */
 const LINK_FLEX = "Phone apps in their own desktop on this PC, without debugging. No sound and no recording this way.";
@@ -44,6 +44,7 @@ export function ReadyCards(props: ReadyCardsProps) {
   const { offers, running, openPanel, companionId, onPanel } = props;
   const [error, setError] = useState<string | null>(null);
   const audio = useAudioOnly(props.adbSerial ?? "", setError);
+  const linkedAudio = usePhoneSound(companionId ?? "", setError);
   const flex = useFlexSupport(props.adbSerial);
   const pcSound = usePcSound(companionId, setError);
 
@@ -51,7 +52,12 @@ export function ReadyCards(props: ReadyCardsProps) {
     setError(null);
     open(companionId!).catch((e) => setError(String(e)));
   };
-  const showScreen = () => openWindow(screenOpen);
+  const showScreen = () => {
+    setError(null);
+    // Sound follows the Mirror mode's stored setting (SPEC-50).
+    const sound = !useAppStore.getState().modeDefaults.mirror.noAudio;
+    screenOpen(companionId!, sound).catch((e) => setError(String(e)));
+  };
   const startLinkFlex = () => {
     useAppStore.getState().setCurrentMode("flex");
     openWindow(flexLinkOpen);
@@ -131,14 +137,21 @@ export function ReadyCards(props: ReadyCardsProps) {
             </button>
           </>
         );
-      case "audio":
-        return audio.playing || session ? (
+      case "audio": {
+        // Companion only: the phone's sound through the helper (SPEC-50).
+        const on = offers.adb ? audio.playing : linkedAudio.active;
+        const busy = offers.adb ? audio.busy : linkedAudio.busy;
+        const toggle = () => {
+          setError(null);
+          void (offers.adb ? audio.toggle() : linkedAudio.toggle());
+        };
+        return on || session ? (
           <button
             type="button"
             className={STOP}
             aria-label="Stop Audio only"
-            disabled={audio.busy}
-            onClick={() => void audio.toggle()}
+            disabled={busy}
+            onClick={toggle}
           >
             Stop audio
           </button>
@@ -147,12 +160,13 @@ export function ReadyCards(props: ReadyCardsProps) {
             type="button"
             className={look}
             aria-label="Start Audio"
-            disabled={audio.busy}
-            onClick={() => void audio.toggle()}
+            disabled={busy}
+            onClick={toggle}
           >
             Start Audio
           </button>
         );
+      }
       case "pcSound":
         return pcSound.active ? (
           <button
@@ -209,6 +223,9 @@ export function ReadyCards(props: ReadyCardsProps) {
                     : text}
               </p>
               {note && <p className="text-[11px] font-medium text-status-warning">{note}</p>}
+              {id === "audio" && !offers.adb && linkedAudio.why && linkedAudio.state === "ended" && (
+                <p className="text-[11px] font-medium text-status-warning">{linkedAudio.why}</p>
+              )}
               {id === "flex" && flex === "supported" && (
                 <p className={NOTE}>Should work on this phone. Not tried yet.</p>
               )}

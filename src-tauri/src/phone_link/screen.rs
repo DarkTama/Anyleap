@@ -204,6 +204,7 @@ async fn open_way(
     retry: bool,
     helper: &AtomicBool,
     sink: &Sink,
+    sound: bool,
 ) -> Result<VideoStream, VideoRefusal> {
     // With the permission the phone asks nothing.
     let allowed = || {
@@ -217,7 +218,7 @@ async fn open_way(
         tell(sink, "asking", Some(how));
     }
     if helper.load(Ordering::Acquire) {
-        match server.open_mirror(device_id, WANT, retry).await {
+        match server.open_mirror_with(device_id, WANT, retry, sound).await {
             Err(VideoRefusal::NoHelper) if !retry => {
                 helper.store(false, Ordering::Release);
                 tell(sink, "asking", None);
@@ -326,6 +327,8 @@ struct Entry {
     receipts: Slot,
     behind: Arc<Mutex<Behind>>,
     flex: Option<Arc<FlexState>>,
+    /// This mirror asked the phone for its sound (SPEC-50).
+    sound: bool,
 }
 
 /// The sessions: one screen per phone, keyed by its id, and one Flex, keyed by its window.
@@ -349,9 +352,28 @@ impl Screens {
     }
 
     /// Starts a session, in place of a running one for this phone. The phone keeps that one
-    /// open for a moment, so the new request puts no question on it.
+    /// open for a moment, so the new request puts no question on it. Sound comes with it
+    /// (SPEC-50) unless `sound` is false.
     pub(crate) fn start(&self, device_id: &str, lookup: Lookup, sink: Sink) {
-        self.replace(device_id.to_string(), device_id, lookup, sink, None);
+        self.start_with_sound(device_id, lookup, sink, false);
+    }
+
+    pub(crate) fn start_with_sound(
+        &self,
+        device_id: &str,
+        lookup: Lookup,
+        sink: Sink,
+        sound: bool,
+    ) {
+        self.replace(device_id.to_string(), device_id, lookup, sink, None, sound);
+    }
+
+    /// Whether a live mirror of this phone asked for its sound (SPEC-50).
+    pub(crate) fn has_sound(&self, device_id: &str) -> bool {
+        let all = self.all.lock().unwrap();
+        all.get(device_id).is_some_and(|entry| {
+            entry.sound && entry.receipts.lock().is_ok_and(|slot| slot.is_some())
+        })
     }
 
     /// The same for the Flex of this phone, which runs beside its screen.
@@ -367,7 +389,14 @@ impl Screens {
             heard.heard(&body);
             sink(body)
         });
-        self.replace(flex_label(device_id), device_id, lookup, sink, Some(flex));
+        self.replace(
+            flex_label(device_id),
+            device_id,
+            lookup,
+            sink,
+            Some(flex),
+            false,
+        );
     }
 
     /// The Flex of this key, whether it runs or has ended.
@@ -387,6 +416,7 @@ impl Screens {
         lookup: Lookup,
         sink: Sink,
         flex: Option<Arc<FlexState>>,
+        sound: bool,
     ) {
         let mut all = self.all.lock().unwrap();
         let before = all.remove(&key).and_then(|mut old| {
@@ -404,9 +434,11 @@ impl Screens {
             receipts: receipts.clone(),
             behind: behind.clone(),
             flex: flex.clone(),
+            sound,
             task: Some(tauri::async_runtime::spawn(run(
                 device_id.to_string(),
                 flex,
+                sound,
                 lookup,
                 sink,
                 (receipts, behind, self.patience),
@@ -490,6 +522,7 @@ async fn hung(behind: &Mutex<Behind>, patience: Duration) {
 async fn run(
     device_id: String,
     flex: Option<Arc<FlexState>>,
+    sound: bool,
     lookup: Lookup,
     sink: Sink,
     (receipts, behind, patience): (Slot, Arc<Mutex<Behind>>, Duration),
@@ -519,7 +552,7 @@ async fn run(
                             .open_flex(device_id, flex.number, want, retry)
                             .await?
                     }
-                    None => open_way(&server, device_id, retry, helper, sink).await?,
+                    None => open_way(&server, device_id, retry, helper, sink, sound).await?,
                 };
                 held.store(true, Ordering::Release);
                 Ok(stream)
@@ -540,8 +573,20 @@ async fn run(
             if control {
                 tell(&sink, "live", Some("control"));
             }
+            // Sound comes beside the picture, never holding it up (SPEC-50).
+            let sound_stop = Arc::new(AtomicBool::new(false));
+            let attached = (sound && helper.load(Ordering::Acquire)).then(|| {
+                super::phone_sound::spawn_mirror(
+                    device_id.clone(),
+                    lookup.clone(),
+                    Arc::clone(&sound_stop),
+                )
+            });
             let given = |pts| behind.lock().unwrap().given(pts);
             let played = play(recv, &sink, given).await;
+            sound_stop.store(true, Ordering::Release);
+            // The phone closes the attached sound stream when the mirror ends.
+            drop(attached);
             *receipts.lock().unwrap() = None;
             *behind.lock().unwrap() = Behind::default();
             if played == Played::Clean {
@@ -577,7 +622,11 @@ const WINDOW_PREFIX: &str = "screen-";
 /// Opens the window that shows this phone's screen, or brings it to the front. Async, so
 /// that building the window does not block the main thread.
 #[tauri::command]
-pub async fn screen_open(app: AppHandle, device_id: String) -> Result<(), String> {
+pub async fn screen_open(
+    app: AppHandle,
+    device_id: String,
+    sound: Option<bool>,
+) -> Result<(), String> {
     let link = super::state(&app)?;
     let phone = link
         .phones()
@@ -592,9 +641,10 @@ pub async fn screen_open(app: AppHandle, device_id: String) -> Result<(), String
         return window.set_focus().map_err(|e| e.to_string());
     }
     let url = format!(
-        "index.html?screen={}&name={}",
+        "index.html?screen={}&name={}&sound={}",
         crate::session_windows::encode(&device_id),
-        crate::session_windows::encode(&phone.name)
+        crate::session_windows::encode(&phone.name),
+        u8::from(sound.unwrap_or(true))
     );
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(format!("AnyLeap Screen \u{2014} {}", phone.name))
@@ -606,7 +656,12 @@ pub async fn screen_open(app: AppHandle, device_id: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub fn screen_start(app: AppHandle, device_id: String, channel: Channel<InvokeResponseBody>) {
+pub fn screen_start(
+    app: AppHandle,
+    device_id: String,
+    channel: Channel<InvokeResponseBody>,
+    sound: Option<bool>,
+) {
     let lookup: Lookup = {
         let app = app.clone();
         Arc::new(move || super::state(&app).ok()?.server())
@@ -615,7 +670,8 @@ pub fn screen_start(app: AppHandle, device_id: String, channel: Channel<InvokeRe
         // Fails only when the window is gone, which ends the session by itself.
         let _ = channel.send(body);
     });
-    app.state::<Screens>().start(&device_id, lookup, sink);
+    app.state::<Screens>()
+        .start_with_sound(&device_id, lookup, sink, sound.unwrap_or(true));
 }
 
 /// Which session a window means: its Flex, or the screen of the phone it names.

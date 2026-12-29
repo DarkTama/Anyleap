@@ -246,9 +246,10 @@ struct Outbox {
     money_config: watch::Sender<Option<MoneyConfigWire>>,
     /// The PCs that may change settings; `None` until the app says.
     managers: watch::Sender<Option<HashSet<String>>>,
-    /// The PCs that may control the phone, and whether the helper runs; `None` until the app
-    /// says, which a Companion without the helper never does.
-    control: watch::Sender<Option<(HashSet<String>, bool)>>,
+    /// The PCs that may control the phone, whether the helper runs, and whether it can send
+    /// the phone's sound (SPEC-50); `None` until the app says, which a Companion without the
+    /// helper never does.
+    control: watch::Sender<Option<(HashSet<String>, bool, bool)>>,
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
@@ -715,14 +716,17 @@ impl Dialer {
                     let now = control
                         .borrow_and_update()
                         .as_ref()
-                        .map(|(allowed, helper)| (allowed.contains(&pc_id), *helper));
+                        .map(|(allowed, helper, sound)| {
+                            (allowed.contains(&pc_id), *helper, *sound)
+                        });
                     // An older PC does not know the message.
                     if now != told_control && session.proto >= MIRROR_PROTO {
                         told_control = now;
-                        now.map(|(allowed, helper)| PhoneMsg::Control {
+                        now.map(|(allowed, helper, sound)| PhoneMsg::Control {
                             allowed,
                             helper,
                             flex: true,
+                            sound,
                         })
                     } else {
                         None
@@ -1833,8 +1837,8 @@ impl PhoneLink {
 
     /// The PCs that may control the phone and whether the helper runs, for what those PCs
     /// show. Only a Companion with the helper says it.
-    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool) {
-        let control = Some((pc_ids.into_iter().collect::<HashSet<_>>(), helper));
+    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool, sound: bool) {
+        let control = Some((pc_ids.into_iter().collect::<HashSet<_>>(), helper, sound));
         self.dialer.outbox.control.send_if_modified(|current| {
             let changed = *current != control;
             if changed {
@@ -2273,24 +2277,25 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
         let (link, _asked) = new_link();
-        link.set_control(vec!["a".into()], false);
+        link.set_control(vec!["a".into()], false, false);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
-        let control = |allowed, helper| {
+        let control = |allowed, helper, sound| {
             Some(PhoneMsg::Control {
                 allowed,
                 helper,
                 flex: true,
+                sound,
             })
         };
-        assert_eq!(told_control(&rt, &mut ra), control(true, false));
-        assert_eq!(told_control(&rt, &mut rb), control(false, false));
-        link.set_control(vec!["a".into()], true);
-        assert_eq!(told_control(&rt, &mut ra), control(true, true));
-        assert_eq!(told_control(&rt, &mut rb), control(false, true));
-        link.set_control(Vec::new(), true);
-        assert_eq!(told_control(&rt, &mut ra), control(false, true));
+        assert_eq!(told_control(&rt, &mut ra), control(true, false, false));
+        assert_eq!(told_control(&rt, &mut rb), control(false, false, false));
+        link.set_control(vec!["a".into()], true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(true, true, true));
+        assert_eq!(told_control(&rt, &mut rb), control(false, true, true));
+        link.set_control(Vec::new(), true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(false, true, true));
         // Nothing changed for the other one.
         assert_eq!(told_control(&rt, &mut rb), None);
         link.shutdown();
@@ -2304,7 +2309,7 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         assert_eq!(told_control(&rt, &mut ra), None);
-        link.set_control(vec!["b".into()], true);
+        link.set_control(vec!["b".into()], true, false);
         link.set_pcs(vec![target_of("b", &pb, &eb)]);
         let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO - 1));
         assert_eq!(told_control(&rt, &mut rb), None);
@@ -3852,6 +3857,7 @@ mod tests {
             want,
             codec: video::MirrorCodec::H264,
             retry: false,
+            sound: false,
         }
     }
 

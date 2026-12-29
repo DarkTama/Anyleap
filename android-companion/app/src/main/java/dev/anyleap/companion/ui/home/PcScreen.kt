@@ -48,6 +48,7 @@ import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.ui.ControlSwitch
+import dev.anyleap.companion.ui.HearSoundSwitch
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.ManageSwitch
@@ -135,6 +136,7 @@ fun PcScreen(
                 if (BuildConfig.HELPER) {
                     val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
                     ControlSwitch(pc.name, pc.mayControl) { on -> scope.launch { link.setMayControl(pc.pcId, on) } }
+                    HearSoundSwitch(pc.name, pc.mayHearSound) { on -> scope.launch { link.setMayHearSound(pc.pcId, on) } }
                     if (pc.mayControl && helper != HelperState.Ready) {
                         Text(
                             "The phone helper is not running, so this PC cannot control the phone now.",

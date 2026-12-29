@@ -50,7 +50,16 @@ async function takeShape(width: number, height: number, bar: number) {
 const BUTTON =
   "btn-tactile min-h-8 rounded-lg border border-ink-700 bg-ink-800 px-3 text-xs font-medium text-text-strong hover:border-text-muted cursor-pointer";
 
-export function ScreenWindow({ deviceId, name }: { deviceId: string; name: string }) {
+export function ScreenWindow({
+  deviceId,
+  name,
+  sound = true,
+}: {
+  deviceId: string;
+  name: string;
+  /** Sound follows the Mirror mode's stored setting (SPEC-50). */
+  sound?: boolean;
+}) {
   const canShow = typeof window.VideoDecoder === "function";
   const [state, setState] = useState<State>("asking");
   const [why, setWhy] = useState<string | null>(null);
@@ -139,7 +148,9 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
     setShown(false);
     setControl(false);
     setScreenOff(false);
-    screenStart(deviceId, (message: ScreenMessage) => {
+    screenStart(
+      deviceId,
+      (message: ScreenMessage) => {
       if (mine !== session.current) return;
       if (message instanceof ArrayBuffer || Array.isArray(message)) {
         decoder.current ??= new ScreenDecoder({
@@ -162,13 +173,15 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
       if (message.state !== "live") setScreenOff(false);
       setState(message.state);
       setWhy(message.why);
-    }).catch((e) => {
+      },
+      sound,
+    ).catch((e) => {
       if (mine !== session.current) return;
       setControl(false);
       setState("ended");
       setWhy(String(e));
     });
-  }, [deviceId, draw, forget, listen]);
+  }, [deviceId, draw, forget, listen, sound]);
 
   useEffect(() => {
     if (canShow) start();

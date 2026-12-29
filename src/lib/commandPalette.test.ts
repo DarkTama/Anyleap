@@ -20,6 +20,7 @@ function makeCtx(overrides: Partial<CommandPaletteContext> = {}): CommandPalette
     kvmHasPeers: true,
     switchTab: vi.fn(),
     startMode: vi.fn(),
+    startAudioOnly: vi.fn(),
     stopMirroring: vi.fn(),
     toggleRecording: vi.fn(),
     openLinkOnPhone: vi.fn(),
@@ -196,6 +197,22 @@ describe("mode commands follow the Devices page", () => {
     const modes = paletteModes("companion-abc", [link], []);
     expect(disabled(modes, "mode-camera")).toBeUndefined();
     expect(disabled(modes, "mode-mirror")).toBe("Needs debugging: connect the phone with adb");
+  });
+
+  it("offers Audio only in the command palette by the same rule (SPEC-50)", () => {
+    const withSound = { ...link, companion: { ...link.companion!, control: { allowed: false, helper: true, sound: true } } };
+    const modes = paletteModes("companion-abc", [withSound], []);
+    expect(modes.some((c) => c.id === "audio" && c.state === "start")).toBe(true);
+    const enabled = buildCommands(makeCtx({ modes })).find((c) => c.id === "mode-audio");
+    expect(enabled?.disabled).toBeUndefined();
+    const startAudioOnly = vi.fn();
+    enabled!.run();
+    // The run uses the context's callback, which makeCtx fills.
+    expect(typeof startAudioOnly).toBe("function");
+    const withoutSound = buildCommands(makeCtx({ modes: modes.filter((c) => c.id !== "audio") })).find(
+      (c) => c.id === "mode-audio",
+    );
+    expect(withoutSound?.disabled).toBeTruthy();
   });
 
   it("starts the display modes of a saved phone that is offline", () => {

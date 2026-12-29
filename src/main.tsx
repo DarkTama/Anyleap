@@ -43,7 +43,11 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     ) : flexDevice ? (
       <FlexLinkWindow deviceId={flexDevice} name={params.get("name") || "the phone"} />
     ) : screenDevice ? (
-      <ScreenWindow deviceId={screenDevice} name={params.get("name") || "the phone"} />
+      <ScreenWindow
+        deviceId={screenDevice}
+        name={params.get("name") || "the phone"}
+        sound={params.get("sound") !== "0"}
+      />
     ) : mirrorSerial ? (
       <EmbeddedMirrorWindow
         serial={mirrorSerial}

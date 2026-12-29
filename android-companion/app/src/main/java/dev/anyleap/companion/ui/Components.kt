@@ -127,6 +127,14 @@ fun ControlSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = Sw
     on, "$pcName may control this phone", onChange,
 )
 
+/** Only in a build with the phone helper (SPEC-50). */
+@Composable
+fun HearSoundSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May send this phone's sound to this PC",
+    "Lets this PC play this phone's sound on it without asking here each time. A notification shows it and has Stop.",
+    on, "$pcName may receive this phone's sound", onChange,
+)
+
 /** A card that opens another page. */
 @Composable
 fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {

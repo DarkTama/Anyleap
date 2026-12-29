@@ -177,7 +177,7 @@ describe("screen window", () => {
 
   it("asks the phone when it opens and says what to do there", async () => {
     await render();
-    expect(calls).toEqual([["screen_start", { deviceId: "abc", channel: channels[0] }]]);
+    expect(calls).toEqual([["screen_start", { deviceId: "abc", channel: channels[0], sound: true }]]);
     await state("asking");
     expect(text()).toContain("Waiting for Test Phone");
     expect(text()).toContain("Tap the notification on the phone, then agree to Android's question.");
