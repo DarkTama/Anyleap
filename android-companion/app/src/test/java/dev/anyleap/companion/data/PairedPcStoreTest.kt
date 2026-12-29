@@ -41,9 +41,11 @@ class PairedPcStoreTest {
         // A file from before the right existed.
         file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1}]""")
         assertEquals(false, PairedPcStore(file).list().single().mayManage)
+        assertEquals(false, PairedPcStore(file).list().single().mayPlaySound)
         val store = PairedPcStore(file)
-        store.upsert(store.list().single().copy(mayManage = true))
+        store.upsert(store.list().single().copy(mayManage = true, mayPlaySound = true))
         assertEquals(true, PairedPcStore(file).list().single().mayManage)
+        assertEquals(true, PairedPcStore(file).list().single().mayPlaySound)
     }
 
     @Test

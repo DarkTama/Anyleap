@@ -52,6 +52,7 @@ import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
 import uniffi.anyleap_proto.PcSharing
+import uniffi.anyleap_proto.PcSoundPlayer
 import uniffi.anyleap_proto.PcTarget
 import uniffi.anyleap_proto.PhoneLink
 import uniffi.anyleap_proto.TransferAnswer
@@ -69,8 +70,9 @@ class Link(
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
     private val history: HistoryStore,
-    /** A PC was unpaired here or removed this phone: its camera and screen sessions end. */
+    /** A PC was unpaired here or removed this phone: its camera, screen, and sound sessions end. */
     private val pcGone: (pcId: String) -> Unit,
+    private val pcSoundRevoked: (pcId: String) -> Unit = {},
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -254,6 +256,9 @@ class Link(
     override fun answerCameras(request: ULong, cameras: List<uniffi.anyleap_proto.CameraWire>) =
         phone.answerCameras(request, cameras)
 
+    override fun answerSound(request: ULong, player: PcSoundPlayer) =
+        phone.answerSound(request, player)
+
     override fun acceptFile(request: ULong, fd: Int) = phone.acceptFile(request, fd)
 
     override fun confirmFile(request: ULong, saved: Boolean) = phone.confirmFile(request, saved)
@@ -407,6 +412,14 @@ class Link(
             store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayManage = on)) }
             setPcs()
         }
+    }
+
+    /** Lets the PC play its sound on this phone (SPEC-48). Turning it off stops any active playback. */
+    suspend fun setMayPlaySound(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayPlaySound = on)) }
+        }
+        if (!on) pcSoundRevoked(pcId)
     }
 
     /**

@@ -3,6 +3,7 @@ package dev.anyleap.companion
 import android.app.Application
 import android.util.Log
 import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.SoundEvent
 import dev.anyleap.companion.data.FavouriteStore
 import dev.anyleap.companion.data.FlexNote
 import dev.anyleap.companion.data.ForwardingStore
@@ -25,6 +26,8 @@ import dev.anyleap.companion.platform.MediaServer
 import dev.anyleap.companion.platform.PcRequests
 import dev.anyleap.companion.platform.ScreenControl
 import dev.anyleap.companion.platform.ScreenNotices
+import dev.anyleap.companion.platform.SoundControl
+import dev.anyleap.companion.platform.SoundNotices
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
@@ -68,10 +71,24 @@ class CompanionApp : Application() {
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
-        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore) {
-            camera.on(SessionEvent.Ended(it))
-            screen.on(SessionEvent.Ended(it))
-        }
+        Link(
+            this,
+            identityVault,
+            pcStore,
+            unpairStore,
+            forwardingStore,
+            lazy { money },
+            lazy { transfers },
+            lazy { pcRequests },
+            lazy { mediaAccess },
+            historyStore,
+            pcGone = {
+                camera.on(SessionEvent.Ended(it))
+                screen.on(SessionEvent.Ended(it))
+                sound.on(SoundEvent.Ended(it))
+            },
+            pcSoundRevoked = { sound.on(SoundEvent.PermissionRevoked(it)) },
+        )
     }
 
     /** The one camera session of this process. */
@@ -84,11 +101,22 @@ class CompanionApp : Application() {
         ScreenControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
     }
 
+    /** The one PC sound playback session of this process (SPEC-48). */
+    val sound: SoundControl by lazy {
+        SoundControl(
+            this,
+            { link },
+            pcName = { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayPlay = { id -> pcStore.list().find { it.pcId == id }?.mayPlaySound == true },
+            persistAllow = { id -> CoroutineScope(Dispatchers.IO).launch { link.setMayPlaySound(id, true) } },
+        )
+    }
+
     /** What the user lets the PCs see of the photos. */
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
     val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
-    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }) { screen } }
+    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }) { sound } }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
     private val startedActivities = java.util.concurrent.atomic.AtomicInteger()
@@ -154,9 +182,10 @@ class CompanionApp : Application() {
         })
         // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
         runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
-        // Likewise a camera or screen question of a killed process: nobody waits for its answer.
+        // Likewise a camera, screen, or sound question of a killed process: nobody waits for its answer.
         runCatching { CameraNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelAsk() }
+        runCatching { SoundNotices(this).cancelAsk() }
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

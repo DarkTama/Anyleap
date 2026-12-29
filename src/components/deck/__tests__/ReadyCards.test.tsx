@@ -20,6 +20,18 @@ vi.mock("@/lib/tauri", () => ({
 vi.mock("@/components/phone/useAudioOnly", () => ({
   useAudioOnly: () => ({ playing: false, busy: false, toggle: vi.fn() }),
 }));
+vi.mock("@/components/phone/usePcSound", () => ({
+  usePcSound: () => ({
+    active: false,
+    state: "idle",
+    pcSpeakers: "unmuted",
+    why: null,
+    alsoPlayOnPc: false,
+    setAlsoPlayOnPc: vi.fn(),
+    busy: false,
+    toggle: vi.fn(),
+  }),
+}));
 
 describe("ReadyCards Flex support", () => {
   let root: Root;

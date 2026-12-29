@@ -15,6 +15,7 @@ class SharingTest {
         assertEquals(nothing, pc.sent())
         assertEquals(false, pc.chosen)
         assertEquals(false, pc.mayManage)
+        assertEquals(false, pc.mayPlaySound)
         assertEquals(NEW_PC_FORM, pc.form())
         assertEquals(Choices(notifications = true, money = true, photos = false), NEW_PC_FORM)
     }

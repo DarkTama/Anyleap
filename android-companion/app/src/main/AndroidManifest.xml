@@ -23,6 +23,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <!-- The screen for a PC, after the user's tap and Android's own consent (SPEC-43). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- PC sound played on the phone inside LinkService (SPEC-48). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -119,7 +121,8 @@
         <service
             android:name=".platform.LinkService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback" />
+        <receiver android:name=".platform.SoundActionReceiver" android:exported="false" />
 
         <!-- Camera for a PC (SPEC-42). None is exported: only this app's own notices reach them. -->
         <service

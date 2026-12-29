@@ -1,8 +1,9 @@
 /** One card for each thing that can start now (SPEC-44 §4). */
 import { useState, type ReactNode } from "react";
-import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Zap } from "lucide-react";
+import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
 import { useAudioOnly } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
+import { usePcSound } from "@/components/phone/usePcSound";
 import type { CardId, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
 import { screenOpen } from "@/lib/tauri";
 import { RUNNING_LABEL } from "./PhoneHeader";
@@ -15,6 +16,7 @@ const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor 
   screen: { title: "Show screen", text: "See the phone's screen. View only, you allow it on the phone.", icon: ScanEye },
   camera: { title: "Camera", text: "Use the phone as this PC's webcam.", icon: Video },
   audio: { title: "Audio only", text: "Play the phone's sound on this PC.", icon: Headphones },
+  pcSound: { title: "PC sound on this phone", text: "Play this PC's sound on the phone.", icon: Volume2 },
 };
 
 interface ReadyCardsProps {
@@ -35,6 +37,7 @@ export function ReadyCards(props: ReadyCardsProps) {
   const [error, setError] = useState<string | null>(null);
   const audio = useAudioOnly(props.adbSerial ?? "", setError);
   const flex = useFlexSupport(props.adbSerial);
+  const pcSound = usePcSound(companionId, setError);
 
   const showScreen = () => {
     setError(null);
@@ -125,6 +128,28 @@ export function ReadyCards(props: ReadyCardsProps) {
             Start Audio
           </button>
         );
+      case "pcSound":
+        return pcSound.active ? (
+          <button
+            type="button"
+            className={STOP}
+            aria-label="Stop PC sound on this phone"
+            disabled={pcSound.busy}
+            onClick={() => void pcSound.toggle()}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={look}
+            aria-label="Start PC sound on this phone"
+            disabled={pcSound.busy}
+            onClick={() => void pcSound.toggle()}
+          >
+            Start
+          </button>
+        );
     }
   };
 
@@ -158,6 +183,34 @@ export function ReadyCards(props: ReadyCardsProps) {
                 <p className="text-[11px] font-medium text-status-warning">
                   This phone does not allow apps on a second screen, which Flex needs.
                 </p>
+              )}
+              {id === "pcSound" && state !== "update" && (
+                <>
+                  <label className="flex items-center gap-2 text-[11px] text-text-muted cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pcSound.alsoPlayOnPc}
+                      onChange={(e) => pcSound.setAlsoPlayOnPc(e.target.checked)}
+                    />
+                    Also play on this PC
+                  </label>
+                  {pcSound.state === "asking" && (
+                    <p className={NOTE}>Waiting for Allow on the phone.</p>
+                  )}
+                  {pcSound.state === "lost" && (
+                    <p className={NOTE}>Connection lost. Reconnecting...</p>
+                  )}
+                  {pcSound.state === "live" &&
+                    !pcSound.alsoPlayOnPc &&
+                    pcSound.pcSpeakers === "unsupported" && (
+                      <p className="text-[11px] font-medium text-status-warning">
+                        Could not mute this PC&apos;s speakers; sound still plays on the phone.
+                      </p>
+                    )}
+                  {pcSound.state === "ended" && pcSound.why && (
+                    <p className="text-[11px] font-medium text-status-warning">{pcSound.why}</p>
+                  )}
+                </>
               )}
               {state === "update" ? (
                 <p className="text-[11px] font-medium text-status-warning">

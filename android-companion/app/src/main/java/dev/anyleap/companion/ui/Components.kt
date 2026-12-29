@@ -115,6 +115,10 @@ fun SharingSwitches(
 fun ManageSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
     SwitchRow("May manage settings", "Lets this PC change AnyLeap settings on this phone.", on, "$pcName may manage settings", onChange)
 
+@Composable
+fun PlaySoundSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
+    SwitchRow("May play sound here", "Lets this PC play its sound on this phone.", on, "$pcName may play sound here", onChange)
+
 /** A card that opens another page. */
 @Composable
 fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {

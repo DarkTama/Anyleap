@@ -4,6 +4,7 @@ use super::install;
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use super::streams::{accept_streams, StreamHook};
+use anyleap_proto::audio::{AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PC_SOUND_PROTO};
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
@@ -131,11 +132,31 @@ const REQUEST_WAIT: Duration = Duration::from_secs(30);
 pub const CAMERA_TAP_WAIT: Duration = Duration::from_secs(60);
 /// How long the user has for the tap and then Android's own question (SPEC-43).
 pub const SCREEN_TAP_WAIT: Duration = Duration::from_secs(90);
+/// How long the user has to tap Allow on the phone for PC sound (SPEC-48).
+pub const SOUND_ASK_WAIT: Duration = Duration::from_secs(60);
 /// The waits before a lost camera or screen stream is asked for again.
 pub const RETRY_SECS: [u64; 4] = [2, 5, 10, 20];
 /// How long telling the phone that the camera or the screen was stopped may hold things up.
 const VIDEO_END_WAIT: Duration = Duration::from_secs(1);
 const MAX_CAMERA_LIST: usize = 256 * 1024;
+
+/// The PC sound stream after the phone accepted. PC writes audio frames on `send`;
+/// phone keeps `send` open until Stop, then closes it cleanly.
+pub struct SoundStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
+    Failed,
+}
 
 /// The camera's or the screen's stream after the phone said yes. The video comes on `recv`; receipts go on
 /// `send`, which stays open. The permit is the stream's slot.
@@ -409,6 +430,55 @@ impl LinkServer {
         if self.speaks(device_id, since).is_ok() {
             let end = self.request(device_id, head);
             let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    /// Asks the phone to play PC sound (SPEC-48). An older Companion (`proto < 13`) is never sent one.
+    pub async fn open_sound(
+        &self,
+        device_id: &str,
+        retry: bool,
+    ) -> Result<SoundStream, SoundRefusal> {
+        self.speaks_sound(device_id)?;
+        let head = FromPc::PcSound {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            frame_ms: AUDIO_FRAME_MS,
+            retry,
+        };
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| SoundRefusal::Offline)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| SoundRefusal::Offline)?;
+        let wait = if retry { REQUEST_WAIT } else { SOUND_ASK_WAIT };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(SoundRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(SoundStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(SoundRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(SoundRefusal::Busy),
+            None if !self.is_live(device_id) => Err(SoundRefusal::Offline),
+            _ => Err(SoundRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone PC sound stopped.
+    pub async fn end_sound(&self, device_id: &str) {
+        if self.speaks_sound(device_id).is_ok() {
+            let end = self.request(device_id, FromPc::PcSoundEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    fn speaks_sound(&self, device_id: &str) -> Result<(), SoundRefusal> {
+        match self.peer_proto(device_id) {
+            None => Err(SoundRefusal::Offline),
+            Some(proto) if proto < PC_SOUND_PROTO => Err(SoundRefusal::TooOld),
+            Some(_) => Ok(()),
         }
     }
 

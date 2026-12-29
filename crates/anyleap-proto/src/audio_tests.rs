@@ -1,12 +1,15 @@
 use super::*;
-use crate::kvm::audio::PauseClock;
+use crate::transfer::tests::pair;
+use crate::transfer::{read_answer, TransferAnswer};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::time::timeout;
 
-const FRAME_MS: f64 = 5.0;
+const SIM_FRAME_MS: f64 = 5.0;
 const TICK_MS: f64 = 10.0;
 const NETWORK_MS: f64 = 2.0;
 
-/// The sending side and the network, all in artificial time.
+/// The sending side and the network, all in artificial time (SPEC-39).
 #[derive(Clone)]
 struct Scenario {
     seconds: f64,
@@ -52,7 +55,7 @@ struct Frame {
 
 impl Scenario {
     fn frames(&self) -> Vec<Frame> {
-        let step = FRAME_MS / (1.0 + self.ppm * 1e-6);
+        let step = SIM_FRAME_MS / (1.0 + self.ppm * 1e-6);
         let mut frames = Vec::new();
         let (mut t, mut seq, mut segment, mut pause) = (0.0, self.seq_start, 0, 0);
         // What the capturing side's clock is told, and what it answers.
@@ -81,7 +84,7 @@ impl Scenario {
             if t > self.seconds * 1000.0 {
                 break;
             }
-            let jump = tell(t, FRAME_MS);
+            let jump = tell(t, SIM_FRAME_MS);
             if self.seq_counts_pauses {
                 seq = seq.wrapping_add(jump);
             }
@@ -269,7 +272,6 @@ fn without_speed_control_a_clock_difference_costs_single_frames() {
     for (ppm, out) in outs {
         assert_eq!((out.buffer_gaps, out.target_max_ms), (0, 40), "{out:?}");
         assert!(out.worst_fill_off_ms <= 20, "{ppm} ppm: {out:?}");
-        // 100 ppm over two hours is 720 ms: skipped when fast, repeated when slow.
         if ppm > 0.0 {
             assert!((660..=740).contains(&out.unplayed_ms), "{out:?}");
             assert_eq!(u64::from(out.skipped) * 5, out.unplayed_ms, "{out:?}");
@@ -409,7 +411,6 @@ fn a_new_stream_at_seq_0_is_heard_at_once() {
             jb.push(seq, frame(1), t);
         }
         jb.pop(t);
-        // The bridge went off and on again, or the link came back.
         jb.clear();
         for seq in 0..8 {
             jb.push(seq, frame(9), t);
@@ -448,7 +449,6 @@ fn a_new_playback_stream_keeps_the_target() {
     jb.push(8, frame(1), ms(t, 30));
     let grown = jb.take_stats().target_ms;
     assert_eq!(grown, 80, "40 + 30 ms empty + 10");
-    // The output device changes.
     jb.clear();
     for seq in 900..916 {
         jb.push(seq, frame(2), ms(t, 500));
@@ -481,8 +481,110 @@ fn far_more_than_the_target_is_skipped_once() {
     for seq in 0..29 {
         jb.push(seq, frame(seq as u8 + 1), t);
     }
-    // 145 ms held, 105 over the target: only the newest 40 ms stay.
     assert_eq!(jb.pop(t)[0], 22);
     let stats = jb.take_stats();
     assert_eq!(stats.skipped, 21);
+}
+
+#[test]
+fn backlog_caps_at_200_ms_and_drops_oldest_frames() {
+    let mut backlog = SoundBacklog::default();
+    for seq in 0..55u32 {
+        let dropped = backlog.push(seq, frame(seq as u8));
+        assert_eq!(dropped, seq >= 40);
+    }
+    assert_eq!(backlog.len(), SOUND_BACKLOG_MAX_FRAMES);
+    assert_eq!(backlog.dropped(), 15);
+    let (first_seq, first_pcm) = backlog.pop().unwrap();
+    assert_eq!(first_seq, 15);
+    assert_eq!(first_pcm[0], 15);
+}
+
+struct TestSoundListener {
+    ended: AtomicUsize,
+    clean: AtomicBool,
+}
+
+impl TestSoundListener {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ended: AtomicUsize::new(0),
+            clean: AtomicBool::new(false),
+        })
+    }
+}
+
+struct ListenerHandle(Arc<TestSoundListener>);
+
+impl SoundListener for ListenerHandle {
+    fn on_ended(&self, clean: bool) {
+        self.0.clean.store(clean, Ordering::Release);
+        self.0.ended.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[tokio::test]
+async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
+    let p = pair().await;
+    let listener = TestSoundListener::new();
+    let player = PcSoundPlayer::new(Box::new(ListenerHandle(Arc::clone(&listener))));
+
+    let (pc_send, mut pc_recv) = p.a.open_bi().await.unwrap();
+    let (phone_send, phone_recv) = p.b.accept_bi().await.unwrap();
+
+    let server_task = tokio::spawn(serve_sound(phone_send, phone_recv, Arc::clone(&player)));
+    assert_eq!(
+        read_answer(&mut pc_recv).await,
+        Some(TransferAnswer::Bytes {
+            size: None,
+            mime: SOUND_MIME.into(),
+        })
+    );
+
+    // Push 60 frames into a capped SoundQueue before draining, simulating a stalled writer.
+    let queue = SoundQueue::default();
+    for seq in 0..60u32 {
+        queue.push(seq, frame((seq + 1) as u8));
+    }
+    assert_eq!(queue.dropped(), 20);
+    queue.close();
+    send_sound(pc_send, queue).await.unwrap();
+
+    let end = timeout(Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end, SoundEnd::Ended);
+    assert_eq!(listener.ended.load(Ordering::Acquire), 1);
+    assert!(listener.clean.load(Ordering::Acquire));
+
+    // Only the newest 40 frames (seq 20..60) arrived, so playback starts at 21, not 1.
+    let chunk = player.pop_chunk(1);
+    assert_eq!(chunk[0], 21);
+}
+
+#[tokio::test]
+async fn phone_stop_closes_stream_cleanly_while_silent() {
+    let p = pair().await;
+    let listener = TestSoundListener::new();
+    let player = PcSoundPlayer::new(Box::new(ListenerHandle(Arc::clone(&listener))));
+
+    let (_pc_send, mut pc_recv) = p.a.open_bi().await.unwrap();
+    let (phone_send, phone_recv) = p.b.accept_bi().await.unwrap();
+
+    let server_task = tokio::spawn(serve_sound(phone_send, phone_recv, Arc::clone(&player)));
+    assert!(matches!(
+        read_answer(&mut pc_recv).await,
+        Some(TransferAnswer::Bytes { .. })
+    ));
+
+    player.stop();
+    let end = timeout(Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end, SoundEnd::Stopped);
+    // PC observes clean EOF on its RecvStream rather than a connection reset error.
+    let mut buf = [0u8; 8];
+    assert_eq!(pc_recv.read(&mut buf).await.unwrap(), None);
 }

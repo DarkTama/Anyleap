@@ -25,6 +25,8 @@ import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.MainActivity
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.SoundEvent
+import dev.anyleap.companion.data.SoundState
 import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.dumpLine
 import dev.anyleap.companion.data.linkSummary
@@ -57,6 +59,7 @@ class LinkService : Service() {
     private val app get() = application as CompanionApp
     private lateinit var bleKeepAlive: BleKeepAlive
     private val collector by lazy { OverviewCollector(this) }
+    @Volatile private var lastSummary: String = linkSummary(emptyList(), emptyMap())
 
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -131,7 +134,39 @@ class LinkService : Service() {
                 Triple(pcs.size, onlineCount, ongoingText(linkText(pcs, states, signals.presence, unpairs), unreadable))
             }.distinctUntilChanged().collect { (pcCount, onlineCount, summary) ->
                 Log.i(TAG, "linkState pcs=$pcCount online=$onlineCount")
+                lastSummary = summary
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(summary))
+            }
+        }
+        scope.launch {
+            val nm = getSystemService(NotificationManager::class.java)
+            val soundNotices = SoundNotices(this@LinkService)
+            app.sound.state.collect { st ->
+                val active = st is SoundState.Playing || st is SoundState.Waiting
+                if (active) {
+                    val pcId = if (st is SoundState.Playing) st.pcId else (st as SoundState.Waiting).pcId
+                    val pcName = app.sound.name(pcId)
+                    val paused = st is SoundState.Playing && st.pausedByCall
+                    nm.notify(SOUND_USE_ID, soundNotices.inUse(pcName, st is SoundState.Waiting, paused))
+                    runCatching {
+                        ServiceCompat.startForeground(
+                            this@LinkService,
+                            NOTIFICATION_ID,
+                            notification(lastSummary),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                        )
+                    }
+                } else {
+                    nm.cancel(SOUND_USE_ID)
+                    runCatching {
+                        ServiceCompat.startForeground(
+                            this@LinkService,
+                            NOTIFICATION_ID,
+                            notification(lastSummary),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                        )
+                    }
+                }
             }
         }
     }
@@ -217,9 +252,10 @@ class LinkService : Service() {
         unregisterReceiver(screenOn)
         unregisterReceiver(changes)
         warn(false)
-        // No link, no camera and no screen.
+        // No link, no camera, no screen, and no PC sound.
         app.camera.on(SessionEvent.Ended(null))
         app.screen.on(SessionEvent.Ended(null))
+        app.sound.on(SoundEvent.Ended(null))
         scope.cancel()
         super.onDestroy()
     }

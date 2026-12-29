@@ -13,6 +13,7 @@ import type {
   MdnsService,
   OpenAppResult,
   MirrorRect,
+  PcSoundState,
   ReconnectResult,
   ReconnectTarget,
   SessionExited,
@@ -598,3 +599,18 @@ export const screenTaken = (deviceId: string, pts: number) =>
   invoke<void>("screen_taken", { deviceId, pts });
 
 export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });
+
+// SPEC-48: PC sound on the phone over the Companion.
+export const pcSoundStart = (deviceId: string, alsoPlayOnPc: boolean) =>
+  invoke<void>("pc_sound_start", { deviceId, alsoPlayOnPc });
+
+export const pcSoundStop = (deviceId: string) => invoke<void>("pc_sound_stop", { deviceId });
+
+export const pcSoundSetAlsoPlayOnPc = (deviceId: string, alsoPlay: boolean) =>
+  invoke<void>("pc_sound_set_also_play_on_pc", { deviceId, alsoPlay });
+
+export const pcSoundState = (deviceId: string) =>
+  invoke<PcSoundState>("pc_sound_state", { deviceId });
+
+export const onPcSoundState = (cb: (s: PcSoundState) => void) =>
+  listen<PcSoundState>("pc-sound-state", (e) => cb(e.payload));

@@ -1672,6 +1672,13 @@ async fn ensure_phone_upload_dir_on_device(app: &AppHandle, serial: &str, dir: &
     }
 }
 
+pub fn check_mirror_vs_pc_sound(no_audio: bool, pc_sound_active: bool) -> Result<(), &'static str> {
+    if !no_audio && pc_sound_active {
+        return Err("Stop PC sound on this phone first before starting Mirror with sound.");
+    }
+    Ok(())
+}
+
 /// Launch scrcpy for a device and track the session.
 #[tauri::command]
 pub async fn start_mirror(
@@ -1682,6 +1689,11 @@ pub async fn start_mirror(
     secure_detection: Option<bool>,
     preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    check_mirror_vs_pc_sound(
+        settings.no_audio,
+        crate::phone_link::sound::is_pc_sound_active_for_serial(&app, &serial),
+    )
+    .map_err(str::to_string)?;
     let app_state = app.state::<AppState>();
     app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
     app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
