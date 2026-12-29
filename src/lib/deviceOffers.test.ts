@@ -12,6 +12,7 @@ const companion: CompanionInfo = {
   linkQuestion: null,
   camera: true,
   screen: true,
+  pcSound: true,
 };
 
 const onAdb: DeviceInfo = {
@@ -56,7 +57,7 @@ const ADB_ALL = ["mirror:start", "flex:start", "hifi:start", "camera:start", "au
 describe("what is offered (SPEC-44 §4)", () => {
   it("debugging with the Companion: everything, nothing missing", () => {
     const o = offers({ device: { ...onAdb, companion } });
-    expect(ids(o)).toEqual(ADB_ALL);
+    expect(ids(o)).toEqual([...ADB_ALL, "pcSound:start"]);
     expect(o.missing).toBeNull();
     expect([o.companion, o.debugging, o.openPhone]).toEqual(["connected", "Wireless", true]);
   });
@@ -68,15 +69,15 @@ describe("what is offered (SPEC-44 §4)", () => {
     expect([o.companion, o.openPhone]).toEqual(["none", true]);
   });
 
-  it("Companion only: Show screen and Camera, debugging is missing", () => {
+  it("Companion only: Show screen, Camera and PC sound on this phone, debugging is missing", () => {
     const o = offers({ device: overLink });
-    expect(ids(o)).toEqual(["screen:start", "camera:start"]);
+    expect(ids(o)).toEqual(["screen:start", "camera:start", "pcSound:start"]);
     expect(o.missing).toBe("debugging");
     expect([o.debugging, o.openPhone]).toEqual(["Not connected", true]);
   });
 
   it("no path: nothing to start, Try now", () => {
-    const o = offers({ device: link({ connected: false, camera: false, screen: false }) });
+    const o = offers({ device: link({ connected: false, camera: false, screen: false, pcSound: false }) });
     expect(o.ready).toEqual([]);
     expect(o.missing).toBe("try");
     expect([o.companion, o.openPhone]).toEqual(["offline", false]);
@@ -89,8 +90,8 @@ describe("what is offered (SPEC-44 §4)", () => {
   });
 
   it("an older Companion gets an update card without a start", () => {
-    const o = offers({ device: link({ camera: false, screen: false }) });
-    expect(ids(o)).toEqual(["screen:update", "camera:update"]);
+    const o = offers({ device: link({ camera: false, screen: false, pcSound: false }) });
+    expect(ids(o)).toEqual(["screen:update", "camera:update", "pcSound:update"]);
   });
 
   it("an older Companion does not take the camera away from debugging", () => {
@@ -116,12 +117,13 @@ describe("what is offered (SPEC-44 §4)", () => {
       "mirror:running",
       "screen:start",
       "camera:running",
+      "pcSound:start",
     ]);
   });
 
   it("offers no view-only screen and no debugging row while the link question is open", () => {
     const o = offers({ device: link({ linkQuestion: { hwSerial: "HW2", model: "B" } }) });
-    expect(ids(o)).toEqual(["camera:start"]);
+    expect(ids(o)).toEqual(["camera:start", "pcSound:start"]);
     expect(o.missing).toBeNull();
   });
 
@@ -191,17 +193,22 @@ describe("a saved wireless phone adb does not reach (SPEC-44 §4)", () => {
     expect(ids(offers({ device: overLink, saved: savedPhone }))).toEqual([
       "screen:start",
       "camera:start",
+      "pcSound:start",
       ...CONNECT,
     ]);
   });
 
   it("not for a phone without a known address", () => {
     expect(ids(offers({ saved: { ...savedPhone, host: "", port: 0 } }))).toEqual([]);
-    expect(ids(offers({ device: overLink }))).toEqual(["screen:start", "camera:start"]);
+    expect(ids(offers({ device: overLink }))).toEqual(["screen:start", "camera:start", "pcSound:start"]);
   });
 
   it("not while the phone says Wireless debugging is off", () => {
     const off = link({ debug: { wifi_enabled: false } as CompanionInfo["debug"] });
-    expect(ids(offers({ device: off, saved: savedPhone }))).toEqual(["screen:start", "camera:start"]);
+    expect(ids(offers({ device: off, saved: savedPhone }))).toEqual([
+      "screen:start",
+      "camera:start",
+      "pcSound:start",
+    ]);
   });
 });

@@ -110,6 +110,8 @@ pub struct CompanionInfo {
     pub camera: bool,
     /// Connected, and its Companion can show the screen (SPEC-43).
     pub screen: bool,
+    /// Connected, and its Companion can play PC sound (SPEC-48).
+    pub pc_sound: bool,
     /// What the phone lets this PC have. `None`: offline, or it has not said.
     pub rules: Option<DataRulesWire>,
 }

@@ -37,6 +37,7 @@ const companion: CompanionInfo = {
   linkQuestion: null,
   camera: true,
   screen: true,
+  pcSound: true,
 };
 const USB: DeviceInfo = {
   serial: "USB1",
@@ -130,7 +131,14 @@ const cards = () =>
 describe("the four states", () => {
   it("both paths", async () => {
     await page({ devices: [{ ...USB, companion }] });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity", "Camera", "Audio only"]);
+    expect(cards()).toEqual([
+      "Mirror",
+      "Flex",
+      "High fidelity",
+      "Camera",
+      "Audio only",
+      "PC sound on this phone",
+    ]);
     expect(region("Companion")!.textContent).toContain("Connected");
     expect(region("Companion")!.textContent).toContain("5 ms · Good");
     expect(region("Debugging")!.textContent).toContain("USB");
@@ -156,13 +164,34 @@ describe("the four states", () => {
   });
 
   it("Companion only", async () => {
+    answers.pc_sound_state = {
+      deviceId: "abc",
+      state: "idle",
+      alsoPlayOnPc: false,
+      pcSpeakers: "unmuted",
+      why: null,
+    };
+    answers.pc_sound_start = null;
     await page({ devices: [overLink()] });
-    expect(cards()).toEqual(["Show screen", "Camera"]);
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone"]);
     expect(main().textContent).toContain("Needs debugging");
     expect(main().textContent).toContain("Mirror with control, Flex, High fidelity, Audio only");
     expect(main().textContent).not.toContain("companion-abc");
     await press("Show screen");
     expect(calls).toContainEqual(["screen_open", { deviceId: "abc" }]);
+    await press("Start PC sound on this phone");
+    expect(calls).toContainEqual([
+      "pc_sound_start",
+      { deviceId: "abc", alsoPlayOnPc: false },
+    ]);
+    await act(async () => {
+      main().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    await press("Start PC sound on this phone");
+    expect(calls).toContainEqual([
+      "pc_sound_start",
+      { deviceId: "abc", alsoPlayOnPc: true },
+    ]);
     await press("Show how");
     expect(main().textContent).toContain("Developer options");
     expect(onOpenPair).not.toHaveBeenCalled();
@@ -182,7 +211,14 @@ describe("the four states", () => {
     };
     for (const selectedSerial of [address, "companion-abc", "HW1"]) {
       await page({ devices: [dead, overLink()], savedDevices: [savedPhone], selectedSerial });
-      expect(cards(), selectedSerial).toEqual(["Show screen", "Camera", "Mirror", "Flex", "High fidelity"]);
+      expect(cards(), selectedSerial).toEqual([
+        "Show screen",
+        "Camera",
+        "PC sound on this phone",
+        "Mirror",
+        "Flex",
+        "High fidelity",
+      ]);
       expect(region("Companion")!.textContent).toContain("Connected");
     }
   });
@@ -235,7 +271,7 @@ describe("questions and warnings", () => {
     answers.phone_link_answer = null;
     await page({ devices: [overLink({ linkQuestion: { hwSerial: "HW2", model: "Model B" } })] });
     expect(main().textContent).toContain("Is Test Phone the same phone as Model B?");
-    expect(cards()).toEqual(["Camera"]);
+    expect(cards()).toEqual(["Camera", "PC sound on this phone"]);
     expect(main().textContent).not.toContain("Needs debugging");
     await press("Same phone");
     expect(calls).toContainEqual([
@@ -259,9 +295,9 @@ describe("questions and warnings", () => {
     expect(onOpenPair).toHaveBeenCalled();
   });
 
-  it("asks for a newer Companion instead of starting screen and camera", async () => {
-    await page({ devices: [overLink({ camera: false, screen: false })] });
-    expect(cards()).toEqual(["Show screen", "Camera"]);
+  it("asks for a newer Companion instead of starting screen, camera, and PC sound", async () => {
+    await page({ devices: [overLink({ camera: false, screen: false, pcSound: false })] });
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone"]);
     expect(region("Ready to use")!.querySelectorAll("button")).toHaveLength(0);
     expect(region("Ready to use")!.textContent).toContain("Update the Companion on the phone");
   });

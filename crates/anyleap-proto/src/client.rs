@@ -1,5 +1,6 @@
 //! The phone side of the link (runs inside the Companion through UniFFI).
 
+use crate::audio::{serve_sound, PcSoundPlayer, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE};
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
@@ -1057,6 +1058,9 @@ enum Reply {
     Confirm {
         saved: bool,
     },
+    Sound {
+        player: Arc<PcSoundPlayer>,
+    },
 }
 
 /// The transfers in flight: the ones the phone started (to cancel) and the requests of PCs
@@ -1227,6 +1231,20 @@ impl Dialer {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
             return;
         }
+        if matches!(
+            &head,
+            FromPc::PcSound {
+                sample_rate,
+                channels,
+                frame_ms,
+                ..
+            } if *sample_rate != AUDIO_SAMPLE_RATE
+                || *channels != AUDIO_CHANNELS
+                || *frame_ms != AUDIO_FRAME_MS
+        ) {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         self.transfers.requests.lock().unwrap().insert(request, tx);
@@ -1250,6 +1268,7 @@ impl Dialer {
         };
         let media = is_media(&head);
         let video = matches!(head, FromPc::Camera { .. } | FromPc::Screen { .. });
+        let sound = matches!(head, FromPc::PcSound { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1296,6 +1315,9 @@ impl Dialer {
             // The app's pipe: framed pictures until the camera or the screen stops.
             Some(Reply::File { file, .. }) if video => {
                 video::serve_video(send, recv, file).await;
+            }
+            Some(Reply::Sound { player }) if sound => {
+                serve_sound(send, recv, player).await;
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
@@ -1840,6 +1862,11 @@ impl PhoneLink {
         // Strings, numbers and booleans: this cannot fail.
         let bytes = serde_json::to_vec(&cap_cameras(cameras)).unwrap_or_default();
         self.answer_bytes(request, bytes, "application/json".into());
+    }
+
+    /// Answer `FromPc::PcSound`: streams incoming PCM frames into `player`.
+    pub fn answer_sound(&self, request: u64, player: Arc<PcSoundPlayer>) {
+        self.dialer.reply(request, Reply::Sound { player });
     }
 
     /// Refuse or end a request: `NotAllowed`, `Gone`, `Unchanged`, `NoSpace` or `Failed`.

@@ -49,6 +49,8 @@ export interface CompanionInfo {
   camera?: boolean;
   /** Connected, and it can show the screen (SPEC-43). */
   screen?: boolean;
+  /** Connected, and it can play PC sound (SPEC-48). */
+  pcSound?: boolean;
   /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
   /** What the phone lets this PC have; absent while offline or not yet said. */
@@ -231,6 +233,14 @@ export type DeviceNicknames = Record<string, string>;
 export interface BatteryInfo {
   level: number | null;
   charging: boolean;
+}
+
+export interface PcSoundState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  alsoPlayOnPc: boolean;
+  pcSpeakers: "muted" | "unmuted" | "unsupported";
+  why: string | null;
 }
 
 export interface CameraDeviceOption {

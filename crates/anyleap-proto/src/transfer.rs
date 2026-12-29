@@ -107,6 +107,15 @@ pub enum FromPc {
         retry: bool,
     },
     ScreenEnd {},
+    /// PC sound played on the phone (protocol `PC_SOUND_PROTO`).
+    PcSound {
+        sample_rate: u32,
+        channels: u16,
+        frame_ms: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
+    PcSoundEnd {},
 }
 
 /// The answer frame: after a push it ends the transfer; before bytes it announces them.
@@ -1455,6 +1464,13 @@ pub(crate) mod tests {
                 retry: true,
             },
             FromPc::ScreenEnd {},
+            FromPc::PcSound {
+                sample_rate: 48_000,
+                channels: 2,
+                frame_ms: 5,
+                retry: true,
+            },
+            FromPc::PcSoundEnd {},
         ] {
             let (mut send, mut recv) = p.client.open_bi().await.unwrap();
             write_frame(&mut send, &head).await.unwrap();

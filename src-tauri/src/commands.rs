@@ -1276,6 +1276,12 @@ pub(crate) fn spawn_session_inner<'a>(
     flex_home: Option<AnyFlexPlan>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
+        check_session_args_vs_pc_sound(
+            mode,
+            &args,
+            window.preset.conflict_label(),
+            crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+        )?;
         if destroy_mirror_window {
             crate::embed::remove_embedded_scrcpy_hwnd(&serial);
             let mirror_label = mirror_label_for_serial(&serial);
@@ -1573,14 +1579,17 @@ pub(crate) fn spawn_session_inner<'a>(
                             .await
                             {
                                 drop(_retry_guard);
-                                let err_lines =
-                                    vec![crate::state::strip_notification_text_from_stderr_line(
-                                        &err,
-                                    )];
+                                let clean_err =
+                                    crate::state::strip_notification_text_from_stderr_line(&err);
+                                let last_error = if clean_err.is_empty() {
+                                    UNEXPECTED_EXIT_BANNER.to_string()
+                                } else {
+                                    clean_err.clone()
+                                };
                                 let tech = format_scrcpy_technical_log(
                                     payload.code,
                                     payload.signal,
-                                    &err_lines,
+                                    &[clean_err],
                                     Some(&err),
                                 );
                                 let _ = app2.emit(
@@ -1590,7 +1599,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                         serial: serial2.clone(),
                                         code: payload.code,
                                         signal: payload.signal,
-                                        last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                                        last_error,
                                         stderr: tech,
                                     },
                                 );
@@ -1672,6 +1681,34 @@ async fn ensure_phone_upload_dir_on_device(app: &AppHandle, serial: &str, dir: &
     }
 }
 
+pub fn check_mirror_vs_pc_sound(
+    no_audio: bool,
+    pc_sound_active: bool,
+    label: &str,
+) -> Result<(), String> {
+    if !no_audio && pc_sound_active {
+        return Err(format!(
+            "Stop PC sound on this phone first before starting {label} with sound."
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_session_args_vs_pc_sound(
+    mode: &str,
+    args: &[String],
+    label: &str,
+    pc_sound_active: bool,
+) -> Result<(), String> {
+    if mode == "camera" {
+        return Ok(());
+    }
+    let no_audio = args
+        .iter()
+        .any(|a| a == "--no-audio" || a == "--no-audio-playback");
+    check_mirror_vs_pc_sound(no_audio, pc_sound_active, label)
+}
+
 /// Launch scrcpy for a device and track the session.
 #[tauri::command]
 pub async fn start_mirror(
@@ -1682,6 +1719,12 @@ pub async fn start_mirror(
     secure_detection: Option<bool>,
     preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    let preset_kind = Preset::of(preset.as_deref(), settings.flex_display);
+    check_mirror_vs_pc_sound(
+        settings.no_audio,
+        crate::phone_link::sound::is_pc_sound_active_for_serial(&app, &serial),
+        preset_kind.conflict_label(),
+    )?;
     let app_state = app.state::<AppState>();
     app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
     app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
@@ -2253,6 +2296,33 @@ where
         let _ = wake_phone_default_display(app, serial).await;
     }
 
+    if crate::phone_link::sound::is_pc_sound_active_for_serial(app, serial) {
+        let conflict = {
+            let state = app.state::<AppState>();
+            let map = state.sessions.lock().map_err(crate::state::poison_error)?;
+            let target = if let Some(sid) = expected_session_id {
+                map.get(sid).filter(|s| s.serial == serial)
+            } else {
+                crate::session_windows::default_session(
+                    map.iter()
+                        .filter(|(_, s)| s.serial == serial)
+                        .map(|(k, s)| (k.clone(), s.mode.as_str(), s.window, s.started_at)),
+                )
+                .and_then(|id| map.get(&id))
+            };
+            target.map(|s| {
+                (
+                    s.mode.clone(),
+                    s.args.clone(),
+                    s.window.preset.conflict_label(),
+                )
+            })
+        };
+        if let Some((mode, args, label)) = conflict {
+            check_session_args_vs_pc_sound(&mode, &args, label, true)?;
+        }
+    }
+
     let ended = {
         let state = app.state::<AppState>();
         state.begin_in_place_restart(serial, expected_session_id, pred)?
@@ -2318,6 +2388,11 @@ where
         Ok(info) => Ok(info),
         Err(err) => {
             let clean_err = crate::state::strip_notification_text_from_stderr_line(&err);
+            let last_error = if clean_err.is_empty() {
+                UNEXPECTED_EXIT_BANNER.to_string()
+            } else {
+                clean_err.clone()
+            };
             crate::kvm::debug_log::note(|| {
                 format!("SCRCPY_RESTART_FAILED serial={serial} id={old_id} reason={reason} err={clean_err}")
             });
@@ -2330,7 +2405,7 @@ where
                     serial: serial.to_string(),
                     code: None,
                     signal: None,
-                    last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                    last_error,
                     stderr: tech,
                 },
             );
@@ -5760,6 +5835,12 @@ pub(crate) async fn spawn_app_window(
     settings.embedded = false;
     let device_label = query_device_model(app, &serial).await;
     let args = build_app_window_args(&serial, &settings, package, &device_label);
+    check_session_args_vs_pc_sound(
+        "display",
+        &args,
+        window.preset.conflict_label(),
+        crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+    )?;
     if !args
         .iter()
         .any(|a| a == "--no-audio" || a == "--no-audio-playback")

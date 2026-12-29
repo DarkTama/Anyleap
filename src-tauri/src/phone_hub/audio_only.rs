@@ -35,6 +35,13 @@ pub fn can_start_audio_only(
     Ok(())
 }
 
+pub fn check_not_pc_sound_active(pc_sound_active: bool) -> Result<(), &'static str> {
+    if pc_sound_active {
+        return Err("Stop PC sound on this phone first before starting Audio only.");
+    }
+    Ok(())
+}
+
 pub fn build_audio_only_args(serial: &str) -> Vec<String> {
     let buffer_ms =
         crate::commands::resolve_audio_buffer_ms(serial, crate::commands::AudioBufferSetting::Auto);
@@ -127,6 +134,10 @@ pub async fn phone_audio_start(
     };
 
     can_start_audio_only(mirror_audio_active, already_playing).map_err(|e| e.to_string())?;
+    check_not_pc_sound_active(crate::phone_link::sound::is_pc_sound_active_for_serial(
+        &app, &serial,
+    ))
+    .map_err(|e| e.to_string())?;
     if already_playing {
         let _ = app.emit(
             "phone-audio-state",
@@ -241,9 +252,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_only_refused_when_mirror_audio_active() {
+    fn audio_only_refused_when_mirror_audio_or_pc_sound_active() {
         assert!(can_start_audio_only(true, false).is_err());
         assert!(can_start_audio_only(true, true).is_err());
+        assert!(check_not_pc_sound_active(true)
+            .unwrap_err()
+            .contains("PC sound on this phone"));
+        assert!(check_not_pc_sound_active(false).is_ok());
     }
 
     #[test]

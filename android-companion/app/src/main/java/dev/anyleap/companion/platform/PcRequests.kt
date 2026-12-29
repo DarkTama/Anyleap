@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import uniffi.anyleap_proto.CameraWire
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.MediaItemWire
+import uniffi.anyleap_proto.PcSoundPlayer
 import uniffi.anyleap_proto.TransferAnswer
 
 /** What the link offers to answer a PC's request. */
@@ -28,6 +29,7 @@ interface RequestPort {
     fun answerList(request: ULong, version: String, items: List<MediaItemWire>)
     fun answerNot(request: ULong, why: TransferAnswer)
     fun answerCameras(request: ULong, cameras: List<CameraWire>)
+    fun answerSound(request: ULong, player: PcSoundPlayer)
     fun acceptFile(request: ULong, fd: Int)
     fun confirmFile(request: ULong, saved: Boolean)
 }
@@ -46,6 +48,7 @@ class PcRequests(
     private val launcherApp: (String) -> Boolean,
     private val camera: () -> CameraControl,
     private val screen: () -> ScreenControl,
+    private val sound: () -> SoundControl,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
@@ -69,6 +72,10 @@ class PcRequests(
         }
         if (what is FromPc.Screen) {
             screen().asked(pcId, request, what.want, what.retry)
+            return
+        }
+        if (what is FromPc.PcSound) {
+            sound().asked(pcId, request, what.retry)
             return
         }
         if (what is FromPc.File) fileRequests += request
@@ -110,8 +117,12 @@ class PcRequests(
             screen().on(SessionEvent.Ended(pcId))
             Reply.Not(TransferAnswer.Saved)
         }
+        is FromPc.PcSoundEnd -> {
+            sound().on(dev.anyleap.companion.data.SoundEvent.Ended(pcId))
+            Reply.Not(TransferAnswer.Saved)
+        }
         // Handed over in [handle].
-        is FromPc.Camera, is FromPc.Screen -> Reply.Not(TransferAnswer.Failed)
+        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound -> Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -154,6 +165,7 @@ class PcRequests(
     fun gone(request: ULong) {
         camera().on(SessionEvent.Gone(request))
         screen().on(SessionEvent.Gone(request))
+        sound().on(dev.anyleap.companion.data.SoundEvent.Gone(request))
         jobs.remove(request)?.cancel()
         if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }
     }

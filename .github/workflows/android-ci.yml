@@ -78,7 +78,7 @@ jobs:
               onMoneySince onSetMoneySources onCorrectMoney onAddMoney addOlder sendMoneyBatch setMoneyConfig \
               sendFile sendText cancelTransfer answerFile answerBytes answerList answerNot acceptFile confirmFile \
               setMediaAccess canTransfer onAddress onNote onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
-              TransferState MediaItemWire MediaMode answerCameras CameraWant CameraWire ScreenWant \
+              TransferState MediaItemWire MediaMode answerSound PcSoundPlayer SoundListener answerCameras CameraWant CameraWire ScreenWant \
               adbCertificate adbPair adbAnswers adbStartHelper adbRefreshKey ShellCheck AdbException \
               ingest toBytes since summary rows categories correct config setConfig setSources LEFT_OUT; do
             grep -rq "$name" target/kotlin || { echo "missing Kotlin export: $name"; exit 1; }

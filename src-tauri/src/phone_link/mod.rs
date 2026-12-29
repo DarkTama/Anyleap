@@ -21,6 +21,9 @@ pub mod screen;
 mod screen_tests;
 pub mod server;
 pub mod settings;
+pub mod sound;
+#[cfg(test)]
+mod sound_tests;
 pub mod store;
 pub mod streams;
 #[cfg(test)]
@@ -37,6 +40,7 @@ use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
 use crate::phone_hub::feed::PhoneOverviewEvent;
 use crate::phone_hub::overview::PhoneOverview;
+use anyleap_proto::audio::PC_SOUND_PROTO;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
 use anyleap_proto::dnd::DndWire;
@@ -710,6 +714,7 @@ impl PhoneLink {
                         link_question: live.questions.get(&phone.device_id).cloned(),
                         camera: connected && speaks(&phone.device_id, CAMERA_PROTO),
                         screen: connected && speaks(&phone.device_id, SCREEN_PROTO),
+                        pc_sound: connected && speaks(&phone.device_id, PC_SOUND_PROTO),
                         rules: state.and_then(|s| s.rules),
                     },
                     record: phone,

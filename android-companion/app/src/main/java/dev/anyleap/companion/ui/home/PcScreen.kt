@@ -48,6 +48,7 @@ import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.ManageSwitch
 import dev.anyleap.companion.ui.Muted
+import dev.anyleap.companion.ui.PlaySoundSwitch
 import dev.anyleap.companion.ui.SharingSwitches
 import dev.anyleap.companion.ui.photos.PhotosModel
 import dev.anyleap.companion.ui.theme.InkGold
@@ -124,7 +125,10 @@ fun PcScreen(
                 )
             }
             Heading("Allowed")
-            InkCard { ManageSwitch(pc.name, pc.mayManage) { on -> scope.launch { link.setMayManage(pc.pcId, on) } } }
+            InkCard {
+                ManageSwitch(pc.name, pc.mayManage) { on -> scope.launch { link.setMayManage(pc.pcId, on) } }
+                PlaySoundSwitch(pc.name, pc.mayPlaySound) { on -> scope.launch { link.setMayPlaySound(pc.pcId, on) } }
+            }
             OutlinedButton({ unpairing = true }, Modifier.fillMaxWidth().padding(bottom = 16.dp).heightIn(min = 48.dp)) {
                 Text("Unpair", color = rgb(InkGold.DANGER))
             }

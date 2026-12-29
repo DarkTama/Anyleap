@@ -9,9 +9,9 @@ import {
 import type { MirrorMode } from "./modeSettings";
 import type { DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
-export type CardId = "mirror" | "flex" | "hifi" | "screen" | "camera" | "audio";
-/** What can be running. The view-only screen is not: it has a window of its own. */
-export type Running = Exclude<CardId, "screen">;
+export type CardId = "mirror" | "flex" | "hifi" | "screen" | "camera" | "audio" | "pcSound";
+/** What can be running. The view-only screen and PC sound have their own controls. */
+export type Running = Exclude<CardId, "screen" | "pcSound">;
 
 export interface PhoneEntry {
   device: DeviceInfo | null;
@@ -33,7 +33,7 @@ export interface PhoneOffers {
   neverPaired: boolean;
 }
 
-const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio"];
+const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio", "pcSound"];
 
 export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffers {
   const adb = phonePath(device) === "adb";
@@ -44,11 +44,14 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
 
   const cards = new Map<CardId, CardState>();
   if (adb) {
-    for (const id of ORDER) if (id !== "screen") cards.set(id, "start");
+    for (const id of ORDER) if (id !== "screen" && id !== "pcSound") cards.set(id, "start");
   } else if (link) {
     // While the question is open adb may well reach the phone: no second mirror then.
     if (!asked) cards.set("screen", companion!.screen ? "start" : "update");
     cards.set("camera", companion!.camera ? "start" : "update");
+  }
+  if (link) {
+    cards.set("pcSound", companion!.pcSound ? "start" : "update");
   }
   // A reconnect can only work with a known address, and with debugging not off.
   if (!adb && saved?.host && saved.port && !asked && !debugOff) {

@@ -20,6 +20,20 @@ vi.mock("@/lib/tauri", () => ({
 vi.mock("@/components/phone/useAudioOnly", () => ({
   useAudioOnly: () => ({ playing: false, busy: false, toggle: vi.fn() }),
 }));
+const mockPcSound = {
+  active: false,
+  state: "idle",
+  pcSpeakers: "unmuted",
+  why: null as string | null,
+  alsoPlayOnPc: false,
+  setAlsoPlayOnPc: vi.fn(),
+  busy: false,
+  toggle: vi.fn(),
+};
+
+vi.mock("@/components/phone/usePcSound", () => ({
+  usePcSound: () => mockPcSound,
+}));
 
 describe("ReadyCards Flex support", () => {
   let root: Root;
@@ -30,6 +44,10 @@ describe("ReadyCards Flex support", () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     mockFlex.mockReset();
     onStart.mockReset();
+    mockPcSound.active = false;
+    mockPcSound.state = "idle";
+    mockPcSound.pcSpeakers = "unmuted";
+    mockPcSound.why = null;
     box = document.createElement("div");
     document.body.appendChild(box);
     root = createRoot(box);
@@ -87,5 +105,58 @@ describe("ReadyCards Flex support", () => {
     await show();
     await act(async () => flexHome!({ payload: { sessionId: "s", state: "ready" } }));
     expect(box.textContent).not.toContain("Not tried yet");
+  });
+});
+
+describe("ReadyCards PC sound notices", () => {
+  let root: Root;
+  let box: HTMLDivElement;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    box = document.createElement("div");
+    document.body.appendChild(box);
+    root = createRoot(box);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    box.remove();
+  });
+
+  const showPcSound = async (why: string) => {
+    mockPcSound.state = "ended";
+    mockPcSound.why = why;
+    await act(async () => {
+      root.render(
+        <ReadyCards
+          offers={{ adb: false, ready: [{ id: "pcSound", state: "ready" }], missing: [] } as never}
+          running={[]}
+          adbSerial={null}
+          openPanel={null}
+          busy={false}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onPanel={vi.fn()}
+        />,
+      );
+    });
+  };
+
+  it("renders normal phone stop as a muted note, not a warning", async () => {
+    await showPcSound("Stopped on the phone.");
+    const note = Array.from(box.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("Stopped on the phone."),
+    );
+    expect(note).not.toBeUndefined();
+    expect(note!.className).not.toContain("text-status-warning");
+  });
+
+  it("keeps text-status-warning for error reasons", async () => {
+    await showPcSound("The connection to the phone was lost.");
+    const warn = Array.from(box.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("connection to the phone was lost"),
+    );
+    expect(warn).not.toBeUndefined();
+    expect(warn!.className).toContain("text-status-warning");
   });
 });

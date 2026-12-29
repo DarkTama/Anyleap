@@ -206,12 +206,14 @@ async fn serve_one(conn: quinn::Connection, stand: Arc<Stand>, (send, mut recv):
             let act = stand.script.lock().unwrap().acts.get(&package).cloned();
             reply(send, recv, act, &stand).await;
         }
-        // The camera is no part of these tests.
+        // The camera, screen and PC sound are no part of these tests.
         FromPc::Cameras {}
         | FromPc::Camera { .. }
         | FromPc::CameraEnd {}
         | FromPc::Screen { .. }
-        | FromPc::ScreenEnd {} => {}
+        | FromPc::ScreenEnd {}
+        | FromPc::PcSound { .. }
+        | FromPc::PcSoundEnd {} => {}
         FromPc::File { .. } => {
             answer_only(send, recv, TransferAnswer::NotAllowed).await;
         }
