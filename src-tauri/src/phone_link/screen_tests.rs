@@ -811,7 +811,7 @@ async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
         next(&mut rx).await,
         Out::State("asking".into(), Some("control".into()))
     );
-    let (head, send, recv) = asked(&mut phone).await;
+    let (head, send, recv) = asked(&phone).await;
     assert_eq!(
         head,
         FromPc::Flex {
@@ -839,7 +839,7 @@ async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
     screens.stop(&label);
     // What waits for this Flex must not take it for one that runs.
     assert!(matches!(*flex.shown.borrow(), FlexShown::Ended(_)));
-    let (head, mut send, _recv) = asked(&mut phone).await;
+    let (head, mut send, _recv) = asked(&phone).await;
     assert_eq!(head, FromPc::FlexEnd { session: 7 });
     answer(&mut send, TransferAnswer::Saved).await;
     // A new window starts with no Flex to take for its own.
