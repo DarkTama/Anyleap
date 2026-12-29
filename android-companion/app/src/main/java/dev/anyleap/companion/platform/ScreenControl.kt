@@ -337,7 +337,7 @@ class ScreenControl(
         // Switched off between the request and this opening.
         if (ask.control && pc != null && !mayControl(pc)) return on(SessionEvent.Stop)
         val gate = if (ask.control && pc != null) {
-            InputGate(SystemClock.elapsedRealtime, { mayControl(pc) })
+            InputGate(SystemClock::elapsedRealtime, { mayControl(pc) })
         } else {
             null
         }

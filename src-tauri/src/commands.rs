@@ -4150,7 +4150,8 @@ pub(crate) fn save_screenshot_to_dir(
     let dir = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
     let filename = target_path
         .file_name()
         .and_then(|n| n.to_str())
