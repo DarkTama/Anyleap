@@ -371,6 +371,18 @@ export interface PullResult {
 export const saveScreenshot = (serial: string, destFile?: string | null) =>
   invoke<PullResult>("save_screenshot", { serial, destFile: destFile ?? null });
 
+/** Saves a PNG frame captured on this PC from a helper-backed screen window (no adb). */
+export const saveFrameScreenshot = (bytes: Uint8Array, label: string) =>
+  invoke<PullResult>("save_frame_screenshot", bytes, {
+    headers: { "x-screen-label": label },
+  });
+
+/** Saves a WebM recording captured on this PC from a helper-backed screen window (no adb). */
+export const saveFrameRecording = (bytes: Uint8Array, label: string) =>
+  invoke<PullResult>("save_frame_recording", bytes, {
+    headers: { "x-screen-label": label },
+  });
+
 export const getSystemResolution = () =>
   invoke<[number, number]>("get_system_resolution");
 

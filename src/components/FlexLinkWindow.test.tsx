@@ -21,6 +21,8 @@ let answers: Record<string, unknown> = {};
 /** The picture's place in the window, in CSS pixels. */
 let place = { width: 960, height: 600 };
 let resized: () => void = () => {};
+let dragHandler: ((e: { payload: unknown }) => void) | null = null;
+const reveal = vi.fn(async (..._args: unknown[]) => {});
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args: Record<string, unknown>) => {
@@ -34,6 +36,17 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: async (cb: (e: { payload: unknown }) => void) => {
+      dragHandler = cb;
+      return () => {};
+    },
+  }),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  revealItemInDir: (...args: unknown[]) => reveal(...args),
+}));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     isMaximized: async () => win.maximized,
@@ -111,6 +124,8 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     settings = {};
     answers = {};
     place = { width: 960, height: 600 };
+    dragHandler = null;
+    reveal.mockClear();
     vi.stubGlobal("VideoDecoder", FakeDecoder);
     vi.stubGlobal("EncodedVideoChunk", class {});
     vi.stubGlobal(
@@ -123,6 +138,18 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
         disconnect() {}
       },
     );
+    Object.defineProperty(HTMLCanvasElement.prototype, "toBlob", {
+      configurable: true,
+      value: (done: BlobCallback) =>
+        done({
+          size: 4,
+          arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer,
+        } as unknown as Blob),
+    });
+    Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", {
+      configurable: true,
+      value: () => ({ getTracks: () => [{ stop: () => {} }] }),
+    });
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
       () => ({ x: 0, y: 0, left: 0, top: 0, ...place }) as DOMRect,
@@ -290,6 +317,60 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     expect(sent("flex_link_home")).toEqual([{ deviceId: "abc" }]);
     expect(button("Power")).toBeUndefined();
     expect(button("Recent apps")).toBeUndefined();
+    expect(button("Screenshot")).toBeTruthy();
+    expect(button("Record screen")).toBeTruthy();
+    expect(button("Scroll")).toBeTruthy();
+  });
+
+  it("uses the Flex scroll settings for the wheel in this window", async () => {
+    settings = {
+      maxSize: 0,
+      scroll: { style: "smooth", speed: 2, touchpadSpeed: 1, smooth: true, inertia: "off" },
+    };
+    await render();
+    await live();
+    await picture();
+    const surface = container.querySelector<HTMLElement>('[aria-label="Control Test Phone"]')!;
+    await act(async () => {
+      surface.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 100, clientX: 10, clientY: 20 }));
+    });
+    const wheel = inputs().find((i) => i.kind === "wheel") as { dx: number; dy: number } | undefined;
+    expect(wheel).toMatchObject({ dx: 0, dy: -2 });
+  });
+
+  it("sends files dropped on the Flex window to the phone over the Companion", async () => {
+    answers = {
+      phone_link_can_send_files: true,
+      phone_link_send_files: [{ id: 1, batch: 1, name: "a.txt", refused: null }],
+    };
+    await render();
+    expect(dragHandler).toBeTruthy();
+    await act(async () => {
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\a.txt"] } });
+    });
+    await settle();
+    expect(sent("phone_link_send_files")).toEqual([
+      { serial: "companion-abc", paths: ["C:\\a.txt"] },
+    ]);
+    expect(container.textContent).toContain("Sending 1 file to the phone.");
+  });
+
+  it("takes a screenshot of the Flex picture and shows it in its folder", async () => {
+    answers = {
+      save_frame_screenshot: { savedPath: "C:/Shots/Screenshot_abc.png", fallbackFrom: null },
+    };
+    await render();
+    await live();
+    await picture();
+    await press("Screenshot");
+    const shot = sent("save_frame_screenshot")[0];
+    expect(shot).toBeInstanceOf(Uint8Array);
+    expect(container.textContent).toContain("Screenshot saved");
+    const show = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Show in folder",
+    )!;
+    await act(async () => show.click());
+    expect(reveal).toHaveBeenCalledWith("C:/Shots/Screenshot_abc.png");
   });
 
   it("goes to full screen and back by Right Ctrl + F", async () => {

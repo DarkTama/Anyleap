@@ -301,11 +301,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
             {settingsMode && (
               <div key={settingsMode} ref={reveal}>
-                <ModeSettingsPanel
-                  mode={settingsMode}
-                  adbSerial={adbSerial}
-                  linked={offers.ready.some((c) => c.id === settingsMode && c.link)}
-                />
+                <ModeSettingsPanel mode={settingsMode} adbSerial={adbSerial} />
               </div>
             )}
             {openPanel === "camera" && hasCamera && (

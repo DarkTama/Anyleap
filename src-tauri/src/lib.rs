@@ -160,6 +160,8 @@ pub fn run() {
             commands::launch_app,
             commands::take_screenshot,
             commands::save_screenshot,
+            commands::save_frame_screenshot,
+            commands::save_frame_recording,
             commands::get_system_resolution,
             commands::push_clipboard_image,
             commands::get_battery_info,

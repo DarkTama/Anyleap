@@ -3,10 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { BAR_KEYS, ScreenBar } from "@/components/screen/ScreenBar";
+import { ScreenNoticeView, useScreenNotice } from "@/components/screen/ScreenNotice";
+import { useModeDefaults } from "@/components/screen/useModeDefaults";
+import { useScreenActions } from "@/components/screen/useScreenActions";
+import { useScreenDrop } from "@/components/screen/useScreenDrop";
 import { useScreenInput } from "@/components/screen/useScreenInput";
 import type { ControlItemId } from "@/lib/controlBarModel";
 import { ScreenDecoder } from "@/lib/screenDecoder";
 import { screenStart, screenStop, screenTaken, type ScreenMessage } from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
 
 const BAR_HEIGHT = 48;
 /** With the row of the phone's buttons. */
@@ -62,14 +67,24 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const session = useRef(0);
   const bar = useRef(BAR_HEIGHT);
   const pressed = useRef<(id: ControlItemId) => void>(() => {});
+  const notice = useScreenNotice();
+  const scroll = useAppStore((s) => s.modeDefaults.mirror.scroll);
+  useModeDefaults();
+  useScreenDrop(deviceId, notice.notify);
   const input = useScreenInput({
     deviceId,
     canvas,
     active: control,
     // Full screen is a Flex window's.
     onShortcut: (id) => void (id !== "fullscreen" && pressed.current(id)),
+    scroll,
   });
   const { forget: letGo } = input;
+  const actions = useScreenActions({ deviceId, canvas, notify: notice.notify });
+  const { cancelRecording } = actions;
+  useEffect(() => {
+    if (!control) cancelRecording();
+  }, [control, cancelRecording]);
 
   pressed.current = (id) => {
     const code = BAR_KEYS[id];
@@ -226,7 +241,15 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
       </div>
       {control && (
         <div className="shrink-0 border-t border-ink-700 bg-ink-900 py-1">
-          <ScreenBar deviceId={deviceId} screenOff={screenOff} onPress={(id) => pressed.current(id)} />
+          <ScreenBar
+            deviceId={deviceId}
+            screenOff={screenOff}
+            onPress={(id) => pressed.current(id)}
+            recording={actions.recording}
+            onScreenshot={() => void actions.captureScreenshot()}
+            onRecord={() => void actions.toggleRecording()}
+            displayMode="mirror"
+          />
         </div>
       )}
       <div
@@ -247,6 +270,7 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
           </button>
         )}
       </div>
+      <ScreenNoticeView notice={notice.notice} onDismiss={notice.dismiss} />
     </div>
   );
 }

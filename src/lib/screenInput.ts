@@ -82,6 +82,37 @@ export function addWheel(pending: WheelTurn | null, next: WheelTurn): WheelTurn 
   };
 }
 
+/** The mode's stored scroll preferences that change what the wheel sends to the phone. */
+export interface WheelScrollPrefs {
+  style: "smooth" | "paged";
+  speed: "auto" | number;
+}
+
+/** Notches in one paged step, for short-video feeds. */
+export const PAGE_WHEEL_NOTCHES = 3;
+
+/** Applies the mode's stored scroll style and speed to wheel notches (SPEC-30, SPEC-45).
+ * Smooth scales both axes by a manual multiplier (Auto is 1:1 without adb density facts).
+ * Paged turns each vertical turn into one fixed page step and leaves horizontal wheels alone. */
+export function scrollWheel(
+  dx: number,
+  dy: number,
+  prefs?: WheelScrollPrefs,
+): { dx: number; dy: number } {
+  if (!prefs) return { dx, dy };
+  if (prefs.style === "paged") {
+    if (!dy) return { dx, dy };
+    return { dx, dy: Math.sign(dy) * PAGE_WHEEL_NOTCHES };
+  }
+  const speed =
+    prefs.speed === "auto" || !Number.isFinite(prefs.speed)
+      ? 1
+      : Math.min(Math.max(prefs.speed, 1), 5);
+  if (speed === 1) return { dx, dy };
+  const scale = (v: number) => Math.min(Math.max(v * speed, -MAX_WHEEL), MAX_WHEEL) || 0;
+  return { dx: scale(dx), dy: scale(dy) };
+}
+
 /** What a button of the mouse does. Right is Back and middle is Home, as over `adb`; with Shift
  * they are the buttons themselves. */
 export function mouseButton(button: number, shift: boolean): { touch: 1 | 2 | 4 } | { back: true } | { key: number } | null {
