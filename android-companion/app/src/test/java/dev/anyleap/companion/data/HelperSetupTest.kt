@@ -59,6 +59,13 @@ class HelperSetupTest {
         override fun canNotify() = notify
         override fun wifiDebugging() = wifi
         override fun rightHeld() = right
+        override fun usbDebugging() = true
+        override fun developerOptions() = true
+        override fun wifi() = true
+        override fun network(): String? = "home"
+        override fun apk() = "apk1"
+        override fun setWifiDebugging(on: Boolean) = true.also { wifi = on }
+        override fun refreshKey(port: Int, key: ByteArray) = Unit
         override fun pairingPort(tried: Set<Int>) = (listOfNotNull(pairingPort) + others).firstOrNull { it !in tried }
         override fun connectPort(cancelled: () -> Boolean) = connectPort.also { this.cancelled = cancelled }
 
@@ -69,7 +76,7 @@ class HelperSetupTest {
             (portErrors[port] ?: pairError)?.let { throw it }
         }
 
-        override fun start(port: Int, key: ByteArray, token: String): Int {
+        override fun start(port: Int, key: ByteArray, token: String, limitMs: Long): Int {
             calls.add("start $port")
             this.token = token
             starting.countDown()
@@ -136,7 +143,7 @@ class HelperSetupTest {
 
     @Test
     fun files_without_a_helper_that_answers_are_not_ready() {
-        files.save(HelperRecord(false, 3333, ByteArray(32)))
+        files.save(HelperRecord(false, 3333, ByteArray(32), "apk1"))
         phone.answer = null
         val setup = setup()
         assertEquals(HelperState.Off, setup.state.value)
@@ -147,7 +154,7 @@ class HelperSetupTest {
 
     @Test
     fun a_helper_that_answers_at_the_start_of_the_app_is_ready_and_is_asked_anew() {
-        files.save(HelperRecord(false, 3333, ByteArray(32)))
+        files.save(HelperRecord(false, 3333, ByteArray(32), "apk1"))
         val setup = setup()
         setup.check()
         assertEquals(HelperState.Ready, setup.state.value)
@@ -164,7 +171,7 @@ class HelperSetupTest {
 
     @Test
     fun without_the_build_flag_nothing_runs_and_nothing_is_written() {
-        files.save(HelperRecord(false, 3333, ByteArray(32)))
+        files.save(HelperRecord(false, 3333, ByteArray(32), "apk1"))
         val before = written()
         val setup = setup(enabled = false)
         setup.check()

@@ -3,6 +3,9 @@ package dev.anyleap.companion.platform
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
@@ -15,16 +18,21 @@ import dev.anyleap.companion.data.HelperSetup
 import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.OwnAdb
+import dev.anyleap.companion.data.Wake
 import dev.anyleap.companion.data.adbPublicKeyOf
+import dev.anyleap.companion.data.networkId
 import dev.anyleap.companion.data.newAdbKey
 import dev.anyleap.companion.data.portInUse
 import dev.anyleap.companion.data.searchLoopback
 import dev.anyleap.companion.data.within
+import java.net.InetAddress
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.channels.Channel
 import uniffi.anyleap_proto.ShellCheck
 import uniffi.anyleap_proto.adbCertificate
 import uniffi.anyleap_proto.adbPair
+import uniffi.anyleap_proto.adbRefreshKey
 import uniffi.anyleap_proto.adbStartHelper
 
 private const val TAG = "AnyLeapHelper"
@@ -33,10 +41,26 @@ private const val LOOK_MS = 100L
 private const val SEEN_MS = 900L
 private val SEARCH_PORTS = 30_000..65_535
 private const val CHECK_SETTING = "anyleap_shell_check"
+private const val SETTLE_MS = 1_500L
+/** Hidden from the SDK as a constant; the value of `Settings.Global.ADB_WIFI_ENABLED`. */
+const val WIFI_SETTING = "adb_wifi_enabled"
+
+/** The range [address] is in. */
+private fun subnet(address: InetAddress, bits: Int): InetAddress {
+    val bytes = address.address
+    for (i in bytes.indices) {
+        val keep = (bits - i * 8).coerceIn(0, 8)
+        bytes[i] = (bytes[i].toInt() and (0xff shl (8 - keep))).toByte()
+    }
+    return InetAddress.getByAddress(bytes)
+}
 
 /** [HelperSetup] on this phone (SPEC-45). Made once per process, and only with the build flag. */
 class HelperControl(private val context: Context) : HelperPhone {
     private val notice = PairingNotice(context)
+
+    /** What the page tells [HelperKeeper]. */
+    val wakes = Channel<Wake>(Channel.UNLIMITED)
 
     val setup = HelperSetup(
         enabled = BuildConfig.HELPER,
@@ -46,12 +70,15 @@ class HelperControl(private val context: Context) : HelperPhone {
         newKey = ::newAdbKey,
         onState = { state: HelperState ->
             Log.i(TAG, "state $state")
-            // Ready is also what every start of the app finds: only the set-up announces it.
-            if (state == HelperState.Ready) notice.cancel() else notice.show(state)
+            notice.show(state)
         },
         // Words and result codes only.
         log = { Log.i(TAG, it) },
+        clock = SystemClock::elapsedRealtime,
+        own = OwnAdb.shared,
     )
+
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
     /** Also brings back a notice that was swiped away. */
     fun begin() {
@@ -63,7 +90,43 @@ class HelperControl(private val context: Context) : HelperPhone {
 
     override fun canNotify() = notice.canShow()
 
-    override fun wifiDebugging() = Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+    private fun on(setting: String) = Settings.Global.getInt(context.contentResolver, setting, 0) == 1
+
+    override fun wifiDebugging() = on(WIFI_SETTING)
+
+    override fun usbDebugging() = on(Settings.Global.ADB_ENABLED)
+
+    override fun developerOptions() = on(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)
+
+    override fun setWifiDebugging(on: Boolean): Boolean {
+        try {
+            Settings.Global.putInt(context.contentResolver, WIFI_SETTING, if (on) 1 else 0)
+        } catch (e: SecurityException) {
+            return false
+        }
+        // Android sets it back on a network that is not allowed, a moment after the write.
+        SystemClock.sleep(SETTLE_MS)
+        return wifiDebugging() == on
+    }
+
+    /** The LAN, also with another network as the default one. */
+    @Suppress("DEPRECATION")
+    private fun wifiNetwork(): Network? = connectivity.allNetworks.firstOrNull {
+        connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }
+
+    override fun wifi() = wifiNetwork() != null
+
+    override fun network(): String? {
+        val link = wifiNetwork()?.let(connectivity::getLinkProperties) ?: return null
+        return networkId(
+            link.routes.mapNotNull { route -> route.gateway?.takeIf { route.isDefaultRoute }?.hostAddress },
+            link.linkAddresses.map { "${subnet(it.address, it.prefixLength).hostAddress}/${it.prefixLength}" },
+            link.domains,
+        )
+    }
+
+    override fun apk(): String = context.applicationInfo.sourceDir
 
     override fun rightHeld() =
         context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
@@ -80,13 +143,18 @@ class HelperControl(private val context: Context) : HelperPhone {
         adbPair(port.toUShort(), code, adbCertificate(key), key, adbPublicKeyOf(key))
     }
 
-    override fun start(port: Int, key: ByteArray, token: String): Int = own {
-        val check = object : ShellCheck {
-            override fun seen(nonce: String) = within(SEEN_MS) {
-                Settings.Global.getString(context.contentResolver, CHECK_SETTING) == nonce
-            }
+    private val check = object : ShellCheck {
+        override fun seen(nonce: String) = within(SEEN_MS) {
+            Settings.Global.getString(context.contentResolver, CHECK_SETTING) == nonce
         }
-        adbStartHelper(port.toUShort(), adbCertificate(key), key, context.applicationInfo.sourceDir, token, check).toInt()
+    }
+
+    override fun start(port: Int, key: ByteArray, token: String, limitMs: Long): Int = own {
+        adbStartHelper(port.toUShort(), adbCertificate(key), key, apk(), token, check, limitMs.toUInt()).toInt()
+    }
+
+    override fun refreshKey(port: Int, key: ByteArray) = own {
+        adbRefreshKey(port.toUShort(), adbCertificate(key), key, check)
     }
 
     override fun ask(port: Int, token: ByteArray, word: HelperWord) = HelperSession(port, token).ask(word)

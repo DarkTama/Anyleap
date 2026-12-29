@@ -13,7 +13,7 @@ mod spake;
 #[cfg(test)]
 mod testing;
 
-pub use client::{adb_answers, adb_start_helper};
+pub use client::{adb_answers, adb_refresh_key, adb_start_helper};
 pub use pairing::adb_pair;
 
 use std::time::Duration;

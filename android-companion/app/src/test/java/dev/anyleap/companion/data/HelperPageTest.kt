@@ -57,6 +57,18 @@ class HelperPageTest {
     }
 
     @Test
+    fun only_a_set_up_by_hand_and_turn_off_use_the_notification() {
+        val shown = listOf(HelperState.WaitingForCode, failed(Reason.WrongCode), failed(Reason.NotTurnedOff)) +
+            (Step.entries - Step.Returning).map { HelperState.Working(it) }
+        val silent = listOf(
+            HelperState.Off, HelperState.Ready, HelperState.Unsupported, HelperState.LeftOn,
+            HelperState.Working(Step.Returning), HelperState.Failed(Reason.Io, returning = true),
+        ) + Hold.entries.map { HelperState.Held(it) }
+        assertTrue(shown.all { showsNotice(it) })
+        assertTrue(silent.none { showsNotice(it) })
+    }
+
+    @Test
     fun not_turned_off_says_how_to_finish_without_a_computer() {
         assertTrue("set up again, then tap Turn off" in page(failed(Reason.NotTurnedOff)).status)
     }

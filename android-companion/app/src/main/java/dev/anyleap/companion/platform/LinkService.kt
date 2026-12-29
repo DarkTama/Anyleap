@@ -21,6 +21,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.MainActivity
 import dev.anyleap.companion.R
@@ -108,6 +109,9 @@ class LinkService : Service() {
         )
         scope.launch { repeatOverview() }
         scope.launch { DebugMonitor(this@LinkService, app.link, app.adbNotice, app.debug).run() }
+        if (BuildConfig.HELPER) {
+            scope.launch { HelperKeeper(this@LinkService, app.helper) { app.pcStore.list().isNotEmpty() }.run() }
+        }
         scope.launch {
             app.debug.map { it.verdict == DebugVerdict.Foreign }.distinctUntilChanged().collect(::warn)
         }

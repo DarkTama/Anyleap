@@ -13,6 +13,7 @@ import dev.anyleap.companion.R
 import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.Reason
 import dev.anyleap.companion.data.helperText
+import dev.anyleap.companion.data.showsNotice
 
 private const val CHANNEL = "helper-code"
 const val HELPER_NOTICE_ID = 8
@@ -34,7 +35,7 @@ class PairingNotice(private val context: Context) {
     fun cancel() = manager.cancel(HELPER_NOTICE_ID)
 
     fun show(state: HelperState) {
-        if (state == HelperState.Off || state == HelperState.Unsupported) return cancel()
+        if (!showsNotice(state)) return cancel()
         try {
             NotificationManagerCompat.from(context).notify(HELPER_NOTICE_ID, build(state))
         } catch (e: SecurityException) {

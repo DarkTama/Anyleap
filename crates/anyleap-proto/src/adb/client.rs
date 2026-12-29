@@ -1,7 +1,7 @@
 //! The connect port: `CNXN`, TLS, the shell check and the start of the helper.
 
 use super::link::{self, Link};
-use super::{AdbError, ShellCheck, ANSWER, START};
+use super::{AdbError, ShellCheck, ACTION, ANSWER, START};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{ClientConnection, StreamOwned};
 use std::io::{Read, Write};
@@ -214,6 +214,16 @@ pub(super) fn start(
         .ok_or(AdbError::HelperDidNotStart)
 }
 
+fn refresh(
+    port: u16,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    check: &dyn ShellCheck,
+    limit: Duration,
+) -> Result<(), AdbError> {
+    Adb::connect(port, cert, key, Instant::now() + limit)?.shell_check(check)
+}
+
 /// The path Android gives an installed package, and nothing a shell would read as more.
 fn is_apk(path: &str) -> bool {
     path.len() <= MAX_APK
@@ -236,7 +246,8 @@ pub fn adb_answers(port: u16) -> bool {
 }
 
 /// Starts the helper of the package at `apk` and returns the port it listens on. `token` goes
-/// to its standard input, after `check` has shown that the other side runs as `shell`.
+/// to its standard input, after `check` has shown that the other side runs as `shell`. All of it
+/// takes at most `limit_ms`, and never longer than a start may.
 #[cfg_attr(feature = "ffi", uniffi::export)]
 pub fn adb_start_helper(
     port: u16,
@@ -245,12 +256,26 @@ pub fn adb_start_helper(
     apk: String,
     token: String,
     check: Box<dyn ShellCheck>,
+    limit_ms: u32,
 ) -> Result<u16, AdbError> {
     if !is_apk(&apk) || token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AdbError::HelperDidNotStart);
     }
     let program = format!("CLASSPATH={apk} setsid app_process /system/bin {HELPER_CLASS}");
-    start(port, cert, key, &program, &token, check.as_ref(), START)
+    let limit = START.min(Duration::from_millis(limit_ms.into()));
+    start(port, cert, key, &program, &token, check.as_ref(), limit)
+}
+
+/// Connects and runs the shell check, nothing else: `adbd` forgets a key that has not connected
+/// for some days. Starts nothing.
+#[cfg_attr(feature = "ffi", uniffi::export)]
+pub fn adb_refresh_key(
+    port: u16,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    check: Box<dyn ShellCheck>,
+) -> Result<(), AdbError> {
+    refresh(port, cert, key, check.as_ref(), ACTION)
 }
 
 #[cfg(test)]
@@ -301,7 +326,7 @@ mod tests {
         });
         let (cert, key) = client_identity();
         let check = Box::new(Check(seen.clone()));
-        let started = adb_start_helper(port, cert, key, APK.to_string(), token(), check);
+        let started = adb_start_helper(port, cert, key, APK.to_string(), token(), check, 3_000);
         assert_eq!(started, Ok(40123));
         let start = seen.lock().unwrap().services.last().cloned().unwrap();
         assert_eq!(
@@ -311,6 +336,41 @@ mod tests {
                  dev.anyleap.companion.shell.Helper <&3 3<&- 2>/dev/null &); sleep 20"
             )
         );
+    }
+
+    #[test]
+    fn refreshing_the_key_checks_the_shell_and_starts_nothing() {
+        let (port, seen) = adbd(Adbd {
+            paired: true,
+            helper: Some("ready 40123\n"),
+        });
+        let (cert, key) = client_identity();
+        assert_eq!(
+            refresh(port, cert, key, &Check(seen.clone()), LIMIT),
+            Ok(())
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.setting, None);
+        assert!(seen.input.is_empty());
+        assert_eq!(seen.services.len(), 2, "something was started");
+        assert!(seen.services[0].starts_with("exec:settings put global anyleap_shell_check "));
+        assert_eq!(
+            seen.services[1],
+            "exec:settings delete global anyleap_shell_check"
+        );
+    }
+
+    #[test]
+    fn refreshing_a_key_that_is_not_accepted_or_not_shell_is_said() {
+        for (paired, error) in [(false, AdbError::NotPaired), (true, AdbError::NotShell)] {
+            let (port, seen) = adbd(Adbd {
+                paired,
+                helper: None,
+            });
+            let (cert, key) = client_identity();
+            assert_eq!(refresh(port, cert, key, &NotSeen, LIMIT), Err(error));
+            assert!(seen.lock().unwrap().input.is_empty());
+        }
     }
 
     #[test]
@@ -401,6 +461,20 @@ mod tests {
     }
 
     #[test]
+    fn start_ends_within_the_time_it_was_given() {
+        let (port, seen) = adbd(Adbd {
+            paired: true,
+            helper: None,
+        });
+        let (cert, key) = client_identity();
+        let check = Box::new(Check(seen));
+        let began = Instant::now();
+        let started = adb_start_helper(port, cert, key, APK.to_string(), token(), check, 700);
+        assert_eq!(started, Err(AdbError::HelperDidNotStart));
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn odd_apk_or_token_is_refused_before_connecting() {
         let long = format!("{}0", token());
         let endless = format!("/data/app/{}/base.apk", "a".repeat(500));
@@ -422,7 +496,7 @@ mod tests {
             let (cert, key) = client_identity();
             let error = refused_before_connecting(|port| {
                 let check = Box::new(NotSeen);
-                adb_start_helper(port, cert, key, apk.to_string(), token, check).map(|_| ())
+                adb_start_helper(port, cert, key, apk.to_string(), token, check, 3_000).map(|_| ())
             });
             assert_eq!(error, AdbError::HelperDidNotStart, "{apk}");
         }

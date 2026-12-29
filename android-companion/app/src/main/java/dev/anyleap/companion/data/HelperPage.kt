@@ -31,6 +31,8 @@ fun helperPage(state: HelperState, leftover: Boolean, canNotify: Boolean): Helpe
         }
         HelperState.WaitingForCode -> HelperPage(text, HelperAction.DeveloperOptions, HelperAction.TurnOff)
         HelperState.Ready -> HelperPage(text, HelperAction.TurnOff)
+        HelperState.LeftOn -> HelperPage(text, HelperAction.SetUp)
+        is HelperState.Held -> HelperPage(text, null, turnOff)
         is HelperState.Working -> HelperPage(text, HelperAction.TurnOff.takeIf { state.step != Step.TurningOff })
         is HelperState.Failed -> when (state.reason) {
             Reason.NotifyBlocked ->

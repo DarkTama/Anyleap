@@ -58,3 +58,26 @@ class OwnAdbTest {
         assertEquals(DebugVerdict.Foreign, see(1_000 + ADB_GRACE_MS))
     }
 }
+
+class DebugStateForPcsTest {
+    @Test
+    fun the_last_state_stays_while_the_visit_is_our_own() {
+        assertEquals(null, stateForPcs("wifi on", sent = "wifi off", veiled = true))
+        assertEquals(null, stateForPcs("wifi on", sent = null, veiled = true))
+        assertEquals("wifi on", stateForPcs("wifi on", sent = "wifi off", veiled = false))
+        assertEquals(null, stateForPcs("wifi on", sent = "wifi on", veiled = false))
+    }
+
+    @Test
+    fun a_warning_is_never_raised_over_our_own_connection() {
+        val own = OwnAdb()
+        val watch = ForeignWatch(own)
+        var now = 0L
+        own.during({ now }) {
+            repeat(60) {
+                now += 1_000
+                assertEquals(DebugVerdict.Quiet, watch.update(true, 1, false, now))
+            }
+        }
+    }
+}
