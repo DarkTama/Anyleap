@@ -10,6 +10,7 @@ import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.MicEvent
 import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.data.PairedPcStore
@@ -26,6 +27,8 @@ import dev.anyleap.companion.platform.Downloads
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MediaAccess
 import dev.anyleap.companion.platform.MediaServer
+import dev.anyleap.companion.platform.MicControl
+import dev.anyleap.companion.platform.MicNotices
 import dev.anyleap.companion.platform.PcRequests
 import dev.anyleap.companion.platform.PhoneSoundControl
 import dev.anyleap.companion.platform.FlexControl
@@ -103,9 +106,11 @@ class CompanionApp : Application() {
                 flex.on(SessionEvent.Ended(it))
                 sound.on(SoundEvent.Ended(it))
                 phoneSound.on(SoundEvent.Ended(it))
+                mic.on(MicEvent.Ended(it))
             },
             pcSoundRevoked = { sound.on(SoundEvent.PermissionRevoked(it)) },
             phoneSoundRevoked = { phoneSound.hearRevoked(it) },
+            micRevoked = { mic.on(MicEvent.PermissionRevoked(it)) },
         )
     }
 
@@ -166,12 +171,23 @@ class CompanionApp : Application() {
         )
     }
 
+    /** The phone's microphone sent to a PC over the Companion (SPEC-51). */
+    val mic: MicControl by lazy {
+        MicControl(
+            this,
+            { link },
+            pcName = { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayUseMic = { id -> pcStore.list().find { it.pcId == id }?.mayUseMic == true },
+            persistMic = { id -> CoroutineScope(Dispatchers.IO).launch { link.setMayUseMic(id, true) } },
+        )
+    }
+
     /** What the user lets the PCs see of the photos. */
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
     val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
     private val pcRequests: PcRequests by lazy {
-        PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }, { sound }, { phoneSound }) { flex }
+        PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }, { sound }, { phoneSound }, { mic }) { flex }
     }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
@@ -247,6 +263,7 @@ class CompanionApp : Application() {
         runCatching { CameraNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelAsk() }
         runCatching { SoundNotices(this).cancelAsk() }
+        runCatching { MicNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)
         if (BuildConfig.HELPER) {

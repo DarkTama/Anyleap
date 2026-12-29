@@ -1,6 +1,8 @@
 //! The phone side of the link (runs inside the Companion through UniFFI).
 
-use crate::audio::{serve_sound, PcSoundPlayer, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE};
+use crate::audio::{
+    serve_sound, PcSoundPlayer, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PHONE_MIC_PROTO,
+};
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
@@ -246,10 +248,9 @@ struct Outbox {
     money_config: watch::Sender<Option<MoneyConfigWire>>,
     /// The PCs that may change settings; `None` until the app says.
     managers: watch::Sender<Option<HashSet<String>>>,
-    /// The PCs that may control the phone, whether the helper runs, and whether it can send
-    /// the phone's sound (SPEC-50); `None` until the app says, which a Companion without the
-    /// helper never does.
-    control: watch::Sender<Option<(HashSet<String>, bool, bool)>>,
+    /// The PCs that may control the phone, whether the helper runs, whether it can send the
+    /// phone's sound (SPEC-50) and its microphone (SPEC-51); `None` until the app says.
+    control: watch::Sender<Option<(HashSet<String>, bool, bool, bool)>>,
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
@@ -716,17 +717,23 @@ impl Dialer {
                     let now = control
                         .borrow_and_update()
                         .as_ref()
-                        .map(|(allowed, helper, sound)| {
-                            (allowed.contains(&pc_id), *helper, *sound)
+                        .map(|(allowed, helper, sound, mic)| {
+                            (
+                                allowed.contains(&pc_id),
+                                *helper,
+                                *sound,
+                                *mic && session.proto >= PHONE_MIC_PROTO,
+                            )
                         });
                     // An older PC does not know the message.
                     if now != told_control && session.proto >= MIRROR_PROTO {
                         told_control = now;
-                        now.map(|(allowed, helper, sound)| PhoneMsg::Control {
+                        now.map(|(allowed, helper, sound, mic)| PhoneMsg::Control {
                             allowed,
                             helper,
                             flex: true,
                             sound,
+                            mic,
                         })
                     } else {
                         None
@@ -1835,10 +1842,16 @@ impl PhoneLink {
         });
     }
 
-    /// The PCs that may control the phone and whether the helper runs, for what those PCs
-    /// show. Only a Companion with the helper says it.
-    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool, sound: bool) {
-        let control = Some((pc_ids.into_iter().collect::<HashSet<_>>(), helper, sound));
+    /// The PCs that may control the phone, whether the helper runs, and whether this phone
+    /// can send its sound and its microphone, for what those PCs show (SPEC-45, SPEC-50,
+    /// SPEC-51).
+    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool, sound: bool, mic: bool) {
+        let control = Some((
+            pc_ids.into_iter().collect::<HashSet<_>>(),
+            helper,
+            sound,
+            mic,
+        ));
         self.dialer.outbox.control.send_if_modified(|current| {
             let changed = *current != control;
             if changed {
@@ -2277,27 +2290,71 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
         let (link, _asked) = new_link();
-        link.set_control(vec!["a".into()], false, false);
+        link.set_control(vec!["a".into()], false, false, false);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
-        let control = |allowed, helper, sound| {
+        let control = |allowed, helper, sound, mic| {
             Some(PhoneMsg::Control {
                 allowed,
                 helper,
                 flex: true,
                 sound,
+                mic,
             })
         };
-        assert_eq!(told_control(&rt, &mut ra), control(true, false, false));
-        assert_eq!(told_control(&rt, &mut rb), control(false, false, false));
-        link.set_control(vec!["a".into()], true, true);
-        assert_eq!(told_control(&rt, &mut ra), control(true, true, true));
-        assert_eq!(told_control(&rt, &mut rb), control(false, true, true));
-        link.set_control(Vec::new(), true, true);
-        assert_eq!(told_control(&rt, &mut ra), control(false, true, true));
+        assert_eq!(
+            told_control(&rt, &mut ra),
+            control(true, false, false, false)
+        );
+        assert_eq!(
+            told_control(&rt, &mut rb),
+            control(false, false, false, false)
+        );
+        link.set_control(vec!["a".into()], true, true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(true, true, true, true));
+        assert_eq!(told_control(&rt, &mut rb), control(false, true, true, true));
+        link.set_control(Vec::new(), true, true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(false, true, true, true));
         // Nothing changed for the other one.
         assert_eq!(told_control(&rt, &mut rb), None);
+        link.shutdown();
+    }
+
+    /// A protocol 14 PC is told of control, sound and Flex as before and nothing of the
+    /// microphone (SPEC-51).
+    #[test]
+    fn a_pc_below_15_is_not_told_of_the_microphone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], true, true, true);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO));
+        let told = |allowed, helper, sound, mic| {
+            Some(PhoneMsg::Control {
+                allowed,
+                helper,
+                flex: true,
+                sound,
+                mic,
+            })
+        };
+        assert_eq!(told_control(&rt, &mut ra), told(true, true, true, true));
+        assert_eq!(told_control(&rt, &mut rb), told(false, true, true, false));
+        // And the wire to the protocol 14 PC carries no microphone field at all.
+        assert_eq!(
+            serde_json::to_string(&PhoneMsg::Control {
+                allowed: true,
+                helper: true,
+                flex: true,
+                sound: true,
+                mic: false,
+            })
+            .unwrap(),
+            r#"{"kind":"control","allowed":true,"helper":true,"flex":true,"sound":true}"#
+        );
         link.shutdown();
     }
 
@@ -2309,7 +2366,7 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         assert_eq!(told_control(&rt, &mut ra), None);
-        link.set_control(vec!["b".into()], true, false);
+        link.set_control(vec!["b".into()], true, false, true);
         link.set_pcs(vec![target_of("b", &pb, &eb)]);
         let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO - 1));
         assert_eq!(told_control(&rt, &mut rb), None);

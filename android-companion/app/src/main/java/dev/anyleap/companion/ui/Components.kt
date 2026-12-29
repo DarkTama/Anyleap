@@ -135,6 +135,14 @@ fun HearSoundSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = 
     on, "$pcName may receive this phone's sound", onChange,
 )
 
+/** Any build (SPEC-51). */
+@Composable
+fun MicSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May use this phone's microphone",
+    "Lets this PC use this phone's microphone. Android may still ask for a tap when the microphone starts. A notification shows it and has Stop.",
+    on, "$pcName may use this phone's microphone", onChange,
+)
+
 /** A card that opens another page. */
 @Composable
 fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {

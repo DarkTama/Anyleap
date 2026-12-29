@@ -79,6 +79,7 @@ class Link(
     private val pcGone: (pcId: String) -> Unit,
     private val pcSoundRevoked: (pcId: String) -> Unit = {},
     private val phoneSoundRevoked: (pcId: String) -> Unit = {},
+    private val micRevoked: (pcId: String) -> Unit = {},
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -399,9 +400,14 @@ class Link(
         phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
         // Only a build with the helper says who may control: a PC offers nothing otherwise.
         // `sound` says the helper build carries the mirror server's audio path (SPEC-50).
-        if (BuildConfig.HELPER) {
-            phone.setControl(store.list().filter { it.mayControl }.map { it.pcId }, helperReady, true)
-        }
+        // `mic` is true in every build (SPEC-51); the core sends it only to protocol 15 PCs.
+        val helperBuild = BuildConfig.HELPER
+        phone.setControl(
+            store.list().filter { helperBuild && it.mayControl }.map { it.pcId },
+            helperBuild && helperReady,
+            helperBuild,
+            true,
+        )
         // Likewise what it is sent: until the core is told, a PC is sent nothing.
         phone.setSharing(store.list().map { PcSharing(it.pcId, it.sendNotifications, it.sendMoney, it.sendPhotos) })
         phone.setPcs(store.list().map { it.toTarget() })
@@ -469,6 +475,14 @@ class Link(
             store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayHearSound = on)) }
         }
         if (!on) phoneSoundRevoked(pcId)
+    }
+
+    /** Lets the PC use this phone's microphone (SPEC-51). Off ends that PC's session at once. */
+    suspend fun setMayUseMic(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayUseMic = on)) }
+        }
+        if (!on) micRevoked(pcId)
     }
 
     /** Lets the PC control the phone, or not. Off ends a running session at once. */

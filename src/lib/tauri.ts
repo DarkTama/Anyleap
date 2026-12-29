@@ -716,5 +716,35 @@ export const phoneSoundState = (deviceId: string) =>
 export const onPhoneSoundState = (cb: (state: PhoneSoundState) => void) =>
   listen<PhoneSoundState>("phone-sound-state", (e) => cb(e.payload));
 
+// SPEC-51: the phone's microphone on the PC over the Companion.
+export interface PhoneMicState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  why: string | null;
+  /** The Windows render output id, or `null` for the default output. */
+  output: string | null;
+}
+
+/** One Windows render output the phone's microphone can play into (SPEC-51). */
+export interface RenderOutput {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export const phoneMicStart = (deviceId: string, output: string | null) =>
+  invoke<void>("phone_mic_start", { deviceId, output });
+
+export const phoneMicStop = (deviceId: string) =>
+  invoke<void>("phone_mic_stop", { deviceId });
+
+export const phoneMicState = (deviceId: string) =>
+  invoke<PhoneMicState>("phone_mic_state", { deviceId });
+
+export const phoneMicOutputs = () => invoke<RenderOutput[]>("phone_mic_outputs");
+
+export const onPhoneMicState = (cb: (state: PhoneMicState) => void) =>
+  listen<PhoneMicState>("phone-mic-state", (e) => cb(e.payload));
+
 export const onPcSoundState = (cb: (s: PcSoundState) => void) =>
   listen<PcSoundState>("pc-sound-state", (e) => cb(e.payload));

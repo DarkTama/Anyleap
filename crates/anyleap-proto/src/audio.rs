@@ -15,6 +15,8 @@ use tokio::time::timeout;
 
 /// First protocol version supporting PC sound on the phone (SPEC-48).
 pub const PC_SOUND_PROTO: u32 = 13;
+/// First protocol version supporting the phone's microphone on the PC (SPEC-51).
+pub const PHONE_MIC_PROTO: u32 = 15;
 pub const SOUND_MIME: &str = "audio/pcm";
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;

@@ -218,6 +218,9 @@ class SoundControl(
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 
+    /** Another sound session excludes PC sound played on this phone (SPEC-51). */
+    fun busy(): Boolean = mutableState.value !is dev.anyleap.companion.data.SoundState.Idle
+
     private fun acquireLocks() {
         if (!wake.isHeld) wake.acquire()
         if (!wifi.isHeld) wifi.acquire()

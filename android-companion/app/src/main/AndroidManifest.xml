@@ -25,6 +25,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- PC sound played on the phone inside LinkService (SPEC-48). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- The phone's microphone for a PC, only after the user allows it (SPEC-51). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -132,6 +136,19 @@
         <receiver android:name=".platform.CameraActionReceiver" android:exported="false" />
         <activity
             android:name=".ui.camera.CameraPermissionActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AnyLeap.Sheet"
+            android:excludeFromRecents="true"
+            android:taskAffinity="" />
+
+        <!-- The phone's microphone for a PC (SPEC-51). None is exported, for the same reason. -->
+        <service
+            android:name=".platform.MicService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <receiver android:name=".platform.MicActionReceiver" android:exported="false" />
+        <activity
+            android:name=".ui.mic.MicPermissionActivity"
             android:exported="false"
             android:theme="@style/Theme.AnyLeap.Sheet"
             android:excludeFromRecents="true"

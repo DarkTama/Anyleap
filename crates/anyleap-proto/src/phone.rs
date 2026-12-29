@@ -8,7 +8,7 @@ use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 14;
+pub const PHONE_PROTO_VERSION: u32 = 15;
 /// The first version that is told what the phone sends (`DataRules`).
 pub const DATA_RULES_PROTO: u32 = 8;
 /// The first version that takes a PC's older Money rows (`AddMoney`).
@@ -185,6 +185,10 @@ pub enum PhoneMsg {
         /// it is sent nothing of that.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sound: bool,
+        /// This phone can send its microphone over the Companion (SPEC-51). Absent: it cannot,
+        /// and it is sent nothing of that. Never sent to a PC below protocol 15.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mic: bool,
     },
 }
 
@@ -807,13 +811,14 @@ mod tests {
                 PHONE_PROTO_VERSION,
                 crate::video::MIRROR_PROTO,
                 crate::audio::PC_SOUND_PROTO,
+                crate::audio::PHONE_MIC_PROTO,
                 MANUAL_MONEY_PROTO
             ),
-            (14, 14, 13, 10)
+            (15, 14, 13, 15, 10)
         );
     }
 
-    /// `flex` is optional both ways (SPEC-45 §4.6).
+    /// `flex`, `sound` and `mic` are optional both ways (SPEC-45 §4.6, SPEC-50, SPEC-51).
     #[test]
     fn control_reads_with_and_without_the_word_of_flex() {
         let old = r#"{"kind":"control","allowed":true,"helper":true}"#;
@@ -824,7 +829,8 @@ mod tests {
                 allowed: true,
                 helper: true,
                 flex: false,
-                sound: false
+                sound: false,
+                mic: false
             }
         );
         // And so it is written when there is none: an older PC sees what it knows.
@@ -839,26 +845,48 @@ mod tests {
             helper: false,
             flex: true,
             sound: true,
+            mic: true,
         })
         .unwrap();
         let Before::Control { allowed, helper } = serde_json::from_str(&new).unwrap();
         assert!(allowed && !helper);
-        // Sound is optional both ways too (SPEC-50).
-        let sound = r#"{"kind":"control","allowed":false,"helper":true,"sound":true}"#;
+        // Sound and mic are optional both ways too (SPEC-50, SPEC-51).
+        let with_mic =
+            r#"{"kind":"control","allowed":false,"helper":true,"sound":true,"mic":true}"#;
         assert_eq!(
-            serde_json::from_str::<PhoneMsg>(sound).unwrap(),
+            serde_json::from_str::<PhoneMsg>(with_mic).unwrap(),
             PhoneMsg::Control {
                 allowed: false,
                 helper: true,
                 flex: false,
-                sound: true
+                sound: true,
+                mic: true
             }
         );
+        // A protocol 14 PC reads a control with mic and knows none of it.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum At14 {
+            Control {
+                allowed: bool,
+                helper: bool,
+                flex: bool,
+                sound: bool,
+            },
+        }
+        let At14::Control {
+            allowed,
+            helper,
+            flex,
+            sound,
+        } = serde_json::from_str(with_mic).unwrap();
+        assert!(!allowed && helper && !flex && sound);
         let plain = serde_json::to_string(&PhoneMsg::Control {
             allowed: false,
             helper: true,
             flex: false,
             sound: false,
+            mic: false,
         })
         .unwrap();
         assert_eq!(plain, r#"{"kind":"control","allowed":false,"helper":true}"#);

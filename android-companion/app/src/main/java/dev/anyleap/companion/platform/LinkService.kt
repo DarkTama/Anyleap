@@ -278,6 +278,7 @@ class LinkService : Service() {
         app.flex.on(SessionEvent.Ended(null))
         app.sound.on(SoundEvent.Ended(null))
         app.phoneSound.on(SoundEvent.Ended(null))
+        app.mic.on(dev.anyleap.companion.data.MicEvent.Ended(null))
         scope.cancel()
         super.onDestroy()
     }

@@ -7,7 +7,10 @@ import {
   NOTE_FLEX_ALLOW,
   NOTE_FLEX_HELPER,
   NOTE_HELPER,
+  NOTE_SOUND_ANDROID_11,
+  NOTE_SOUND_ANDROID_OLD,
   runningOn,
+  soundAndroidNote,
   type PhoneEntry,
 } from "./deviceOffers";
 import type { CompanionInfo, DeviceInfo, SavedDevice, SessionInfo } from "./types";
@@ -350,5 +353,58 @@ describe("which way Flex goes (SPEC-45 §8)", () => {
   it("keeps a running Flex's card", () => {
     const o = offers({ device: link({ control: { ...can, allowed: false } }), running: ["flex"] });
     expect(o.ready.find((c) => c.id === "flex")?.state).toBe("running");
+  });
+});
+
+describe("the phone's microphone card (SPEC-51)", () => {
+  it("is offered for a Companion-only phone that says it can send its microphone", () => {
+    const withMic = link({ control: { allowed: true, helper: true, mic: true } });
+    expect(ids(offers({ device: withMic }))).toEqual(["mirror:start", "camera:start", "mic:start", "pcSound:start"]);
+    // A phone that does not say it can offers none, and an older Companion never sees one.
+    expect(ids(offers({ device: link({ control: { allowed: true, helper: true } }) }))).toEqual([
+      "mirror:start",
+      "camera:start",
+      "pcSound:start",
+    ]);
+    expect(ids(offers({ device: link({ control: { allowed: false, helper: true, mic: false } }) }))).toEqual([
+      "screen:start",
+      "camera:start",
+      "pcSound:start",
+    ]);
+  });
+
+  it("is never offered over adb alone", () => {
+    const withMic = { ...onAdb, companion: { ...companion, control: { allowed: true, helper: true, mic: true } } };
+    expect(ids(offers({ device: withMic }))).toEqual([...ADB_ALL, "pcSound:start"]);
+  });
+
+  it("lists before PC sound on this phone", () => {
+    const o = offers({ device: link({ control: { allowed: true, helper: true, mic: true } }) });
+    const order = o.ready.map((r) => r.id);
+    expect(order.indexOf("audio")).toBe(-1);
+    expect(order.indexOf("mic")).toBeLessThan(order.indexOf("pcSound"));
+  });
+});
+
+describe("the Android version note on Audio only (SPEC-50 §3.6)", () => {
+  it("names the Android 11 requirement on 10 and older", () => {
+    expect(soundAndroidNote("10")).toBe(NOTE_SOUND_ANDROID_OLD);
+    expect(soundAndroidNote("9")).toBe(NOTE_SOUND_ANDROID_OLD);
+    expect(soundAndroidNote("Android 10")).toBe(NOTE_SOUND_ANDROID_OLD);
+    expect(NOTE_SOUND_ANDROID_OLD).toBe("Sound needs Android 11 or newer. The picture still comes.");
+  });
+
+  it("names the unlock on Android 11", () => {
+    expect(soundAndroidNote("11")).toBe(NOTE_SOUND_ANDROID_11);
+    expect(soundAndroidNote("11.0")).toBe(NOTE_SOUND_ANDROID_11);
+    expect(NOTE_SOUND_ANDROID_11).toBe("Android 11 needs the phone unlocked when sound starts.");
+  });
+
+  it("says nothing on Android 12 and newer, or when the version is unknown", () => {
+    expect(soundAndroidNote("12")).toBeNull();
+    expect(soundAndroidNote("16")).toBeNull();
+    expect(soundAndroidNote("")).toBeNull();
+    expect(soundAndroidNote(null)).toBeNull();
+    expect(soundAndroidNote(undefined)).toBeNull();
   });
 });
