@@ -45,6 +45,7 @@ import dev.anyleap.companion.ui.Screen
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.settle
 import dev.anyleap.companion.ui.apps.ForwardedAppsScreen
+import dev.anyleap.companion.ui.flex.FlexSettingsScreen
 import dev.anyleap.companion.ui.home.HomeScreen
 import dev.anyleap.companion.ui.home.PcScreen
 import dev.anyleap.companion.ui.settings.SettingsScreen
@@ -237,14 +238,16 @@ class MainActivity : ComponentActivity() {
                     }
                     Screen.Settings -> tabs.SaveableStateProvider(Screen.Settings.name) {
                         SettingsScreen(
-                            app.link, app.forwardingStore, app.historyStore, photosModel, pcs.isNotEmpty(),
+                            app.link, app.forwardingStore, app.historyStore, photosModel, app.wallpaperStore, pcs.isNotEmpty(),
                             onOpenApps = { open(Screen.Apps) },
                             onOpenPhotos = { open(Screen.Photos) },
+                            onOpenAnyFlex = { open(Screen.AnyFlex) },
                             onOpenSources = { open(Screen.MoneySources) },
                             onBack = { screen = Screen.Home },
                         )
                     }
                     Screen.Photos -> PhotosScreen(photosModel, onBack = { screen = from })
+                    Screen.AnyFlex -> FlexSettingsScreen(app.wallpaperStore, app.wallpaperCache, onBack = { screen = from })
                     Screen.Apps -> ForwardedAppsScreen(app.forwardingStore, app.forwarding, onBack = { screen = from })
                     Screen.Pair -> {
                         val back = if (!hasHome) null else ({ screen = Screen.Home })

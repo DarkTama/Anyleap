@@ -19,6 +19,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -33,6 +35,8 @@ import dev.anyleap.companion.data.FlexInput
 import dev.anyleap.companion.data.FlexKeyAction
 import dev.anyleap.companion.data.FlexKeyCode
 import dev.anyleap.companion.data.FlexState
+import dev.anyleap.companion.data.PICK_ON_PHONE_MESSAGE
+import dev.anyleap.companion.data.WallpaperImportResult
 import dev.anyleap.companion.data.favouriteApps
 import dev.anyleap.companion.data.isPortraitOnly
 import dev.anyleap.companion.data.isSheetVisible
@@ -40,6 +44,8 @@ import dev.anyleap.companion.data.on
 import dev.anyleap.companion.data.routeKey
 import dev.anyleap.companion.data.sortApps
 import dev.anyleap.companion.data.startFilling
+import dev.anyleap.companion.data.wallpaperErrorText
+import dev.anyleap.companion.platform.WallpaperImporter
 import dev.anyleap.companion.platform.launcherEntries
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
 import kotlinx.coroutines.Dispatchers
@@ -60,9 +66,25 @@ class FlexActivity : ComponentActivity() {
     private var apps by mutableStateOf<List<FlexApp>>(emptyList())
     private var configVersion by mutableIntStateOf(0)
     private var launchError by mutableStateOf<String?>(null)
+    private var wallpaperBusy by mutableStateOf(false)
+    private var wallpaperError by mutableStateOf<String?>(null)
     private var homeColumns = 1
     private var sheetColumns = 1
     private lateinit var iconCache: FlexIconCache
+    private val wallpaperImporter by lazy { WallpaperImporter(applicationContext, app.wallpaperStore, app.wallpaperCache) }
+
+    private val pickWallpaper = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        wallpaperBusy = true
+        wallpaperError = null
+        lifecycleScope.launch {
+            val result = wallpaperImporter.importFromUri(uri)
+            wallpaperBusy = false
+            if (result !is WallpaperImportResult.Saved) {
+                wallpaperError = wallpaperErrorText(result)
+            }
+        }
+    }
 
     private var backCallback: OnBackInvokedCallback? = null
     private var packageReceiverRegistered = false
@@ -96,6 +118,7 @@ class FlexActivity : ComponentActivity() {
         setContent {
             AnyLeapTheme {
                 val favourites by app.favouriteStore.favourites.collectAsStateWithLifecycle()
+                val wallpaper by app.wallpaperStore.state.collectAsStateWithLifecycle()
                 LaunchedEffect(launchError) {
                     if (launchError != null) {
                         delay(4_000L)
@@ -107,6 +130,10 @@ class FlexActivity : ComponentActivity() {
                     favourites = favourites,
                     state = state,
                     iconCache = iconCache,
+                    wallpaper = wallpaper,
+                    wallpaperCache = app.wallpaperCache,
+                    wallpaperBusy = wallpaperBusy,
+                    wallpaperError = wallpaperError,
                     configVersion = configVersion,
                     launchError = launchError,
                     onDismissError = { launchError = null },
@@ -117,6 +144,21 @@ class FlexActivity : ComponentActivity() {
                             app.favouriteStore.toggle(component)
                         }
                     },
+                    onPickWallpaper = ::openWallpaperPicker,
+                    onSetDim = { percent ->
+                        lifecycleScope.launch(Dispatchers.IO) { app.wallpaperStore.setDim(percent) }
+                    },
+                    onResetWallpaper = {
+                        wallpaperError = null
+                        wallpaperBusy = true
+                        lifecycleScope.launch {
+                            val ok = withContext(Dispatchers.IO) { app.wallpaperStore.reset() }
+                            if (ok) app.wallpaperCache.clear()
+                            wallpaperBusy = false
+                            if (!ok) wallpaperError = "Could not remove the wallpaper."
+                        }
+                    },
+                    onDismissWallpaperError = { wallpaperError = null },
                     onHomeColumnsChanged = { homeColumns = it },
                     onSheetColumnsChanged = { sheetColumns = it },
                 )
@@ -283,6 +325,15 @@ class FlexActivity : ComponentActivity() {
                 )
             }
             apps = loaded
+        }
+    }
+
+    private fun openWallpaperPicker() {
+        wallpaperError = null
+        try {
+            pickWallpaper.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (_: Exception) {
+            wallpaperError = PICK_ON_PHONE_MESSAGE
         }
     }
 
