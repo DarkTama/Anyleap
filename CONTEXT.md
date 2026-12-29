@@ -166,7 +166,7 @@ Two-phase resilience for `scrcpy` phone audio over wireless ADB (`host:port`) wi
 ### Android Companion (`SPEC-35`, `ADR-0008`, `ADR-0009`)
 | Term | Meaning |
 |---|---|
-| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror (with control; a phone `adb` does not reach can be looked at with the View-only mirror, SPEC-43), Flex, Audio only, Camera Studio on a phone `adb` reaches (or with the microphone, or on Windows 10), installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
+| **AnyLeap Companion** | The Android app that is the primary Phone Hub path (`ADR-0009`). `adb`/`scrcpy` stays only for Mirror on a phone `adb` reaches (otherwise the View-only mirror, SPEC-43, or Mirror through the helper, SPEC-45), Flex, Audio only, Camera Studio on a phone `adb` reaches (or with the microphone, or on Windows 10), installing it, and ending Do Not Disturb the user turned on, or a schedule that is running, while `adb` is already connected. |
 | **Phone link** (`phone_link`) | The persistent LAN connection in which the phone dials each paired PC. Port proposal: UDP `4181`. Separate trust store from the Computer Link. |
 | **Short code** | The first 20 hex characters of a PC's certificate fingerprint (`XXXX-XXXX-XXXX-XXXX-XXXX`), compared on both screens when pairing. The phone sends a PIN only from the button "Codes match, pair", and asks the same after a QR scan before it connects. |
 | **Pairing window** | The period, opened from the desktop, in which a new phone may pair: a QR token and a 6-digit PIN, both valid 120 s; one pairing per window (the first successful pairing closes it). |

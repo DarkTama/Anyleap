@@ -225,7 +225,7 @@ Settled while building:
 - A helper or server that ends is a clean end on the PC and refuses nothing. A retry that finds no session on the phone is answered as failed: a retry never puts a new question.
 - A PC that holds a session with Android's consent keeps that way; a PC that asks Android's way ends its own session through the helper first.
 
-**Not tried:** any emulator or phone, and no Kotlin or Rust of this step has been compiled or run where it was written. In particular not: the `content call` proof, that the server loads from a file only its owner reads, its name in the process list, the key frame it sends after a reset on a still screen, the screen staying on without a foreground service of the session, and the download of the server file in a build without it.
+**Not tried:** any emulator or phone; only unit tests against stand-ins have run. In particular not: the `content call` proof, that the server loads from a file only its owner reads, its name in the process list, the key frame it sends after a reset on a still screen, the screen staying on without a foreground service of the session, and the download of the server file in a build without it.
 
 **Known limits:**
 - The server takes the first connections to its socket without asking who connects. The name is random and an app cannot list the sockets on the Android versions the helper needs; if another app got there first, the helper's own connection fails and nothing is shown.
@@ -243,7 +243,7 @@ Settled while building:
 - The phone tells a PC of protocol 14 whether it may control it and whether the helper runs; nothing else about the permission.
 - **Turn phone screen off** is offered, and the display is on again at every end the helper survives.
 
-**Not tried:** any emulator or phone, and no Kotlin or Rust of this step has been compiled or run where it was written. In particular not: that a cancel followed by an up lifts a finger the way Android expects, that the pasted text arrives before the old clipboard is put back, that a paste reads the old clipboard at all, the display coming back after a session, the size the server names after a turn, and typing a PIN on the lock screen.
+**Not tried:** any emulator or phone; only unit tests against stand-ins have run. The server now also names the size of the pictures on their stream, and the helper takes that out: whether the picture still arrives is the first thing to check. In particular not: that a cancel followed by an up lifts a finger the way Android expects, that the pasted text arrives before the old clipboard is put back, that a paste reads the old clipboard at all, the display coming back after a session, the size the server names after a turn, and typing a PIN on the lock screen.
 
 **Known limits:**
 - A helper that is killed cannot lift anything, restore the clipboard or switch the display on. The power button brings the display back.
