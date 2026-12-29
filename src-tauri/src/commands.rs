@@ -1958,7 +1958,12 @@ unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool)
 }
 
 #[tauri::command]
-pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
+pub fn send_camera_shortcut(
+    app: AppHandle,
+    serial: String,
+    action: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
     // The session keeps the serial it started under; adb may name the phone since then.
     let vcam = app.state::<crate::vcam::VcamState>();
     let camera = crate::vcam::shortcut_camera(
@@ -2003,8 +2008,19 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             BOOL(1)
         }
 
-        let embedded_hwnd =
-            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _));
+        let embedded_hwnd = if let Some(sid) = session_id.as_deref() {
+            let pid = {
+                let state = app.state::<AppState>();
+                let map = state.sessions.lock().map_err(poison_error)?;
+                map.get(sid)
+                    .filter(|s| s.serial == serial)
+                    .map(|s| s.pid)
+                    .ok_or_else(|| "Session is no longer running".to_string())?
+            };
+            crate::embed::get_embedded_scrcpy_hwnd_for_pid(&serial, pid).map(|h| HWND(h as *mut _))
+        } else {
+            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _))
+        };
 
         let hwnd = if let Some(h) = embedded_hwnd {
             Some(h)
@@ -2012,7 +2028,14 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             let target_pid = {
                 let state = app.state::<AppState>();
                 let map = state.sessions.lock().map_err(poison_error)?;
-                map.values().find(|s| s.serial == serial).map(|s| s.pid)
+                if let Some(sid) = session_id.as_deref() {
+                    map.get(sid).filter(|s| s.serial == serial).map(|s| s.pid)
+                } else {
+                    map.values()
+                        .find(|s| s.serial == serial && s.mode == "camera")
+                        .or_else(|| map.values().find(|s| s.serial == serial))
+                        .map(|s| s.pid)
+                }
             };
 
             let mut by_pid = None;
@@ -2057,7 +2080,7 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, serial, action);
+        let _ = (app, serial, action, session_id);
     }
     Ok(())
 }
@@ -3355,12 +3378,42 @@ pub(crate) fn keyevent_args(serial: &str, keycode: u32, display_id: Option<u32>)
     args
 }
 
+/// Selects the exact session targeted by a control command. When `session_id`
+/// is named it must belong to `serial` (never falls back to another session);
+/// otherwise the default display session is chosen.
+pub(crate) fn resolve_control_session_id<'a>(
+    sessions: impl Iterator<Item = (&'a str, &'a str, &'a str, WindowSpec, i64)>,
+    serial: &str,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    let own: Vec<(&'a str, &'a str, WindowSpec, i64)> = sessions
+        .filter(|(_, s_serial, ..)| *s_serial == serial)
+        .map(|(id, _, mode, spec, started_at)| (id, mode, spec, started_at))
+        .collect();
+    if let Some(sid) = session_id {
+        return own
+            .iter()
+            .find(|(id, ..)| *id == sid)
+            .map(|(id, ..)| (*id).to_string())
+            .ok_or_else(|| "Session is no longer running".to_string());
+    }
+    crate::session_windows::default_session(own.into_iter())
+        .map(str::to_string)
+        .ok_or_else(|| "No running session for device".to_string())
+}
+
 /// Send an Android key event to a device (`adb shell input keyevent`).
 /// Only Flex (virtual display) sessions get `input -d <id>`; Mirror sessions
 /// send the key to the default display. Power (26) while asleep/dozing wakes
 /// the default display via `KEYCODE_WAKEUP` (224).
 #[tauri::command]
-pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Result<(), String> {
+pub async fn send_keyevent(
+    app: AppHandle,
+    serial: String,
+    keycode: u32,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let mut resolved_session_id = session_id.clone();
     let args = if keycode == 26 && query_phone_wakefulness_asleep(&app, &serial).await {
         resolve_power_key_args(&serial, "mWakefulness=Asleep")
     } else if keycode == 224 {
@@ -3371,7 +3424,37 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         let target = if targeted {
             let state = app.state::<AppState>();
             let sessions = state.sessions.lock().map_err(poison_error)?;
-            let session = sessions.values().find(|s| s.serial == serial);
+            let chosen_id = match session_id.as_deref() {
+                Some(sid) => Some(resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    Some(sid),
+                )?),
+                None => resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    None,
+                )
+                .ok(),
+            };
+            resolved_session_id = chosen_id.clone();
+            let session = chosen_id.as_deref().and_then(|id| sessions.get(id));
             // Home on a Flex display whose home is AnyFlex goes to its task.
             anyflex = keycode == 3
                 && session
@@ -3403,8 +3486,11 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
                     }
                     None => None,
                 };
-                if let Ok(mut sessions) = app.state::<AppState>().sessions.lock() {
-                    if let Some(s) = sessions.values_mut().find(|s| s.serial == serial) {
+                if let (Some(sid), Ok(mut sessions)) = (
+                    resolved_session_id.as_deref(),
+                    app.state::<AppState>().sessions.lock(),
+                ) {
+                    if let Some(s) = sessions.get_mut(sid) {
                         s.display_lookup_done = true;
                         if let Some((id, size)) = found {
                             s.display_id = Some(id);
@@ -3463,7 +3549,12 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
             .lock()
             .ok()
             .and_then(|mut ss| {
-                ss.values_mut().find(|s| s.serial == serial).map(|s| {
+                let target = if let Some(sid) = resolved_session_id.as_deref() {
+                    ss.get_mut(sid)
+                } else {
+                    ss.values_mut().find(|s| s.serial == serial)
+                };
+                target.map(|s| {
                     let first = !s.input_block_notified;
                     s.input_block_notified = true;
                     first
@@ -3959,6 +4050,54 @@ mod tests {
         assert_eq!(nav_target(true, None, true, false), NavTarget::Lookup);
         assert_eq!(nav_target(true, None, true, true), NavTarget::Default);
         assert_eq!(nav_target(false, Some(7), true, false), NavTarget::Default);
+    }
+
+    #[test]
+    fn control_session_targets_the_named_flex_or_camera_session() {
+        let embedded_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: true,
+            windowless: false,
+        };
+        let floating_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: false,
+            windowless: false,
+        };
+        let camera = WindowSpec {
+            preset: Preset::Mirror,
+            embedded: true,
+            windowless: false,
+        };
+        let sessions = [
+            ("cam-1", "SER1", "camera", camera, 30),
+            ("flex-1", "SER1", "display", embedded_flex, 10),
+            ("flex-2", "SER1", "display", floating_flex, 20),
+            ("other-flex", "SER2", "display", embedded_flex, 40),
+        ];
+
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-1")),
+            Ok("flex-1".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-2")),
+            Ok("flex-2".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("cam-1")),
+            Ok("cam-1".to_string())
+        );
+        // Never falls back to another session or another phone when explicitly named.
+        assert!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("other-flex")).is_err()
+        );
+        assert!(resolve_control_session_id(sessions.into_iter(), "SER1", Some("missing")).is_err());
+        // Without a name, display beats camera and newest wins.
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", None),
+            Ok("flex-2".to_string())
+        );
     }
 
     #[test]
@@ -6105,8 +6244,12 @@ pub async fn place_call(app: AppHandle, serial: String, number: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn end_call(app: AppHandle, serial: String) -> Result<(), String> {
-    send_keyevent(app, serial, 6).await
+pub async fn end_call(
+    app: AppHandle,
+    serial: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    send_keyevent(app, serial, 6, session_id).await
 }
 
 /// True when any telephony call-state field in a `dumpsys telephony.registry`

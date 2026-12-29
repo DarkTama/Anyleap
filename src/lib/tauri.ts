@@ -19,6 +19,8 @@ import type {
   SessionInfo,
   FlexHomeState,
   FlexHomeStateEvent,
+  FlexTask,
+  AllAppsOutcome,
 } from "./types";
 
 // --- Commands ---
@@ -92,6 +94,31 @@ export const flexHomeState = (sessionId: string) =>
 export const onFlexHomeState = (cb: EventCallback<FlexHomeStateEvent>): Promise<UnlistenFn> =>
   listen<FlexHomeStateEvent>("flex-home-state", cb);
 
+/** SPEC-47: session-scoped Flex taskbar commands. */
+export const flexListTasks = (sessionId: string) =>
+  invoke<FlexTask[]>("flex_list_tasks", { sessionId });
+
+export const flexSwitchTask = (sessionId: string, task: number) =>
+  invoke<void>("flex_switch_task", { sessionId, task });
+
+export const flexCloseTask = (sessionId: string, task: number) =>
+  invoke<FlexTask[]>("flex_close_task", { sessionId, task });
+
+export const flexGoHome = (sessionId: string) =>
+  invoke<void>("flex_go_home", { sessionId });
+
+export const flexAllApps = (sessionId: string) =>
+  invoke<AllAppsOutcome>("flex_all_apps", { sessionId });
+
+export const flexOpenApp = (sessionId: string, pkg: string) =>
+  invoke<void>("flex_open_app", { sessionId, package: pkg });
+
+export const phoneListApps = (serial: string) =>
+  invoke<Array<{ package: string; label: string; system: boolean }>>("phone_list_apps", { serial });
+
+export const phoneAppIcon = (serial: string, pkg: string) =>
+  invoke<string | null>("phone_app_icon", { serial, package: pkg });
+
 export interface SessionRestarting {
   id: string;
   serial: string;
@@ -163,8 +190,8 @@ export const disconnectDevice = (host: string, port: number) =>
 
 // --- Control (M4) ---
 
-export const sendKeyevent = (serial: string, keycode: number) =>
-  invoke<void>("send_keyevent", { serial, keycode });
+export const sendKeyevent = (serial: string, keycode: number, sessionId?: string) =>
+  invoke<void>("send_keyevent", { serial, keycode, sessionId });
 
 export const openNotifications = (serial: string) =>
   invoke<void>("open_notifications", { serial });
@@ -185,8 +212,8 @@ export const mirrorRect = (title: string) =>
 export const toggleDeviceOrientation = (serial: string) =>
   invoke<string>("toggle_device_orientation", { serial });
 
-export const toggleFlexOrientation = (serial: string) =>
-  invoke<string>("toggle_flex_orientation", { serial });
+export const toggleFlexOrientation = (serial: string, sessionId?: string) =>
+  invoke<string>("toggle_flex_orientation", { serial, sessionId });
 
 export const setWheelSwipe = (serial: string, enabled: boolean) =>
   invoke<void>("set_wheel_swipe", { serial, enabled });
@@ -217,8 +244,8 @@ export type CameraAction =
   | "rotate_cw"
   | "rotate_ccw";
 
-export const sendCameraShortcut = (serial: string, action: CameraAction) =>
-  invoke<void>("send_camera_shortcut", { serial, action });
+export const sendCameraShortcut = (serial: string, action: CameraAction, sessionId?: string) =>
+  invoke<void>("send_camera_shortcut", { serial, action, sessionId });
 
 export const getVcamStatus = () =>
   invoke<import("./types").VcamStatus>("get_vcam_status");
@@ -377,8 +404,8 @@ export const stopRecording = (serial: string, sessionId?: string) =>
 export const placeCall = (serial: string, number: string) =>
   invoke<string>("place_call", { serial, number });
 
-export const endCall = (serial: string) =>
-  invoke<void>("end_call", { serial });
+export const endCall = (serial: string, sessionId?: string) =>
+  invoke<void>("end_call", { serial, sessionId });
 
 export const getCallActive = (serial: string) =>
   invoke<boolean>("get_call_active", { serial });

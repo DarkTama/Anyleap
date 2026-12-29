@@ -456,9 +456,9 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn retain_trackers(active_serials: &[String]) {
+pub fn retain_trackers(active_session_ids: &[String]) {
     if let Ok(mut map) = trackers().lock() {
-        map.retain(|s, _| active_serials.iter().any(|a| a == s));
+        map.retain(|id, _| active_session_ids.iter().any(|a| a == id));
     }
 }
 
@@ -679,37 +679,34 @@ pub fn resize_flex_window(
     }
 }
 
-/// Who is on top of the Flex display now, bounded in time. Call off any lock.
+/// Who is on top of the Flex display now, sharing the cached activity dump read.
+/// Call off any lock.
 fn read_top_app(app: &AppHandle, serial: &str, display_id: u32) -> Option<String> {
-    let dump = tauri::async_runtime::block_on(crate::flex_home::adb_shell(
-        app,
-        crate::flex_home::display_task_args(serial),
-        crate::flex_home::DISPLAY_CHECK_LIMIT,
-    ))?;
-    parse_top_app(&dump, display_id)
+    let dump = crate::flex_adb::read_activity_dump_shared_blocking(app, serial, false)?;
+    crate::flex_adb::parse_display_tasks(&dump, display_id).map(|d| d.top_package())
 }
 
-fn follow_active(serial: &str) -> bool {
+fn follow_active(session_id: &str) -> bool {
     trackers()
         .lock()
-        .is_ok_and(|map| map.get(serial).is_some_and(|t| t.follow_active()))
+        .is_ok_and(|map| map.get(session_id).is_some_and(|t| t.follow_active()))
 }
 
-/// Feed a fresh `dumpsys display` Flex observation into the per-serial orientation tracker
+/// Feed a fresh `dumpsys display` Flex observation into the per-session orientation tracker
 /// and execute any follow / self-heal action outside locks.
 pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: VirtualDisplayInfo) {
     let Some((win_w, win_h)) = get_flex_window_viewport_size(app, serial) else {
         return;
     };
-    // Only a follow needs to know the top app; the read is off the lock.
-    let top_app = follow_active(serial)
+    // Only a follow needs to know the top app; the read is off the lock and shared with the taskbar.
+    let top_app = follow_active(session_id)
         .then(|| read_top_app(app, serial, info.display_id))
         .flatten();
     let action = {
         let Ok(mut map) = trackers().lock() else {
             return;
         };
-        let tracker = map.entry(serial.to_string()).or_default();
+        let tracker = map.entry(session_id.to_string()).or_default();
         tracker.step(
             OrientationObs {
                 display_w: info.width,
@@ -727,11 +724,11 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
         OrientationAction::None => {}
         OrientationAction::AdaptWindow { target_w, target_h } => {
             // Read before the resize: this is the app that asked.
-            let asking = follow_active(serial)
+            let asking = follow_active(session_id)
                 .then(|| read_top_app(app, serial, info.display_id))
                 .flatten();
             if let Ok(mut map) = trackers().lock() {
-                if let Some(tracker) = map.get_mut(serial) {
+                if let Some(tracker) = map.get_mut(session_id) {
                     tracker.note_follow_app(asking.as_deref());
                 }
             }
@@ -753,7 +750,30 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
 /// Manual Flex portrait/landscape switch: swaps client viewport width/height, keeps the
 /// window on screen, re-syncs the virtual display size, and sets manual cooldown/hysteresis.
 #[tauri::command]
-pub async fn toggle_flex_orientation(app: AppHandle, serial: String) -> Result<String, String> {
+pub async fn toggle_flex_orientation(
+    app: AppHandle,
+    serial: String,
+    session_id: Option<String>,
+) -> Result<String, String> {
+    let (resolved_id, preferred_display_id) = {
+        let state = app.state::<crate::state::AppState>();
+        let map = state.sessions.lock().map_err(crate::state::poison_error)?;
+        let picked = crate::commands::resolve_control_session_id(
+            map.values().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.serial.as_str(),
+                    s.mode.as_str(),
+                    s.window,
+                    s.started_at,
+                )
+            }),
+            &serial,
+            session_id.as_deref(),
+        )?;
+        let did = map.get(&picked).and_then(|s| s.display_id);
+        (picked, did)
+    };
     let (cur_w, cur_h) = get_flex_window_viewport_size(&app, &serial)
         .ok_or_else(|| "No visible Flex window found".to_string())?;
     let current_rotation = {
@@ -765,7 +785,7 @@ pub async fn toggle_flex_orientation(app: AppHandle, serial: String) -> Result<S
                 .await
             {
                 let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(info) = parse_virtual_display_info(&text, None) {
+                if let Some(info) = parse_virtual_display_info(&text, preferred_display_id) {
                     rot = info.rotation;
                 }
             }
@@ -775,7 +795,7 @@ pub async fn toggle_flex_orientation(app: AppHandle, serial: String) -> Result<S
 
     let (new_w, new_h) = resize_flex_window(&app, &serial, cur_h, cur_w)?;
     if let Ok(mut map) = trackers().lock() {
-        map.entry(serial)
+        map.entry(resolved_id)
             .or_default()
             .notify_manual_switch(current_rotation, now_ms());
     }

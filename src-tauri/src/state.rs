@@ -317,6 +317,8 @@ pub struct AppState {
     /// Per-serial count of active in-place restarts (bridging the gap between removing
     /// the old session and inserting its replacement).
     pub restarting_serials: Mutex<HashMap<String, usize>>,
+    /// Wakes waiters whenever an in-place restart starts or ends.
+    pub restarting_changed: tokio::sync::Notify,
     /// Flex session ids eligible for launcher cleanup when the session truly ends.
     /// Claimed at most once so stop_mirror / window Destroyed / Terminated never run it twice.
     pub flex_cleanup_tokens: Mutex<std::collections::HashSet<String>>,
@@ -534,6 +536,7 @@ impl AppState {
         if let Ok(mut map) = self.restarting_serials.lock() {
             *map.entry(serial.to_string()).or_insert(0) += 1;
         }
+        self.restarting_changed.notify_waiters();
     }
 
     pub fn finish_serial_restart(&self, serial: &str) {
@@ -546,6 +549,7 @@ impl AppState {
                 }
             }
         }
+        self.restarting_changed.notify_waiters();
     }
 
     pub fn is_restarting_serial(&self, serial: &str) -> bool {

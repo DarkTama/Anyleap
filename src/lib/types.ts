@@ -68,6 +68,16 @@ export interface FlexHomeStateEvent {
   state: FlexHomeState;
 }
 
+/** One open app task standing directly on a Flex display (SPEC-47). */
+export interface FlexTask {
+  task: number;
+  package: string;
+  front: boolean;
+}
+
+/** Result of pressing All apps in the Flex taskbar (SPEC-47). */
+export type AllAppsOutcome = "opened" | "openPhoneApps";
+
 export interface SessionInfo {
   id: string;
   serial: string;

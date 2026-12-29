@@ -260,4 +260,55 @@ describe("ControlBar screenOff toggle", () => {
       text: "Phone is asleep \u2014 press Power on the control bar to wake it",
     });
   });
+
+  it("sends control bar keys to its named session with two Flex sessions and a camera open", async () => {
+    const flex1: SessionInfo = {
+      id: "flex-1",
+      serial: "ACME-1",
+      pid: 1,
+      started_at: 1,
+      mode: "display",
+      embedded: true,
+    };
+    const flex2: SessionInfo = {
+      id: "flex-2",
+      serial: "ACME-1",
+      pid: 2,
+      started_at: 2,
+      mode: "display",
+      embedded: false,
+    };
+    const cam: SessionInfo = {
+      id: "cam-1",
+      serial: "ACME-1",
+      pid: 3,
+      started_at: 3,
+      mode: "camera",
+      embedded: false,
+    };
+    useAppStore.setState({ sessions: [flex1, flex2, cam] });
+    vi.mocked(listSessions).mockResolvedValue([flex1, flex2, cam]);
+
+    await act(async () => {
+      root.render(
+        <ControlBar
+          serial="ACME-1"
+          sessionId="flex-1"
+          config={DEFAULT_CONTROL_CONFIG}
+          orientation="vertical"
+          flexDisplay={true}
+        />,
+      );
+    });
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Back"]')?.click();
+      host.querySelector<HTMLButtonElement>('button[aria-label="Home"]')?.click();
+      host.querySelector<HTMLButtonElement>('button[aria-label="Recent apps"]')?.click();
+    });
+
+    expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 4, "flex-1");
+    expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 3, "flex-1");
+    expect(vi.mocked(sendKeyevent)).toHaveBeenCalledWith("ACME-1", 187, "flex-1");
+  });
 });

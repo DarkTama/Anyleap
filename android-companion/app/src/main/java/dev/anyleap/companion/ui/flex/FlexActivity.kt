@@ -199,6 +199,7 @@ class FlexActivity : ComponentActivity() {
             event.keyCode == KeyEvent.KEYCODE_DEL -> FlexKeyCode.Backspace
             event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> FlexKeyCode.Enter
             event.keyCode == KeyEvent.KEYCODE_SPACE -> FlexKeyCode.Space
+            event.keyCode == KeyEvent.KEYCODE_MENU -> FlexKeyCode.Menu
             event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> FlexKeyCode.Left
             event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> FlexKeyCode.Right
             event.keyCode == KeyEvent.KEYCODE_DPAD_UP -> FlexKeyCode.Up

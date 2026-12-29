@@ -572,6 +572,7 @@ mod imp {
                 }
                 size_cache.clear();
                 crate::flex_orientation::retain_trackers(&[]);
+                crate::flex_adb::retain_sessions(&[]);
                 continue;
             }
 
@@ -636,7 +637,7 @@ mod imp {
                                 *display_id,
                             ) {
                                 updated_vd.insert(
-                                    serial.clone(),
+                                    session_id.clone(),
                                     (info.display_id, (info.width, info.height)),
                                 );
                                 if let Some(dpi) = parse_virtual_display_density_for_id(
@@ -648,7 +649,7 @@ mod imp {
                                 flex_orient_obs.push((serial.clone(), session_id.clone(), info));
                                 changed = true;
                             } else if let Some((did, size)) = parse_virtual_display(&dump) {
-                                updated_vd.insert(serial.clone(), (did, size));
+                                updated_vd.insert(session_id.clone(), (did, size));
                                 if let Some(dpi) =
                                     parse_virtual_display_density_for_id(&dump, Some(did))
                                 {
@@ -692,13 +693,14 @@ mod imp {
                 }
             }
 
-            // Apply updated Flex virtual display metadata to AppState.
+            // Apply updated Flex virtual display metadata to AppState by session id
+            // so a camera or second Flex session on the same phone is never overwritten.
             if !updated_vd.is_empty() {
                 if let Some(state) = app.try_state::<AppState>() {
                     match state.sessions.lock() {
                         Ok(mut map) => {
-                            for (serial, (did, size)) in &updated_vd {
-                                if let Some(s) = map.values_mut().find(|s| &s.serial == serial) {
+                            for (sid, (did, size)) in &updated_vd {
+                                if let Some(s) = map.get_mut(sid) {
                                     s.display_id = Some(*did);
                                     s.virtual_size = Some(*size);
                                 }
@@ -714,12 +716,13 @@ mod imp {
             for (serial, session_id, info) in flex_orient_obs {
                 crate::flex_orientation::handle_flex_poll(&app, &serial, &session_id, info);
             }
-            let active_flex_serials: Vec<String> = sessions
+            let active_flex_sessions: Vec<String> = sessions
                 .iter()
                 .filter(|(_, _, _, _, is_flex)| *is_flex)
-                .map(|(_, s, ..)| s.clone())
+                .map(|(sid, ..)| sid.clone())
                 .collect();
-            crate::flex_orientation::retain_trackers(&active_flex_serials);
+            crate::flex_orientation::retain_trackers(&active_flex_sessions);
+            crate::flex_adb::retain_sessions(&active_flex_sessions);
 
             // Resolve HWNDs outside the registry lock as well.
             let resolved_hwnds: HashMap<String, isize> = sessions
@@ -738,7 +741,7 @@ mod imp {
             }
 
             let mut targets: HashMap<isize, SwipeTarget> = HashMap::new();
-            for (_, serial, display_id, virtual_size, is_flex) in &sessions {
+            for (sid, serial, display_id, virtual_size, is_flex) in &sessions {
                 let cfg = effective_config_for(&reg, serial);
                 let mult = compute_multiplier_for(&reg, serial, *is_flex, &cfg);
                 let touchpad_speed = effective_touchpad_speed(&cfg);
@@ -748,7 +751,7 @@ mod imp {
                     continue;
                 };
                 let (did, vsize) = updated_vd
-                    .get(serial)
+                    .get(sid)
                     .map(|(d, sz)| (Some(*d), Some(*sz)))
                     .unwrap_or((*display_id, *virtual_size));
                 let (w, h) = vsize

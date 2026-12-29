@@ -17,10 +17,18 @@ import {
   onMirrorScrollStep,
   flexHomeState,
   onFlexHomeState,
+  flexListTasks,
+  flexSwitchTask,
+  flexCloseTask,
+  flexGoHome,
+  flexAllApps,
+  phoneListApps,
+  phoneAppIcon,
   startMirror,
 } from "@/lib/tauri";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
 import { FlexHomeNotice } from "./FlexHomeNotice";
+import { FlexTaskbar, FLEX_COMPACT_WIDTH } from "./FlexTaskbar";
 import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
@@ -36,7 +44,7 @@ import {
 } from "@/lib/modeSettings";
 import { loadModeDefaults } from "@/lib/persist";
 import { useAppStore } from "@/store/useAppStore";
-import type { FlexHomeState, SessionInfo, SessionMode } from "@/lib/types";
+import type { FlexHomeState, FlexTask, SessionInfo, SessionMode } from "@/lib/types";
 
 export function EmbeddedMirrorWindow({
   serial,
@@ -50,10 +58,18 @@ export function EmbeddedMirrorWindow({
   displayMode?: DisplayMode;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [config, setConfig] = useState<ControlConfig>(DEFAULT_CONTROL_CONFIG);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [notice, setNotice] = useState<ControlBarNotice | null>(null);
+  const [taskbarError, setTaskbarError] = useState<string | null>(null);
+  const [tasks, setTasks] = useState<FlexTask[]>([]);
+  const [appLabels, setAppLabels] = useState<Record<string, string>>({});
+  const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
+  const requestedIconsRef = useRef<Set<string>>(new Set());
+  const tasksInFlightRef = useRef(false);
+  const [narrowWindow, setNarrowWindow] = useState(false);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const sessionRef = useRef<SessionInfo | null>(null);
   sessionRef.current = session;
@@ -63,6 +79,7 @@ export function EmbeddedMirrorWindow({
   const [flexHome, setFlexHome] = useState<FlexHomeState | null>(null);
   const [mode, setMode] = useState<SessionMode>(initialMode);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
+  const isFlexWindow = activeDisplayMode === "flex" && mode !== "camera";
   const [isLandscape, setIsLandscape] = useState(true);
   // Kept: every call makes a new object, and effects that depend on it would run again
   // with every render, without end.
@@ -81,6 +98,164 @@ export function EmbeddedMirrorWindow({
     if (seq !== flexHomeSeqRef.current || sessionId !== currentId) return;
     setFlexHome(state ?? null);
   }, []);
+
+  const refreshTasks = useCallback(async (sessionId: string) => {
+    if (tasksInFlightRef.current) return;
+    tasksInFlightRef.current = true;
+    try {
+      const next = await flexListTasks(sessionId);
+      const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+      if (sessionId === currentId && Array.isArray(next)) {
+        setTasks(next);
+      }
+    } catch {
+      // Keep the last confirmed task list on transient read failure.
+    } finally {
+      tasksInFlightRef.current = false;
+    }
+  }, []);
+
+  // Track narrow width for compact taskbar mode.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const check = () => setNarrowWindow(el.getBoundingClientRect().width <= FLEX_COMPACT_WIDTH);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Load app labels once per serial for the Flex taskbar.
+  useEffect(() => {
+    if (!isFlexWindow) return;
+    let active = true;
+    if (typeof phoneListApps !== "function") return;
+    Promise.resolve(phoneListApps(serial))
+      .then((apps) => {
+        if (!active || !Array.isArray(apps)) return;
+        const map: Record<string, string> = {};
+        for (const a of apps) map[a.package] = a.label;
+        setAppLabels(map);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isFlexWindow, serial]);
+
+  // Lazily fetch icons for packages shown on the Flex taskbar.
+  useEffect(() => {
+    if (!isFlexWindow || typeof phoneAppIcon !== "function") return;
+    let active = true;
+    for (const t of tasks) {
+      if (requestedIconsRef.current.has(t.package)) continue;
+      requestedIconsRef.current.add(t.package);
+      Promise.resolve(phoneAppIcon(serial, t.package))
+        .then((url) => {
+          if (!active) return;
+          setAppIcons((prev) => ({ ...prev, [t.package]: url ?? null }));
+        })
+        .catch(() => {
+          if (!active) return;
+          setAppIcons((prev) => ({ ...prev, [t.package]: null }));
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [isFlexWindow, serial, tasks]);
+
+  // Reset and poll the open apps list for the active Flex session.
+  useEffect(() => {
+    setTasks([]);
+    setTaskbarError(null);
+    if (!isFlexWindow || !session?.id || typeof flexListTasks !== "function") return;
+    const sid = session.id;
+    let active = true;
+    let minimized = false;
+    const poll = () => {
+      if (!active || minimized || document.hidden) return;
+      void refreshTasks(sid);
+    };
+    poll();
+    const timer = setInterval(() => {
+      win
+        .isMinimized()
+        .then((m) => {
+          minimized = m;
+        })
+        .catch(() => {});
+      poll();
+    }, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isFlexWindow, session?.id, refreshTasks, win]);
+
+  const handleTaskHome = useCallback(async () => {
+    const sid = sessionRef.current?.id;
+    if (!sid) return;
+    setTaskbarError(null);
+    try {
+      await flexGoHome(sid);
+      await refreshTasks(sid);
+    } catch (err) {
+      setTaskbarError(String(err));
+    }
+  }, [refreshTasks]);
+
+  const handleTaskAllApps = useCallback(async () => {
+    const sid = sessionRef.current?.id;
+    if (!sid) return;
+    setTaskbarError(null);
+    try {
+      const outcome = await flexAllApps(sid);
+      if (outcome === "openPhoneApps") {
+        openPhoneTab(serial, "apps");
+      }
+      await refreshTasks(sid);
+    } catch (err) {
+      setTaskbarError(String(err));
+    }
+  }, [serial, refreshTasks]);
+
+  const handleTaskSwitch = useCallback(
+    async (task: number) => {
+      const sid = sessionRef.current?.id;
+      if (!sid) return;
+      setTaskbarError(null);
+      try {
+        await flexSwitchTask(sid, task);
+        await refreshTasks(sid);
+      } catch (err) {
+        setTaskbarError(String(err));
+        await refreshTasks(sid);
+      }
+    },
+    [refreshTasks],
+  );
+
+  const handleTaskClose = useCallback(
+    async (task: number) => {
+      const sid = sessionRef.current?.id;
+      if (!sid) return;
+      setTaskbarError(null);
+      try {
+        // Never remove optimistically: only replace after the phone confirms it is gone.
+        const updated = await flexCloseTask(sid, task);
+        const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+        if (sid === currentId && Array.isArray(updated)) {
+          setTasks(updated);
+        }
+      } catch (err) {
+        setTaskbarError(String(err));
+        await refreshTasks(sid);
+      }
+    },
+    [refreshTasks],
+  );
 
   const useMirrorInstead = useCallback(() => {
     const store = useAppStore.getState();
@@ -410,7 +585,10 @@ export function EmbeddedMirrorWindow({
   }, [serial, handleScrollStep]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none">
+    <div
+      ref={rootRef}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none"
+    >
       {/* Custom Title Bar */}
       <div
         onPointerDown={(e) => {
@@ -528,6 +706,7 @@ export function EmbeddedMirrorWindow({
         <div className="w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden">
           <ControlBar
             serial={serial}
+            sessionId={session?.id}
             config={config}
             orientation="vertical"
             showOrientToggle={mode !== "camera"}
@@ -540,6 +719,34 @@ export function EmbeddedMirrorWindow({
           />
         </div>
       </div>
+      {isFlexWindow && taskbarError && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-t border-ink-700 bg-status-warning-bg px-3 py-1.5 text-xs text-status-warning"
+        >
+          <span className="min-w-0 truncate">{taskbarError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss taskbar message"
+            onClick={() => setTaskbarError(null)}
+            className="btn-tactile shrink-0 cursor-pointer rounded border border-status-warning/40 px-2 py-0.5 text-[11px] font-medium text-status-warning hover:bg-ink-800"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      {isFlexWindow && (
+        <FlexTaskbar
+          tasks={tasks}
+          labels={appLabels}
+          icons={appIcons}
+          narrow={narrowWindow}
+          onHome={() => void handleTaskHome()}
+          onAllApps={() => void handleTaskAllApps()}
+          onSwitch={(task) => void handleTaskSwitch(task)}
+          onClose={(task) => void handleTaskClose(task)}
+        />
+      )}
       {notice && (
         <div
           role="status"

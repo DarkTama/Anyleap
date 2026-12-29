@@ -4,6 +4,8 @@ mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_adb;
+mod flex_control;
 mod flex_home;
 mod flex_orientation;
 mod flex_watch;
@@ -126,6 +128,12 @@ pub fn run() {
             commands::stop_mirror,
             commands::list_sessions,
             flex_home::flex_home_state,
+            flex_adb::flex_list_tasks,
+            flex_adb::flex_switch_task,
+            flex_adb::flex_close_task,
+            flex_adb::flex_go_home,
+            flex_adb::flex_all_apps,
+            flex_adb::flex_open_app,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,

@@ -85,6 +85,13 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
       },
     ),
     flexHomeState: (sessionId: string) => mockFlexHomeState(sessionId),
+    flexListTasks: vi.fn(() => Promise.resolve([])),
+    flexSwitchTask: vi.fn(() => Promise.resolve()),
+    flexCloseTask: vi.fn(() => Promise.resolve([])),
+    flexGoHome: vi.fn(() => Promise.resolve()),
+    flexAllApps: vi.fn(() => Promise.resolve("opened")),
+    phoneListApps: vi.fn(() => Promise.resolve([])),
+    phoneAppIcon: vi.fn(() => Promise.resolve(null)),
     onFlexHomeState: vi.fn(
       (cb: (e: { payload: { sessionId: string; state: FlexHomeState } }) => void) => {
         flexHomeHandler = cb;
@@ -317,7 +324,7 @@ describe("EmbeddedMirrorWindow", () => {
     await act(async () => {
       switchBtn?.click();
     });
-    expect(toggleFlexOrientation).toHaveBeenCalledWith("dev-1");
+    expect(toggleFlexOrientation).toHaveBeenCalledWith("dev-1", "sess-1");
     expect(host.querySelector('button[aria-label="Record screen"]')).not.toBeNull();
 
     await act(async () => {
@@ -518,5 +525,37 @@ describe("EmbeddedMirrorWindow", () => {
       );
     });
     expect(host.querySelector('button[aria-label="Scroll"]')).toBeNull();
+    expect(host.querySelector('nav[aria-label="Flex taskbar"]')).toBeNull();
+  });
+
+  it("shows taskbar in Flex only and keeps an app entry when closing is refused", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    const closeTaskMock = vi.mocked(tauri.flexCloseTask);
+    listTasksMock.mockResolvedValue([{ task: 12, package: "com.example.docs", front: true }]);
+    closeTaskMock.mockRejectedValueOnce("The app did not close.");
+
+    mockListSessions.mockResolvedValue([
+      { id: "sess-tb", serial: "dev-tb", pid: 302, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-tb" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('button[aria-label="Close Docs"]')).not.toBeNull();
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Close Docs"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain("The app did not close.");
+    });
+    // Entry stays and alert is outside the native viewport.
+    expect(host.querySelector('button[aria-label="Docs"]')).not.toBeNull();
+    expect(host.querySelector("#mirror-viewport")?.contains(host.querySelector('[role="alert"]'))).toBe(false);
   });
 });
