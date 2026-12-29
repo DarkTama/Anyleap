@@ -697,4 +697,40 @@ describe("EmbeddedMirrorWindow", () => {
     });
     expect(host.querySelector('button[aria-label="Mail"]')?.getAttribute("aria-current")).toBe("true");
   });
+
+  it("keeps reading the open apps after a close that ran while a read was in flight", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    listTasksMock.mockReset();
+    const docs = { task: 1, package: "com.example.docs", front: true };
+    const mail = { task: 2, package: "com.example.mail", front: false };
+    let endOldRead!: (v: Array<typeof docs>) => void;
+    let oldReadStarted = false;
+    listTasksMock
+      .mockResolvedValueOnce([docs, mail])
+      .mockImplementationOnce(() => {
+        oldReadStarted = true;
+        return new Promise((res) => { endOldRead = res; });
+      })
+      .mockResolvedValue([mail, { task: 3, package: "com.example.maps", front: true }]);
+    vi.mocked(tauri.flexCloseTask).mockResolvedValueOnce([mail]);
+    mockListSessions.mockResolvedValue([
+      { id: "sess-cl", serial: "dev-cl", pid: 401, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-cl" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+    await vi.waitFor(() => expect(oldReadStarted).toBe(true), { timeout: 2500 });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Close Docs"]')!.click();
+    });
+    await act(async () => endOldRead([docs, mail]));
+    expect(host.querySelector('button[aria-label="Docs"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(host.querySelector('button[aria-label="Maps"]')).not.toBeNull();
+    }, { timeout: 2500 });
+  });
 });

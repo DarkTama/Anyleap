@@ -85,7 +85,7 @@ export function EmbeddedMirrorWindow({
   const [appLabels, setAppLabels] = useState<Record<string, string>>({});
   const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
   const requestedIconsRef = useRef<Set<string>>(new Set());
-  const tasksInFlightRef = useRef(false);
+  const tasksInFlightRef = useRef<symbol | null>(null);
   const tasksEpochRef = useRef(0);
   const wakeLoadPollRef = useRef<(() => void) | null>(null);
   const [narrowWindow, setNarrowWindow] = useState(false);
@@ -128,7 +128,8 @@ export function EmbeddedMirrorWindow({
   const refreshTasks = useCallback(async (sessionId: string, force = false) => {
     if (!force && tasksInFlightRef.current) return;
     const epoch = force ? ++tasksEpochRef.current : tasksEpochRef.current;
-    tasksInFlightRef.current = true;
+    const read = Symbol();
+    tasksInFlightRef.current = read;
     try {
       const next = await flexListTasks(sessionId);
       const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
@@ -138,8 +139,9 @@ export function EmbeddedMirrorWindow({
     } catch {
       // Keep the last confirmed task list on transient read failure.
     } finally {
-      if (epoch === tasksEpochRef.current) {
-        tasksInFlightRef.current = false;
+      // By the read, not the epoch: a command raises the epoch, and this must still be cleared.
+      if (tasksInFlightRef.current === read) {
+        tasksInFlightRef.current = null;
       }
     }
   }, []);

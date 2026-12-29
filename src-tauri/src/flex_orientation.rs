@@ -163,6 +163,27 @@ pub fn parse_virtual_display_info(
     Some(chosen)
 }
 
+/// The package on top of `Display #N` in `dumpsys activity activities`: the
+/// first `topResumedActivity` or `* Hist` line of that section. `Some("")` when
+/// the section lists no activity, `None` when the display is not listed.
+pub fn parse_top_app(dump: &str, display_id: u32) -> Option<String> {
+    for line in crate::flex_home::display_lines(dump, display_id)? {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("* Hist")
+            || trimmed.starts_with("topResumedActivity=ActivityRecord{"))
+        {
+            continue;
+        }
+        let package = trimmed
+            .split_once("ActivityRecord{")
+            .and_then(|(_, record)| record.split_whitespace().find_map(|t| t.split_once('/')));
+        if let Some((package, _)) = package {
+            return Some(package.to_string());
+        }
+    }
+    Some(String::new())
+}
+
 /// Whether the scrcpy display `display_id` reads `state ON` or `state OFF`.
 pub fn parse_virtual_display_on(dumpsys: &str, display_id: u32) -> Option<bool> {
     let mut base = None;
@@ -861,7 +882,7 @@ pub fn resize_flex_window(
 /// Call off any lock.
 fn read_top_app(app: &AppHandle, serial: &str, display_id: u32) -> Option<String> {
     let dump = crate::flex_adb::read_activity_dump_shared_blocking(app, serial, false)?;
-    crate::flex_adb::parse_display_tasks(&dump, display_id).map(|d| d.top_package())
+    parse_top_app(&dump, display_id)
 }
 
 fn follow_active(session_id: &str) -> bool {
@@ -1387,7 +1408,6 @@ mod tests {
 
     #[test]
     fn top_app_parser_reads_only_the_asked_display() {
-        // Uses the shared `parse_display_tasks` parser (`* Hist` lines only, never `topResumedActivity`).
         let dump = "Display #0 (activities from top to bottom):\n\
 \x20\x20\x20\x20topResumedActivity=ActivityRecord{1 u0 phone.app/.Main t1}\n\
 Display #7 (activities from top to bottom):\n\
@@ -1395,16 +1415,14 @@ Display #7 (activities from top to bottom):\n\
 \x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{2 u10 app.one/.Main t9}\n\
 Display #8 (activities from top to bottom):\n\
 \x20\x20\x20\x20topResumedActivity=ActivityRecord{3 u0 app.two/app.two.Main t12}\n\
-\x20\x20* Task{def #12 type=standard}\n\
 \x20\x20\x20\x20\x20\x20* Hist  #0: ActivityRecord{4 u0 app.below/.Main t12}\n\
 Display #9 (activities from top to bottom):\n";
-        let top = |id| crate::flex_adb::parse_display_tasks(dump, id).map(|d| d.top_package());
-        assert_eq!(top(7).as_deref(), Some("app.one"));
-        assert_eq!(top(8).as_deref(), Some("app.below"));
+        assert_eq!(parse_top_app(dump, 7).as_deref(), Some("app.one"));
+        assert_eq!(parse_top_app(dump, 8).as_deref(), Some("app.two"));
         // Listed but empty: nothing is on top, which is a readable answer.
-        assert_eq!(top(9).as_deref(), Some(""));
-        assert_eq!(top(3), None);
-        assert_eq!(crate::flex_adb::parse_display_tasks("", 7), None);
+        assert_eq!(parse_top_app(dump, 9).as_deref(), Some(""));
+        assert_eq!(parse_top_app(dump, 3), None);
+        assert_eq!(parse_top_app("", 7), None);
     }
 
     #[test]

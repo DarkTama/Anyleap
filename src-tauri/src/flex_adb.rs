@@ -74,16 +74,6 @@ impl DisplayTasksDump {
             .find(|t| t.front)
             .is_some_and(|t| t.is_anyflex)
     }
-
-    /// Package of the top non-finishing direct root task, or empty string when
-    /// the display section has no active task.
-    pub fn top_package(&self) -> String {
-        self.root_tasks
-            .iter()
-            .find(|t| t.front)
-            .map(|t| t.package.clone())
-            .unwrap_or_default()
-    }
 }
 
 fn line_indent(line: &str) -> usize {
@@ -818,7 +808,7 @@ Display #7 (activities from top to bottom):
 ";
         let parsed = parse_display_tasks(dump, 7).unwrap();
         assert!(!parsed.anyflex_in_front());
-        assert_eq!(parsed.top_package(), "com.real.browser");
+        assert_eq!(parsed.root_tasks[0].package, "com.real.browser");
         // Task 25 has affinity com.wrong.affinity but real package com.real.browser.
         // Order is ascending task id (order opened), AnyFlex excluded, display 0 excluded.
         assert_eq!(
