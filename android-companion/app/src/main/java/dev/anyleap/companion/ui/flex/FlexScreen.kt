@@ -51,12 +51,18 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -78,11 +84,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.editableText
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -93,15 +102,25 @@ import dev.anyleap.companion.R
 import dev.anyleap.companion.data.FlexApp
 import dev.anyleap.companion.data.FlexInput
 import dev.anyleap.companion.data.FlexState
+import dev.anyleap.companion.data.MAX_WALLPAPER_DIM
+import dev.anyleap.companion.data.MIN_WALLPAPER_DIM
+import dev.anyleap.companion.data.WALLPAPER_LABEL_SHADE_ALPHA
+import dev.anyleap.companion.data.WALLPAPER_RESIZE_DEBOUNCE_MS
+import dev.anyleap.companion.data.WallpaperState
+import dev.anyleap.companion.data.clampDimPercent
 import dev.anyleap.companion.data.effectiveSelection
 import dev.anyleap.companion.data.favouriteApps
 import dev.anyleap.companion.data.isSheetVisible
+import dev.anyleap.companion.data.needsLabelShade
 import dev.anyleap.companion.data.searchApps
+import dev.anyleap.companion.platform.DecodedWallpaper
+import dev.anyleap.companion.platform.WallpaperBitmapCache
 import dev.anyleap.companion.ui.theme.InkGold
 import dev.anyleap.companion.ui.theme.rgb
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -156,12 +175,22 @@ fun FlexScreen(
     favourites: List<String>,
     state: FlexState,
     iconCache: FlexIconCache,
+    wallpaper: WallpaperState,
+    wallpaperCache: WallpaperBitmapCache,
+    wallpaperBusy: Boolean,
+    wallpaperError: String?,
+    wallpaperPanelOpen: Boolean,
     configVersion: Int,
     launchError: String?,
     onDismissError: () -> Unit,
     onInput: (FlexInput) -> Unit,
     onLaunch: (String) -> Unit,
     onToggleFavourite: (String) -> Unit,
+    onWallpaperPanelOpenChange: (Boolean) -> Unit,
+    onPickWallpaper: () -> Unit,
+    onSetDim: (Int, (Boolean) -> Unit) -> Unit,
+    onResetWallpaper: () -> Unit,
+    onDismissWallpaperError: () -> Unit,
     onHomeColumnsChanged: (Int) -> Unit,
     onSheetColumnsChanged: (Int) -> Unit,
 ) {
@@ -174,6 +203,10 @@ fun FlexScreen(
     }
     val selected = effectiveSelection(state, if (sheetVisible) sheetApps else favApps)
     var hasHoverPointer by remember { mutableStateOf(false) }
+    var dimDraft by remember(wallpaper.dimPercent) { mutableIntStateOf(clampDimPercent(wallpaper.dimPercent)) }
+    LaunchedEffect(sheetVisible) {
+        if (sheetVisible && wallpaperPanelOpen) onWallpaperPanelOpenChange(false)
+    }
 
     BoxWithConstraints(
         Modifier
@@ -195,6 +228,8 @@ fun FlexScreen(
         val density = LocalDensity.current
         val wPx = with(density) { maxWidth.toPx() }
         val hPx = with(density) { maxHeight.toPx() }
+        val wPxInt = with(density) { maxWidth.roundToPx() }
+        val hPxInt = with(density) { maxHeight.roundToPx() }
         val bgBrush = remember(wPx, hPx) {
             Brush.radialGradient(
                 0f to rgb(InkGold.INK_800),
@@ -204,15 +239,56 @@ fun FlexScreen(
                 radius = max(wPx, hPx) * 1.15f,
             )
         }
+        val cacheHolder = remember { Any() }
+        DisposableEffect(wallpaperCache) {
+            onDispose { wallpaperCache.unbind(cacheHolder) }
+        }
+        var shownWallpaper by remember { mutableStateOf<Pair<Long, DecodedWallpaper>?>(null) }
+        LaunchedEffect(wallpaper.hasWallpaper, wallpaper.revision, wPxInt, hPxInt) {
+            if (!wallpaper.hasWallpaper) {
+                wallpaperCache.unbind(cacheHolder)
+                shownWallpaper = null
+                return@LaunchedEffect
+            }
+            if (shownWallpaper?.first == wallpaper.revision) {
+                delay(WALLPAPER_RESIZE_DEBOUNCE_MS)
+            }
+            val loaded = wallpaperCache.load(wallpaper.revision, wPxInt, hPxInt)
+            if (loaded != null) {
+                wallpaperCache.bind(cacheHolder, loaded.key)
+                shownWallpaper = wallpaper.revision to loaded
+            }
+        }
+        val activeWallpaper = if (wallpaper.hasWallpaper && shownWallpaper?.first == wallpaper.revision) {
+            shownWallpaper?.second
+        } else {
+            null
+        }
+        val dimFraction = if (activeWallpaper != null) clampDimPercent(dimDraft) / 100f else 0f
+        val labelShade = remember(wallpaper.hasWallpaper, dimDraft, activeWallpaper) {
+            activeWallpaper != null && needsLabelShade(wallpaper.hasWallpaper, dimDraft, activeWallpaper.samplePixels)
+        }
         val narrowDock = maxWidth < NarrowDockBreakpoint
         val wideSheet = maxWidth >= WideSheetBreakpoint
         val clockSize = (maxWidth.value * 0.14f).coerceIn(44f, 84f).sp
         val containerHeight = maxHeight
 
+        Box(Modifier.fillMaxSize().background(bgBrush)) {
+            if (activeWallpaper != null) {
+                Image(
+                    bitmap = activeWallpaper.bitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.Center,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (dimFraction > 0f) {
+                    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimFraction)))
+                }
+            }
         Box(
             Modifier
                 .fillMaxSize()
-                .background(bgBrush)
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
@@ -238,14 +314,27 @@ fun FlexScreen(
                     verticalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    ClockBlock(clockSize = clockSize, configVersion = configVersion)
+                    ClockBlock(clockSize = clockSize, configVersion = configVersion, labelShade = labelShade)
                     if (favApps.isEmpty()) {
                         Text(
                             text = "Open All apps and tap the star to add favourites.",
-                            color = rgb(InkGold.TEXT_MUTED),
+                            color = rgb(if (labelShade) InkGold.TEXT else InkGold.TEXT_MUTED),
                             fontSize = 14.sp,
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp),
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp)
+                                .then(
+                                    if (labelShade) {
+                                        Modifier
+                                            .background(
+                                                rgb(InkGold.INK_950).copy(alpha = WALLPAPER_LABEL_SHADE_ALPHA),
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                         )
                     } else {
                         BoxWithConstraints(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
@@ -272,6 +361,7 @@ fun FlexScreen(
                                                 iconCache = iconCache,
                                                 onOpen = { onLaunch(app.component) },
                                                 onToggleFav = { onToggleFavourite(app.component) },
+                                                labelShade = labelShade,
                                                 bringSelectedIntoView = true,
                                                 modifier = Modifier.width(cellWidth),
                                             )
@@ -354,7 +444,53 @@ fun FlexScreen(
                 }
             }
 
-            // Bottom dock: All apps button + drawn search field (no TextField, so no IME opens).
+            // Dismiss scrim covering the home area outside the wallpaper panel when open.
+            if (wallpaperPanelOpen) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 76.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onWallpaperPanelOpenChange(false) },
+                )
+            }
+
+            // Compact wallpaper controls accessible from AnyFlex itself.
+            AnimatedVisibility(
+                visible = wallpaperPanelOpen,
+                enter = fadeIn(tween(160, easing = FlexEase)) +
+                    slideInVertically(tween(180, easing = FlexEase)) { it / 16 },
+                exit = fadeOut(tween(120, easing = FlexEase)) +
+                    slideOutVertically(tween(120, easing = FlexEase)) { it / 20 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 82.dp)
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = (containerHeight - 100.dp).coerceAtLeast(120.dp)),
+            ) {
+                WallpaperPanel(
+                    hasWallpaper = wallpaper.hasWallpaper,
+                    dimPercent = dimDraft,
+                    busy = wallpaperBusy,
+                    error = wallpaperError,
+                    onPick = onPickWallpaper,
+                    onDimChange = { dimDraft = clampDimPercent(it) },
+                    onDimCommit = {
+                        val next = dimDraft
+                        onSetDim(next) { ok ->
+                            if (!ok) dimDraft = clampDimPercent(wallpaper.dimPercent)
+                        }
+                    },
+                    onReset = onResetWallpaper,
+                    onDismissError = onDismissWallpaperError,
+                    onClose = { onWallpaperPanelOpenChange(false) },
+                )
+            }
+
+            // Bottom dock: All apps button + drawn search field + Wallpaper button.
             Row(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -374,13 +510,21 @@ fun FlexScreen(
                     onClick = { if (!sheetVisible) onInput(FlexInput.ToggleSheet) },
                     modifier = Modifier.weight(1f, fill = false).widthIn(max = 420.dp).fillMaxWidth(),
                 )
+                WallpaperButton(
+                    open = wallpaperPanelOpen,
+                    onClick = {
+                        if (!wallpaperPanelOpen && sheetVisible) onInput(FlexInput.DismissSheet)
+                        onWallpaperPanelOpenChange(!wallpaperPanelOpen)
+                    },
+                )
             }
+        }
         }
     }
 }
 
 @Composable
-private fun ClockBlock(clockSize: androidx.compose.ui.unit.TextUnit, configVersion: Int) {
+private fun ClockBlock(clockSize: androidx.compose.ui.unit.TextUnit, configVersion: Int, labelShade: Boolean) {
     val context = LocalContext.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(configVersion) {
@@ -400,7 +544,16 @@ private fun ClockBlock(clockSize: androidx.compose.ui.unit.TextUnit, configVersi
         DateFormat.format(timePattern, dateObj).toString() to
             DateFormat.format(datePattern, dateObj).toString()
     }
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier = if (labelShade) {
+            Modifier
+                .background(rgb(InkGold.INK_950).copy(alpha = WALLPAPER_LABEL_SHADE_ALPHA), RoundedCornerShape(16.dp))
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        } else {
+            Modifier
+        },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Text(
             text = timeText,
             color = rgb(InkGold.TEXT_STRONG),
@@ -523,6 +676,7 @@ private fun AppTile(
     iconCache: FlexIconCache,
     onOpen: () -> Unit,
     onToggleFav: () -> Unit,
+    labelShade: Boolean = false,
     bringSelectedIntoView: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -605,7 +759,16 @@ private fun AppTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = if (labelShade) {
+                    Modifier
+                        .background(
+                            rgb(InkGold.INK_950).copy(alpha = WALLPAPER_LABEL_SHADE_ALPHA),
+                            RoundedCornerShape(6.dp),
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                } else {
+                    Modifier.fillMaxWidth()
+                },
             )
         }
 
@@ -616,7 +779,13 @@ private fun AppTile(
                 .size(36.dp)
                 .graphicsLayer { alpha = if (starVisible) 1f else 0f }
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (starHovered) rgb(InkGold.INK_700) else Color.Transparent)
+                .background(
+                    when {
+                        starHovered -> rgb(InkGold.INK_700)
+                        labelShade -> rgb(InkGold.INK_950).copy(alpha = 0.65f)
+                        else -> Color.Transparent
+                    },
+                )
                 .flexFocusRing(starFocused, 10.dp)
                 .hoverable(starInteraction)
                 .clickable(
@@ -732,5 +901,139 @@ private fun SearchBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+@Composable
+private fun WallpaperButton(open: Boolean, onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(14.dp)
+    val borderColor = if (focused || open) rgb(InkGold.GOLD_400) else rgb(InkGold.INK_700)
+    val borderWidth = if (focused) 2.dp else 1.dp
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(shape)
+            .background(rgb(InkGold.INK_900))
+            .border(borderWidth, borderColor, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics { contentDescription = "Wallpaper settings" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_settings),
+            contentDescription = null,
+            tint = rgb(InkGold.TEXT_STRONG),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun WallpaperPanel(
+    hasWallpaper: Boolean,
+    dimPercent: Int,
+    busy: Boolean,
+    error: String?,
+    onPick: () -> Unit,
+    onDimChange: (Int) -> Unit,
+    onDimCommit: () -> Unit,
+    onReset: () -> Unit,
+    onDismissError: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Surface(
+        color = rgb(InkGold.INK_900),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, rgb(InkGold.INK_700)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Wallpaper",
+                    color = rgb(InkGold.TEXT_STRONG),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TextButton(onClick = onClose) {
+                    Text("Close")
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPick, enabled = !busy) {
+                    Text(if (hasWallpaper) "Change picture" else "Choose picture")
+                }
+                if (hasWallpaper) {
+                    OutlinedButton(onClick = onReset, enabled = !busy) {
+                        Text("Back to default")
+                    }
+                }
+            }
+            if (hasWallpaper) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Dim", color = rgb(InkGold.TEXT), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "$dimPercent%",
+                            color = rgb(InkGold.TEXT),
+                            style = TextStyle(fontSize = 13.sp, fontFeatureSettings = "tnum"),
+                        )
+                    }
+                    Slider(
+                        value = dimPercent.toFloat(),
+                        onValueChange = { onDimChange(it.roundToInt()) },
+                        onValueChangeFinished = onDimCommit,
+                        valueRange = MIN_WALLPAPER_DIM.toFloat()..MAX_WALLPAPER_DIM.toFloat(),
+                        modifier = Modifier.semantics { contentDescription = "Dim wallpaper" },
+                    )
+                }
+            }
+            if (busy) {
+                Text(
+                    "Saving picture\u2026",
+                    color = rgb(InkGold.TEXT_MUTED),
+                    fontSize = 12.sp,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            if (error != null) {
+                Text(
+                    error,
+                    color = rgb(InkGold.WARNING),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onDismissError)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            Text(
+                "Kept on this phone only. Separate from your phone's wallpaper.",
+                color = rgb(InkGold.TEXT_MUTED),
+                fontSize = 12.sp,
+            )
+        }
     }
 }

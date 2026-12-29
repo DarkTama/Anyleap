@@ -12,6 +12,7 @@ import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.data.WallpaperStore
 import dev.anyleap.companion.platform.CompanionNotificationListener
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Forwarding
@@ -32,6 +33,7 @@ import dev.anyleap.companion.platform.SoundNotices
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
+import dev.anyleap.companion.platform.WallpaperBitmapCache
 import dev.anyleap.companion.ui.money.LockSession
 import java.io.File
 import kotlin.concurrent.thread
@@ -70,6 +72,10 @@ class CompanionApp : Application() {
     val favouriteStore by lazy { FavouriteStore(File(filesDir, "flex-favourites.json")) }
     /** Whether AnyFlex was seen working on this system version. */
     val flexNote by lazy { FlexNote(File(filesDir, "flex-worked")) }
+    /** Private AnyFlex wallpaper copy and dim setting, shared by Settings and all Flex displays. */
+    val wallpaperStore by lazy { WallpaperStore(File(filesDir, "flex-wallpaper.jpg"), File(filesDir, "flex-wallpaper.json")) }
+    /** Decoded AnyFlex wallpaper cache, one decoded picture per display size. */
+    val wallpaperCache by lazy { WallpaperBitmapCache(wallpaperStore) }
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
