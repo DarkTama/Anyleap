@@ -45,6 +45,7 @@ import dev.anyleap.companion.ui.Screen
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.settle
 import dev.anyleap.companion.ui.settings.HelperScreen
+import dev.anyleap.companion.ui.settings.LicencesScreen
 import dev.anyleap.companion.ui.apps.ForwardedAppsScreen
 import dev.anyleap.companion.ui.home.HomeScreen
 import dev.anyleap.companion.ui.home.PcScreen
@@ -243,6 +244,7 @@ class MainActivity : ComponentActivity() {
                             onOpenPhotos = { open(Screen.Photos) },
                             onOpenSources = { open(Screen.MoneySources) },
                             onOpenHelper = { open(Screen.Helper) },
+                            onOpenLicences = { open(Screen.Licences) },
                             onBack = { screen = Screen.Home },
                         )
                     }
@@ -250,6 +252,11 @@ class MainActivity : ComponentActivity() {
                         HelperScreen(app.helper, onBack = { screen = Screen.Settings })
                     } else {
                         // Saved by a build that had the page.
+                        LaunchedEffect(Unit) { screen = Screen.Settings }
+                    }
+                    Screen.Licences -> if (BuildConfig.HELPER) {
+                        LicencesScreen(onBack = { screen = Screen.Settings })
+                    } else {
                         LaunchedEffect(Unit) { screen = Screen.Settings }
                     }
                     Screen.Photos -> PhotosScreen(photosModel, onBack = { screen = from })

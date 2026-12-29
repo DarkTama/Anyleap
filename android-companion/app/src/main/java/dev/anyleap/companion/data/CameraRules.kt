@@ -63,6 +63,8 @@ class Session<W>(private val now: () -> Long) {
      */
     private val refused = mutableSetOf<String>()
 
+    fun refuses(pcId: String) = pcId in refused
+
     fun on(event: SessionEvent<W>): List<SessionEffect<W>> = when (event) {
         is SessionEvent.Asked -> asked(event)
         is SessionEvent.Tapped -> {

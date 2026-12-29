@@ -49,6 +49,18 @@ fetched by Gradle at build time. All are used under the Apache License 2.0.
 
 ---
 
+## Screen mirror server
+
+A Companion with the phone helper also packages the unchanged device-side server
+of scrcpy, which the helper runs to show the phone's screen to a paired PC.
+
+- **Project:** scrcpy — <https://github.com/Genymobile/scrcpy>
+- **Version:** 5.0.1 (`scrcpy-server`, checked against a pinned SHA-256)
+- **Copyright:** (C) 2018 Genymobile; (C) 2018-2026 Romain Vimont
+- **License:** Apache License 2.0 (see [LICENSE](LICENSE))
+
+---
+
 ## curve25519-dalek
 
 The Companion's native library also contains this Rust crate. It is under the

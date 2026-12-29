@@ -20,7 +20,7 @@ use crate::transfer::{
     self, may_open, Cancel, FromPc, FromPhone, MediaItemWire, MediaMode, Slots, Space,
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
-use crate::video::{self, cap_cameras, check_screen, check_want, CameraWire};
+use crate::video::{self, cap_cameras, check_screen, check_want, CameraWire, VideoEnd};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -175,6 +175,12 @@ pub trait LinkListener: Send + Sync {
     fn on_file_copied(&self, request: u64, complete: bool);
     /// The PC gave up on a request that was not answered yet.
     fn on_request_gone(&self, request: u64);
+    /// Pictures of this video request are being dropped and the PC has caught up: ask the
+    /// source for a key frame. At most once a second until one goes out.
+    fn on_video_behind(&self, request: u64);
+    /// The video stream of this request ended without its source having ended it: the PC
+    /// gave up, the link broke or the pipe held no whole packets.
+    fn on_video_lost(&self, request: u64);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -1223,7 +1229,9 @@ impl Dialer {
             };
             *want = checked;
         }
-        if matches!(&head, FromPc::Screen { want, .. } if check_screen(*want).is_none()) {
+        if matches!(&head, FromPc::Screen { want, .. } | FromPc::Mirror { want, .. }
+            if check_screen(*want).is_none())
+        {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
             return;
         }
@@ -1249,7 +1257,10 @@ impl Dialer {
             _ => None,
         };
         let media = is_media(&head);
-        let video = matches!(head, FromPc::Camera { .. } | FromPc::Screen { .. });
+        let video = matches!(
+            head,
+            FromPc::Camera { .. } | FromPc::Screen { .. } | FromPc::Mirror { .. }
+        );
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1295,7 +1306,10 @@ impl Dialer {
             }
             // The app's pipe: framed pictures until the camera or the screen stops.
             Some(Reply::File { file, .. }) if video => {
-                video::serve_video(send, recv, file).await;
+                let behind = || self.listener.on_video_behind(request);
+                if video::serve_video(send, recv, file, behind).await != VideoEnd::Ended {
+                    self.listener.on_video_lost(request);
+                }
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
@@ -1996,6 +2010,8 @@ mod tests {
         PcRequest(String, u64, FromPc),
         Copied(u64, bool),
         Gone(u64),
+        Behind(u64),
+        Lost(u64),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -2048,6 +2064,12 @@ mod tests {
         }
         fn on_request_gone(&self, request: u64) {
             let _ = self.0.send(Asked::Gone(request));
+        }
+        fn on_video_behind(&self, request: u64) {
+            let _ = self.0.send(Asked::Behind(request));
+        }
+        fn on_video_lost(&self, request: u64) {
+            let _ = self.0.send(Asked::Lost(request));
         }
         fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp) {
             let _ = self.0.send(Asked::CorrectMoney(pc_id, id, op));
@@ -3508,6 +3530,8 @@ mod tests {
             assert!(key.key && key.pts_us == 5_000 && key.payload == b"key");
             assert!(video::read_packet(&mut recv).await.unwrap().is_none());
         });
+        // A source that ended its pipe itself loses nothing.
+        assert!(asked.recv_timeout(Duration::from_millis(300)).is_err());
         link.shutdown();
     }
 
@@ -3525,6 +3549,70 @@ mod tests {
             rt.block_on(transfer::read_answer(&mut recv)),
             Some(TransferAnswer::Failed)
         );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    fn mirror(want: ScreenWant) -> FromPc {
+        FromPc::Mirror {
+            want,
+            codec: video::MirrorCodec::H264,
+            retry: false,
+        }
+    }
+
+    #[test]
+    fn a_mirror_that_ends_without_its_source_ending_it_is_reported_lost() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &mirror(screen_want())));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, mirror(screen_want()));
+        // Half a packet head.
+        let from = scratch("mirror.bin");
+        std::fs::write(&from, [0u8; 5]).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            assert!(transfer::read_answer(&mut recv).await.is_some());
+        });
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Asked::Lost(request)
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_mirror_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        for bad in [
+            ScreenWant {
+                max_side: u32::MAX,
+                ..screen_want()
+            },
+            ScreenWant {
+                fps: 0,
+                ..screen_want()
+            },
+            ScreenWant {
+                bit_rate: u32::MAX,
+                ..screen_want()
+            },
+        ] {
+            let (_send, mut recv) = rt.block_on(ask(&conn, &mirror(bad)));
+            assert_eq!(
+                rt.block_on(transfer::read_answer(&mut recv)),
+                Some(TransferAnswer::Failed)
+            );
+        }
         assert!(asked.try_recv().is_err());
         link.shutdown();
     }
@@ -3744,6 +3832,8 @@ mod tests {
         fn on_pc_request(&self, _: String, _: u64, _: FromPc) {}
         fn on_file_copied(&self, _: u64, _: bool) {}
         fn on_request_gone(&self, _: u64) {}
+        fn on_video_behind(&self, _: u64) {}
+        fn on_video_lost(&self, _: u64) {}
     }
 
     /// `can_transfer` the moment `Online` is reported, for a PC that speaks `proto`.

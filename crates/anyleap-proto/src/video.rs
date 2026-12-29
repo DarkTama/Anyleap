@@ -6,7 +6,8 @@
 //! writes the `pts` (u64 BE) of the newest packet it has read. Logs carry counts and result
 //! codes only.
 //!
-//! The screen (`FromPc::Screen`, SPEC-43) is the same stream from another source.
+//! The screen (`FromPc::Screen`, SPEC-43) is the same stream from another source, and so is the
+//! screen through the phone helper (`FromPc::Mirror`, SPEC-45).
 
 use crate::framing::write_frame;
 use crate::transfer::TransferAnswer;
@@ -16,13 +17,15 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{mpsc, watch};
-use tokio::time::timeout;
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::time::{sleep, timeout, Instant};
 
 /// The first protocol version that has the camera. An older peer is never sent its heads.
 pub const CAMERA_PROTO: u32 = 11;
 /// The first protocol version that shows the screen (SPEC-43).
 pub const SCREEN_PROTO: u32 = 12;
+/// The first protocol version that shows the screen through the phone helper (SPEC-45).
+pub const MIRROR_PROTO: u32 = 14;
 /// The largest payload of one packet.
 pub const MAX_PACKET: usize = 4 * 1024 * 1024;
 const FLAG_SESSION: u64 = 1 << 63;
@@ -54,6 +57,14 @@ pub struct ScreenWant {
     pub max_side: u32,
     pub fps: u32,
     pub bit_rate: u32,
+}
+
+/// The codec of a mirror: a fixed word.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum MirrorCodec {
+    H264,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -229,6 +240,31 @@ impl Pace {
         self.passed = pts;
         true
     }
+
+    /// Pictures are being dropped and the PC has caught up: the next key frame would go out.
+    fn wants_key(&self) -> bool {
+        self.dropping
+            && self
+                .read
+                .is_some_and(|r| self.passed.saturating_sub(r) < GO_ON_UNDER_US)
+    }
+}
+
+/// How often the source is asked for a key frame at most.
+const KEY_ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// The rate of the asking.
+#[derive(Default)]
+struct KeyAsk(Option<Instant>);
+
+impl KeyAsk {
+    fn due(&mut self, wanted: bool, now: Instant) -> bool {
+        let due = wanted && self.0.is_none_or(|last| now - last >= KEY_ASK_EVERY);
+        if due {
+            self.0 = Some(now);
+        }
+        due
+    }
 }
 
 /// How a video stream of the phone ended.
@@ -245,8 +281,11 @@ pub enum VideoEnd {
 /// How long the end of a stream may take to reach the PC.
 const END_WAIT: Duration = Duration::from_secs(5);
 
-/// Phone side: answers `FromPc::Camera` or `FromPc::Screen` with the packets of `body` until it ends or the PC
-/// gives up. `body` is dropped on return, which is how its writer learns of it.
+/// Phone side: answers `FromPc::Camera`, `Screen` or `Mirror` with the packets of `body` until it
+/// ends or the PC gives up. `body` is dropped on return, which is how its writer learns of it.
+///
+/// `behind` is called when pictures are being dropped and the PC has caught up again, at most
+/// once a second until a key frame ends it: a source that stands still sends none by itself.
 ///
 /// Reading the pipe, writing the stream and reading the receipts run side by side, so a write
 /// that waits for the network never stops the pipe being read. What waits in between is
@@ -256,6 +295,7 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
     mut send: SendStream,
     mut recv: RecvStream,
     mut body: R,
+    behind: impl Fn(),
 ) -> VideoEnd {
     // Above files and lists (-1), level with the control stream.
     let _ = send.set_priority(0);
@@ -277,13 +317,29 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
             }
         }
     };
+    let taken = Notify::new();
     let receipts = async {
         let mut pts = [0u8; 8];
         while recv.read_exact(&mut pts).await.is_ok() {
             pace.lock().unwrap().read(u64::from_be_bytes(pts));
+            taken.notify_one();
         }
         // The PC finished its half: it still takes the pictures.
         std::future::pending::<()>().await
+    };
+    // Looked at on each receipt, and each second for when none comes any more.
+    let asking = async {
+        let mut ask = KeyAsk::default();
+        loop {
+            tokio::select! {
+                _ = taken.notified() => {}
+                _ = sleep(KEY_ASK_EVERY) => {}
+            }
+            let wanted = pace.lock().unwrap().wants_key();
+            if ask.due(wanted, Instant::now()) {
+                behind();
+            }
+        }
     };
     let end = {
         let writer = async {
@@ -309,6 +365,8 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
         let end = tokio::select! {
             _ = &mut stopped => VideoEnd::Stopped,
             _ = receipts => VideoEnd::Stopped,
+            // Never ends.
+            _ = asking => VideoEnd::Stopped,
             // Only an error ends the writer while the pipe is open.
             _ = &mut writer => VideoEnd::Stopped,
             end = pipe => end,
@@ -374,6 +432,8 @@ pub(crate) mod tests {
     use crate::transfer::tests::{pair, Pair};
     use crate::transfer::{read_answer, read_head, TransferAnswer};
     use quinn::VarInt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::time::{timeout, Instant};
@@ -406,6 +466,8 @@ pub(crate) mod tests {
         /// The app's end of the pipe.
         pipe: DuplexStream,
         phone: tokio::task::JoinHandle<VideoEnd>,
+        /// How often a key frame was asked for.
+        asked: Arc<AtomicUsize>,
         _pair: Pair,
     }
 
@@ -417,7 +479,11 @@ pub(crate) mod tests {
         let (s, mut r) = p.server.accept_bi().await.unwrap();
         read_head::<String>(&mut r).await.unwrap();
         let (pipe, body) = tokio::io::duplex(64 * 1024);
-        let phone = tokio::spawn(serve_video(s, r, body));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let phone = tokio::spawn(serve_video(s, r, body, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
         assert_eq!(
             read_answer(&mut recv).await,
             Some(TransferAnswer::Bytes {
@@ -430,6 +496,7 @@ pub(crate) mod tests {
             recv,
             pipe,
             phone,
+            asked,
             _pair: p,
         }
     }
@@ -531,6 +598,28 @@ pub(crate) mod tests {
         cam.recv.stop(VarInt::from_u32(1)).unwrap();
         assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Stopped);
         assert!(cam.pipe.write_all(&[0; 12]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn after_a_drop_the_source_is_asked_for_a_key_frame_once_the_pc_has_caught_up() {
+        let mut cam = camera_on().await;
+        let mut receipts = Receipts::new(cam.send);
+        // Three seconds of a screen that sends one key frame and then none.
+        for i in 0..90u64 {
+            let f = frame(false, i == 0, i * 33_000, &[5; 100]);
+            cam.pipe.write_all(&f).await.unwrap();
+        }
+        assert_eq!(cam.asked.load(Ordering::SeqCst), 0);
+        // The PC reads what passed, and says so.
+        while let Ok(p) = timeout(Duration::from_millis(500), read_packet(&mut cam.recv)).await {
+            receipts.read(p.unwrap().unwrap().pts_us).await;
+        }
+        soon(async {
+            while cam.asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     /// 61 pictures over two seconds; only those of the first 800 ms may pass.
@@ -726,6 +815,35 @@ pub(crate) mod tests {
             pace.sent(p.pts_us);
         }
         passed
+    }
+
+    #[test]
+    fn a_key_frame_is_wanted_only_while_dropping_for_a_pc_that_has_caught_up() {
+        let mut pace = Pace::default();
+        assert!(feed(&mut pace, 0, true));
+        let mut last = 0;
+        for i in 1..60 {
+            if feed(&mut pace, i * 33, false) {
+                last = i * 33;
+            }
+        }
+        // Dropping, but what was let through has not been read.
+        assert!(!pace.wants_key());
+        pace.read(last * 1000);
+        assert!(pace.wants_key());
+        assert!(feed(&mut pace, 2_000, true));
+        assert!(!pace.wants_key());
+    }
+
+    #[test]
+    fn a_key_frame_is_asked_for_at_most_once_a_second() {
+        let t = Instant::now();
+        let mut ask = KeyAsk::default();
+        assert!(!ask.due(false, t));
+        assert!(ask.due(true, t));
+        assert!(!ask.due(true, t + Duration::from_millis(999)));
+        assert!(ask.due(true, t + Duration::from_secs(1)));
+        assert!(!ask.due(false, t + Duration::from_secs(5)));
     }
 
     #[test]

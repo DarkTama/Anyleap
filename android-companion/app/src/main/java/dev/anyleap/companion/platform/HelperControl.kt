@@ -17,6 +17,7 @@ import dev.anyleap.companion.data.HelperSession
 import dev.anyleap.companion.data.HelperSetup
 import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HelperWord
+import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.OwnAdb
 import dev.anyleap.companion.data.ShellProof
 import dev.anyleap.companion.data.Wake
@@ -27,8 +28,10 @@ import dev.anyleap.companion.data.newAdbKey
 import dev.anyleap.companion.data.portInUse
 import dev.anyleap.companion.data.searchLoopback
 import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlinx.coroutines.channels.Channel
 import uniffi.anyleap_proto.ShellCheck
 import uniffi.anyleap_proto.adbCertificate
@@ -86,6 +89,18 @@ class HelperControl(private val context: Context) : HelperPhone {
     }
 
     fun refreshNotice() = notice.show(setup.state.value)
+
+    /** The helper answered at the last look: it can be asked for the screen. */
+    val ready: Boolean get() = setup.state.value == HelperState.Ready
+
+    /** The mirror server's packets on a connection that ends it when closed, or null. Blocks. */
+    fun openScreen(want: MirrorWant): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).mirror(want) }
+
+    /** After a stream that failed or ended by itself: the state follows. Returns at once. */
+    fun lookAgain() {
+        thread { setup.check() }
+    }
 
     /** **Start now** on the page: the user is looking, so Android may ask. Blocks. */
     fun startNow() {

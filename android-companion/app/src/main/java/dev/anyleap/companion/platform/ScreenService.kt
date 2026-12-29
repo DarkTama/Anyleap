@@ -34,9 +34,12 @@ private const val ASK_CHANNEL = "screen-requests"
 private const val USE_CHANNEL = "screen"
 private const val ASK_ID = 6
 private const val USE_ID = 7
+/** Of a session through the phone helper, which has no service of its own. */
+private const val MIRROR_ID = 9
 
 private const val ACTION_DECLINE = "dev.anyleap.companion.SCREEN_DECLINE"
 private const val ACTION_STOP = "dev.anyleap.companion.SCREEN_STOP"
+private const val ACTION_SWIPED = "dev.anyleap.companion.SCREEN_SWIPED"
 private const val EXTRA_RESULT = "result"
 private const val EXTRA_CONSENT = "consent"
 
@@ -89,8 +92,23 @@ class ScreenNotices(private val context: Context) {
 
     fun cancelAsk() = manager.cancel(ASK_ID)
 
+    /** While a session through the helper runs or waits. Android 14 lets it be swiped away. */
+    fun mirror(name: String, waiting: Boolean) {
+        val swiped = PendingIntent.getBroadcast(
+            context, 0, Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_SWIPED),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        try {
+            NotificationManagerCompat.from(context).notify(MIRROR_ID, inUse(name, waiting, swiped))
+        } catch (e: SecurityException) {
+            Log.i(SCREEN_TAG, "notice not shown")
+        }
+    }
+
+    fun cancelMirror() = manager.cancel(MIRROR_ID)
+
     /** While a session runs or waits. */
-    fun inUse(name: String, waiting: Boolean): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
+    fun inUse(name: String, waiting: Boolean, swiped: PendingIntent? = null): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
         .setSmallIcon(R.drawable.ic_pc)
         .setContentTitle(if (waiting) "Waiting for $name" else "Screen seen by $name")
         // While the screen is shared Android 15 and newer hides the text and buttons of private
@@ -103,6 +121,7 @@ class ScreenNotices(private val context: Context) {
                 PendingIntent.FLAG_IMMUTABLE,
             ),
         )
+        .setDeleteIntent(swiped)
         .setOngoing(true)
         .setSilent(true)
         .setOnlyAlertOnce(true)
@@ -110,12 +129,13 @@ class ScreenNotices(private val context: Context) {
         .build()
 }
 
-/** Not exported: only the Decline and Stop buttons of the screen notices reach it. */
+/** Not exported: only the buttons of the screen notices and a swipe reach it. */
 class ScreenActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val screen = (context.applicationContext as CompanionApp).screen
         when (intent.action) {
             ACTION_STOP -> screen.on(SessionEvent.Stop)
+            ACTION_SWIPED -> screen.showNotice()
             ACTION_DECLINE -> screen.on(
                 SessionEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )
