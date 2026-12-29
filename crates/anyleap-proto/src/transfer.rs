@@ -1527,8 +1527,14 @@ pub(crate) mod tests {
         };
         assert!(!serde_json::to_string(&plain).unwrap().contains("sound"));
         let with = FromPc::Mirror {
+            want: crate::video::ScreenWant {
+                max_side: 1600,
+                fps: 60,
+                bit_rate: 8_000_000,
+            },
+            codec: MirrorCodec::H264,
+            retry: false,
             sound: true,
-            ..plain.clone()
         };
         let json = serde_json::to_string(&with).unwrap();
         assert!(json.contains(r#""sound":true"#), "{json}");

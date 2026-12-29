@@ -289,7 +289,7 @@ async fn play_stream(
                 let cut = framer.push(pts, &payload);
                 if !cut.is_empty() {
                     frames = true;
-                    let now = Instant::now();
+                    let now = std::time::Instant::now();
                     if let Ok(mut jb) = jitter.lock() {
                         for (seq, pcm) in cut {
                             jb.push(seq, pcm, now);
@@ -466,7 +466,7 @@ fn check_can_start(app: &AppHandle, device_id: &str) -> Result<(), &'static str>
         .is_some_and(|s| s.is_active(device_id));
     check_phone_sound_conflict(pc_sound, adb_audio, helper_mirror, helper_audio)?;
     // Capability and connection are checked here so the card names them at once.
-    let server = super::state(app).ok().map(|s| s.server());
+    let server = super::state(app).ok().and_then(|s| s.server());
     let Some(server) = server else {
         return Err(OFFLINE);
     };
