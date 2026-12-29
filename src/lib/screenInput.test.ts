@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { Fingers, keyPress, mirrored, mouseButton, textPieces, toPicture, wheelNotches, type KeyPress } from "./screenInput";
+import {
+  Fingers,
+  addWheel,
+  keyPress,
+  mirrored,
+  mouseButton,
+  textPieces,
+  toPicture,
+  wheelNotches,
+  type KeyPress,
+} from "./screenInput";
 
 /** A picture of 720 by 1600 in a box of 400 by 800: scale 0.5, 20 px of bar left and right. */
 const box = { left: 10, top: 0, width: 400, height: 800 };
@@ -29,6 +39,19 @@ describe("wheel and mouse", () => {
     expect(wheelNotches(0, 100, 0)).toEqual({ dx: 0, dy: -1 });
     expect(wheelNotches(50, -3, 1)).toEqual({ dx: 16, dy: 1 });
     expect(wheelNotches(0, 0, 0)).toEqual({ dx: 0, dy: 0 });
+  });
+
+  it("adds the turns of one burst at the newest point, up to sixteen notches", () => {
+    const at = (x: number) => ({ x, y: 2, w: 720, h: 1600 });
+    const first = addWheel(null, { at: at(1), dx: 0, dy: -2, buttons: 0 });
+    expect(first).toEqual({ at: at(1), dx: 0, dy: -2, buttons: 0 });
+    const more = addWheel(addWheel(first, { at: at(2), dx: 1, dy: -3, buttons: 0 }), {
+      at: at(3),
+      dx: 0,
+      dy: -12,
+      buttons: 2,
+    });
+    expect(more).toEqual({ at: at(3), dx: 1, dy: -16, buttons: 2 });
   });
 
   it("maps the buttons as over adb, and Shift passes the real one", () => {

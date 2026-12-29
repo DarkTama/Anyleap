@@ -864,6 +864,25 @@ class HelperRestartTest {
     }
 
     @Test
+    fun turn_off_after_a_failed_set_up_without_the_right_says_how_to_switch_wireless_debugging_off() {
+        val leftOn = turnOffOf(HelperRecord(wifiWasOn = false)) { wifiOn = true; right = false }
+        assertEquals(HelperState.LeftOn, leftOn)
+        for (text in listOf(helperText(leftOn), helperPage(leftOn, true, true).status)) {
+            assertTrue(text, "cannot switch it off automatically" in text)
+            assertTrue(text, "Android settings" in text)
+        }
+        val unconfirmed = stored.copy(port = null, token = null)
+        val stuck = turnOffOf(unconfirmed) {
+            right = false
+            wifiOn = true
+            startError = AdbException.Timeout()
+        }
+        assertEquals(HelperState.Failed(Reason.NotTurnedOffStillOn), stuck)
+        assertTrue("cannot switch it off automatically" in helperText(stuck))
+        assertTrue("Android settings" in helperText(stuck))
+    }
+
+    @Test
     fun the_switch_has_no_value_before_a_helper_was_started() {
         assertNull(helper.startByItself())
         setUpBefore(HelperRecord(wifiWasOn = false))
@@ -993,6 +1012,22 @@ class HelperRestartTest {
             phone.arrange()
             helper.refreshKey()
             assertEquals(emptyList<String>(), phone.calls)
+        }
+    }
+
+    @Test
+    fun refreshing_with_wireless_debugging_on_uses_no_refused_key_and_no_wifi_less_one() {
+        val cases = listOf<Pair<HelperRecord, FakePhone.() -> Unit>>(
+            fresh().copy(keyRefused = true) to {},
+            fresh() to { onWifi = false },
+        )
+        for ((record, arrange) in cases) {
+            setUpBefore(record)
+            phone.apply { wifiOn = true; developer = true; onWifi = true; right = true; net = "home" }
+            phone.arrange()
+            helper.refreshKey()
+            assertEquals(emptyList<String>(), phone.calls)
+            assertTrue(phone.writes.isEmpty())
         }
     }
 

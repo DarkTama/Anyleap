@@ -25,6 +25,10 @@ export type ScreenInput =
 
 /** How often the window says that it still holds something. */
 export const BEAT_MS = 500;
+/** How long wheel turns are gathered before they go as one input: about one picture. */
+export const WHEEL_BATCH_MS = 16;
+/** The most notches one input may carry (the phone's limit). */
+export const MAX_WHEEL = 16;
 const MAX_FINGERS = 10;
 /** Of one `text`, in bytes. */
 const MAX_TEXT = 4000;
@@ -54,8 +58,28 @@ export const mirrored = (at: InputPoint): InputPoint => ({ ...at, x: at.w - 1 - 
 export function wheelNotches(deltaX: number, deltaY: number, deltaMode: number): { dx: number; dy: number } {
   // Lines: three to a notch; pixels: a hundred.
   const per = deltaMode === 1 ? 3 : 100;
-  const part = (v: number) => Math.min(Math.max(v / per, -16), 16) || 0;
+  const part = (v: number) => Math.min(Math.max(v / per, -MAX_WHEEL), MAX_WHEEL) || 0;
   return { dx: part(deltaX), dy: part(-deltaY) };
+}
+
+/** Wheel turns of one bound: the sums of notches at the newest point. */
+export interface WheelTurn {
+  at: InputPoint;
+  dx: number;
+  dy: number;
+  buttons: number;
+}
+
+/** Adds a wheel turn to those waiting: sums the notches, clamped to the phone's limit. */
+export function addWheel(pending: WheelTurn | null, next: WheelTurn): WheelTurn {
+  if (!pending) return next;
+  const clamp = (v: number) => Math.min(Math.max(v, -MAX_WHEEL), MAX_WHEEL);
+  return {
+    at: next.at,
+    dx: clamp(pending.dx + next.dx),
+    dy: clamp(pending.dy + next.dy),
+    buttons: next.buttons,
+  };
 }
 
 /** What a button of the mouse does. Right is Back and middle is Home, as over `adb`; with Shift

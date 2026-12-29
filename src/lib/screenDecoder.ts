@@ -15,6 +15,9 @@ const CONFIG = 0x4000_0000;
 const KEY = 0x2000_0000;
 const PTS_HIGH = 0x1fff_ffff;
 const REPORT_EVERY_MS = 100;
+/** How many chunks the decoder may hold before a stream waits for its next key frame: at sixty
+ * frames a second the wait in the decoder stays below about 130 ms. */
+const MAX_QUEUE = 8;
 
 /** `avc1.PPCCLL` of the first sequence parameter set in Annex-B data. */
 function codecOf(data: Uint8Array): string | null {
@@ -48,7 +51,14 @@ export class ScreenDecoder {
     const key = (high & KEY) !== 0;
     if (!this.codec || !this.config || (this.needKey && !key)) return this.report(pts);
     try {
-      const decoder = this.decoder ?? this.open();
+      let decoder = this.decoder ?? this.open();
+      if (decoder.decodeQueueSize >= MAX_QUEUE) {
+        // Behind: what waits in the decoder is old before it is shown. Let it go and go on at
+        // the next key frame; this picture counts as taken.
+        this.drop();
+        if (!key) return this.report(pts);
+        decoder = this.open();
+      }
       let chunk = data;
       if (key) {
         chunk = new Uint8Array(this.config.length + data.length);

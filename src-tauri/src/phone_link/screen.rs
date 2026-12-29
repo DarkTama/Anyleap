@@ -27,8 +27,12 @@ use tokio::io::AsyncRead;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout_at, Instant};
 
+/// What the window asks for: a picture that fits its place on screen, at the quality the Mirror
+/// preset starts with. The main display at a larger size sends more than eight megabits carry
+/// during a transition, so its pictures wait behind the link; a Flex display is sized the same
+/// way and stays smooth.
 pub(crate) const WANT: ScreenWant = ScreenWant {
-    max_side: 1600,
+    max_side: 1280,
     fps: 60,
     bit_rate: 8_000_000,
 };

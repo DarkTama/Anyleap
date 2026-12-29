@@ -14,6 +14,8 @@ import { KEYCODE } from "@/lib/keycodes";
 import {
   BEAT_MS,
   Fingers,
+  WHEEL_BATCH_MS,
+  addWheel,
   keyPress,
   mirrored,
   mouseButton,
@@ -21,6 +23,7 @@ import {
   toPicture,
   wheelNotches,
   type ScreenInput,
+  type WheelTurn,
 } from "@/lib/screenInput";
 import { screenInput } from "@/lib/tauri";
 
@@ -70,6 +73,9 @@ export function useScreenInput({
   const field = useRef<HTMLTextAreaElement>(null);
   const shortcut = useRef(onShortcut);
   shortcut.current = onShortcut;
+  /** Wheel turns not yet sent, and the timer that sends them together. */
+  const wheel = useRef<WheelTurn | null>(null);
+  const wheelTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const send = useCallback(
     (input: ScreenInput) => {
@@ -79,18 +85,35 @@ export function useScreenInput({
     [deviceId, active],
   );
 
+  const cancelWheel = useCallback(() => {
+    clearTimeout(wheelTimer.current);
+    wheelTimer.current = undefined;
+    wheel.current = null;
+  }, []);
+
+  /** Sends the wheel turns gathered since the last one as a single input. */
+  const flushWheel = useCallback(() => {
+    clearTimeout(wheelTimer.current);
+    wheelTimer.current = undefined;
+    const turn = wheel.current;
+    wheel.current = null;
+    if (turn) send({ kind: "wheel", ...turn });
+  }, [send]);
+
   const forget = useCallback(() => {
+    cancelWheel();
     fingers.current.clear();
     pressed.current.clear();
     keys.current.clear();
     pinch.current = null;
     rightCtrl.current = false;
-  }, []);
+  }, [cancelWheel]);
 
   const lift = useCallback(() => {
+    cancelWheel();
     send({ kind: "lift" });
     forget();
-  }, [send, forget]);
+  }, [send, forget, cancelWheel]);
 
   const held = () => fingers.current.size > 0 || pressed.current.size > 0 || keys.current.size > 0;
   const buttons = () =>
@@ -165,6 +188,7 @@ export function useScreenInput({
   };
 
   const onPointerDown = (e: PointerEvent<HTMLElement>) => {
+    flushWheel();
     field.current?.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture?.(e.pointerId);
     if (e.pointerType !== "mouse") {
@@ -230,7 +254,10 @@ export function useScreenInput({
   const onWheel = (e: WheelEvent) => {
     const where = at(e, false);
     const { dx, dy } = wheelNotches(e.deltaX, e.deltaY, e.deltaMode);
-    if (where && (dx || dy)) send({ kind: "wheel", at: where, dx, dy, buttons: buttons() });
+    if (!where || (!dx && !dy)) return;
+    // A burst of turns within one picture goes as one input, so none waits behind the others.
+    wheel.current = addWheel(wheel.current, { at: where, dx, dy, buttons: buttons() });
+    wheelTimer.current ??= setTimeout(flushWheel, WHEEL_BATCH_MS);
   };
 
   /** What the input method or a virtual keyboard put into the field. */
@@ -303,12 +330,13 @@ export function useScreenInput({
     document.addEventListener("visibilitychange", hidden);
     return () => {
       clearInterval(beat);
+      cancelWheel();
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", lift);
       document.removeEventListener("visibilitychange", hidden);
     };
-  }, [active, send, key, type, lift, forget]);
+  }, [active, send, key, type, lift, forget, cancelWheel]);
 
   return {
     send,
