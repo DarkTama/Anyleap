@@ -9,6 +9,10 @@ import { FlexLoadMeterButton, FlexLoadPanel } from "@/components/FlexLoadPanel";
 import { FlexTaskbar, FLEX_TASKBAR_HEIGHT } from "@/components/FlexTaskbar";
 import { useFlexTaskbar } from "@/components/useFlexTaskbar";
 import { BAR_KEYS, ScreenBar } from "@/components/screen/ScreenBar";
+import { ScreenNoticeView, useScreenNotice } from "@/components/screen/ScreenNotice";
+import { useModeDefaults } from "@/components/screen/useModeDefaults";
+import { useScreenActions } from "@/components/screen/useScreenActions";
+import { useScreenDrop } from "@/components/screen/useScreenDrop";
 import { useScreenInput, type Shortcut } from "@/components/screen/useScreenInput";
 import type { ControlItemId } from "@/lib/controlBarModel";
 import { fitArea, fixedSize, flexSize, flexWant } from "@/lib/flexLink";
@@ -27,9 +31,21 @@ import {
   type ScreenMessage,
 } from "@/lib/tauri";
 import type { CoreSettings } from "@/lib/types";
+import { useAppStore } from "@/store/useAppStore";
 
-/** The buttons of the control bar that work in a Flex this way. */
-const ONLY: ControlItemId[] = ["back", "home", "volUp", "volDown", "dnd", "orientToggle"];
+/** The buttons of the control bar that work in a Flex this way. Screenshot, recording and
+ * scroll are made on this PC; the phone's own buttons do not reach a Flex display. */
+const ONLY: ControlItemId[] = [
+  "back",
+  "home",
+  "volUp",
+  "volDown",
+  "dnd",
+  "orientToggle",
+  "screenshot",
+  "record",
+  "scroll",
+];
 /** The window rests this long before the display is resized. */
 const RESIZE_MS = 150;
 const FOLLOW_MS = 3000;
@@ -80,14 +96,24 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
   const home = useCallback(() => {
     flexLinkHome(deviceId).catch((e) => setNote(String(e)));
   }, [deviceId]);
+  const notice = useScreenNotice();
+  const scroll = useAppStore((s) => s.modeDefaults.flex.scroll);
+  useModeDefaults();
+  useScreenDrop(deviceId, notice.notify);
   const input = useScreenInput({
     deviceId,
     canvas,
     active: control,
     onShortcut: (what) => pressed.current(what),
     home,
+    scroll,
   });
   lift.current = input.lift;
+  const actions = useScreenActions({ deviceId, canvas, notify: notice.notify });
+  const { cancelRecording } = actions;
+  useEffect(() => {
+    if (!control) cancelRecording();
+  }, [control, cancelRecording]);
 
   // The taskbar works while the Flex takes input; the window's label is its session.
   const sessionId = control ? `flexlink-${deviceId}` : undefined;
@@ -490,6 +516,10 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
                 deviceId={deviceId}
                 screenOff={false}
                 onPress={(id) => pressed.current(id)}
+                recording={actions.recording}
+                onScreenshot={() => void actions.captureScreenshot()}
+                onRecord={() => void actions.toggleRecording()}
+                displayMode="flex"
               />
             )}
           </div>
@@ -522,6 +552,7 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
             style={{ height: FLEX_TASKBAR_HEIGHT }}
           />
         ))}
+      <ScreenNoticeView notice={notice.notice} onDismiss={notice.dismiss} />
     </div>
   );
 }

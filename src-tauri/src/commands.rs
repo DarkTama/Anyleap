@@ -4150,6 +4150,72 @@ pub async fn save_screenshot(
         .unwrap_or(0);
     save_screenshot_to_dir(&bytes, &serial, dest_file.as_deref(), now_secs)
 }
+
+/// The raw body and `x-screen-label` header of a frame saved from a mirror or Flex window
+/// that uses the phone helper. No path, no serial and no adb takes part.
+fn frame_payload<'a>(
+    request: &'a tauri::ipc::Request<'_>,
+    what: &str,
+) -> Result<(&'a [u8], &'a str), String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err(format!("Expected raw {what} bytes")),
+    };
+    if bytes.is_empty() {
+        return Err(format!("{what} captured 0 bytes"));
+    }
+    let label = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("device");
+    Ok((bytes, label))
+}
+
+/// Saves a PNG frame captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub fn save_frame_screenshot(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let (bytes, label) = frame_payload(&request, "Screenshot")?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    save_screenshot_to_dir(bytes, label, None, now_secs)
+}
+
+/// Saves a WebM recording captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub fn save_frame_recording(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let (bytes, label) = frame_payload(&request, "Recording")?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut path = build_recording_path(label, now_secs)?;
+    path.set_extension("webm");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "Could not determine the recording folder".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recording.webm")
+        .to_string();
+    let target = crate::transfer_paths::unique_dest_path(dir, &name);
+    std::fs::write(&target, bytes).map_err(|e| format!("Failed to save recording: {e}"))?;
+    Ok(crate::phone_files::PullResult {
+        saved_path: target.to_string_lossy().into_owned(),
+        fallback_from: None,
+    })
+}
 /// Get primary monitor resolution (width, height)
 #[tauri::command]
 pub fn get_system_resolution() -> (u32, u32) {

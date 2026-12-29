@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { Fingers, keyPress, mirrored, mouseButton, textPieces, toPicture, wheelNotches, type KeyPress } from "./screenInput";
+import {
+  Fingers,
+  PAGE_WHEEL_NOTCHES,
+  keyPress,
+  mirrored,
+  mouseButton,
+  scrollWheel,
+  textPieces,
+  toPicture,
+  wheelNotches,
+  type KeyPress,
+} from "./screenInput";
 
 /** A picture of 720 by 1600 in a box of 400 by 800: scale 0.5, 20 px of bar left and right. */
 const box = { left: 10, top: 0, width: 400, height: 800 };
@@ -29,6 +40,26 @@ describe("wheel and mouse", () => {
     expect(wheelNotches(0, 100, 0)).toEqual({ dx: 0, dy: -1 });
     expect(wheelNotches(50, -3, 1)).toEqual({ dx: 16, dy: 1 });
     expect(wheelNotches(0, 0, 0)).toEqual({ dx: 0, dy: 0 });
+  });
+
+  it("scales smooth scrolling by a manual speed, leaves Auto at 1x, and clamps at 16", () => {
+    expect(scrollWheel(1, -1, { style: "smooth", speed: 2 })).toEqual({ dx: 2, dy: -2 });
+    expect(scrollWheel(1, -1, { style: "smooth", speed: "auto" })).toEqual({ dx: 1, dy: -1 });
+    expect(scrollWheel(0.5, -0.25, { style: "smooth", speed: 1.5 })).toEqual({ dx: 0.75, dy: -0.375 });
+    expect(scrollWheel(16, -16, { style: "smooth", speed: 5 })).toEqual({ dx: 16, dy: -16 });
+    expect(scrollWheel(1, -1)).toEqual({ dx: 1, dy: -1 });
+  });
+
+  it("turns each vertical wheel in Paged style into one page step and passes horizontal wheels", () => {
+    expect(scrollWheel(0, -1, { style: "paged", speed: "auto" })).toEqual({
+      dx: 0,
+      dy: -PAGE_WHEEL_NOTCHES,
+    });
+    expect(scrollWheel(0, 2, { style: "paged", speed: 2 })).toEqual({
+      dx: 0,
+      dy: PAGE_WHEEL_NOTCHES,
+    });
+    expect(scrollWheel(2, 0, { style: "paged", speed: "auto" })).toEqual({ dx: 2, dy: 0 });
   });
 
   it("maps the buttons as over adb, and Shift passes the real one", () => {

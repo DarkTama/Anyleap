@@ -4,14 +4,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Channel = { onmessage: (m: unknown) => void };
 const calls: Array<[string, Record<string, unknown>]> = [];
+const invokes: Array<{ cmd: string; args: unknown; options: unknown }> = [];
+const answers: Record<string, unknown> = {};
 const channels: Channel[] = [];
 const win = { maximized: false, sizes: [] as Array<[number, number]> };
 const decoders: FakeDecoder[] = [];
+const reveal = vi.fn(async (..._args: unknown[]) => {});
+let dragHandler: ((e: { payload: unknown }) => void) | null = null;
+let settings: Record<string, unknown> = {};
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string, args: Record<string, unknown>) => {
+  invoke: vi.fn(async (cmd: string, args: Record<string, unknown>, options?: unknown) => {
     calls.push([cmd, args]);
+    invokes.push({ cmd, args, options });
     if (cmd === "screen_start") channels.push(args.channel as Channel);
+    if (cmd in answers) return answers[cmd];
   }),
   Channel: class {
     onmessage = () => {};
@@ -28,6 +35,28 @@ vi.mock("@tauri-apps/api/window", () => ({
       readonly width: number,
       readonly height: number,
     ) {}
+  },
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: async (cb: (e: { payload: unknown }) => void) => {
+      dragHandler = cb;
+      return () => {};
+    },
+  }),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  revealItemInDir: (...args: unknown[]) => reveal(...args),
+}));
+vi.mock("@/lib/persist", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/persist")>()),
+  loadModeDefaults: async () => {
+    const { defaultModeDefaults } = await import("@/lib/modeSettings");
+    const d = defaultModeDefaults();
+    return {
+      modeDefaults: { ...d, mirror: { ...d.mirror, ...settings } },
+      notice: false,
+    };
   },
 }));
 
@@ -81,12 +110,29 @@ describe("screen window", () => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     vi.useFakeTimers();
     calls.length = 0;
+    invokes.length = 0;
+    for (const key of Object.keys(answers)) delete answers[key];
     channels.length = 0;
     decoders.length = 0;
+    dragHandler = null;
+    settings = {};
+    reveal.mockClear();
     win.maximized = false;
     win.sizes = [];
     vi.stubGlobal("VideoDecoder", FakeDecoder);
     vi.stubGlobal("EncodedVideoChunk", class {});
+    Object.defineProperty(HTMLCanvasElement.prototype, "toBlob", {
+      configurable: true,
+      value: (done: BlobCallback) =>
+        done({
+          size: 4,
+          arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer,
+        } as unknown as Blob),
+    });
+    Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", {
+      configurable: true,
+      value: () => ({ getTracks: () => [{ stop: () => {} }] }),
+    });
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -120,6 +166,14 @@ describe("screen window", () => {
     await say(KEY);
     await act(async () => decoders[decoders.length - 1].show(width, height));
   };
+  const flush = async () => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+    });
+  };
+  const tap = async (label: string) =>
+    act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
 
   it("asks the phone when it opens and says what to do there", async () => {
     await render();
@@ -377,14 +431,10 @@ describe("screen window", () => {
       expect(sent().slice(1)).toEqual([{ kind: "lift" }]);
     });
 
-    it("presses the phone's buttons, without what does not work this way", async () => {
+    it("presses the phone's buttons, with Screenshot, Record and Scroll on the bar", async () => {
       await controlled();
       const labels = [...container.querySelectorAll('[role="toolbar"] button')].map((b) => b.getAttribute("aria-label"));
-      expect(labels).toEqual(expect.arrayContaining(["Back", "Home", "Recent apps", "Notifications"]));
-      expect(labels).not.toContain("Record screen");
-      expect(labels).not.toContain("Scroll");
-      const tap = async (label: string) =>
-        act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+      expect(labels).toEqual(expect.arrayContaining(["Back", "Home", "Recent apps", "Notifications", "Screenshot", "Record screen", "Scroll"]));
       await tap("Back");
       await tap("Turn phone screen off (keep mirroring)");
       await tap("Turn phone screen off (keep mirroring)");
@@ -395,6 +445,99 @@ describe("screen window", () => {
         { kind: "screen", on: false },
         { kind: "screen", on: true },
         { kind: "panel", what: "notifications" },
+      ]);
+    });
+
+    it("saves a screenshot of the picture on this PC, with Show in folder", async () => {
+      answers.save_frame_screenshot = { savedPath: "C:/Shots/Screenshot_abc.png", fallbackFrom: null };
+      await controlled();
+      await tap("Screenshot");
+      await flush();
+      const call = invokes.find((c) => c.cmd === "save_frame_screenshot")!;
+      expect(call.args).toBeInstanceOf(Uint8Array);
+      expect([...(call.args as Uint8Array)]).toEqual([137, 80, 78, 71]);
+      expect(call.options).toEqual({ headers: { "x-screen-label": "abc" } });
+      expect(text()).toContain("Screenshot saved");
+      const show = [...container.querySelectorAll("button")].find((b) => b.textContent === "Show in folder")!;
+      await act(async () => show.click());
+      expect(reveal).toHaveBeenCalledWith("C:/Shots/Screenshot_abc.png");
+    });
+
+    it("records the picture on this PC, shows a stop indicator, and saves a recording", async () => {
+      class FakeRecorder {
+        static isTypeSupported = (t: string) => t === "video/webm;codecs=vp8";
+        state = "inactive";
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor() {}
+        start() {
+          this.state = "recording";
+        }
+        stop() {
+          this.state = "inactive";
+          this.ondataavailable?.({
+            data: { size: 2, arrayBuffer: async () => new Uint8Array([7, 8]).buffer } as Blob,
+          });
+          this.onstop?.();
+        }
+      }
+      vi.stubGlobal("MediaRecorder", FakeRecorder);
+      answers.save_frame_recording = { savedPath: "C:/Videos/AnyLeap/abc.webm", fallbackFrom: null };
+      await controlled();
+      await tap("Record screen");
+      await flush();
+      const stop = container.querySelector<HTMLButtonElement>('[aria-label="Stop recording"]');
+      expect(stop).toBeTruthy();
+      expect(stop!.getAttribute("aria-pressed")).toBe("true");
+      expect(stop!.querySelector(".bg-status-danger")).not.toBeNull();
+      await act(async () => stop!.click());
+      await flush();
+      const call = invokes.find((c) => c.cmd === "save_frame_recording")!;
+      expect(call.args).toBeInstanceOf(Uint8Array);
+      expect([...(call.args as Uint8Array)]).toEqual([7, 8]);
+      expect(call.options).toEqual({ headers: { "x-screen-label": "abc" } });
+      expect(text()).toContain("Recording saved");
+    });
+
+    it("sends files dropped on the window to the phone over the Companion", async () => {
+      answers.phone_link_can_send_files = true;
+      answers.phone_link_send_files = [{ id: 1, batch: 1, name: "a.txt", refused: null }];
+      await render();
+      await flush();
+      expect(dragHandler).toBeTruthy();
+      await act(async () => {
+        dragHandler!({ payload: { type: "drop", paths: ["C:\\a.txt"] } });
+      });
+      await flush();
+      expect(invokes).toContainEqual({
+        cmd: "phone_link_can_send_files",
+        args: { serial: "companion-abc" },
+        options: undefined,
+      });
+      expect(invokes).toContainEqual({
+        cmd: "phone_link_send_files",
+        args: { serial: "companion-abc", paths: ["C:\\a.txt"] },
+        options: undefined,
+      });
+      expect(text()).toContain("Sending 1 file to the phone.");
+    });
+
+    it("applies the stored scroll style and speed to the wheel", async () => {
+      settings = {
+        scroll: { style: "paged", speed: "auto", touchpadSpeed: 1, smooth: true, inertia: "off" },
+      };
+      await render();
+      await flush();
+      await state("live");
+      await state("live", "control");
+      await picture(720, 1600);
+      const canvas = container.querySelector("canvas")!;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 720, 1600));
+      const event = new WheelEvent("wheel", { bubbles: true, deltaY: 200, clientX: 10, clientY: 20 });
+      await act(async () => void surface().dispatchEvent(event));
+      expect(sent()).toEqual([
+        { kind: "wheel", at: at(10, 20), dx: 0, dy: -3, buttons: 0 },
       ]);
     });
 

@@ -1,5 +1,6 @@
 /** The buttons of a screen window that controls the phone (SPEC-45 §8): those of the user's
- * control bar that work through the phone helper. Recording, scroll speed and End call do not. */
+ * control bar that work through the phone helper. Screenshot and recording are made on this
+ * PC from the window's picture; End call does not work this way. */
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -8,6 +9,7 @@ import {
   BellOff,
   Camera,
   Circle,
+  Disc,
   Monitor,
   MonitorOff,
   Power,
@@ -17,8 +19,10 @@ import {
   Volume2,
 } from "lucide-react";
 import { DND_ASKED_LINE, useCompanionDnd } from "@/components/phone/useCompanionDnd";
+import { ScrollPopover } from "@/components/ScrollPopover";
 import { DEFAULT_CONTROL_CONFIG, loadControlConfig, type ControlConfig } from "@/lib/controlConfig";
 import { controlBarGroups, DEFAULT_CONTROL_BAR_STATE, type ControlItemId } from "@/lib/controlBarModel";
+import type { DisplayMode } from "@/lib/modeSettings";
 import { KEYCODE } from "@/lib/keycodes";
 import { phoneLinkSetDnd } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -33,6 +37,7 @@ const ICONS: Partial<Record<ControlItemId, typeof Bell>> = {
   screenOff: MonitorOff,
   orientToggle: RotateCw,
   screenshot: Camera,
+  record: Disc,
   notifications: Bell,
   dnd: BellOff,
 };
@@ -45,7 +50,6 @@ export const BAR_KEYS: Partial<Record<ControlItemId, number>> = {
   volUp: KEYCODE.VOLUME_UP,
   volDown: KEYCODE.VOLUME_DOWN,
   power: KEYCODE.POWER,
-  screenshot: KEYCODE.SCREENSHOT,
 };
 
 export function ScreenBar({
@@ -54,6 +58,10 @@ export function ScreenBar({
   onPress,
   only,
   vertical,
+  recording = false,
+  onScreenshot,
+  onRecord,
+  displayMode = "mirror",
 }: {
   deviceId: string;
   screenOff: boolean;
@@ -61,6 +69,14 @@ export function ScreenBar({
   /** What works in this window, when not all of it does. */
   only?: ControlItemId[];
   vertical?: boolean;
+  /** The PC is recording this window's picture right now. */
+  recording?: boolean;
+  /** Makes a PNG of the picture on this PC (no adb). */
+  onScreenshot?: () => void;
+  /** Starts or stops recording the picture on this PC. */
+  onRecord?: () => void;
+  /** Which mode's saved scroll settings the scroll popover edits. */
+  displayMode?: DisplayMode;
 }) {
   const [config, setConfig] = useState<ControlConfig>(DEFAULT_CONTROL_CONFIG);
   const [note, setNote] = useState<string | null>(null);
@@ -78,12 +94,18 @@ export function ScreenBar({
     ...DEFAULT_CONTROL_BAR_STATE,
     screenOff,
     dnd: dnd?.canSet ? dnd.on : null,
-    showScroll: false,
+    isRecording: recording,
+    showScroll: true,
   });
-  // What has no icon here does not work this way, and is not shown.
-  const items = [...model.groups.flatMap((g) => g.items), ...model.more].filter((i) => ICONS[i.id] && (only?.includes(i.id) ?? true));
+  // What has no icon here does not work this way, and is not shown. The scroll item has its
+  // own button and popover below.
+  const items = [...model.groups.flatMap((g) => g.items), ...model.more].filter(
+    (i) => (ICONS[i.id] || i.id === "scroll") && (only?.includes(i.id) ?? true),
+  );
 
   const press = (id: ControlItemId) => {
+    if (id === "screenshot" && onScreenshot) return onScreenshot();
+    if (id === "record" && onRecord) return onRecord();
     if (id !== "dnd") return onPress(id);
     setNote(null);
     phoneLinkSetDnd(serial, !dnd?.on)
@@ -104,7 +126,18 @@ export function ScreenBar({
         </p>
       )}
       {items.map((item) => {
+        if (item.id === "scroll") {
+          return (
+            <ScrollPopover
+              key={item.id}
+              serial={serial}
+              mode={displayMode}
+              side={vertical ? "left" : "right"}
+            />
+          );
+        }
         const Icon = item.id === "screenOff" && !item.pressed ? Monitor : ICONS[item.id]!;
+        const rec = item.id === "record" && recording;
         return (
           <button
             key={item.id}
@@ -117,10 +150,18 @@ export function ScreenBar({
             onClick={() => press(item.id)}
             className={cn(
               "btn-tactile flex h-8 w-8 items-center justify-center rounded-lg cursor-pointer hover:bg-ink-800",
-              item.pressed ? "text-gold-400" : "text-text-strong",
+              rec ? "text-status-danger" : item.pressed ? "text-gold-400" : "text-text-strong",
             )}
           >
-            <Icon className="h-4 w-4" aria-hidden="true" />
+            <span className="relative inline-flex items-center justify-center">
+              <Icon className="h-4 w-4" aria-hidden="true" />
+              {rec && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-status-danger"
+                />
+              )}
+            </span>
           </button>
         );
       })}

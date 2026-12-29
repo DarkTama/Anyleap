@@ -17,10 +17,12 @@ import {
   keyPress,
   mirrored,
   mouseButton,
+  scrollWheel,
   textPieces,
   toPicture,
   wheelNotches,
   type ScreenInput,
+  type WheelScrollPrefs,
 } from "@/lib/screenInput";
 import { screenInput } from "@/lib/tauri";
 
@@ -50,6 +52,7 @@ export function useScreenInput({
   active,
   onShortcut,
   home,
+  scroll,
 }: {
   deviceId: string;
   canvas: RefObject<HTMLCanvasElement | null>;
@@ -58,6 +61,8 @@ export function useScreenInput({
   onShortcut: (what: Shortcut) => void;
   /** A Flex display's own Home, in place of the phone's Home key. */
   home?: () => void;
+  /** The mode's stored scroll style and speed. */
+  scroll?: WheelScrollPrefs;
 }) {
   const fingers = useRef(new Fingers());
   /** The mouse's buttons that are down, by the DOM's number, with what each one did. */
@@ -229,7 +234,8 @@ export function useScreenInput({
 
   const onWheel = (e: WheelEvent) => {
     const where = at(e, false);
-    const { dx, dy } = wheelNotches(e.deltaX, e.deltaY, e.deltaMode);
+    const notches = wheelNotches(e.deltaX, e.deltaY, e.deltaMode);
+    const { dx, dy } = scrollWheel(notches.dx, notches.dy, scroll);
     if (where && (dx || dy)) send({ kind: "wheel", at: where, dx, dy, buttons: buttons() });
   };
 
