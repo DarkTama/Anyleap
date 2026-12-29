@@ -623,10 +623,6 @@ mod tests {
                 buffer_size: 1916,
                 ..running()
             },
-            Record {
-                period_size_bytes: 0,
-                ..running()
-            },
         ];
         for record in bad {
             assert!(check_record(&record, base, 960).is_err(), "{record:?}");

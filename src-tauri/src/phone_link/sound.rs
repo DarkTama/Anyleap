@@ -372,6 +372,7 @@ impl PcSounds {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with<E, F>(
         &self,
         device_id: &str,

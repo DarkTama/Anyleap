@@ -1122,14 +1122,14 @@ pub fn run_pc_sound_virtual_capture(
     {
         on_event(SoundCaptureEvent::Speakers(LINKED_MUTE_UNMUTED));
         let queue_c = queue.clone();
-        let on_frame: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new({
+        let on_frame: crate::sar::FrameCallback = Arc::new({
             let seq = AtomicU32::new(0u32);
             move |pcm: &[u8]| {
                 let n = seq.fetch_add(1, Ordering::AcqRel);
                 queue_c.push(n, pcm.to_vec());
             }
         });
-        let replay_local: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+        let replay_local: crate::sar::ReplayFlag = Arc::new({
             let mute = Arc::clone(&mute_speakers);
             move || !mute.load(Ordering::Acquire)
         });
@@ -2514,7 +2514,7 @@ mod wasapi {
         let peak_c = Arc::clone(&peak_bits);
         let last_c = Arc::clone(&last_emit);
         let level_c = Arc::clone(&level_bits);
-        let on_frame: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new(move |pcm: &[u8]| {
+        let on_frame: crate::sar::FrameCallback = Arc::new(move |pcm: &[u8]| {
             let n = seq.load(Ordering::Relaxed);
             if let Some(dg) = encode_audio_datagram(n, pcm) {
                 if audio_out_tx.send(bytes::Bytes::from(dg)).is_ok() {

@@ -35,6 +35,12 @@ pub struct SarStatus {
     pub accessible: bool,
 }
 
+/// Callback receiving each 5 ms (960-byte) stereo 16-bit little-endian PCM chunk.
+pub type FrameCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Callback returning whether captured frames should be replayed locally.
+pub type ReplayFlag = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// What the host should create and stream.
 pub struct EndpointRequest {
     /// Stable SAR id (`AnyLeap-Phone-<id>` / `AnyLeap-PC-<id>`).
@@ -42,10 +48,10 @@ pub struct EndpointRequest {
     /// Friendly name shown by Windows (`<Phone name>` / `<Main PC name>`).
     pub name: String,
     /// Receives each 5 ms (960-byte) stereo 16-bit little-endian PCM chunk.
-    pub on_frame: Arc<dyn Fn(&[u8]) + Send + Sync>,
+    pub on_frame: FrameCallback,
     /// When this returns `true`, frames are replayed to the PC's physical
     /// output after `SYNC_DELAY_MS`.
-    pub replay_local: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub replay_local: Option<ReplayFlag>,
     /// Leave the new endpoint as the Windows default (user's choice).
     pub keep_default: bool,
 }

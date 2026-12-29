@@ -411,7 +411,7 @@ impl Host {
             }
         }
         let channels = stream.channels as usize;
-        for (frame, stereo) in out.chunks_exact_mut(2).enumerate() {
+        for (frame, stereo) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let at = frame * channels * 2;
             if at + channels * 2 > stream.step as usize {
                 break;

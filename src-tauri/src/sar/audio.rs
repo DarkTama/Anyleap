@@ -499,7 +499,7 @@ pub fn run_endpoint(request: EndpointRequest, stop: Arc<AtomicBool>) -> Result<(
                     period_bytes[i * 2] = bytes[0];
                     period_bytes[i * 2 + 1] = bytes[1];
                 }
-                for chunk in period_bytes.chunks_exact(CHUNK_BYTES) {
+                for chunk in period_bytes.as_chunks::<CHUNK_BYTES>().0 {
                     (request.on_frame)(chunk);
                     let replay = request.replay_local.as_ref().is_some_and(|f| f());
                     if !replay {
