@@ -78,7 +78,7 @@ jobs:
               onMoneySince onSetMoneySources onCorrectMoney onAddMoney addOlder sendMoneyBatch setMoneyConfig \
               sendFile sendText cancelTransfer answerFile answerBytes answerList answerNot acceptFile confirmFile \
               setMediaAccess canTransfer onAddress onNote onTransfer onPcRequest onFileCopied onRequestGone FromPhone FromPc TransferAnswer \
-              TransferState MediaItemWire MediaMode answerSound PcSoundPlayer SoundListener MirrorCodec onVideoBehind onVideoLost answerCameras CameraWant CameraWire ScreenWant \
+              TransferState MediaItemWire MediaMode answerSound PcSoundPlayer ready noteUnderrun SoundListener MirrorCodec onVideoBehind onVideoLost answerCameras CameraWant CameraWire ScreenWant \
               InputAction InputPanel InputPoint ScreenInput onScreenInput setControl FlexWant FlexHomeWant FlexAct \
               adbCertificate adbPair adbAnswers adbStartHelper adbRefreshKey ShellCheck AdbException \
               ingest toBytes since summary rows categories correct config setConfig setSources LEFT_OUT; do

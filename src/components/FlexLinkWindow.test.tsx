@@ -333,6 +333,7 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     const surface = container.querySelector<HTMLElement>('[aria-label="Control Test Phone"]')!;
     await act(async () => {
       surface.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 100, clientX: 10, clientY: 20 }));
+      vi.advanceTimersByTime(16);
     });
     const wheel = inputs().find((i) => i.kind === "wheel") as { dx: number; dy: number } | undefined;
     expect(wheel).toMatchObject({ dx: 0, dy: -2 });

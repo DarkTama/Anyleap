@@ -566,7 +566,10 @@ describe("screen window", () => {
       const canvas = container.querySelector("canvas")!;
       vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 720, 1600));
       const event = new WheelEvent("wheel", { bubbles: true, deltaY: 200, clientX: 10, clientY: 20 });
-      await act(async () => void surface().dispatchEvent(event));
+      await act(async () => {
+        surface().dispatchEvent(event);
+        vi.advanceTimersByTime(16);
+      });
       expect(sent()).toEqual([
         { kind: "wheel", at: at(10, 20), dx: 0, dy: -3, buttons: 0 },
       ]);
