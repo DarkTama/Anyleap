@@ -32,6 +32,54 @@ class HelperPageTest {
         }
         assertEquals(null to null, actions(page(HelperState.Working(Step.TurningOff))))
         assertEquals(HelperAction.TurnOff to null, actions(page(HelperState.Ready)))
+        assertEquals(HelperAction.OpenSettings to HelperAction.SetUp, actions(page(HelperState.LeftOn, leftover = false)))
+    }
+
+    @Test
+    fun each_hold_has_its_text_and_its_one_next_action() {
+        val table = mapOf(
+            Hold.NotSetUp to ("Not running: it is not set up." to HelperAction.SetUpAgain),
+            Hold.SwitchedOff to ("Not running. It does not start by itself." to HelperAction.StartNow),
+            Hold.DeveloperOptionsOff to ("Not running: Developer options are off." to HelperAction.OpenSettings),
+            Hold.UserTurnedOff to ("Not running: you turned Wireless debugging off." to HelperAction.StartNow),
+            Hold.NoWifi to ("Not running: this phone is not on Wi-Fi." to null),
+            Hold.UnknownNetwork to
+                ("Not running: it has not been used on this Wi-Fi yet. Android may ask." to HelperAction.StartNow),
+            Hold.NoRight to
+                ("Not running: AnyLeap may not turn Wireless debugging on. Turn it on." to HelperAction.OpenSettings),
+            Hold.SetUpAgain to ("This phone no longer accepts the key. Set up again." to HelperAction.SetUpAgain),
+        )
+        assertEquals(Hold.entries.toSet(), table.keys)
+        for ((hold, expected) in table) {
+            val page = page(HelperState.Held(hold))
+            assertEquals(expected.first, page.status)
+            assertEquals(expected.second, page.action)
+            assertEquals("Turn off stays reachable in $hold", HelperAction.TurnOff, page.other)
+        }
+    }
+
+    @Test
+    fun a_return_that_failed_is_tried_again_without_a_new_set_up() {
+        for (reason in Reason.entries) {
+            val page = page(HelperState.Failed(reason, returning = true))
+            assertEquals(HelperAction.StartNow to HelperAction.TurnOff, actions(page))
+        }
+    }
+
+    @Test
+    fun the_switch_is_shown_only_for_a_set_up_that_is_there() {
+        assertEquals(null, page(HelperState.Ready).startByItself)
+        assertEquals(true, helperPage(HelperState.Ready, true, true, startByItself = true).startByItself)
+        assertEquals(false, helperPage(HelperState.Held(Hold.SwitchedOff), true, true, startByItself = false).startByItself)
+        assertEquals(null, helperPage(HelperState.Off, false, true, startByItself = true).startByItself)
+    }
+
+    @Test
+    fun without_usb_debugging_it_says_that_wireless_debugging_stays_on() {
+        val line = "USB debugging is off, so Wireless debugging stays on while the helper runs."
+        assertEquals(line, helperPage(HelperState.Ready, true, true, usbDebugging = false).note)
+        assertEquals(null, helperPage(HelperState.Ready, true, true, usbDebugging = true).note)
+        assertEquals(null, helperPage(HelperState.Off, false, true, usbDebugging = false).note)
     }
 
     @Test
@@ -53,7 +101,8 @@ class HelperPageTest {
     @Test
     fun nothing_promises_what_this_version_cannot_do() {
         assertTrue("cannot show or control" in page(HelperState.Ready).status)
-        assertTrue("restarts" in page(HelperState.Ready).status)
+        // It returns by itself now: the page no longer says that a restart ends it.
+        assertTrue("restart" !in page(HelperState.Ready).status && "an hour" !in page(HelperState.Ready).status)
     }
 
     @Test

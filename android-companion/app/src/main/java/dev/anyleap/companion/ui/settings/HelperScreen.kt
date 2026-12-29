@@ -12,17 +12,21 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -32,8 +36,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -46,6 +52,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.HelperAction
 import dev.anyleap.companion.data.HelperState
+import dev.anyleap.companion.data.START_BY_ITSELF
+import dev.anyleap.companion.data.START_BY_ITSELF_TEXT
 import dev.anyleap.companion.data.helperPage
 import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.HelperControl
@@ -70,9 +78,12 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
     LaunchedEffect(visits) {
         if (visits > 0) withContext(Dispatchers.IO) { helper.setup.check() }
     }
-    // What an earlier set-up left, and whether the code notification can be shown. Both may block.
-    val found by produceState<Pair<Boolean, Boolean>?>(null, state, visits) {
-        value = withContext(Dispatchers.IO) { helper.setup.leftover() to helper.canNotify() }
+    // What an earlier set-up left, what the page depends on beside the state. All of it may block.
+    var switched by remember { mutableIntStateOf(0) }
+    val found by produceState<Found?>(null, state, visits, switched) {
+        value = withContext(Dispatchers.IO) {
+            Found(helper.setup.leftover(), helper.canNotify(), helper.setup.startByItself(), helper.usbDebugging())
+        }
     }
 
     // The calls block, and go on when the page is left.
@@ -105,6 +116,10 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
             HelperAction.TurnOff -> {
                 thread { helper.setup.turnOff() }
             }
+            HelperAction.StartNow -> {
+                thread { helper.startNow() }
+            }
+            HelperAction.OpenSettings -> AccessGrants.openDeveloperOptions(context)
         }
     }
 
@@ -124,14 +139,15 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item(key = "state") {
-                val (leftover, canNotify) = found ?: (false to false)
-                val page = helperPage(state, leftover, canNotify)
+                val seen = found ?: Found(leftover = false, canNotify = false, startByItself = null, usbDebugging = true)
+                val page = helperPage(state, seen.leftover, seen.canNotify, seen.startByItself, seen.usbDebugging)
                 InkCard {
                     Text(
                         page.status,
                         Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = MaterialTheme.typography.bodyLarge,
                     )
+                    page.note?.let { Muted(it) }
                     // No button before it is known what is stored: it could be the wrong one.
                     if (found != null) {
                         page.action?.let { action ->
@@ -139,6 +155,15 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
                         }
                         page.other?.let { action ->
                             OutlinedButton({ act(action) }, Modifier.fillMaxWidth()) { Text(action.label) }
+                        }
+                    }
+                    page.startByItself?.let { on ->
+                        StartSwitch(on) { wanted ->
+                            thread {
+                                helper.setStartByItself(wanted)
+                                // Read again only once it is stored.
+                                activity?.runOnUiThread { switched++ }
+                            }
                         }
                     }
                 }
@@ -185,6 +210,29 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+private data class Found(
+    val leftover: Boolean,
+    val canNotify: Boolean,
+    val startByItself: Boolean?,
+    val usbDebugging: Boolean,
+)
+
+/** One target for a finger and a screen reader: the words and the switch. */
+@Composable
+private fun StartSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(value = on, role = Role.Switch, onValueChange = onChange),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(START_BY_ITSELF, style = MaterialTheme.typography.bodyLarge)
+            Muted(START_BY_ITSELF_TEXT)
+        }
+        Switch(checked = on, onCheckedChange = null)
     }
 }
 

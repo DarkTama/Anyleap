@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27). Build step 2 is built behind a flag; it passed on an emulator and was not tried on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build steps 2 and 3 are built behind a flag. Step 2 passed on an emulator; step 3 was not tried on an emulator or a phone, and neither on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -188,4 +188,24 @@ Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLE
 - **Turn off** after a set-up that failed leaves Wireless Debugging as the user turned it on: without a helper nothing may write that setting. The page does not say so yet.
 - Android ends a `shortService` after about three minutes. A set-up does not take that long in the cases measured.
 - A local app that announces the connect service and answers like `adbd` can make the port told to PCs wrong, or a set-up fail. It gets no token.
+
+### Step 3: the helper returns by itself
+
+Built behind the same flag: the return after a restart of the phone, a change of Wi-Fi, an app update or a lost helper, **Start by itself**, **Start now**, one text per reason it does not run, the daily use of the key, and **Turn off** reaching older helpers. Of the known limits of step 2, the two about **Turn off** (an unconfirmed or older helper, and Wireless Debugging left on after a set-up that never got to a helper) are closed.
+
+Settled while building:
+- Unattended, nothing is tried while a set-up by hand is under way (10 minutes after the user's last step), or while a change of the Wireless Debugging setting is not judged yet.
+- A set-up begun during a return ends that return.
+- Off and on is only tried while the setting still reads on: switched off meanwhile, it stays off.
+- A held state is looked at again on the next change, and once a day.
+
+**Not tried:** any emulator or phone. In particular not: that the app's own write of the setting takes effect and is read back after 1.5 s, what Android writes and when on a network that is not allowed, whether the router, address range and domain tell networks apart, the order of the callbacks when Wi-Fi drops, the return after a restart or an update, and `adbd` accepting the daily connection.
+
+**Known limits:**
+- It runs while the link service runs, so with at least one paired PC.
+- Switching Wireless Debugging off while the Companion's process is not running is not seen.
+- Switching it off within 10 s of the Companion's own switching on counts as the network's refusal: the network is forgotten, and **Start now** is needed there.
+- Two networks with the same router address, range and domain are one. After a refusal on one of them, neither is used without a tap until it has worked there again.
+- **Turn off** plans for 25 s. A helper that accepts a connection and then says nothing can add up to 13 s for its answer.
+- **Start now** tapped while a return is already running does nothing further.
 

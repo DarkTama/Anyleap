@@ -88,6 +88,18 @@ class HelperControl(private val context: Context) : HelperPhone {
 
     fun refreshNotice() = notice.show(setup.state.value)
 
+    /** **Start now** on the page: the user is looking, so Android may ask. Blocks. */
+    fun startNow() {
+        setup.restart(asked = true)
+        wakes.trySend(Wake.Tap)
+    }
+
+    /** The switch **Start by itself**. Blocks. */
+    fun setStartByItself(on: Boolean) {
+        setup.setStartByItself(on)
+        wakes.trySend(Wake.Switch)
+    }
+
     override fun canNotify() = notice.canShow()
 
     private fun on(setting: String) = Settings.Global.getInt(context.contentResolver, setting, 0) == 1

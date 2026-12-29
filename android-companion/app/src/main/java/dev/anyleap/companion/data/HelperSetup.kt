@@ -47,12 +47,19 @@ fun helperText(state: HelperState): String = when (state) {
     HelperState.Unsupported -> "Control from a PC needs Android 11 or newer."
     HelperState.Off -> "Off."
     HelperState.LeftOn -> "Off. Wireless debugging is still on. Turn it off in Developer options."
-    is HelperState.Held -> "Not running (${state.why})."
+    is HelperState.Held -> when (state.why) {
+        Hold.NotSetUp -> "Not running: it is not set up."
+        Hold.SwitchedOff -> "Not running. It does not start by itself."
+        Hold.DeveloperOptionsOff -> "Not running: Developer options are off."
+        Hold.UserTurnedOff -> "Not running: you turned Wireless debugging off."
+        Hold.NoWifi -> "Not running: this phone is not on Wi-Fi."
+        Hold.UnknownNetwork -> "Not running: it has not been used on this Wi-Fi yet. Android may ask."
+        Hold.NoRight -> "Not running: AnyLeap may not turn Wireless debugging on. Turn it on."
+        Hold.SetUpAgain -> "This phone no longer accepts the key. Set up again."
+    }
     HelperState.WaitingForCode ->
         "Open Wireless debugging, then Pair device with pairing code. Keep it open and type the code into the notification."
-    HelperState.Ready ->
-        "Ready. The helper is running. It cannot show or control this phone yet, and it stops after an hour " +
-            "unused and when the phone restarts."
+    HelperState.Ready -> "Ready. The helper is running. It cannot show or control this phone yet."
     is HelperState.Working -> when (state.step) {
         Step.Pairing -> "Pairing."
         Step.Finding -> "Looking for Wireless debugging."
@@ -317,8 +324,10 @@ class HelperSetup(
             turnedOff
         }
         val good = load()?.let(::answers) == true
+        val stillOn = current.value == HelperState.LeftOn && phone.wifiDebugging()
         synchronized(lock) {
             if (before != turnedOff || !settled()) return
+            if (current.value == HelperState.LeftOn && !stillOn) set(HelperState.Off)
             if (good) set(HelperState.Ready) else if (current.value == HelperState.Ready) set(HelperState.Off)
         }
     }
@@ -646,7 +655,8 @@ class HelperSetup(
         }
     }
 
-    fun startByItself(): Boolean = load()?.startByItself ?: true
+    /** The switch **Start by itself**; null while no helper was started, so there is nothing to switch. */
+    fun startByItself(): Boolean? = load()?.takeIf { it.port != null }?.startByItself
 
     fun setStartByItself(on: Boolean) {
         if (enabled) files.update { it.copy(startByItself = on) }

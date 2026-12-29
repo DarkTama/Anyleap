@@ -492,10 +492,10 @@ class HelperRestartTest {
     @Test
     fun the_switch_is_stored_and_a_set_up_turns_it_on() {
         setUpBefore()
-        assertTrue(helper.startByItself())
+        assertEquals(true, helper.startByItself())
         helper.setStartByItself(false)
         assertFalse(record().startByItself)
-        assertFalse(helper.startByItself())
+        assertEquals(false, helper.startByItself())
         phone.wifiOn = true
         helper.begin()
         helper.code("123456")
@@ -570,6 +570,23 @@ class HelperRestartTest {
     }
 
     @Test
+    fun the_switch_has_no_value_before_a_helper_was_started() {
+        assertNull(helper.startByItself())
+        setUpBefore(HelperRecord(wifiWasOn = false))
+        assertNull(helper.startByItself())
+    }
+
+    @Test
+    fun it_stops_saying_that_it_is_still_on_once_the_user_switched_it_off() {
+        turnOffOf(HelperRecord(wifiWasOn = false)) { wifiOn = true; right = false }
+        helper.check()
+        assertEquals(HelperState.LeftOn, helper.state.value)
+        phone.wifiOn = false
+        helper.check()
+        assertEquals(HelperState.Off, helper.state.value)
+    }
+
+    @Test
     fun turn_off_says_nothing_of_it_when_it_was_on_before_or_is_off() {
         assertEquals(HelperState.Off, turnOffOf(HelperRecord(wifiWasOn = true)) { wifiOn = true; right = false })
         assertEquals(HelperState.Off, turnOffOf(HelperRecord(wifiWasOn = false)) { wifiOn = false })
@@ -622,6 +639,13 @@ class HelperRestartTest {
         helper.refreshKey()
         assertEquals(8, phone.calls.size)
         assertEquals(HelperState.Ready, helper.state.value)
+    }
+
+    @Test
+    fun a_key_used_within_the_day_is_left_alone_also_by_a_new_process() {
+        setUpBefore(fresh().copy(keyUsedAtMs = wall - DAY + 1))
+        helper.refreshKey()
+        assertTrue(phone.calls.isEmpty() && phone.writes.isEmpty())
     }
 
     @Test
