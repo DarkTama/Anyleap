@@ -1553,10 +1553,17 @@ pub(crate) mod tests {
             assert!(!json.contains(absent), "{json}");
         }
         let with = FromPc::Mirror {
+            want: crate::video::ScreenWant {
+                max_side: 1600,
+                fps: 60,
+                bit_rate: 8_000_000,
+            },
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: false,
             stay_awake: true,
             show_touches: true,
             screen_off: true,
-            ..plain.clone()
         };
         let json = serde_json::to_string(&with).unwrap();
         for present in [
@@ -1568,6 +1575,7 @@ pub(crate) mod tests {
         }
         assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), with);
         // A phone from before these settings reads the head and ignores them.
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
         enum Before {
@@ -1618,6 +1626,9 @@ pub(crate) mod tests {
             codec: MirrorCodec::H264,
             retry: false,
             sound: true,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
         };
         let json = serde_json::to_string(&with).unwrap();
         assert!(json.contains(r#""sound":true"#), "{json}");

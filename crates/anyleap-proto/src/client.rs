@@ -237,6 +237,8 @@ struct Session {
     slots: Slots,
 }
 
+type ControlState = Option<(HashSet<String>, bool, bool, bool)>;
+
 /// What the app last handed over. Kept so that a new connection gets it at once.
 #[derive(Clone, Default)]
 struct Outbox {
@@ -250,7 +252,7 @@ struct Outbox {
     managers: watch::Sender<Option<HashSet<String>>>,
     /// The PCs that may control the phone, whether the helper runs, whether it can send the
     /// phone's sound (SPEC-50) and its microphone (SPEC-51); `None` until the app says.
-    control: watch::Sender<Option<(HashSet<String>, bool, bool, bool)>>,
+    control: watch::Sender<ControlState>,
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
