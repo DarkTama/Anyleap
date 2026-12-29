@@ -25,6 +25,9 @@ mod test_dir;
 pub mod phone_hub;
 // --- end SPEC-27a ---
 pub mod phone_link;
+// --- SPEC-49 ---
+pub mod sar;
+// --- end SPEC-49 ---
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
@@ -326,6 +329,9 @@ pub fn run() {
             phone_link::settings::phone_link_settings,
             phone_link::settings::phone_link_set_forwarding,
             // --- end SPEC-35 ---
+            // --- SPEC-49 ---
+            sar::get_sar_status,
+            // --- end SPEC-49 ---
             show_main_window,
             hide_main_window,
             autostart::autostart_state,

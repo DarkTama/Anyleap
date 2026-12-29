@@ -104,4 +104,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Environment",
     "Win32_System_Diagnostics_ToolHelp",
     # --- end SPEC-25a ---
+    # --- SPEC-49 ---
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+    # --- end SPEC-49 ---
 ] }
