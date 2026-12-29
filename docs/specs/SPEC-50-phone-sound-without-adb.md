@@ -12,7 +12,7 @@ A phone only the Companion reaches plays no sound on the PC. Its sound should re
 - `audio_codec=raw`, default source `output` (`REMOTE_SUBMIX`) is PCM 16-bit LE, 48 kHz, stereo, packets up to 1024 frames (4096 B, 21.33 ms); it silences the phone speakers, as Mirror over `adb` does (no `--audio-dup`).
 - Audio capture needs Android 11+: works on 12+; on 11 the phone must be unlocked when the session starts; on 10 and lower the stream is disabled and the picture continues. The `shell` user holds the capture rights (SPEC-45 §3.1).
 - Mirror sound settings today: `noAudio` ("Play phone audio on this PC") and `audioBuffer` (`auto`/50/100/200; Auto = 150 ms on Wi-Fi). No stored "phone stays audible" setting exists.
-- `JitterBuffer` (`crates/anyleap-proto/src/audio.rs`) is the one buffer: 5 ms frames (960 B) by `seq`, adaptive 40–150 ms; its tuning constants belong to another worker and are untouched. `kvm/audio.rs` already opens the Windows default render endpoint, follows a changed default, and adjusts the clock rate.
+- `JitterBuffer` (`crates/anyleap-proto/src/audio.rs`) is the one buffer: 5 ms frames (960 B) by `seq`, adaptive 40–250 ms (phone sound floor 100 ms). `kvm/audio.rs` already opens the Windows default render endpoint, follows a changed default, and adjusts the clock rate.
 
 ## 3. Design
 
@@ -33,7 +33,7 @@ phone: mirror server 5.0.1 (raw PCM 48 kHz stereo) ─ audio socket ─ helper
 ### 3.2 Delay, sync, loss
 
 - The PC turns server packets into the shared `JitterBuffer`'s 5 ms frames: payload bytes are cut every 960 B; `seq` counts 5 ms frames from stream start (a PTS gap advances `seq`). `seq` stands for time as in SPEC-39.
-- Aimed delay: 40 ms typical (buffer floor), at most 150 ms under loss/jitter, shrinking after 60 s calm by the buffer's own rules and ±0.3 % speed. Picture is never delayed: the video path adds 17–33 ms at 60 fps, so skew is normally ≤ ~60 ms and recovers without touching video. Sound that starts after the picture joins from its first frame; a stream that never comes leaves picture and input alone.
+- Aimed delay: the Mirror `audioBuffer` floor (Auto = 100 ms for phone sound; or a fixed 50 / 100 / 200 ms), up to the shared 250 ms ceiling under loss/jitter, shrinking after 60 s calm by the buffer's own rules and ±0.3 % speed. Phone microphone uses the same 100 ms floor. Picture is never delayed: the video path adds 17–33 ms at 60 fps, so skew is normally ≤ ~160 ms and recovers without touching video. Sound that starts after the picture joins from its first frame; a stream that never comes leaves picture and input alone.
 - Sound is a separate QUIC stream with its own tasks: no back-pressure to video or input, video `Pace`/receipts unchanged. A lost or late packet costs at most one concealed 5 ms frame (a click), never a pause or restart. Any sound end (clean, refused, dead phone) ends only sound; Mirror keeps picture and control; the buffer is cleared on end.
 
 ### 3.3 Ways and permissions (checked on the phone at every request and stream)
@@ -66,7 +66,7 @@ phone: mirror server 5.0.1 (raw PCM 48 kHz stereo) ─ audio socket ─ helper
 - **Commands/state:** `phone_sound_start(device_id)`, `phone_sound_stop(device_id)`, `phone_sound_state(device_id)` (`idle|asking|live|lost|ended`) and `PhoneSoundEnd`. Mirror/Show screen attach after their stream is live and detach at its end without ending video. Retries `[2, 5, 10, 20] s` up to 55 s with `retry = true`; PC sleep ends via the 5 s awake note and wall clock (SPEC-48).
 - **Devices page, list, palette:** `deviceOffers` adds `audio` for a Companion-only phone when `companion.control?.sound` is true; card, list and palette use the same rule, tested per row. Mirror's helper copy drops "No sound" ("No recording this way."); Flex keeps "No sound and no recording this way." (Flex sound is out of scope); phones without `sound` keep the old line, true again.
 - **Android limits shown:** from Overview Android version and `sound`: Android ≤10 "Sound needs Android 11 or newer. The picture still comes."; Android 11 "Android 11 needs the phone unlocked when sound starts."; code 0/start timeout "No sound on this phone. The picture still comes." while the picture continues.
-- **Settings followed:** `noAudio` is followed (no sound on Mirror/Show screen when off). `audioBuffer`: **cannot** be followed without changing the shared `JitterBuffer` tuning (another worker's file); the buffer stays adaptive 40–150 ms. "Phone stays audible": no stored setting exists, so nothing to follow; phone speakers stay silent as under `adb`'s default source. Sound over `adb` is untouched.
+- **Settings followed:** `noAudio` is followed (no sound on Mirror/Show screen when off). `audioBuffer` is followed: the Mirror mode's stored setting is the Phone Sound `JitterBuffer` floor — `Auto` = 100 ms (phone floor), `50` / `100` / `200` ms fixed, clamped 40–200 ms; Mirror sound and Audio only read the same setting. "Phone stays audible": no stored setting exists, so nothing to follow; phone speakers stay silent as under `adb`'s default source. Sound over `adb` is untouched.
 
 ### 3.7 Edge cases (each has a test)
 
@@ -91,7 +91,7 @@ Sound goes only to a paired PC on the existing encrypted link; rights are checke
 - New PC feed through the shared buffer, virtual time: 1 % loss, 90 ms bursts, 100 ppm clock off for two hours.
 - Every row of fixed points 1, 6 and 8: permissions per way (who may, question, off during session), exclusion both orders (PC sound vs phone sound, two phone-sound sources, phone-side Busy), all §3.7 cases.
 - Stop and the retry after it; two PCs; older peers both ways (JSON omits new fields when false; old readers ignore them); sound after picture; sound never comes; no sound content in logs.
-- Settings mapping (`noAudio` followed; `audioBuffer` adaptive) and the Devices/list/palette `audio` rule per row; Android-version note rule (10, 11, 12+); `BuildConfig.HELPER` off sends/offers nothing.
+- Settings mapping (`noAudio` followed; `audioBuffer` Auto = 100 ms and 50/100/200 ms followed, clamped 40–200 ms) and the Devices/list/palette `audio` rule per row; Android-version note rule (10, 11, 12+); `BuildConfig.HELPER` off sends/offers nothing.
 
 ## 6. Show screen without the helper (documented only; not built before approval)
 

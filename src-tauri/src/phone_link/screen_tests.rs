@@ -570,6 +570,7 @@ async fn a_mirror_window_asks_the_helper_with_its_own_settings() {
             show_touches: true,
             screen_off: true,
         },
+        ..MirrorRequest::default()
     };
     screens.start_mirror(&phone.device_id, lookup(&rig), sink, false, request);
     assert_eq!(next(&mut rx).await, state("asking"));

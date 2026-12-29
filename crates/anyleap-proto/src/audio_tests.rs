@@ -477,6 +477,36 @@ fn phone_target_skips_a_205_ms_backlog_to_its_cushion() {
 }
 
 #[test]
+fn a_200_ms_buffer_floor_holds_200_ms_and_the_target_caps_at_250_ms() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::with_min_target_ms(200);
+    assert_eq!(jb.take_stats().target_ms, 200);
+    // A calm stretch never shrinks below the chosen floor.
+    let mut now = t + CALM_BEFORE_SHRINK;
+    for _ in 0..20 {
+        jb.pop(now);
+        now += SHRINK_EVERY;
+    }
+    assert_eq!(jb.take_stats().target_ms, 200);
+    // A late frame grows it, but no further than the 250 ms ceiling.
+    for seq in 0..40u32 {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    for _ in 0..4 {
+        jb.pop(t);
+    }
+    jb.push(1, frame(99), t);
+    assert_eq!(jb.take_stats().target_ms, 225);
+    jb.note_underrun(t + Duration::from_secs(120));
+    assert_eq!(jb.take_stats().target_ms, 245);
+    jb.note_underrun(t + Duration::from_secs(120));
+    assert_eq!(jb.take_stats().target_ms, 250);
+
+    let mut capped = JitterBuffer::with_min_target_ms(500);
+    assert_eq!(capped.take_stats().target_ms, 250);
+}
+
+#[test]
 fn phone_target_shrinks_to_its_floor_and_device_underrun_grows_it_again() {
     let t = Instant::now();
     let mut jb = JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS);

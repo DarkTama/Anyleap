@@ -8,7 +8,7 @@
 
 use super::linking::SERIAL_PREFIX;
 use super::server::{LinkServer, PhoneSoundRefusal, PhoneSoundStream, RETRY_SECS};
-use anyleap_proto::audio::{JitterBuffer, AUDIO_PACKET_BYTES};
+use anyleap_proto::audio::{JitterBuffer, AUDIO_PACKET_BYTES, PHONE_TARGET_MIN_MS, TARGET_MIN_MS};
 use anyleap_proto::video::MIRROR_PROTO;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_store::StoreExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout, Instant};
@@ -80,6 +81,30 @@ fn refusal_text(why: PhoneSoundRefusal, retry: bool) -> &'static str {
             "The phone could not send its sound. Open AnyLeap Companion on the phone, then start again."
         }
     }
+}
+
+/// The `JitterBuffer` floor (ms) for Phone Sound from the stored Mirror `audioBuffer`
+/// setting: `"auto"` or anything unknown is the phone floor (100 ms); numbers are clamped to
+/// the shared 40..=200 ms range.
+pub fn phone_sound_buffer_ms(setting: Option<&serde_json::Value>) -> u32 {
+    let ms = match setting {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(PHONE_TARGET_MIN_MS),
+        _ => PHONE_TARGET_MIN_MS,
+    };
+    ms.clamp(TARGET_MIN_MS, 200)
+}
+
+/// Reads the Mirror `audioBuffer` setting from `settings.json`; the phone floor if absent.
+pub(crate) fn mirror_audio_buffer_ms(app: &AppHandle) -> u32 {
+    let setting = app.store("settings.json").ok().and_then(|store| {
+        let defaults = store.get("modeDefaults")?;
+        let mirror = defaults.get("mirror")?;
+        mirror.get("audioBuffer").cloned()
+    });
+    phone_sound_buffer_ms(setting.as_ref())
 }
 
 /// Pure mutual-exclusion rule on the PC (SPEC-50).
@@ -557,7 +582,8 @@ async fn run(
             }
         };
         sounds.update_state(&app, &device_id, gen, "live", None);
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new()));
+        let min_ms = mirror_audio_buffer_ms(&app);
+        let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(min_ms)));
         let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}));
         let no_stop = AtomicBool::new(false);
         let playing = play_stream(stream, Arc::clone(&jitter), &no_stop);
@@ -649,6 +675,7 @@ pub(crate) fn spawn_mirror(
     device_id: String,
     lookup: Lookup,
     stop: Arc<AtomicBool>,
+    min_ms: u32,
 ) -> JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut waits = RETRY_SECS.iter();
@@ -666,7 +693,7 @@ pub(crate) fn spawn_mirror(
                         server.end_phone_sound(&device_id).await;
                         return;
                     }
-                    let jitter = Arc::new(Mutex::new(JitterBuffer::new()));
+                    let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(min_ms)));
                     let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}));
                     let _ = play_stream(stream, jitter, &stop).await;
                     if stop.load(Ordering::Acquire) {
@@ -841,6 +868,29 @@ mod tests {
         assert_eq!(framer.rem.len(), 256);
         assert!(after_gap[0].0 > seq_before, "seq moved on by the gap");
         assert!(after_gap.iter().all(|(_, f)| f.iter().all(|b| *b == 2)));
+    }
+
+    #[test]
+    fn audio_buffer_setting_maps_to_the_phone_sound_floor() {
+        let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        assert_eq!(phone_sound_buffer_ms(None), PHONE_TARGET_MIN_MS);
+        assert_eq!(
+            phone_sound_buffer_ms(Some(&v("\"auto\""))),
+            PHONE_TARGET_MIN_MS
+        );
+        assert_eq!(
+            phone_sound_buffer_ms(Some(&v("\"bogus\""))),
+            PHONE_TARGET_MIN_MS
+        );
+        assert_eq!(phone_sound_buffer_ms(Some(&v("50"))), 50);
+        assert_eq!(phone_sound_buffer_ms(Some(&v("100"))), 100);
+        assert_eq!(phone_sound_buffer_ms(Some(&v("200"))), 200);
+        assert_eq!(phone_sound_buffer_ms(Some(&v("10"))), TARGET_MIN_MS);
+        assert_eq!(phone_sound_buffer_ms(Some(&v("900"))), 200);
+        assert_eq!(
+            phone_sound_buffer_ms(Some(&serde_json::Value::Null)),
+            PHONE_TARGET_MIN_MS
+        );
     }
 
     #[test]

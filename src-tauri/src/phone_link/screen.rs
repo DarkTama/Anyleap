@@ -63,6 +63,8 @@ pub struct MirrorWire {
 pub(crate) struct MirrorRequest {
     pub want: ScreenWant,
     pub settings: MirrorSettings,
+    /// The stored Mirror `audioBuffer` floor (ms) for the sound that comes with the picture.
+    pub audio_buffer_ms: u32,
 }
 
 impl Default for MirrorRequest {
@@ -70,6 +72,7 @@ impl Default for MirrorRequest {
         Self {
             want: WANT,
             settings: MirrorSettings::default(),
+            audio_buffer_ms: anyleap_proto::audio::PHONE_TARGET_MIN_MS,
         }
     }
 }
@@ -103,6 +106,7 @@ pub(crate) fn mirror_request(wire: MirrorWire) -> MirrorRequest {
             show_touches: wire.show_touches,
             screen_off: wire.screen_off,
         },
+        audio_buffer_ms: anyleap_proto::audio::PHONE_TARGET_MIN_MS,
     }
 }
 /// No retry starts, or keeps waiting, later than this after the loss: the phone still has
@@ -638,6 +642,7 @@ async fn run(
     // The phone has a session for this PC that only `ScreenEnd` or its own wait ends.
     let held = AtomicBool::new(false);
     let helper = AtomicBool::new(false);
+    let audio_buffer_ms = request.audio_buffer_ms;
     let tell_phone = {
         let open = |retry: bool| {
             let (lookup, device_id, held, request) = (&lookup, &device_id, &held, &request);
@@ -684,6 +689,7 @@ async fn run(
                     device_id.clone(),
                     lookup.clone(),
                     Arc::clone(&sound_stop),
+                    audio_buffer_ms,
                 )
             });
             let given = |pts| behind.lock().unwrap().given(pts);
@@ -775,7 +781,8 @@ pub fn screen_start(
         // Fails only when the window is gone, which ends the session by itself.
         let _ = channel.send(body);
     });
-    let request = mirror_request(want.unwrap_or_default());
+    let mut request = mirror_request(want.unwrap_or_default());
+    request.audio_buffer_ms = super::phone_sound::mirror_audio_buffer_ms(&app);
     app.state::<Screens>()
         .start_mirror(&device_id, lookup, sink, sound.unwrap_or(true), request);
 }

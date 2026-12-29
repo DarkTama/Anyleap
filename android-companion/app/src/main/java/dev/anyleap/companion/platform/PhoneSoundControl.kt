@@ -56,7 +56,7 @@ class PhoneSoundControl(
     private val wifi by lazy {
         @Suppress("DEPRECATION")
         context.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:phone-sound").apply { setReferenceCounted(false) }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "anyleap:phone-sound").apply { setReferenceCounted(false) }
     }
 
     @Synchronized
