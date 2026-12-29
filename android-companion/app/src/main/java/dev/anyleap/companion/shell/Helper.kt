@@ -13,8 +13,10 @@ import dev.anyleap.companion.data.FLEX_WORD
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.HelperWord
+import dev.anyleap.companion.data.MIRROR_AUDIO_WORD
 import dev.anyleap.companion.data.MIRROR_WORD
 import dev.anyleap.companion.data.MirrorWant
+import dev.anyleap.companion.data.SOUND_WORD
 import dev.anyleap.companion.data.Role
 import dev.anyleap.companion.data.SERVER_PROCESS
 import dev.anyleap.companion.data.SHELL_UID
@@ -175,6 +177,15 @@ class HelperServer(
             FLEXDO_WORD -> {
                 val command = FlexCommand.parse(word)
                 return socket.writeLine(if (command == null || mirror == null) "NO" else mirror.command(command))
+            }
+            SOUND_WORD -> {
+                if (mirror == null) return socket.writeLine("NO")
+                return show { mirror.serveSound(socket) }
+            }
+            MIRROR_AUDIO_WORD -> {
+                if (mirror == null) return socket.writeLine("NO")
+                mirror.attachAudio(socket)
+                return
             }
         }
         when (HelperWord.entries.find { it.name == word }) {

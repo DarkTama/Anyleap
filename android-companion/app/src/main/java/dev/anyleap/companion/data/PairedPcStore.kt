@@ -33,6 +33,8 @@ data class PairedPc(
     val earlier: Choices? = null,
     /** This PC may see and control the screen through the phone helper without a question. */
     val mayControl: Boolean = false,
+    /** This PC may receive this phone's sound alone through the helper (SPEC-50). Off at first. */
+    val mayHearSound: Boolean = false,
 )
 
 /** The paired PCs in `pcs.json`. One instance per file; an unreadable file counts as no PCs. */
@@ -67,6 +69,7 @@ class PairedPcStore(private val file: File) {
                 .put("mayManage", pc.mayManage)
                 .put("mayPlaySound", pc.mayPlaySound)
                 .put("mayControl", pc.mayControl)
+                .put("mayHearSound", pc.mayHearSound)
                 .put("sendNotifications", pc.sendNotifications)
                 .put("sendMoney", pc.sendMoney)
                 .put("sendPhotos", pc.sendPhotos)
@@ -100,6 +103,7 @@ class PairedPcStore(private val file: File) {
                     mayPlaySound = o.optBoolean("mayPlaySound", false),
                     // Missing in a file from before: off.
                     mayControl = o.optBoolean("mayControl"),
+                    mayHearSound = o.optBoolean("mayHearSound"),
                     // Missing in a file from before the choice existed: that PC is sent everything.
                     sendNotifications = o.optBoolean("sendNotifications", true),
                     sendMoney = o.optBoolean("sendMoney", true),

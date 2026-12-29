@@ -103,6 +103,14 @@ class HelperControl(private val context: Context) : HelperPhone {
     fun openFlex(ask: FlexAsk): Socket? =
         setup.running()?.let { (port, token) -> HelperSession(port, token).flex(ask) }
 
+    /** The running mirror's sound (SPEC-50). Blocks until the helper answers. */
+    fun openMirrorAudio(): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).mirrorAudio() }
+
+    /** An audio-only server's sound (SPEC-50). Blocks until the helper answers. */
+    fun openSound(): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).sound() }
+
     /** What the helper says to a command for its Flex, or null without one. Blocks. */
     fun flexDo(command: FlexCommand): String? =
         setup.running()?.let { (port, token) -> HelperSession(port, token).flexDo(command) }

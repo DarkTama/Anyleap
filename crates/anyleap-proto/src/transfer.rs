@@ -116,6 +116,16 @@ pub enum FromPc {
         retry: bool,
     },
     PcSoundEnd {},
+    /// The phone's sound on the PC (SPEC-50, protocol 14). `mirror` attaches it to this PC's
+    /// running mirror session through the helper; else it is Audio only. Answered `Bytes` with
+    /// the phone's server audio stream on the stream.
+    PhoneSound {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mirror: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
+    PhoneSoundEnd {},
     /// The screen through the phone helper (protocol `MIRROR_PROTO`, SPEC-45): answered like
     /// `Screen`, or `Gone` by a phone that has no helper for it. `ScreenEnd` ends it too.
     Mirror {
@@ -124,6 +134,9 @@ pub enum FromPc {
         /// As on `Camera`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         retry: bool,
+        /// Sound comes with this mirror (SPEC-50). Absent: none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sound: bool,
     },
     /// Flex through the phone helper (SPEC-45 §4.6): answered like `Mirror`, with `NotAllowed`
     /// for a PC that may not control. Only for a phone whose `Control` names `flex`. `session`
@@ -1486,6 +1499,7 @@ pub(crate) mod tests {
             },
             codec: MirrorCodec::H264,
             retry: false,
+            sound: false,
         };
         let text = serde_json::to_string(&head).unwrap();
         assert_eq!(
@@ -1495,6 +1509,65 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_str::<FromPc>(&text).unwrap(), head);
         let other = text.replace("h264", "h264 --x");
         assert!(serde_json::from_str::<FromPc>(&other).is_err());
+    }
+
+    /// The phone sound head is omitted when no sound is asked, and an older phone that
+    /// does not know the kind refuses it (SPEC-50).
+    #[test]
+    fn the_phone_sound_head_and_mirror_sound_are_optional_for_older_phones() {
+        let plain = FromPc::Mirror {
+            want: crate::video::ScreenWant {
+                max_side: 1600,
+                fps: 60,
+                bit_rate: 8_000_000,
+            },
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: false,
+        };
+        assert!(!serde_json::to_string(&plain).unwrap().contains("sound"));
+        let with = FromPc::Mirror {
+            sound: true,
+            ..plain.clone()
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains(r#""sound":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), with);
+        // A phone before sound reads the mirror head and takes no sound.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Mirror {
+                want: crate::video::ScreenWant,
+                codec: MirrorCodec,
+                #[serde(default)]
+                retry: bool,
+            },
+        }
+        assert!(matches!(
+            serde_json::from_str::<Before>(&json).unwrap(),
+            Before::Mirror { .. }
+        ));
+        for (head, text) in [
+            (
+                FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                },
+                r#"{"kind":"phone_sound"}"#,
+            ),
+            (
+                FromPc::PhoneSound {
+                    mirror: true,
+                    retry: true,
+                },
+                r#"{"kind":"phone_sound","mirror":true,"retry":true}"#,
+            ),
+            (FromPc::PhoneSoundEnd {}, r#"{"kind":"phone_sound_end"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&head).unwrap(), text);
+            assert_eq!(serde_json::from_str::<FromPc>(text).unwrap(), head);
+        }
     }
 
     #[test]
@@ -1565,6 +1638,11 @@ pub(crate) mod tests {
                 retry: true,
             },
             FromPc::PcSoundEnd {},
+            FromPc::PhoneSound {
+                mirror: true,
+                retry: true,
+            },
+            FromPc::PhoneSoundEnd {},
             FromPc::Mirror {
                 want: crate::video::ScreenWant {
                     max_side: 1600,
@@ -1573,6 +1651,7 @@ pub(crate) mod tests {
                 },
                 codec: MirrorCodec::H264,
                 retry: false,
+                sound: true,
             },
             FromPc::Flex {
                 session: 1,

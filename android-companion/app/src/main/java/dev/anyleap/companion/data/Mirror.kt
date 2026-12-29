@@ -21,6 +21,10 @@ import uniffi.anyleap_proto.TransferAnswer
  */
 
 const val MIRROR_WORD = "MIRROR"
+/** The helper word that passes the running mirror's sound on a connection of its own (SPEC-50). */
+const val MIRROR_AUDIO_WORD = "MIRROR_AUDIO"
+/** The helper word that starts an audio-only mirror server and passes its sound (SPEC-50). */
+const val SOUND_WORD = "SOUND"
 /** How the core is answered for a mirror that takes input (`CONTROL_MIME` in `video.rs`). */
 const val CONTROL_MIME = "video/h264;control"
 const val KEY_LINE = "KEY"
@@ -38,21 +42,24 @@ private const val CONFIG_FLAG = 1L shl 62
 private const val KEY_FLAG = 1L shl 61
 private const val PTS_MASK = KEY_FLAG - 1
 
-/** What the mirror server is started with: checked numbers, nothing else. */
-data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int) {
-    fun words() = "$MIRROR_WORD $maxSide $fps $bitRate h264 main"
+/** What the mirror server is started with: checked numbers, nothing else. `sound` asks for it. */
+data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int, val sound: Boolean = false) {
+    fun words() = "$MIRROR_WORD $maxSide $fps $bitRate h264 main" + if (sound) " sound" else ""
 
     companion object {
         /** Null for anything but exactly the line of [words] with numbers within the limits. */
         fun parse(line: String): MirrorWant? {
             val words = line.split(' ')
-            if (words.size != 6 || words[0] != MIRROR_WORD || words[4] != "h264" || words[5] != "main") return null
+            val sound = words.size == 7 && words[6] == "sound"
+            if (words.size != 6 && !sound) return null
+            if (words[0] != MIRROR_WORD || words[4] != "h264" || words[5] != "main") return null
             fun number(text: String, range: IntRange) =
                 text.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in range }
             return MirrorWant(
                 number(words[1], 640..1920) ?: return null,
                 number(words[2], 1..60) ?: return null,
                 number(words[3], 500_000..20_000_000) ?: return null,
+                sound,
             )
         }
     }
@@ -65,14 +72,27 @@ data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int) {
 fun serverCommand(want: MirrorWant, version: String, scid: Int): List<String> = serverList(
     version, scid, "error",
     listOf("max_size=${want.maxSide}", "max_fps=${want.fps}", "video_bit_rate=${want.bitRate}"),
+    audio = want.sound,
+)
+
+/** The audio-only mirror server (SPEC-50): raw PCM, 48 kHz stereo, output capture, no video. */
+fun soundCommand(version: String, scid: Int): List<String> = listOf(
+    "app_process", "/", "--nice-name=$SERVER_PROCESS", SERVER_CLASS, version,
+    "scid=%08x".format(scid), "log_level=error", "tunnel_forward=true",
+    "video=false", "audio=true", "audio_codec=raw", "audio_source=output", "control=false",
+    "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=true", "send_frame_meta=true",
+    "cleanup=false", "power_on=false", "clipboard_autosync=false",
 )
 
 /** The server's arguments, with [own] as what the two kinds of server do not share. */
-fun serverList(version: String, scid: Int, logLevel: String, own: List<String>): List<String> = listOf(
+fun serverList(
+    version: String, scid: Int, logLevel: String, own: List<String>, audio: Boolean = false,
+): List<String> = listOf(
     "app_process", "/", "--nice-name=$SERVER_PROCESS", SERVER_CLASS, version,
-    "scid=%08x".format(scid), "log_level=$logLevel", "tunnel_forward=true", "audio=false", "control=true",
+    "scid=%08x".format(scid), "log_level=$logLevel", "tunnel_forward=true",
+    if (audio) "audio=true" else "audio=false", "control=true",
     "video_codec=h264", "video_codec_options=i-frame-interval=1",
-) + own + listOf(
+) + (if (audio) listOf("audio_codec=raw", "audio_source=output") else emptyList()) + own + listOf(
     "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=true", "send_frame_meta=true",
     // No second process to clean up after it, no waking of the screen, nothing of the clipboard.
     "cleanup=false", "power_on=false", "clipboard_autosync=false",
@@ -129,8 +149,15 @@ fun passVideo(input: InputStream, out: OutputStream, size: (width: Int, height: 
     }
 }
 
-/** What a PC asked the screen for, and by which way it is shown. */
-data class ScreenAsk(val want: ScreenWant, val helper: Boolean, val control: Boolean = false)
+/** What a PC asked the screen for, and by which way it is shown. `sound`: sound asked too. */
+data class ScreenAsk(val want: ScreenWant, val helper: Boolean, val control: Boolean = false, val sound: Boolean = false)
+
+/**
+ * Whether [pcId] may attach sound to a running helper mirror (SPEC-50): only the exact owning
+ * PC of an active mirror session, and only when that session was started with sound.
+ */
+fun soundAttachAllowed(ownerPc: String?, pcId: String, sound: Boolean, active: Boolean): Boolean =
+    sound && active && ownerPc == pcId
 
 /**
  * The answer to `FromPc.Mirror` that needs no session, or null when the session takes it.

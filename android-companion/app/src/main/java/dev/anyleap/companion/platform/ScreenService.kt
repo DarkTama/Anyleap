@@ -60,7 +60,7 @@ class ScreenNotices(private val context: Context) {
     fun canAsk(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
         manager.getNotificationChannel(ASK_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 
-    fun ask(name: String, pcId: String, token: Int) {
+    fun ask(name: String, pcId: String, token: Int, sound: Boolean = false) {
         fun put(intent: Intent) = intent.putExtra(EXTRA_PC, pcId).putExtra(EXTRA_TOKEN, token)
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         // The token is the request code: two questions never share a PendingIntent. Both targets
@@ -73,7 +73,11 @@ class ScreenNotices(private val context: Context) {
             context, token, put(Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_DECLINE)), flags,
         )
         // The meaning comes first: a line that is cut still says what is at stake.
-        val text = "Everything on your screen is seen, notifications too."
+        val text = if (sound) {
+            "Everything on your screen is seen and its sound is sent, notifications too."
+        } else {
+            "Everything on your screen is seen, notifications too."
+        }
         val notice = NotificationCompat.Builder(context, ASK_CHANNEL)
             .setSmallIcon(R.drawable.ic_alert)
             .setContentTitle("Screen request from $name")
@@ -101,13 +105,14 @@ class ScreenNotices(private val context: Context) {
         manager.getNotificationChannel(USE_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 
     /** While a session through the helper runs or waits. Android 14 lets it be swiped away. */
-    fun mirror(name: String, waiting: Boolean, control: Boolean) {
+    fun mirror(name: String, waiting: Boolean, control: Boolean, sound: Boolean = false) {
         val swiped = PendingIntent.getBroadcast(
             context, 0, Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_SWIPED),
             PendingIntent.FLAG_IMMUTABLE,
         )
         try {
-            NotificationManagerCompat.from(context).notify(MIRROR_ID, inUse(name, waiting, swiped, control))
+            NotificationManagerCompat.from(context)
+                .notify(MIRROR_ID, inUse(name, waiting, swiped, control, sound))
         } catch (e: SecurityException) {
             Log.i(SCREEN_TAG, "notice not shown")
         }
@@ -142,9 +147,19 @@ class ScreenNotices(private val context: Context) {
     fun cancelFlex() = manager.cancel(FLEX_ID)
 
     /** While a session runs or waits. */
-    fun inUse(name: String, waiting: Boolean, swiped: PendingIntent? = null, control: Boolean = false): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
+    fun inUse(
+        name: String, waiting: Boolean, swiped: PendingIntent? = null, control: Boolean = false, sound: Boolean = false,
+    ): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
         .setSmallIcon(R.drawable.ic_pc)
-        .setContentTitle(if (waiting) "Waiting for $name" else if (control) "Controlled by $name" else "Screen seen by $name")
+        .setContentTitle(
+            when {
+                waiting -> "Waiting for $name"
+                control && sound -> "Controlled by $name, with sound"
+                control -> "Controlled by $name"
+                sound -> "Screen and sound sent to $name"
+                else -> "Screen seen by $name"
+            },
+        )
         // While the screen is shared Android 15 and newer hides the text and buttons of private
         // notices, also of the bundle it puts this one into: Stop has to stay in reach.
         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

@@ -173,6 +173,22 @@ class LinkService : Service() {
                 }
             }
         }
+        scope.launch {
+            val nm = getSystemService(NotificationManager::class.java)
+            val soundNotices = SoundNotices(this@LinkService)
+            app.phoneSound.state.collect { st ->
+                val active = st is SoundState.Playing || st is SoundState.Waiting
+                if (active) {
+                    val pcId = if (st is SoundState.Playing) st.pcId else (st as SoundState.Waiting).pcId
+                    nm.notify(
+                        PHONE_SOUND_USE_ID,
+                        soundNotices.phoneSound(app.phoneSound.name(pcId), st is SoundState.Waiting),
+                    )
+                } else {
+                    nm.cancel(PHONE_SOUND_USE_ID)
+                }
+            }
+        }
     }
 
     /**
@@ -261,6 +277,7 @@ class LinkService : Service() {
         app.screen.on(SessionEvent.Ended(null))
         app.flex.on(SessionEvent.Ended(null))
         app.sound.on(SoundEvent.Ended(null))
+        app.phoneSound.on(SoundEvent.Ended(null))
         scope.cancel()
         super.onDestroy()
     }

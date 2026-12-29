@@ -19,6 +19,7 @@ import dev.anyleap.companion.data.phonePower
 import dev.anyleap.companion.data.planHome
 import dev.anyleap.companion.data.randomBytes
 import dev.anyleap.companion.data.serverCommand
+import dev.anyleap.companion.data.soundCommand
 import dev.anyleap.companion.data.startAppCommand
 import dev.anyleap.companion.data.startHomeCommand
 import dev.anyleap.companion.data.toHex
@@ -120,11 +121,109 @@ class MirrorHost(
     private var waiting = false
 
     /** Serves [app] until either side ends. Blocks. A new one ends the one before. */
-    fun serve(app: Socket, want: MirrorWant) = hold(Run(app, null) { serverCommand(want, version, it) })
+    fun serve(app: Socket, want: MirrorWant) =
+        hold(Run(app, null, want.sound) { serverCommand(want, version, it) })
 
     /** The same for a Flex. A mirror that runs beside it goes on. */
     fun serveFlex(app: Socket, ask: FlexAsk) =
-        hold(Run(app, ask) { flexServerCommand(ask.want, version, it) })
+        hold(Run(app, ask, false) { flexServerCommand(ask.want, version, it) })
+
+    /** An audio-only server for one PC (SPEC-50). Blocks until either side ends. */
+    fun serveSound(app: Socket) {
+        var said = false
+        var file: File? = null
+        var process: java.lang.Process? = null
+        var audio: MirrorLink? = null
+        try {
+            val deadline = System.nanoTime() + startMs * 1_000_000
+            fun left() = ((deadline - System.nanoTime()) / 1_000_000).coerceAtLeast(1)
+            val jar = writeServer()
+            file = jar
+            val scid = newScid()
+            val started = platform.start(soundCommand(version, scid), jar, false)
+            process = started
+            val name = "scrcpy_%08x".format(scid)
+            val sound = connectWhile(name, started, deadline)
+            audio = sound
+            // The first byte says that the server is at work.
+            sound.timeout(left().toInt())
+            if (sound.input.read() < 0) throw IOException("server gone")
+            app.soTimeout = 0
+            jar.delete()
+            file = null
+            app.writeLine("OK")
+            said = true
+            val out = app.getOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val n = sound.input.read(buffer)
+                if (n < 0) break
+                out.write(buffer, 0, n)
+                out.flush()
+            }
+            log("sound server ended")
+        } catch (e: Exception) {
+            log("sound ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
+            if (!said) runCatching { app.writeLine("NO") }
+        } finally {
+            runCatching { audio?.close() }
+            runCatching { process?.destroyForcibly() }
+            runCatching { file?.delete() }
+        }
+    }
+
+    /** Writes the server file and checks it against the fixed hash. */
+    private fun writeServer(): File {
+        val jar = File(dir, FILE_PREFIX + randomBytes(4).toHex() + FILE_SUFFIX)
+        platform.create(jar, platform.serverBytes())
+        if (MessageDigest.getInstance("SHA-256").digest(jar.readBytes()).toHex() != hash) {
+            jar.delete()
+            throw IOException("hash")
+        }
+        return jar
+    }
+
+    private fun newScid(): Int = ByteBuffer.wrap(randomBytes(4)).int and Int.MAX_VALUE
+
+    private fun connectWhile(name: String, process: java.lang.Process, deadline: Long): MirrorLink {
+        while (true) {
+            platform.connect(name)?.let { return it }
+            if (!process.isAlive || System.nanoTime() >= deadline) throw IOException("no server")
+            Thread.sleep(LOOK_MS)
+        }
+    }
+
+    /**
+     * Passes the running mirror's sound to [to], a connection of its own from the app (SPEC-50):
+     * only when that mirror was started with sound. Writes `OK` and blocks until the audio ends.
+     */
+    fun attachAudio(to: Socket): Boolean {
+        val run = synchronized(this) { mirrorRun } ?: return reject(to)
+        val audio = run.claimAudio() ?: return reject(to)
+        return try {
+            to.writeLine("OK")
+            to.soTimeout = 0
+            val out = to.getOutputStream()
+            val input = audio.input
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                out.write(buffer, 0, n)
+                out.flush()
+            }
+            true
+        } catch (e: IOException) {
+            true
+        } finally {
+            run.audioEnded()
+        }
+    }
+
+    private fun reject(to: Socket): Boolean {
+        runCatching { to.writeLine("NO") }
+        return false
+    }
 
     private fun hold(run: Run) {
         synchronized(this) {
@@ -266,6 +365,7 @@ class MirrorHost(
     private inner class Run(
         val app: Socket,
         val flex: FlexAsk?,
+        val wantsSound: Boolean,
         private val arguments: (scid: Int) -> List<String>,
     ) {
         @Volatile
@@ -286,6 +386,8 @@ class MirrorHost(
         private var file: File? = null
         private var process: java.lang.Process? = null
         private var video: MirrorLink? = null
+        private var audio: MirrorLink? = null
+        private var audioTaken = false
         private var control: MirrorLink? = null
         @Volatile
         private var writer: InputWriter? = null
@@ -328,15 +430,9 @@ class MirrorHost(
 
         /** Starts a server and both connections to it; the one for the pictures is returned. */
         private fun startServer(): MirrorLink {
-            val jar = File(dir, FILE_PREFIX + randomBytes(4).toHex() + FILE_SUFFIX)
-            val bytes = platform.serverBytes()
-            platform.create(jar, bytes)
+            val jar = writeServer()
             keep({ jar.delete() }) { file = jar }
-            if (MessageDigest.getInstance("SHA-256").digest(jar.readBytes()).toHex() != hash) {
-                throw IOException("hash")
-            }
-            // 31 bits: the server reads it as a signed number.
-            val scid = ByteBuffer.wrap(randomBytes(4)).int and Int.MAX_VALUE
+            val scid = newScid()
             val started = platform.start(arguments(scid), jar, flex != null)
             keep({ started.destroyForcibly() }) { process = started }
             val printed = flex?.let { displayOf(started) }
@@ -348,6 +444,11 @@ class MirrorHost(
             // The first byte says that the server is at work.
             picture.timeout(left().toInt())
             if (picture.input.read() < 0) throw IOException("server gone")
+            // The audio connection comes between the picture and the control one.
+            if (wantsSound) {
+                val sound = connect(name, deadline)
+                keep(sound.close) { audio = sound }
+            }
             val keys = connect(name, deadline)
             keep(keys.close) { control = keys }
             // It makes its display once both are connected, and then says which one it is.
@@ -504,6 +605,16 @@ class MirrorHost(
             end()
         }
 
+        /** The sound connection, for one attachment of a PC at a time. */
+        fun claimAudio(): MirrorLink? = synchronized(this) {
+            if (audioTaken || audio == null) null else {
+                audioTaken = true
+                audio
+            }
+        }
+
+        fun audioEnded() = synchronized(this) { audioTaken = false }
+
         /** Ends the running server; the connection of the Companion stays. Holds the lock. */
         private fun stopServer() {
             // Before the server goes: what is held is let go and what was changed is put back. A
@@ -518,6 +629,9 @@ class MirrorHost(
             process?.destroyForcibly()
             control?.let { runCatching(it.close) }
             video?.let { runCatching(it.close) }
+            audio?.let { runCatching(it.close) }
+            audio = null
+            audioTaken = false
             file?.delete()
             process = null
             control = null

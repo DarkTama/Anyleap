@@ -117,6 +117,12 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
     /** The same for the Flex of [ask]. */
     fun flex(ask: FlexAsk, answerMs: Long = ANSWER_MS): Socket? = stream(ask.words(), answerMs)
 
+    /** The running mirror's sound (SPEC-50), or null. Closing it ends the sound forwarder. */
+    fun mirrorAudio(answerMs: Long = ANSWER_MS): Socket? = stream(MIRROR_AUDIO_WORD, answerMs)
+
+    /** An audio-only server's sound (SPEC-50), or null. Closing it ends that server. */
+    fun sound(answerMs: Long = ANSWER_MS): Socket? = stream(SOUND_WORD, answerMs)
+
     /** What the helper says to a command for its Flex: a word, a line of JSON, or null. */
     fun flexDo(command: FlexCommand, answerMs: Long = ANSWER_MS): String? = signedIn()?.use { socket ->
         try {

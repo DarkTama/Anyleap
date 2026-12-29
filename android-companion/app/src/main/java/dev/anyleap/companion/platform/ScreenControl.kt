@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.CONTROL_MIME
 import dev.anyleap.companion.data.InputGate
 import dev.anyleap.companion.data.MirrorFeed
@@ -23,6 +24,7 @@ import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.data.mirrorRefusal
 import dev.anyleap.companion.data.owner
 import dev.anyleap.companion.data.pauses
+import dev.anyleap.companion.data.soundAttachAllowed
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +69,8 @@ class ScreenControl(
     private var mirrorGen = 0
     private var mirrorPc: String? = null
     private var mirrorControl = false
+    private var mirrorSound = false
+    private var soundAttached = false
     private var mirrorGate: InputGate? = null
 
     /** Where the input of the stream that takes it goes; read on the link's thread. */
@@ -117,16 +121,48 @@ class ScreenControl(
 
     /** A PC asks for the screen through the helper. `Gone` sends it Android's way. */
     @Synchronized
-    fun askedMirror(pcId: String, request: ULong, want: ScreenWant, retry: Boolean) {
+    fun askedMirror(pcId: String, request: ULong, want: ScreenWant, retry: Boolean, sound: Boolean) {
         val ready = helper()?.ready == true
         val refusal = mirrorRefusal(ready, retry, state.value, pcId, projected, session.refuses(pcId))
         if (refusal == null) {
-            return ask(pcId, request, ScreenAsk(want, helper = true, control = mayControl(pcId)), retry)
+            // Sound only comes with a helper that carries it; a build without one asks none.
+            val audio = sound && BuildConfig.HELPER
+            return ask(pcId, request, ScreenAsk(want, helper = true, control = mayControl(pcId), sound = audio), retry)
         }
         Log.i(SCREEN_TAG, "answer ${refusal.javaClass.simpleName}")
         // Not from the link's thread.
         handler.post { port().answerNot(request, refusal) }
     }
+
+    /**
+     * Whether this PC may attach sound to its running helper mirror (SPEC-50): only the exact
+     * owner of that session, and only when the mirror was started with sound.
+     */
+    @Synchronized
+    fun mayAttachSound(pcId: String): Boolean = soundAttachAllowed(
+        mirrorPc, pcId, mirrorSound && feed != null,
+        state.value.let { it is SessionState.Running || it is SessionState.Waiting },
+    )
+
+    /** Takes the one sound attachment of this mirror; null when none is free. */
+    @Synchronized
+    fun claimSoundAttach(pcId: String, open: () -> java.net.Socket?): java.net.Socket? {
+        if (soundAttached || !mayAttachSound(pcId)) return null
+        val socket = open() ?: return null
+        soundAttached = true
+        return socket
+    }
+
+    /** The sound attachment ended (socket closed). */
+    @Synchronized
+    fun soundDetached() {
+        soundAttached = false
+    }
+
+    /** Whether a sound attaches to this PC's mirror (so an Audio only start is refused). */
+    @Synchronized
+    fun soundActiveOrPending(): Boolean = mirrorSound && feed != null &&
+        (state.value.let { it is SessionState.Running || it is SessionState.Waiting })
 
     private fun ask(pcId: String, request: ULong, want: ScreenAsk, retry: Boolean) {
         // A session without a question needs its notice, which has the Stop.
@@ -162,7 +198,9 @@ class ScreenControl(
     /** The notice was swiped away: it stays while the screen is seen. */
     fun showNotice() {
         handler.post {
-            mirrorPc?.let { notices.mirror(name(it), state.value is SessionState.Waiting, mirrorControl) }
+            mirrorPc?.let {
+                notices.mirror(name(it), state.value is SessionState.Waiting, mirrorControl, mirrorSound)
+            }
         }
     }
 
@@ -223,6 +261,8 @@ class ScreenControl(
         mirrorGen = gen
         mirrorPc = pc
         mirrorControl = ask.control
+        mirrorSound = ask.sound
+        soundAttached = false
         mirrorGate = if (ask.control && pc != null) {
             InputGate(SystemClock::elapsedRealtime, { mayControl(pc) })
         } else {
@@ -234,7 +274,9 @@ class ScreenControl(
         lateinit var opening: MirrorFeed
         opening = MirrorFeed(
             open = {
-                source.openScreen(MirrorWant(want.maxSide.toInt(), want.fps.toInt(), want.bitRate.toInt()))
+                source.openScreen(
+                    MirrorWant(want.maxSide.toInt(), want.fps.toInt(), want.bitRate.toInt(), ask.sound),
+                )
             },
             writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(write), { on(SessionEvent.Broke(gen)) }),
             awake = ::keepOn,
@@ -243,7 +285,7 @@ class ScreenControl(
         )
         feed = opening
         opening.start()
-        mirrorPc?.let { notices.mirror(name(it), waiting = false, control = mirrorControl) }
+        mirrorPc?.let { notices.mirror(name(it), waiting = false, control = mirrorControl, sound = mirrorSound) }
     }
 
     /** The helper or its server ended the stream, or never began it. */
@@ -273,6 +315,8 @@ class ScreenControl(
         runCatching { readEnd?.close() }
         readEnd = null
         mirrored = null
+        mirrorSound = false
+        soundAttached = false
     }
 
     private fun run(effect: SessionEffect<ScreenAsk>, pause: Boolean) {
@@ -298,7 +342,10 @@ class ScreenControl(
                         port().answerFile(effect.request, it, null, if (route == null) "video/h264" else CONTROL_MIME)
                     }
                 }
-                is SessionEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
+                is SessionEffect.Notify -> {
+                    val sound = (state.value as? SessionState.Asking)?.want?.sound ?: false
+                    notices.ask(name(effect.pcId), effect.pcId, effect.token, sound)
+                }
                 SessionEffect.CancelAsk -> notices.cancelAsk()
                 is SessionEffect.Open -> if (effect.want.helper) {
                     openMirror(effect.gen, effect.want)
@@ -316,7 +363,9 @@ class ScreenControl(
                     closeFeed()
                     if (pause) {
                         share?.pause()
-                        mirrorPc?.let { notices.mirror(name(it), waiting = true, control = mirrorControl) }
+                        mirrorPc?.let {
+                            notices.mirror(name(it), waiting = true, control = mirrorControl, sound = mirrorSound)
+                        }
                     } else {
                         share?.release()
                         share = null
