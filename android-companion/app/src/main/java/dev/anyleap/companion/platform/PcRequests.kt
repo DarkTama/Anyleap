@@ -51,6 +51,7 @@ class PcRequests(
     private val screen: () -> ScreenControl,
     private val sound: () -> SoundControl,
     private val phoneSound: () -> PhoneSoundControl,
+    private val mic: () -> MicControl,
     private val flex: () -> FlexControl,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -78,8 +79,8 @@ class PcRequests(
             return
         }
         if (what is FromPc.PcSound) {
-            // PC sound on the phone and this phone's sound on the PC exclude each other.
-            if (phoneSound().busy()) {
+            // PC sound on the phone excludes this phone's sound on the PC and the microphone.
+            if (phoneSound().busy() || mic().busy()) {
                 scope.launch { port.answerNot(request, TransferAnswer.Busy) }
                 return
             }
@@ -92,6 +93,15 @@ class PcRequests(
             } else {
                 phoneSound().asked(pcId, request, what.retry)
             }
+            return
+        }
+        if (what is FromPc.PhoneMic) {
+            // The microphone and PC sound played on this phone exclude each other (SPEC-51).
+            if (sound().busy()) {
+                scope.launch { port.answerNot(request, TransferAnswer.Busy) }
+                return
+            }
+            mic().asked(pcId, request, what.retry)
             return
         }
         if (what is FromPc.Mirror) {
@@ -157,14 +167,18 @@ class PcRequests(
             phoneSound().on(dev.anyleap.companion.data.SoundEvent.Ended(pcId))
             Reply.Not(TransferAnswer.Saved)
         }
+        is FromPc.PhoneMicEnd -> {
+            mic().on(dev.anyleap.companion.data.MicEvent.Ended(pcId))
+            Reply.Not(TransferAnswer.Saved)
+        }
         is FromPc.FlexDo -> Reply.Serve(flex().act(pcId, what.session, what.act))
         is FromPc.FlexEnd -> {
             flex().end(pcId, what.session)
             Reply.Not(TransferAnswer.Saved)
         }
         // Handed over in [handle].
-        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound, is FromPc.PhoneSound, is FromPc.Mirror,
-        is FromPc.Flex -> Reply.Not(TransferAnswer.Failed)
+        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound, is FromPc.PhoneSound, is FromPc.PhoneMic,
+        is FromPc.Mirror, is FromPc.Flex -> Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -226,6 +240,7 @@ class PcRequests(
         flex().on(SessionEvent.Gone(request))
         sound().on(dev.anyleap.companion.data.SoundEvent.Gone(request))
         phoneSound().on(dev.anyleap.companion.data.SoundEvent.Gone(request))
+        mic().on(dev.anyleap.companion.data.MicEvent.Gone(request))
         jobs.remove(request)?.cancel()
         if (fileRequests.remove(request)) scope.launch { downloads.abandon(request.toLong()) }
     }

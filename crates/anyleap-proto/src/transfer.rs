@@ -126,6 +126,14 @@ pub enum FromPc {
         retry: bool,
     },
     PhoneSoundEnd {},
+    /// The phone's microphone on the PC (SPEC-51, protocol `PHONE_MIC_PROTO`): answered
+    /// `Bytes` with raw PCM (48 kHz, stereo, 16-bit LE) on the stream, or `NotAllowed`,
+    /// `Busy` or `Failed`.
+    PhoneMic {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
+    PhoneMicEnd {},
     /// The screen through the phone helper (protocol `MIRROR_PROTO`, SPEC-45): answered like
     /// `Screen`, or `Gone` by a phone that has no helper for it. `ScreenEnd` ends it too.
     Mirror {
@@ -1568,6 +1576,38 @@ pub(crate) mod tests {
             assert_eq!(serde_json::to_string(&head).unwrap(), text);
             assert_eq!(serde_json::from_str::<FromPc>(text).unwrap(), head);
         }
+        // The microphone heads keep `retry` only when set (SPEC-51).
+        for (head, text) in [
+            (FromPc::PhoneMic { retry: false }, r#"{"kind":"phone_mic"}"#),
+            (
+                FromPc::PhoneMic { retry: true },
+                r#"{"kind":"phone_mic","retry":true}"#,
+            ),
+            (FromPc::PhoneMicEnd {}, r#"{"kind":"phone_mic_end"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&head).unwrap(), text);
+            assert_eq!(serde_json::from_str::<FromPc>(text).unwrap(), head);
+        }
+        // A phone from before the microphone skips the new heads.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum BeforeMic {
+            PhoneSoundEnd {},
+        }
+        assert_eq!(
+            serde_json::from_str::<BeforeMic>(r#"{"kind":"phone_mic_end"}"#).ok(),
+            None
+        );
+        // A phone from before `retry` reads a retry head without it.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum BeforeRetry {
+            PhoneMic {},
+        }
+        assert_eq!(
+            serde_json::from_str::<BeforeRetry>(r#"{"kind":"phone_mic"}"#).unwrap(),
+            BeforeRetry::PhoneMic {}
+        );
     }
 
     #[test]
@@ -1643,6 +1683,8 @@ pub(crate) mod tests {
                 retry: true,
             },
             FromPc::PhoneSoundEnd {},
+            FromPc::PhoneMic { retry: true },
+            FromPc::PhoneMicEnd {},
             FromPc::Mirror {
                 want: crate::video::ScreenWant {
                     max_side: 1600,

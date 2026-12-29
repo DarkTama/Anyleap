@@ -52,6 +52,7 @@ import dev.anyleap.companion.ui.HearSoundSwitch
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.ManageSwitch
+import dev.anyleap.companion.ui.MicSwitch
 import dev.anyleap.companion.ui.Muted
 import dev.anyleap.companion.ui.PlaySoundSwitch
 import dev.anyleap.companion.ui.SharingSwitches
@@ -133,6 +134,7 @@ fun PcScreen(
             InkCard {
                 ManageSwitch(pc.name, pc.mayManage) { on -> scope.launch { link.setMayManage(pc.pcId, on) } }
                 PlaySoundSwitch(pc.name, pc.mayPlaySound) { on -> scope.launch { link.setMayPlaySound(pc.pcId, on) } }
+                MicSwitch(pc.name, pc.mayUseMic) { on -> scope.launch { link.setMayUseMic(pc.pcId, on) } }
                 if (BuildConfig.HELPER) {
                     val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
                     ControlSwitch(pc.name, pc.mayControl) { on -> scope.launch { link.setMayControl(pc.pcId, on) } }
