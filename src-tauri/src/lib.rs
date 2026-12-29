@@ -7,6 +7,7 @@ mod embed;
 mod flex_adb;
 mod flex_control;
 mod flex_home;
+mod flex_load;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
@@ -134,6 +135,10 @@ pub fn run() {
             flex_adb::flex_go_home,
             flex_adb::flex_all_apps,
             flex_adb::flex_open_app,
+            flex_adb::flex_display_state,
+            flex_adb::flex_load_sample,
+            flex_orientation::set_flex_load_panel_open,
+            flex_orientation::set_flex_taskbar_height,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,

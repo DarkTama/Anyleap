@@ -414,6 +414,111 @@ pub struct WorkRect {
     pub bottom: i32,
 }
 
+/// Outer window rectangle in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Saved state for reversing the load panel's window growth on close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelGeometry {
+    pub grew_by: i32,
+    pub expected: WindowBounds,
+}
+
+/// Grows the window to the right by up to `panel_px` so the Flex picture keeps
+/// its size while the load panel opens. When maximised or without room on the
+/// right, returns `None` (the picture gives way once instead).
+pub fn plan_panel_open(
+    cur: WindowBounds,
+    work: WorkRect,
+    panel_px: i32,
+    maximized: bool,
+) -> (Option<WindowBounds>, PanelGeometry) {
+    if maximized || panel_px <= 0 {
+        return (
+            None,
+            PanelGeometry {
+                grew_by: 0,
+                expected: cur,
+            },
+        );
+    }
+    let available_right = (work.right - cur.x.saturating_add(cur.w)).max(0);
+    let grew_by = panel_px.min(available_right);
+    if grew_by == 0 {
+        return (
+            None,
+            PanelGeometry {
+                grew_by: 0,
+                expected: cur,
+            },
+        );
+    }
+    let next = WindowBounds {
+        x: cur.x,
+        y: cur.y,
+        w: cur.w.saturating_add(grew_by),
+        h: cur.h,
+    };
+    (
+        Some(next),
+        PanelGeometry {
+            grew_by,
+            expected: next,
+        },
+    )
+}
+
+/// Takes back the width added when the load panel opened.
+///
+/// - If the window was moved meanwhile (same size, new position), keeps the new position.
+/// - If the window was resized meanwhile, leaves the user's new size untouched.
+pub fn plan_panel_close(cur: WindowBounds, saved: PanelGeometry) -> Option<WindowBounds> {
+    if saved.grew_by <= 0 {
+        return None;
+    }
+    if cur.w != saved.expected.w || cur.h != saved.expected.h {
+        return None;
+    }
+    let new_w = (cur.w - saved.grew_by).max(320);
+    if new_w == cur.w {
+        return None;
+    }
+    Some(WindowBounds {
+        x: cur.x,
+        y: cur.y,
+        w: new_w,
+        h: cur.h,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FlexChrome {
+    /// Logical px height of the Flex taskbar below the picture.
+    taskbar_logical_h: i32,
+    /// Logical px width of the open Flex load panel beside the picture.
+    panel_logical_w: i32,
+    saved_panel: Option<PanelGeometry>,
+}
+
+fn chrome_map() -> &'static Mutex<HashMap<String, FlexChrome>> {
+    static CHROME: OnceLock<Mutex<HashMap<String, FlexChrome>>> = OnceLock::new();
+    CHROME.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn chrome_for(label: &str) -> FlexChrome {
+    chrome_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(label).copied())
+        .unwrap_or_default()
+}
+
 /// Fit a resized window `(target_w, target_h)` near `(cur_x, cur_y)` inside `work`,
 /// preserving the target aspect ratio if scaled down to fit the monitor.
 pub fn fit_swapped_window_rect(
@@ -464,7 +569,10 @@ pub fn retain_trackers(active_session_ids: &[String]) {
 
 #[cfg(windows)]
 mod win_flex {
-    use super::{fit_swapped_window_rect, WorkRect};
+    use super::{
+        chrome_for, chrome_map, fit_swapped_window_rect, plan_panel_close, plan_panel_open,
+        WindowBounds, WorkRect,
+    };
     use tauri::{AppHandle, Manager};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, RECT};
@@ -472,7 +580,7 @@ mod win_flex {
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetClientRect, GetWindowRect, IsIconic, SetWindowPos, HWND_TOP,
+        FindWindowW, GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, HWND_TOP,
         SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
@@ -520,8 +628,11 @@ mod win_flex {
             }
             let title_h = (36.0 * scale).round() as i32;
             let sidebar_w = (60.0 * scale).round() as i32;
-            let vp_w = client.right - client.left - sidebar_w;
-            let vp_h = client.bottom - client.top - title_h;
+            let chrome = chrome_for(&label);
+            let taskbar_h = (chrome.taskbar_logical_h as f64 * scale).round() as i32;
+            let panel_w = (chrome.panel_logical_w as f64 * scale).round() as i32;
+            let vp_w = client.right - client.left - sidebar_w - panel_w;
+            let vp_h = client.bottom - client.top - title_h - taskbar_h;
             let (w, h) = crate::embed::safe_embed_size(vp_w, vp_h, false)?;
             return Some((w as u32, h as u32));
         }
@@ -554,6 +665,9 @@ mod win_flex {
             let scale = win.scale_factor().unwrap_or(1.0);
             let title_h = (36.0 * scale).round() as i32;
             let sidebar_w = (60.0 * scale).round() as i32;
+            let chrome = chrome_for(&label);
+            let taskbar_h = (chrome.taskbar_logical_h as f64 * scale).round() as i32;
+            let panel_w = (chrome.panel_logical_w as f64 * scale).round() as i32;
             let (vp_w, vp_h) = crate::embed::safe_embed_size(
                 i32::try_from(target_vp_w).unwrap_or(i32::MAX),
                 i32::try_from(target_vp_h).unwrap_or(i32::MAX),
@@ -578,8 +692,8 @@ mod win_flex {
                     }
                     let frame_w = (wr.right - wr.left) - (cr.right - cr.left);
                     let frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
-                    let desired_outer_w = vp_w + sidebar_w + frame_w;
-                    let desired_outer_h = vp_h + title_h + frame_h;
+                    let desired_outer_w = vp_w + sidebar_w + panel_w + frame_w;
+                    let desired_outer_h = vp_h + title_h + taskbar_h + frame_h;
                     let work = monitor_work_rect(hwnd);
                     let (nx, ny, nw, nh) = fit_swapped_window_rect(
                         wr.left,
@@ -597,10 +711,12 @@ mod win_flex {
                         nh,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    let new_vp_w =
-                        (nw - frame_w - sidebar_w).max(crate::embed::MIN_EMBED_SIDE) as u32;
-                    let new_vp_h =
-                        (nh - frame_h - title_h).max(crate::embed::MIN_EMBED_SIDE) as u32;
+                    let new_vp_w = (nw - frame_w - sidebar_w - panel_w)
+                        .max(crate::embed::MIN_EMBED_SIDE)
+                        as u32;
+                    let new_vp_h = (nh - frame_h - title_h - taskbar_h)
+                        .max(crate::embed::MIN_EMBED_SIDE)
+                        as u32;
                     let _ = crate::embed::resize_embedded_mirror(
                         app_clone,
                         label_clone,
@@ -645,6 +761,89 @@ mod win_flex {
             let new_vp_h = (nh - frame_h).max(1) as u32;
             Ok((new_vp_w, new_vp_h))
         }
+    }
+
+    pub fn set_load_panel_open_impl(
+        app: &AppHandle,
+        window_label: &str,
+        open: bool,
+        panel_logical_w: i32,
+    ) -> Result<bool, String> {
+        let Some(win) = app.get_webview_window(window_label) else {
+            return Ok(false);
+        };
+        let hwnd_raw = win.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let label = window_label.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
+        win.run_on_main_thread(move || {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let mut wr = RECT::default();
+            unsafe {
+                if GetWindowRect(hwnd, &mut wr).is_err() {
+                    let _ = tx.send(Ok(false));
+                    return;
+                }
+                let cur = WindowBounds {
+                    x: wr.left,
+                    y: wr.top,
+                    w: wr.right - wr.left,
+                    h: wr.bottom - wr.top,
+                };
+                let maximized = IsZoomed(hwnd).as_bool();
+                let work = monitor_work_rect(hwnd);
+                let panel_px = (panel_logical_w.max(0) as f64 * scale).round() as i32;
+                let mut resized = false;
+                if open {
+                    let was_saved = chrome_for(&label).saved_panel;
+                    if was_saved.is_none() {
+                        let (next, saved) = plan_panel_open(cur, work, panel_px, maximized);
+                        if let Some(b) = next {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOP),
+                                b.x,
+                                b.y,
+                                b.w,
+                                b.h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            resized = true;
+                        }
+                        if let Ok(mut map) = chrome_map().lock() {
+                            let entry = map.entry(label).or_default();
+                            entry.panel_logical_w = panel_logical_w.max(0);
+                            entry.saved_panel = Some(saved);
+                        }
+                    } else if let Ok(mut map) = chrome_map().lock() {
+                        map.entry(label).or_default().panel_logical_w = panel_logical_w.max(0);
+                    }
+                } else {
+                    let saved = chrome_map().lock().ok().and_then(|mut map| {
+                        let entry = map.entry(label).or_default();
+                        entry.panel_logical_w = 0;
+                        entry.saved_panel.take()
+                    });
+                    if let Some(saved) = saved {
+                        if let Some(b) = plan_panel_close(cur, saved) {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOP),
+                                b.x,
+                                b.y,
+                                b.w,
+                                b.h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            resized = true;
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(resized));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
     }
 }
 
@@ -744,6 +943,34 @@ pub fn handle_flex_poll(app: &AppHandle, serial: &str, session_id: &str, info: V
                 let _ = crate::commands::restart_flex_session_in_place(&app_c, &sid).await;
             });
         }
+    }
+}
+
+/// Updates the logical height of the Flex taskbar for orientation calculations.
+#[tauri::command]
+pub fn set_flex_taskbar_height(window_label: String, height_px: i32) {
+    if let Ok(mut map) = chrome_map().lock() {
+        map.entry(window_label).or_default().taskbar_logical_h = height_px.max(0);
+    }
+}
+
+/// Grows the Flex window right by `panel_width_px` when opening the load panel
+/// (if the screen has room) and takes that width back when closing it.
+#[tauri::command]
+pub fn set_flex_load_panel_open(
+    app: AppHandle,
+    window_label: String,
+    open: bool,
+    panel_width_px: i32,
+) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        win_flex::set_load_panel_open_impl(&app, &window_label, open, panel_width_px)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, window_label, open, panel_width_px);
+        Ok(false)
     }
 }
 
@@ -1195,5 +1422,101 @@ Display #9 (activities from top to bottom):\n";
         assert!(x >= work.left && x + w <= work.right);
         assert!(y >= work.top && y + h <= work.bottom);
         assert!(h > w);
+    }
+
+    #[test]
+    fn panel_open_and_close_with_room_without_room_and_moved_meanwhile() {
+        let work = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let win = WindowBounds {
+            x: 200,
+            y: 100,
+            w: 1000,
+            h: 700,
+        };
+
+        // 1. With room: grows right by panel width and shrinks back to original width.
+        let (opened, saved) = plan_panel_open(win, work, 290, false);
+        assert_eq!(
+            opened,
+            Some(WindowBounds {
+                x: 200,
+                y: 100,
+                w: 1290,
+                h: 700,
+            })
+        );
+        assert_eq!(saved.grew_by, 290);
+        assert_eq!(plan_panel_close(opened.unwrap(), saved), Some(win));
+
+        // 2. Without room (maximised or touching right edge): no window resize.
+        let (max_open, max_saved) = plan_panel_open(win, work, 290, true);
+        assert_eq!(max_open, None);
+        assert_eq!(max_saved.grew_by, 0);
+        assert_eq!(plan_panel_close(win, max_saved), None);
+
+        let full = WindowBounds {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let (full_open, full_saved) = plan_panel_open(full, work, 290, false);
+        assert_eq!(full_open, None);
+        assert_eq!(full_saved.grew_by, 0);
+        assert_eq!(plan_panel_close(full, full_saved), None);
+
+        // 3. Partial room: grows only by what fits on the right and takes that back.
+        let near_edge = WindowBounds {
+            x: 800,
+            y: 100,
+            w: 1000,
+            h: 700,
+        };
+        let (part_open, part_saved) = plan_panel_open(near_edge, work, 290, false);
+        assert_eq!(part_saved.grew_by, 120);
+        assert_eq!(
+            part_open,
+            Some(WindowBounds {
+                x: 800,
+                y: 100,
+                w: 1120,
+                h: 700,
+            })
+        );
+        assert_eq!(
+            plan_panel_close(part_open.unwrap(), part_saved),
+            Some(near_edge)
+        );
+
+        // 4. Moved meanwhile: shrinks width back while keeping the NEW position.
+        let moved = WindowBounds {
+            x: 500,
+            y: 220,
+            w: 1290,
+            h: 700,
+        };
+        assert_eq!(
+            plan_panel_close(moved, saved),
+            Some(WindowBounds {
+                x: 500,
+                y: 220,
+                w: 1000,
+                h: 700,
+            })
+        );
+
+        // 5. Resized meanwhile: leaves the user's new size untouched.
+        let resized = WindowBounds {
+            x: 200,
+            y: 100,
+            w: 1400,
+            h: 800,
+        };
+        assert_eq!(plan_panel_close(resized, saved), None);
     }
 }

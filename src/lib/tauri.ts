@@ -21,6 +21,8 @@ import type {
   FlexHomeStateEvent,
   FlexTask,
   AllAppsOutcome,
+  FlexDisplayState,
+  FlexLoadSample,
 } from "./types";
 
 // --- Commands ---
@@ -112,6 +114,26 @@ export const flexAllApps = (sessionId: string) =>
 
 export const flexOpenApp = (sessionId: string, pkg: string) =>
   invoke<void>("flex_open_app", { sessionId, package: pkg });
+
+export const flexDisplayState = (sessionId: string) =>
+  invoke<FlexDisplayState>("flex_display_state", { sessionId });
+
+export const flexLoadSample = (sessionId: string, includeMemory: boolean) =>
+  invoke<FlexLoadSample>("flex_load_sample", { sessionId, includeMemory });
+
+export const setFlexLoadPanelOpen = (
+  windowLabel: string,
+  open: boolean,
+  panelWidthPx: number,
+) =>
+  invoke<boolean>("set_flex_load_panel_open", {
+    windowLabel,
+    open,
+    panelWidthPx,
+  });
+
+export const setFlexTaskbarHeight = (windowLabel: string, heightPx: number) =>
+  invoke<void>("set_flex_taskbar_height", { windowLabel, heightPx });
 
 export const phoneListApps = (serial: string) =>
   invoke<Array<{ package: string; label: string; system: boolean }>>("phone_list_apps", { serial });

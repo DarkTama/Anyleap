@@ -269,6 +269,10 @@ function pickModeSettings(raw: unknown, fallback: ModeSettings): ModeSettings {
   return {
     ...stripFlex({ ...merged, flexDisplay: false }),
     flexHome: normalizeFlexHome(rawObj.flexHome, fallback.flexHome ?? "anyflex"),
+    showTaskbar:
+      typeof rawObj.showTaskbar === "boolean"
+        ? rawObj.showTaskbar
+        : (fallback.showTaskbar ?? true),
     audioBuffer: normalizeAudioBuffer(rawObj.audioBuffer, fallback.audioBuffer ?? "auto"),
     scroll: normalizeScrollSettings(rawObj.scroll, fallback.scroll),
   };

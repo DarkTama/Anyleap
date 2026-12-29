@@ -279,6 +279,8 @@ pub struct CoreSettings {
     pub keep_mirror_on_power_press: bool,
     #[serde(default = "default_true")]
     pub keep_flex_on: bool,
+    #[serde(default = "default_true")]
+    pub show_taskbar: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -4201,6 +4203,7 @@ other _weird._tcp 10.0.0.6:1234\n";
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
+            show_taskbar: true,
         }
     }
 
@@ -6393,6 +6396,7 @@ mod spec20_tests {
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
+            show_taskbar: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -6428,6 +6432,7 @@ mod spec20_tests {
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
+            show_taskbar: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));

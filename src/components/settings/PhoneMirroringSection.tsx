@@ -596,6 +596,12 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         onChange={(v) => editMode("flex", { keepFlexOn: v })}
       />
       <SwitchRow
+        label="Show taskbar"
+        hint="Lists the apps open in this Flex window and shows what Flex costs the phone."
+        checked={s.showTaskbar ?? true}
+        onChange={(v) => editMode("flex", { showTaskbar: v })}
+      />
+      <SwitchRow
         label="Restore phone home screen after Flex"
         hint="Resets the phone's home screen layout when Flex ends so icons return to normal size."
         checked={s.restoreLauncherAfterFlex ?? true}

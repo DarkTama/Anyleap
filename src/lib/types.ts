@@ -78,6 +78,42 @@ export interface FlexTask {
 /** Result of pressing All apps in the Flex taskbar (SPEC-47). */
 export type AllAppsOutcome = "opened" | "openPhoneApps";
 
+/** Display power and lock state for a Flex session (SPEC-47 §3). */
+export interface FlexDisplayState {
+  displayOn: boolean | null;
+  awake: boolean | null;
+  locked: boolean | null;
+}
+
+/** Processor and memory cost of one app running in Flex (SPEC-47 §3). */
+export interface FlexAppLoad {
+  package: string;
+  cpuPercent: number | null;
+  memMb: number | null;
+}
+
+/** Snapshot of what a Flex session costs the phone (SPEC-47 §3). */
+export interface FlexLoadSample {
+  cpuAppsPercent: number | null;
+  cpuAnyleapPercent: number | null;
+  cpuRestPercent: number | null;
+  cpuTotalPercent: number | null;
+  memAppsMb: number | null;
+  memAnyleapMb: number | null;
+  memRestMb: number | null;
+  memFreeMb: number | null;
+  memTotalMb: number | null;
+  apps: FlexAppLoad[];
+  anyleapCpuPercent: number | null;
+  anyleapMemMb: number | null;
+  batteryLevel: number | null;
+  batteryCurrentMa: number | null;
+  temperatureC: number | null;
+  thermalStatus: string | null;
+  memoryWarning: boolean;
+  topMemoryApp: string | null;
+}
+
 export interface SessionInfo {
   id: string;
   serial: string;
@@ -141,6 +177,7 @@ export interface CoreSettings {
   wakeOnSecure?: boolean;
   restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
   keepFlexOn?: boolean; // Flex display stays on while the phone is locked
+  showTaskbar?: boolean; // Show the Flex taskbar below the picture (SPEC-47)
   keepMirrorOnPowerPress?: boolean; // Mirror mode: wake + screen-off when phone power is pressed
 }
 
@@ -181,6 +218,7 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   wakeOnSecure: true,
   restoreLauncherAfterFlex: true,
   keepFlexOn: true,
+  showTaskbar: true,
   keepMirrorOnPowerPress: true,
 };
 

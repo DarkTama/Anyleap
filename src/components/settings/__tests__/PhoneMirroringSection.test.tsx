@@ -142,6 +142,7 @@ describe("PhoneMirroringSection", () => {
   it("Flex display controls exist on the Flex tab only; the taskbar switch shows with both Flex homes", async () => {
     await mount();
     expect(el.textContent).not.toContain("Virtual display size");
+    expect(el.textContent).not.toContain("Show taskbar");
     expect(el.textContent).not.toContain("Quality preset");
     expect(el.textContent).not.toContain("Flex display (desktop mode)");
     await act(async () => tab("Flex").click());
@@ -151,6 +152,10 @@ describe("PhoneMirroringSection", () => {
     expect(el.textContent).toContain("Phone's own home");
     expect(el.textContent).toContain("Hide Android taskbar");
     expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
+    expect(sw("Show taskbar").getAttribute("aria-checked")).toBe("true");
+    await act(async () => sw("Show taskbar").click());
+    expect(useAppStore.getState().modeDefaults.flex.showTaskbar).toBe(false);
+    expect(useAppStore.getState().modeDefaults.mirror.showTaskbar).toBe(true);
     expect(el.textContent).toContain("Restore phone home screen after Flex");
     expect(sw("Restore phone home screen after Flex").getAttribute("aria-checked")).toBe("true");
     await act(async () => sw("Restore phone home screen after Flex").click());
@@ -173,6 +178,7 @@ describe("PhoneMirroringSection", () => {
     expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
     await act(async () => tab("High fidelity").click());
     expect(el.textContent).not.toContain("Virtual display size");
+    expect(el.textContent).not.toContain("Show taskbar");
     expect(el.textContent).not.toContain("Flex home");
   });
 

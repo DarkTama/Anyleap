@@ -22,13 +22,23 @@ import {
   flexCloseTask,
   flexGoHome,
   flexAllApps,
+  flexDisplayState,
+  flexLoadSample,
+  setFlexLoadPanelOpen,
+  setFlexTaskbarHeight,
   phoneListApps,
   phoneAppIcon,
   startMirror,
 } from "@/lib/tauri";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
 import { FlexHomeNotice } from "./FlexHomeNotice";
-import { FlexTaskbar, FLEX_COMPACT_WIDTH } from "./FlexTaskbar";
+import { FlexTaskbar, FLEX_COMPACT_WIDTH, FLEX_TASKBAR_HEIGHT } from "./FlexTaskbar";
+import {
+  FlexLoadMeterButton,
+  FlexLoadPanel,
+  FLEX_LOAD_PANEL_WIDTH,
+} from "./FlexLoadPanel";
+import { createLoadPoller, nextLoadIntervalMs } from "@/lib/flexLoad";
 import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
@@ -44,7 +54,13 @@ import {
 } from "@/lib/modeSettings";
 import { loadModeDefaults } from "@/lib/persist";
 import { useAppStore } from "@/store/useAppStore";
-import type { FlexHomeState, FlexTask, SessionInfo, SessionMode } from "@/lib/types";
+import type {
+  FlexHomeState,
+  FlexLoadSample,
+  FlexTask,
+  SessionInfo,
+  SessionMode,
+} from "@/lib/types";
 
 export function EmbeddedMirrorWindow({
   serial,
@@ -70,6 +86,12 @@ export function EmbeddedMirrorWindow({
   const requestedIconsRef = useRef<Set<string>>(new Set());
   const tasksInFlightRef = useRef(false);
   const [narrowWindow, setNarrowWindow] = useState(false);
+  const [loadPanelOpen, setLoadPanelOpen] = useState(false);
+  const loadPanelOpenRef = useRef(false);
+  loadPanelOpenRef.current = loadPanelOpen;
+  const [loadSample, setLoadSample] = useState<FlexLoadSample | null>(null);
+  const minimizedRef = useRef(false);
+  const showTaskbarSetting = useAppStore((s) => s.modeDefaults.flex.showTaskbar ?? true);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const sessionRef = useRef<SessionInfo | null>(null);
   sessionRef.current = session;
@@ -80,6 +102,7 @@ export function EmbeddedMirrorWindow({
   const [mode, setMode] = useState<SessionMode>(initialMode);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
   const isFlexWindow = activeDisplayMode === "flex" && mode !== "camera";
+  const showTaskbar = isFlexWindow && showTaskbarSetting;
   const [isLandscape, setIsLandscape] = useState(true);
   // Kept: every call makes a new object, and effects that depend on it would run again
   // with every render, without end.
@@ -166,33 +189,105 @@ export function EmbeddedMirrorWindow({
     };
   }, [isFlexWindow, serial, tasks]);
 
+  // Keep the backend informed of the taskbar height for orientation calculations.
+  useEffect(() => {
+    if (typeof setFlexTaskbarHeight !== "function") return;
+    void setFlexTaskbarHeight(win.label, showTaskbar ? FLEX_TASKBAR_HEIGHT : 0).catch(() => {});
+  }, [win.label, showTaskbar]);
+
+  // If the user turns Show taskbar off while the panel is open, close it and give width back.
+  useEffect(() => {
+    if (!showTaskbar && loadPanelOpenRef.current) {
+      setLoadPanelOpen(false);
+      if (typeof setFlexLoadPanelOpen === "function") {
+        void setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => {});
+      }
+    }
+  }, [showTaskbar, win.label]);
+
+  const toggleLoadPanel = useCallback(async () => {
+    const next = !loadPanelOpenRef.current;
+    if (next) {
+      // Grow the window first so the picture keeps its size when the screen has room.
+      if (typeof setFlexLoadPanelOpen === "function") {
+        await setFlexLoadPanelOpen(win.label, true, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
+      }
+      setLoadPanelOpen(true);
+    } else {
+      setLoadPanelOpen(false);
+      if (typeof setFlexLoadPanelOpen === "function") {
+        await setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
+      }
+    }
+  }, [win.label]);
+
+  const closeLoadPanel = useCallback(() => {
+    if (!loadPanelOpenRef.current) return;
+    setLoadPanelOpen(false);
+    if (typeof setFlexLoadPanelOpen === "function") {
+      void setFlexLoadPanelOpen(win.label, false, FLEX_LOAD_PANEL_WIDTH).catch(() => false);
+    }
+  }, [win.label]);
+
+  // Reset and poll phone load according to SPEC-47 §3 pacing.
+  useEffect(() => {
+    setLoadSample(null);
+    if (
+      !showTaskbar ||
+      !session?.id ||
+      typeof flexLoadSample !== "function" ||
+      typeof flexDisplayState !== "function"
+    ) {
+      return;
+    }
+    const sid = session.id;
+    let active = true;
+    const poller = createLoadPoller({
+      getSnapshot: () => ({
+        panelOpen: loadPanelOpenRef.current,
+        hidden: document.hidden,
+        minimized: minimizedRef.current,
+        locked: false,
+      }),
+      readState: () => flexDisplayState(sid),
+      readLoad: (includeMemory) => flexLoadSample(sid, includeMemory),
+      onSample: (sample) => {
+        if (!active) return;
+        const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+        if (sid === currentId) setLoadSample(sample);
+      },
+    });
+    void poller.tick(true);
+    const interval = setInterval(() => {
+      if (!active) return;
+      void poller.tick(false);
+    }, nextLoadIntervalMs(loadPanelOpen));
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [showTaskbar, session?.id, loadPanelOpen]);
+
   // Reset and poll the open apps list for the active Flex session.
   useEffect(() => {
     setTasks([]);
     setTaskbarError(null);
-    if (!isFlexWindow || !session?.id || typeof flexListTasks !== "function") return;
+    if (!showTaskbar || !session?.id || typeof flexListTasks !== "function") return;
     const sid = session.id;
     let active = true;
-    let minimized = false;
     const poll = () => {
-      if (!active || minimized || document.hidden) return;
+      if (!active || minimizedRef.current || document.hidden) return;
       void refreshTasks(sid);
     };
     poll();
     const timer = setInterval(() => {
-      win
-        .isMinimized()
-        .then((m) => {
-          minimized = m;
-        })
-        .catch(() => {});
       poll();
     }, 1500);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [isFlexWindow, session?.id, refreshTasks, win]);
+  }, [showTaskbar, session?.id, refreshTasks]);
 
   const handleTaskHome = useCallback(async () => {
     const sid = sessionRef.current?.id;
@@ -484,6 +579,7 @@ export function EmbeddedMirrorWindow({
         .isMinimized()
         .then((m) => {
           minimized = m;
+          minimizedRef.current = m;
         })
         .catch(() => {});
       updateSize();
@@ -683,12 +779,16 @@ export function EmbeddedMirrorWindow({
       )}
 
       {/* Main Viewport & Integrated Sidebar */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden flex-wrap">
         {/* Scrcpy Viewport Container */}
         <div
           ref={containerRef}
           id="mirror-viewport"
-          className="flex-1 h-full bg-black relative"
+          className={
+            showTaskbar && loadPanelOpen && narrowWindow
+              ? "flex-1 basis-[calc(100%-60px)] h-[45%] bg-black relative min-w-0"
+              : "flex-1 h-full bg-black relative min-w-0"
+          }
         >
           {reconnecting && (
             <div
@@ -702,8 +802,26 @@ export function EmbeddedMirrorWindow({
           )}
         </div>
 
+        {showTaskbar && loadPanelOpen && (
+          <FlexLoadPanel
+            sample={loadSample}
+            tasks={tasks}
+            labels={appLabels}
+            icons={appIcons}
+            narrow={narrowWindow}
+            onClosePanel={closeLoadPanel}
+            onCloseApp={(task) => void handleTaskClose(task)}
+          />
+        )}
+
         {/* Flush Right Toolbar Sidebar */}
-        <div className="w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden">
+        <div
+          className={
+            showTaskbar && loadPanelOpen && narrowWindow
+              ? "w-[60px] h-[45%] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
+              : "w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
+          }
+        >
           <ControlBar
             serial={serial}
             sessionId={session?.id}
@@ -719,7 +837,7 @@ export function EmbeddedMirrorWindow({
           />
         </div>
       </div>
-      {isFlexWindow && taskbarError && (
+      {showTaskbar && taskbarError && (
         <div
           role="alert"
           className="flex shrink-0 items-center justify-between gap-3 border-t border-ink-700 bg-status-warning-bg px-3 py-1.5 text-xs text-status-warning"
@@ -735,7 +853,7 @@ export function EmbeddedMirrorWindow({
           </button>
         </div>
       )}
-      {isFlexWindow && (
+      {showTaskbar && (
         <FlexTaskbar
           tasks={tasks}
           labels={appLabels}
@@ -745,6 +863,14 @@ export function EmbeddedMirrorWindow({
           onAllApps={() => void handleTaskAllApps()}
           onSwitch={(task) => void handleTaskSwitch(task)}
           onClose={(task) => void handleTaskClose(task)}
+          rightSlot={
+            <FlexLoadMeterButton
+              sample={loadSample}
+              open={loadPanelOpen}
+              narrow={narrowWindow}
+              onToggle={() => void toggleLoadPanel()}
+            />
+          }
         />
       )}
       {notice && (

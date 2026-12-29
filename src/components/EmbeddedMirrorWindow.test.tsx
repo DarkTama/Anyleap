@@ -90,6 +90,31 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     flexCloseTask: vi.fn(() => Promise.resolve([])),
     flexGoHome: vi.fn(() => Promise.resolve()),
     flexAllApps: vi.fn(() => Promise.resolve("opened")),
+    flexDisplayState: vi.fn(() => Promise.resolve({ displayOn: true, awake: true, locked: false })),
+    flexLoadSample: vi.fn(() =>
+      Promise.resolve({
+        cpuAppsPercent: null,
+        cpuAnyleapPercent: null,
+        cpuRestPercent: null,
+        cpuTotalPercent: null,
+        memAppsMb: null,
+        memAnyleapMb: null,
+        memRestMb: null,
+        memFreeMb: null,
+        memTotalMb: null,
+        apps: [],
+        anyleapCpuPercent: null,
+        anyleapMemMb: null,
+        batteryLevel: null,
+        batteryCurrentMa: null,
+        temperatureC: null,
+        thermalStatus: null,
+        memoryWarning: false,
+        topMemoryApp: null,
+      }),
+    ),
+    setFlexLoadPanelOpen: vi.fn(() => Promise.resolve(false)),
+    setFlexTaskbarHeight: vi.fn(() => Promise.resolve()),
     phoneListApps: vi.fn(() => Promise.resolve([])),
     phoneAppIcon: vi.fn(() => Promise.resolve(null)),
     onFlexHomeState: vi.fn(
@@ -557,5 +582,11 @@ describe("EmbeddedMirrorWindow", () => {
     // Entry stays and alert is outside the native viewport.
     expect(host.querySelector('button[aria-label="Docs"]')).not.toBeNull();
     expect(host.querySelector("#mirror-viewport")?.contains(host.querySelector('[role="alert"]'))).toBe(false);
+
+    // Turning Show taskbar off hides both taskbar and load panel.
+    await act(async () => {
+      useAppStore.getState().updateMode("flex", { showTaskbar: false });
+    });
+    expect(host.querySelector('nav[aria-label="Flex taskbar"]')).toBeNull();
   });
 });

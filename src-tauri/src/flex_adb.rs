@@ -653,26 +653,34 @@ impl FlexControl for AdbFlexControl {
 
     fn state<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, FlexDisplayState> {
         Box::pin(async move {
-            let _ = resolve_flex_session(&self.app, session_id)?;
-            Ok(FlexDisplayState::default())
+            let target = resolve_flex_session(&self.app, session_id)?;
+            crate::flex_load::read_display_state(&self.app, &target.serial, target.display_id).await
         })
     }
 
     fn load<'a>(
         &'a self,
         session_id: &'a str,
-        _include_memory: bool,
+        include_memory: bool,
     ) -> FlexFuture<'a, FlexLoadSample> {
         Box::pin(async move {
-            let _ = resolve_flex_session(&self.app, session_id)?;
-            Ok(FlexLoadSample::default())
+            let target = resolve_flex_session(&self.app, session_id)?;
+            crate::flex_load::read_load_sample(
+                &self.app,
+                session_id,
+                &target.serial,
+                target.display_id,
+                include_memory,
+            )
+            .await
         })
     }
 }
 
-/// Drops cached task lists for sessions that are no longer running.
+/// Drops cached task lists and load baselines for sessions that are no longer running.
 pub fn retain_sessions(active_session_ids: &[String]) {
     task_cache().retain_sessions(active_session_ids);
+    crate::flex_load::retain_sessions(active_session_ids);
 }
 
 #[tauri::command]
@@ -727,6 +735,29 @@ pub async fn flex_open_app(
 ) -> Result<(), String> {
     AdbFlexControl::new(app)
         .open_app(&session_id, &package)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn flex_display_state(
+    app: AppHandle,
+    session_id: String,
+) -> Result<FlexDisplayState, String> {
+    AdbFlexControl::new(app)
+        .state(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn flex_load_sample(
+    app: AppHandle,
+    session_id: String,
+    include_memory: bool,
+) -> Result<FlexLoadSample, String> {
+    AdbFlexControl::new(app)
+        .load(&session_id, include_memory)
         .await
         .map_err(|e| e.to_string())
 }
