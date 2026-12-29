@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncRead;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout_at, Instant};
@@ -421,12 +421,15 @@ struct Entry {
     active: Arc<AtomicBool>,
 }
 
+/// Callback fired when open helper Mirror or Flex windows change.
+pub type WindowsChanged = Arc<dyn Fn(ActiveWindows) + Send + Sync>;
+
 /// The sessions: one screen per phone, keyed by its id, and one Flex, keyed by its window.
 pub struct Screens {
-    all: Mutex<HashMap<String, Entry>>,
+    all: Arc<Mutex<HashMap<String, Entry>>>,
     patience: Duration,
     /// Set once the app exists, to tell it when the open windows change.
-    app: Mutex<Option<AppHandle>>,
+    on_change: Arc<Mutex<Option<WindowsChanged>>>,
 }
 
 impl Default for Screens {
@@ -435,45 +438,52 @@ impl Default for Screens {
     }
 }
 
+fn active_windows_of(all: &Mutex<HashMap<String, Entry>>) -> ActiveWindows {
+    let all = all.lock().unwrap();
+    let mut out = ActiveWindows::default();
+    for (key, entry) in all.iter() {
+        if !entry.active.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Some(device_id) = key.strip_prefix(FLEX_PREFIX) {
+            out.flex.push(device_id.to_string());
+        } else {
+            out.mirror.push(key.clone());
+        }
+    }
+    out.mirror.sort();
+    out.flex.sort();
+    out
+}
+
+fn notify_change(all: &Mutex<HashMap<String, Entry>>, on_change: &Mutex<Option<WindowsChanged>>) {
+    let cb = on_change.lock().unwrap().clone();
+    if let Some(cb) = cb {
+        cb(active_windows_of(all));
+    }
+}
+
 impl Screens {
     pub(crate) fn with_patience(patience: Duration) -> Self {
         Self {
-            all: Mutex::default(),
+            all: Arc::default(),
             patience,
-            app: Mutex::default(),
+            on_change: Arc::default(),
         }
     }
 
     /// Tells the app on `HELPER_WINDOWS_EVENT` when an open helper window changes.
-    pub fn attach(&self, app: AppHandle) {
-        *self.app.lock().unwrap() = Some(app);
+    pub fn on_change(&self, cb: WindowsChanged) {
+        *self.on_change.lock().unwrap() = Some(cb);
     }
 
     /// The phones with an open helper Mirror or Flex window, sorted by device id.
     pub(crate) fn active_windows(&self) -> ActiveWindows {
-        let all = self.all.lock().unwrap();
-        let mut out = ActiveWindows::default();
-        for (key, entry) in all.iter() {
-            if !entry.active.load(Ordering::Acquire) {
-                continue;
-            }
-            if let Some(device_id) = key.strip_prefix(FLEX_PREFIX) {
-                out.flex.push(device_id.to_string());
-            } else {
-                out.mirror.push(key.clone());
-            }
-        }
-        out.mirror.sort();
-        out.flex.sort();
-        out
+        active_windows_of(&self.all)
     }
 
     fn notify(&self) {
-        let app = self.app.lock().unwrap().clone();
-        let Some(app) = app else {
-            return;
-        };
-        let _ = app.emit(HELPER_WINDOWS_EVENT, self.active_windows());
+        notify_change(&self.all, &self.on_change);
     }
 
     /// Starts a session, in place of a running one for this phone. The phone keeps that one
@@ -582,7 +592,8 @@ impl Screens {
         let behind = Arc::new(Mutex::new(Behind::default()));
         let active = Arc::new(AtomicBool::new(true));
         let run_active = Arc::clone(&active);
-        let app = self.app.lock().unwrap().clone();
+        let run_all = Arc::clone(&self.all);
+        let run_on_change = Arc::clone(&self.on_change);
         let entry = Entry {
             stop: Some(stop),
             receipts: receipts.clone(),
@@ -601,7 +612,7 @@ impl Screens {
                 before,
                 request,
                 run_active,
-                app,
+                (run_all, run_on_change),
             ))),
         };
         all.insert(key, entry);
@@ -695,7 +706,10 @@ async fn run(
     before: Option<JoinHandle<()>>,
     request: MirrorRequest,
     active: Arc<AtomicBool>,
-    app: Option<AppHandle>,
+    (all, on_change): (
+        Arc<Mutex<HashMap<String, Entry>>>,
+        Arc<Mutex<Option<WindowsChanged>>>,
+    ),
 ) {
     // A `ScreenEnd` still on its way must not end what is asked for now.
     if let Some(before) = before {
@@ -780,9 +794,7 @@ async fn run(
     };
     receipts.lock().unwrap().take();
     active.store(false, Ordering::Release);
-    if let Some(app) = app {
-        app.state::<Screens>().notify();
-    }
+    notify_change(&all, &on_change);
     if tell_phone && held.load(Ordering::Acquire) {
         if let Some(server) = lookup() {
             match &flex {

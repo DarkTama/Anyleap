@@ -360,7 +360,14 @@ pub fn run() {
             wheel_swipe::init(app.handle());
             // --- SPEC-35 ---
             let screens = phone_link::screen::Screens::default();
-            screens.attach(app.handle().clone());
+            let screens_app = app.handle().clone();
+            screens.on_change(std::sync::Arc::new(move |active| {
+                let _ = tauri::Emitter::emit(
+                    &screens_app,
+                    phone_link::screen::HELPER_WINDOWS_EVENT,
+                    active,
+                );
+            }));
             app.manage(screens);
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
