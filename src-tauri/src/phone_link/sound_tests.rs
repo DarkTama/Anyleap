@@ -331,10 +331,11 @@ struct AbortMuteGuard {
 impl Drop for AbortMuteGuard {
     fn drop(&mut self) {
         let mut ops = self.ops.lock().unwrap();
-        self.state
-            .lock()
-            .unwrap()
-            .release(MuteHolder::PcSound, &mut *ops, &self.marker_path);
+        self.state.lock().unwrap().release(
+            MuteHolder::PcSound("phone".into()),
+            &mut *ops,
+            &self.marker_path,
+        );
     }
 }
 
@@ -361,7 +362,7 @@ async fn speakers_are_put_back_after_task_abort() {
             state_c
                 .lock()
                 .unwrap()
-                .acquire(MuteHolder::PcSound, &mut *o, &path_c);
+                .acquire(MuteHolder::PcSound("phone".into()), &mut *o, &path_c);
         }
         let _guard = AbortMuteGuard {
             state: state_c,

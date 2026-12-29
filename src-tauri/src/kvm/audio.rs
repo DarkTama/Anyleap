@@ -361,16 +361,22 @@ impl SpeakerMuteState {
             }
             return LINKED_MUTE_UNMUTED;
         }
-        if self.unsupported {
-            if flushed {
-                self.persist_marker(marker_path);
-            }
-            return LINKED_MUTE_UNSUPPORTED;
-        }
-
         let Some(m) = self.active.as_ref() else {
             return LINKED_MUTE_UNMUTED;
         };
+        if self.unsupported {
+            // Try again only on another output than the one that could not be muted.
+            if ops
+                .default_endpoint()
+                .is_none_or(|(id, _)| id == m.endpoint_id)
+            {
+                if flushed {
+                    self.persist_marker(marker_path);
+                }
+                return LINKED_MUTE_UNSUPPORTED;
+            }
+            self.unsupported = false;
+        }
         let old_id = m.endpoint_id.clone();
         let old_we_applied = m.we_applied_mute;
         let old_holders = m.holders.clone();
@@ -3445,13 +3451,20 @@ mod tests {
         );
         assert!(!marker_path.exists());
 
-        // Releasing holder clears unsupported state for future sessions.
-        assert!(!state.release(phone(), &mut ops, &marker_path));
+        // Another output that can be muted is muted, without a new start.
         ops.default_id = Some("speakers".to_string());
+        assert_eq!(state.sync_device(&mut ops, &marker_path), LINKED_MUTE_MUTED);
+        assert_eq!(ops.is_muted("speakers"), Some(true));
+        assert!(state.release(phone(), &mut ops, &marker_path));
+
+        // The same after a start with no output at all.
+        ops.default_id = None;
         assert_eq!(
             state.acquire(phone(), &mut ops, &marker_path),
-            LINKED_MUTE_MUTED
+            LINKED_MUTE_UNSUPPORTED
         );
+        ops.default_id = Some("speakers".to_string());
+        assert_eq!(state.sync_device(&mut ops, &marker_path), LINKED_MUTE_MUTED);
         assert!(state.release(phone(), &mut ops, &marker_path));
 
         let _ = std::fs::remove_dir_all(&dir);
