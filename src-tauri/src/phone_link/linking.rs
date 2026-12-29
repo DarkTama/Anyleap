@@ -595,6 +595,14 @@ mod tests {
             "phone_link_install_companion",
             "phone_link_open_companion",
             "phone_link_money_covered",
+            // These take a Companion `device_id` (or no serial), not a `companion-` serial.
+            "phone_sound_start",
+            "phone_sound_stop",
+            "phone_sound_state",
+            "phone_mic_start",
+            "phone_mic_stop",
+            "phone_mic_state",
+            "phone_mic_outputs",
         ];
         let registered: Vec<&str> = include_str!("../lib.rs")
             .lines()
