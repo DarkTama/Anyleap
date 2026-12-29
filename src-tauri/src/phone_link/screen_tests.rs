@@ -985,6 +985,31 @@ async fn active_windows_track_open_helper_mirror_and_flex_until_stopped() {
 }
 
 #[tokio::test]
+async fn active_windows_clears_when_a_session_ends_by_itself() {
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let none: Lookup = Arc::new(|| None);
+    screens.start_mirror("dev1", none, sink, false, MirrorRequest::default());
+    assert_eq!(screens.active_windows().mirror, vec!["dev1".to_string()]);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        ended("The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.")
+    );
+    let cleared = timeout(WAIT, async {
+        loop {
+            if screens.active_windows().mirror.is_empty() {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cleared);
+}
+
+#[tokio::test]
 async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
     let rig = rig().await;
     let mut phone = phone(&rig, MIRROR_PROTO).await;
