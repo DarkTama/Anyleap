@@ -34,9 +34,9 @@ import dev.anyleap.companion.data.FlexApp
 import dev.anyleap.companion.data.FlexInput
 import dev.anyleap.companion.data.FlexKeyAction
 import dev.anyleap.companion.data.FlexKeyCode
+import dev.anyleap.companion.data.DIM_SAVE_ERROR
 import dev.anyleap.companion.data.FlexState
 import dev.anyleap.companion.data.PICK_ON_PHONE_MESSAGE
-import dev.anyleap.companion.data.WallpaperImportResult
 import dev.anyleap.companion.data.favouriteApps
 import dev.anyleap.companion.data.isPortraitOnly
 import dev.anyleap.companion.data.isSheetVisible
@@ -68,6 +68,7 @@ class FlexActivity : ComponentActivity() {
     private var launchError by mutableStateOf<String?>(null)
     private var wallpaperBusy by mutableStateOf(false)
     private var wallpaperError by mutableStateOf<String?>(null)
+    private var wallpaperPanelOpen by mutableStateOf(false)
     private var homeColumns = 1
     private var sheetColumns = 1
     private lateinit var iconCache: FlexIconCache
@@ -80,9 +81,7 @@ class FlexActivity : ComponentActivity() {
         lifecycleScope.launch {
             val result = wallpaperImporter.importFromUri(uri)
             wallpaperBusy = false
-            if (result !is WallpaperImportResult.Saved) {
-                wallpaperError = wallpaperErrorText(result)
-            }
+            wallpaperError = wallpaperErrorText(result)
         }
     }
 
@@ -134,6 +133,7 @@ class FlexActivity : ComponentActivity() {
                     wallpaperCache = app.wallpaperCache,
                     wallpaperBusy = wallpaperBusy,
                     wallpaperError = wallpaperError,
+                    wallpaperPanelOpen = wallpaperPanelOpen,
                     configVersion = configVersion,
                     launchError = launchError,
                     onDismissError = { launchError = null },
@@ -144,9 +144,18 @@ class FlexActivity : ComponentActivity() {
                             app.favouriteStore.toggle(component)
                         }
                     },
+                    onWallpaperPanelOpenChange = { wallpaperPanelOpen = it },
                     onPickWallpaper = ::openWallpaperPicker,
-                    onSetDim = { percent ->
-                        lifecycleScope.launch(Dispatchers.IO) { app.wallpaperStore.setDim(percent) }
+                    onSetDim = { percent, onDone ->
+                        lifecycleScope.launch {
+                            val ok = withContext(Dispatchers.IO) { app.wallpaperStore.setDim(percent) }
+                            if (ok) {
+                                if (wallpaperError == DIM_SAVE_ERROR) wallpaperError = null
+                            } else {
+                                wallpaperError = DIM_SAVE_ERROR
+                            }
+                            onDone(ok)
+                        }
                     },
                     onResetWallpaper = {
                         wallpaperError = null
@@ -223,6 +232,15 @@ class FlexActivity : ComponentActivity() {
      * while Tab hands Enter and Space to the focused control until the next typing or arrow key.
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (wallpaperPanelOpen) {
+            if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    wallpaperPanelOpen = false
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         @Suppress("DEPRECATION")
         val isMultiple = event.action == KeyEvent.ACTION_MULTIPLE
         val text = if (isMultiple) {
@@ -274,6 +292,10 @@ class FlexActivity : ComponentActivity() {
     }
 
     private fun applyInput(input: FlexInput) {
+        if (wallpaperPanelOpen && input == FlexInput.Back) {
+            wallpaperPanelOpen = false
+            return
+        }
         val onHome = !isSheetVisible(state) && (input is FlexInput.Arrow || input is FlexInput.Enter)
         val targetApps = if (onHome) favouriteApps(apps, app.favouriteStore.favourites.value) else apps
         val cols = if (onHome) homeColumns else sheetColumns

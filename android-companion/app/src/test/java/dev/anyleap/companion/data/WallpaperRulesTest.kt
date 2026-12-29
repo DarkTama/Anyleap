@@ -71,16 +71,31 @@ class WallpaperRulesTest {
 
     @Test
     fun display_decode_target_covers_view_without_upscaling_or_full_original() {
-        // 2560x1920 image on 1280x720 window -> decode at 1280x960 (covers width, crops height).
+        // 2560x1920 image on 1280x720 window -> exact step 1280x960 (covers width, crops height).
         assertEquals(
             PixelSize(1280, 960),
             displayDecodeTarget(imageWidth = 2560, imageHeight = 1920, viewWidth = 1280, viewHeight = 720),
         )
-        // 2560x1440 image on 800x1280 portrait window -> decode at 2276x1280 (covers height, crops width).
+        // 2560x1440 image on 800x1280 portrait window -> stepped up to cover height without upscaling past 2560.
         val portrait = displayDecodeTarget(imageWidth = 2560, imageHeight = 1440, viewWidth = 800, viewHeight = 1280)
         assertNotNull(portrait)
-        assertTrue(portrait!!.width >= 800 && portrait.height == 1280)
-        assertTrue(portrait.width < 2560)
+        assertTrue(portrait!!.width >= 800 && portrait.height >= 1280)
+        assertTrue(portrait.width <= 2560 && portrait.height <= 1440)
+        // Nearly equal window sizes share one stepped decode target.
+        val nearA = displayDecodeTarget(imageWidth = 2560, imageHeight = 1920, viewWidth = 1290, viewHeight = 725)
+        val nearB = displayDecodeTarget(imageWidth = 2560, imageHeight = 1920, viewWidth = 1350, viewHeight = 760)
+        assertEquals(nearA, nearB)
+        assertTrue(nearA!!.width >= 1350 && nearA.height >= 760)
+        assertTrue(nearA.width <= 2560 && nearA.height <= 1920)
+        // Rounding near the stored size never exceeds the stored picture.
+        val nearFull = displayDecodeTarget(imageWidth = 2560, imageHeight = 1440, viewWidth = 2500, viewHeight = 1400)
+        assertEquals(PixelSize(2560, 1440), nearFull)
+        // Portrait stored picture steps height up to a multiple of 128, keeping aspect and bounds.
+        val tallStored = displayDecodeTarget(imageWidth = 1920, imageHeight = 2560, viewWidth = 800, viewHeight = 1000)
+        assertNotNull(tallStored)
+        assertTrue(tallStored!!.width >= 800 && tallStored.height >= 1000)
+        assertTrue(tallStored.width <= 1920 && tallStored.height <= 2560)
+        assertEquals(0, tallStored.height % WALLPAPER_DECODE_STEP_PX)
         // Smaller source than view -> never upscale during decode.
         assertEquals(
             PixelSize(800, 600),
@@ -171,6 +186,9 @@ class WallpaperRulesTest {
     fun error_text_gives_plain_messages_and_null_when_saved_or_cancelled() {
         assertNull(wallpaperErrorText(WallpaperImportResult.Saved(1)))
         assertNull(wallpaperErrorText(WallpaperImportResult.NoSource))
+        val savedNoPrefs = wallpaperErrorText(WallpaperImportResult.SavedWithoutPrefs(2))
+        assertNotNull(savedNoPrefs)
+        assertFalse(savedNoPrefs!!.contains("previous wallpaper was kept", ignoreCase = true))
         assertNotNull(wallpaperErrorText(WallpaperImportResult.InvalidImage))
         assertNotNull(wallpaperErrorText(WallpaperImportResult.TooLarge))
         assertNotNull(wallpaperErrorText(WallpaperImportResult.NoSpace))
@@ -179,49 +197,76 @@ class WallpaperRulesTest {
 
     @Test
     fun sized_cache_shares_same_size_between_two_displays_and_keeps_one_per_size() {
-        val cache = SizedWallpaperCache<String>(maxEntries = 3)
+        val cache = SizedWallpaperCache<String>(maxBytes = 64L * 1024L * 1024L)
         val sameA = WallpaperCacheKey(revision = 1, width = 1280, height = 960)
         val sameB = WallpaperCacheKey(revision = 1, width = 1280, height = 960)
         val other = WallpaperCacheKey(revision = 1, width = 800, height = 1280)
 
-        cache.put(sameA, "decoded-1280x960")
+        cache.put(sameA, "decoded-1280x960", bitmapBytes(1280, 960))
         // Second Flex display of the same size reuses the one decoded picture.
         assertEquals("decoded-1280x960", cache.get(sameB))
         // Different Flex display size gets its own entry.
-        cache.put(other, "decoded-800x1280")
+        cache.put(other, "decoded-800x1280", bitmapBytes(800, 1280))
         assertEquals(2, cache.size())
         assertEquals("decoded-1280x960", cache.get(sameA))
         assertEquals("decoded-800x1280", cache.get(other))
     }
 
     @Test
-    fun sized_cache_evicts_old_revisions_and_respects_lru_bound() {
-        val cache = SizedWallpaperCache<String>(maxEntries = 2)
-        val k1 = WallpaperCacheKey(revision = 1, width = 100, height = 100)
-        val k2 = WallpaperCacheKey(revision = 1, width = 200, height = 200)
-        val k3 = WallpaperCacheKey(revision = 1, width = 300, height = 300)
-        cache.put(k1, "a")
-        cache.put(k2, "b")
-        // Touch k1 so k2 is least recently used.
-        assertEquals("a", cache.get(k1))
-        cache.put(k3, "c")
+    fun sized_cache_bounds_by_bytes_keeps_in_use_and_drops_on_last_unbind() {
+        val mb = 1024L * 1024L
+        val cache = SizedWallpaperCache<String>(maxBytes = 64L * mb)
+        val displayA = Any()
+        val displayB = Any()
+        val k1 = WallpaperCacheKey(revision = 1, width = 2560, height = 2560) // 25 MiB
+        val k2 = WallpaperCacheKey(revision = 1, width = 2560, height = 2400) // ~23.4 MiB
+        val k3 = WallpaperCacheKey(revision = 1, width = 2560, height = 2300) // ~22.5 MiB
+        val b1 = 25L * mb
+        val b2 = 24L * mb
+        val b3 = 23L * mb
+
+        cache.put(k1, "a", b1)
+        cache.bind(displayA, k1)
+        cache.put(k2, "b", b2)
+        // Total is 49 MiB <= 64 MiB: both stay.
+        assertEquals(2, cache.size())
+        // Adding 23 MiB pushes over 64 MiB: k1 is in use so k2 (unused) is evicted instead.
+        cache.put(k3, "c", b3)
         assertEquals("a", cache.get(k1))
         assertNull(cache.get(k2))
         assertEquals("c", cache.get(k3))
+        assertEquals(b1 + b3, cache.byteSize())
 
-        // New wallpaper revision clears stale revision entries.
-        val kNew = WallpaperCacheKey(revision = 2, width = 100, height = 100)
-        cache.evictOtherRevisions(2)
+        // Two holders on k1 and k3: unbinding A keeps k1 dropped only if unreferenced and over budget;
+        // unbinding B (the last holder) drops everything not shown.
+        cache.bind(displayB, k3)
+        cache.unbind(displayA)
+        assertEquals(2, cache.size())
+        cache.unbind(displayB)
         assertEquals(0, cache.size())
-        cache.put(kNew, "fresh")
-        assertEquals("fresh", cache.get(kNew))
+        assertEquals(0L, cache.byteSize())
     }
 
     @Test
-    fun orientation_helper_marks_exif_90_and_270_as_swapped() {
-        assertFalse(exifSwapsAxes(1))
-        assertFalse(exifSwapsAxes(3))
-        assertTrue(exifSwapsAxes(6))
-        assertTrue(exifSwapsAxes(8))
+    fun sized_cache_evicts_unused_old_revisions_and_keeps_in_use_single_large_entry() {
+        val mb = 1024L * 1024L
+        val cache = SizedWallpaperCache<String>(maxBytes = 10L * mb)
+        val holder = Any()
+        val k1 = WallpaperCacheKey(revision = 1, width = 2000, height = 2000)
+        val k2 = WallpaperCacheKey(revision = 2, width = 1000, height = 1000)
+
+        cache.put(k1, "big", 16L * mb)
+        cache.bind(holder, k1)
+        // Even over budget, the entry currently in use is kept.
+        assertEquals("big", cache.get(k1))
+        assertEquals(16L * mb, cache.byteSize())
+
+        // Once the holder moves to revision 2, revision 1 is evicted.
+        cache.put(k2, "small", 4L * mb)
+        cache.bind(holder, k2)
+        cache.evictOtherRevisions(2)
+        assertNull(cache.get(k1))
+        assertEquals("small", cache.get(k2))
+        assertEquals(4L * mb, cache.byteSize())
     }
 }

@@ -18,6 +18,18 @@ const val MIN_WALLPAPER_DIM = 0
 const val MAX_WALLPAPER_DIM = 70
 const val DEFAULT_WALLPAPER_DIM = 35
 
+/** Maximum decoded bitmap cache budget (64 MiB), always keeping at least what is in use. */
+const val MAX_WALLPAPER_CACHE_BYTES = 64L * 1024L * 1024L
+
+/** Decode sizes are rounded up in steps so small window resizes share one cached bitmap. */
+const val WALLPAPER_DECODE_STEP_PX = 128
+
+/** Delay before decoding a new size when a wallpaper of the same revision is already shown. */
+const val WALLPAPER_RESIZE_DEBOUNCE_MS = 250L
+
+/** Error shown when saving the dim slider value fails. */
+const val DIM_SAVE_ERROR = "Could not save the dim setting."
+
 /** Rejects absurdly large source files and dimension bombs before full decode. */
 const val MAX_WALLPAPER_SOURCE_BYTES = 50L * 1024L * 1024L
 const val MAX_WALLPAPER_SOURCE_SIDE = 32_768
@@ -48,12 +60,20 @@ data class WallpaperState(
 
 sealed interface WallpaperImportResult {
     data class Saved(val revision: Long) : WallpaperImportResult
+    data class SavedWithoutPrefs(val revision: Long) : WallpaperImportResult
     data object NoSource : WallpaperImportResult
     data object InvalidImage : WallpaperImportResult
     data object TooLarge : WallpaperImportResult
     data object NoSpace : WallpaperImportResult
     data object Failed : WallpaperImportResult
 }
+
+val WallpaperImportResult.savedRevision: Long?
+    get() = when (this) {
+        is WallpaperImportResult.Saved -> revision
+        is WallpaperImportResult.SavedWithoutPrefs -> revision
+        else -> null
+    }
 
 fun clampDimPercent(percent: Int): Int = percent.coerceIn(MIN_WALLPAPER_DIM, MAX_WALLPAPER_DIM)
 
@@ -62,14 +82,12 @@ fun wallpaperSummary(state: WallpaperState): String =
 
 fun wallpaperErrorText(result: WallpaperImportResult): String? = when (result) {
     is WallpaperImportResult.Saved, WallpaperImportResult.NoSource -> null
+    is WallpaperImportResult.SavedWithoutPrefs -> "The new picture was saved, but its settings could not be updated."
     WallpaperImportResult.InvalidImage -> "Could not read that picture. Try another one."
     WallpaperImportResult.TooLarge -> "That picture is too large to use as a wallpaper."
     WallpaperImportResult.NoSpace -> "Not enough storage to save the picture. The previous wallpaper was kept."
     WallpaperImportResult.Failed -> "Could not save that picture. The previous wallpaper was kept."
 }
-
-/** True for EXIF orientation values that rotate 90 or 270 degrees (swapping width and height). */
-fun exifSwapsAxes(orientation: Int): Boolean = orientation == 5 || orientation == 6 || orientation == 7 || orientation == 8
 
 /**
  * Computes the target size for storing a picked picture, preserving aspect ratio and capping the
@@ -92,8 +110,9 @@ fun wallpaperScaleTarget(
 }
 
 /**
- * Computes the smallest decode size that still fills [viewWidth] x [viewHeight] with center-crop,
- * never upscaling beyond the stored picture and never exceeding [maxLongSide].
+ * Computes a decode size that fills [viewWidth] x [viewHeight] with center-crop, rounded up to
+ * [stepPx] so nearly equal window sizes share one cached bitmap. Never smaller than needed,
+ * never larger than the stored picture, and never exceeding [maxLongSide].
  */
 fun displayDecodeTarget(
     imageWidth: Int,
@@ -101,6 +120,7 @@ fun displayDecodeTarget(
     viewWidth: Int,
     viewHeight: Int,
     maxLongSide: Int = MAX_WALLPAPER_LONG_SIDE,
+    stepPx: Int = WALLPAPER_DECODE_STEP_PX,
 ): PixelSize? {
     val base = wallpaperScaleTarget(imageWidth, imageHeight, maxLongSide) ?: return null
     if (viewWidth <= 0 || viewHeight <= 0) return base
@@ -109,10 +129,31 @@ fun displayDecodeTarget(
         viewHeight.toDouble() / base.height.toDouble(),
     )
     if (coverScale >= 1.0) return base
-    val targetW = (base.width * coverScale).roundToInt().coerceIn(1, base.width)
-    val targetH = (base.height * coverScale).roundToInt().coerceIn(1, base.height)
+    val step = stepPx.coerceAtLeast(1)
+    val rawW = kotlin.math.ceil(base.width * coverScale).toInt().coerceIn(1, base.width)
+    val rawH = kotlin.math.ceil(base.height * coverScale).toInt().coerceIn(1, base.height)
+    val targetW: Int
+    val targetH: Int
+    if (base.width >= base.height) {
+        targetW = roundUpToStep(rawW, step).coerceIn(rawW, base.width)
+        val scale = targetW.toDouble() / base.width.toDouble()
+        targetH = kotlin.math.ceil(base.height * scale).toInt().coerceIn(rawH, base.height)
+    } else {
+        targetH = roundUpToStep(rawH, step).coerceIn(rawH, base.height)
+        val scale = targetH.toDouble() / base.height.toDouble()
+        targetW = kotlin.math.ceil(base.width * scale).toInt().coerceIn(rawW, base.width)
+    }
     return PixelSize(targetW, targetH)
 }
+
+private fun roundUpToStep(value: Int, step: Int): Int {
+    if (step <= 1 || value <= 0) return value
+    val rem = value % step
+    return if (rem == 0) value else value + (step - rem)
+}
+
+fun bitmapBytes(width: Int, height: Int, bytesPerPixel: Int = 4): Long =
+    width.toLong().coerceAtLeast(0L) * height.toLong().coerceAtLeast(0L) * bytesPerPixel.toLong().coerceAtLeast(0L)
 
 /**
  * Returns the source rectangle visible when [imageWidth] x [imageHeight] is drawn center-cropped
@@ -208,39 +249,92 @@ fun isOutOfSpaceError(error: Throwable, platformCheck: (Throwable) -> Boolean = 
 data class WallpaperCacheKey(val revision: Long, val width: Int, val height: Int)
 
 /**
- * Thread-safe bounded LRU cache keyed by wallpaper revision and decoded pixel dimensions.
- * Two Flex displays of the same size share one entry; different sizes keep one entry each.
+ * Thread-safe LRU cache keyed by wallpaper revision and decoded pixel dimensions, bounded by
+ * [maxBytes]. Entries bound to active holders (open Flex displays or Settings preview) are never
+ * evicted while in use. When the last holder unbinds, all unshown entries are dropped.
  */
-class SizedWallpaperCache<T : Any>(maxEntries: Int = 4) {
-    private val limit = maxEntries.coerceAtLeast(1)
-    private val entries = object : LinkedHashMap<WallpaperCacheKey, T>(limit + 1, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<WallpaperCacheKey, T>?): Boolean =
-            size > limit
+class SizedWallpaperCache<T : Any>(private val maxBytes: Long = MAX_WALLPAPER_CACHE_BYTES) {
+    private class Entry<T>(val value: T, val bytes: Long)
+
+    private val budget = maxBytes.coerceAtLeast(0L)
+    private val entries = LinkedHashMap<WallpaperCacheKey, Entry<T>>(8, 0.75f, true)
+    private val holders = HashMap<Any, WallpaperCacheKey>()
+    private val refCounts = HashMap<WallpaperCacheKey, Int>()
+    private var totalBytes: Long = 0L
+
+    @Synchronized
+    fun get(key: WallpaperCacheKey): T? = entries[key]?.value
+
+    @Synchronized
+    fun put(key: WallpaperCacheKey, value: T, bytes: Long) {
+        val safeBytes = bytes.coerceAtLeast(0L)
+        entries.remove(key)?.let { totalBytes -= it.bytes }
+        entries[key] = Entry(value, safeBytes)
+        totalBytes += safeBytes
+        evictOverBudget()
     }
 
     @Synchronized
-    fun get(key: WallpaperCacheKey): T? = entries[key]
+    fun bind(holder: Any, key: WallpaperCacheKey) {
+        val prev = holders[holder]
+        if (prev == key) return
+        if (prev != null) decrementRef(prev)
+        holders[holder] = key
+        refCounts[key] = (refCounts[key] ?: 0) + 1
+        evictOverBudget()
+    }
 
     @Synchronized
-    fun put(key: WallpaperCacheKey, value: T) {
-        entries[key] = value
+    fun unbind(holder: Any) {
+        val prev = holders.remove(holder) ?: return
+        decrementRef(prev)
+        if (holders.isEmpty()) {
+            clear()
+        } else {
+            evictOverBudget()
+        }
     }
 
     @Synchronized
     fun evictOtherRevisions(revision: Long) {
         val it = entries.entries.iterator()
         while (it.hasNext()) {
-            if (it.next().key.revision != revision) it.remove()
+            val next = it.next()
+            if (next.key.revision != revision && (refCounts[next.key] ?: 0) == 0) {
+                totalBytes -= next.value.bytes
+                it.remove()
+            }
         }
     }
 
     @Synchronized
     fun clear() {
         entries.clear()
+        totalBytes = 0L
     }
 
     @Synchronized
     fun size(): Int = entries.size
+
+    @Synchronized
+    fun byteSize(): Long = totalBytes
+
+    private fun decrementRef(key: WallpaperCacheKey) {
+        val next = (refCounts[key] ?: 0) - 1
+        if (next <= 0) refCounts.remove(key) else refCounts[key] = next
+    }
+
+    private fun evictOverBudget() {
+        if (totalBytes <= budget) return
+        val it = entries.entries.iterator()
+        while (totalBytes > budget && it.hasNext()) {
+            val next = it.next()
+            if ((refCounts[next.key] ?: 0) == 0) {
+                totalBytes -= next.value.bytes
+                it.remove()
+            }
+        }
+    }
 }
 
 /** Deletes leftover `.tmp` files left behind if the process ended mid-write. */

@@ -59,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,6 +105,7 @@ import dev.anyleap.companion.data.FlexState
 import dev.anyleap.companion.data.MAX_WALLPAPER_DIM
 import dev.anyleap.companion.data.MIN_WALLPAPER_DIM
 import dev.anyleap.companion.data.WALLPAPER_LABEL_SHADE_ALPHA
+import dev.anyleap.companion.data.WALLPAPER_RESIZE_DEBOUNCE_MS
 import dev.anyleap.companion.data.WallpaperState
 import dev.anyleap.companion.data.clampDimPercent
 import dev.anyleap.companion.data.effectiveSelection
@@ -177,14 +179,16 @@ fun FlexScreen(
     wallpaperCache: WallpaperBitmapCache,
     wallpaperBusy: Boolean,
     wallpaperError: String?,
+    wallpaperPanelOpen: Boolean,
     configVersion: Int,
     launchError: String?,
     onDismissError: () -> Unit,
     onInput: (FlexInput) -> Unit,
     onLaunch: (String) -> Unit,
     onToggleFavourite: (String) -> Unit,
+    onWallpaperPanelOpenChange: (Boolean) -> Unit,
     onPickWallpaper: () -> Unit,
-    onSetDim: (Int) -> Unit,
+    onSetDim: (Int, (Boolean) -> Unit) -> Unit,
     onResetWallpaper: () -> Unit,
     onDismissWallpaperError: () -> Unit,
     onHomeColumnsChanged: (Int) -> Unit,
@@ -199,10 +203,9 @@ fun FlexScreen(
     }
     val selected = effectiveSelection(state, if (sheetVisible) sheetApps else favApps)
     var hasHoverPointer by remember { mutableStateOf(false) }
-    var wallpaperPanelOpen by remember { mutableStateOf(false) }
     var dimDraft by remember(wallpaper.dimPercent) { mutableIntStateOf(clampDimPercent(wallpaper.dimPercent)) }
     LaunchedEffect(sheetVisible) {
-        if (sheetVisible) wallpaperPanelOpen = false
+        if (sheetVisible && wallpaperPanelOpen) onWallpaperPanelOpenChange(false)
     }
 
     BoxWithConstraints(
@@ -236,14 +239,23 @@ fun FlexScreen(
                 radius = max(wPx, hPx) * 1.15f,
             )
         }
+        val cacheHolder = remember { Any() }
+        DisposableEffect(wallpaperCache) {
+            onDispose { wallpaperCache.unbind(cacheHolder) }
+        }
         var shownWallpaper by remember { mutableStateOf<Pair<Long, DecodedWallpaper>?>(null) }
         LaunchedEffect(wallpaper.hasWallpaper, wallpaper.revision, wPxInt, hPxInt) {
             if (!wallpaper.hasWallpaper) {
+                wallpaperCache.unbind(cacheHolder)
                 shownWallpaper = null
                 return@LaunchedEffect
             }
+            if (shownWallpaper?.first == wallpaper.revision) {
+                delay(WALLPAPER_RESIZE_DEBOUNCE_MS)
+            }
             val loaded = wallpaperCache.load(wallpaper.revision, wPxInt, hPxInt)
             if (loaded != null) {
+                wallpaperCache.bind(cacheHolder, loaded.key)
                 shownWallpaper = wallpaper.revision to loaded
             }
         }
@@ -441,7 +453,7 @@ fun FlexScreen(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                        ) { wallpaperPanelOpen = false },
+                        ) { onWallpaperPanelOpenChange(false) },
                 )
             }
 
@@ -456,7 +468,8 @@ fun FlexScreen(
                     .align(Alignment.BottomCenter)
                     .padding(start = 16.dp, end = 16.dp, bottom = 82.dp)
                     .widthIn(max = 420.dp)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .heightIn(max = (containerHeight - 100.dp).coerceAtLeast(120.dp)),
             ) {
                 WallpaperPanel(
                     hasWallpaper = wallpaper.hasWallpaper,
@@ -465,10 +478,15 @@ fun FlexScreen(
                     error = wallpaperError,
                     onPick = onPickWallpaper,
                     onDimChange = { dimDraft = clampDimPercent(it) },
-                    onDimCommit = { onSetDim(dimDraft) },
+                    onDimCommit = {
+                        val next = dimDraft
+                        onSetDim(next) { ok ->
+                            if (!ok) dimDraft = clampDimPercent(wallpaper.dimPercent)
+                        }
+                    },
                     onReset = onResetWallpaper,
                     onDismissError = onDismissWallpaperError,
-                    onClose = { wallpaperPanelOpen = false },
+                    onClose = { onWallpaperPanelOpenChange(false) },
                 )
             }
 
@@ -496,7 +514,7 @@ fun FlexScreen(
                     open = wallpaperPanelOpen,
                     onClick = {
                         if (!wallpaperPanelOpen && sheetVisible) onInput(FlexInput.DismissSheet)
-                        wallpaperPanelOpen = !wallpaperPanelOpen
+                        onWallpaperPanelOpenChange(!wallpaperPanelOpen)
                     },
                 )
             }
@@ -942,7 +960,7 @@ private fun WallpaperPanel(
             ) {},
     ) {
         Column(
-            Modifier.padding(16.dp),
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(

@@ -13,6 +13,7 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import dev.anyleap.companion.data.MAX_WALLPAPER_CACHE_BYTES
 import dev.anyleap.companion.data.MAX_WALLPAPER_SOURCE_BYTES
 import dev.anyleap.companion.data.MAX_WALLPAPER_SOURCE_PIXELS
 import dev.anyleap.companion.data.MAX_WALLPAPER_SOURCE_SIDE
@@ -21,9 +22,11 @@ import dev.anyleap.companion.data.WALLPAPER_BACKDROP_ARGB
 import dev.anyleap.companion.data.WallpaperCacheKey
 import dev.anyleap.companion.data.WallpaperImportResult
 import dev.anyleap.companion.data.WallpaperStore
+import dev.anyleap.companion.data.bitmapBytes
 import dev.anyleap.companion.data.centerCropRect
 import dev.anyleap.companion.data.displayDecodeTarget
 import dev.anyleap.companion.data.isOutOfSpaceError
+import dev.anyleap.companion.data.savedRevision
 import dev.anyleap.companion.data.shouldFlattenBitmap
 import dev.anyleap.companion.data.wallpaperScaleTarget
 import java.io.FileNotFoundException
@@ -59,8 +62,8 @@ class WallpaperImporter(
                 ) { out ->
                     decodeAndEncode(uri, out)
                 }
-                if (result is WallpaperImportResult.Saved) {
-                    cache?.evictOtherRevisions(result.revision)
+                result.savedRevision?.let { rev ->
+                    cache?.evictOtherRevisions(rev)
                 }
                 result
             }
@@ -183,20 +186,22 @@ private fun isAndroidOutOfSpace(error: Throwable): Boolean =
  * deciding whether home app names need a shade behind them.
  */
 data class DecodedWallpaper(
+    val key: WallpaperCacheKey,
     val bitmap: ImageBitmap,
     val samplePixels: IntArray,
 )
 
 /**
- * Shared LRU cache of decoded AnyFlex wallpapers, keyed by `(revision, decodedWidth, decodedHeight)`.
- * Two Flex displays of the same size share one decoded bitmap; each display never decodes more than
- * the pixels needed to fill its window.
+ * Shared byte-bounded LRU cache of decoded AnyFlex wallpapers, keyed by
+ * `(revision, decodedWidth, decodedHeight)`. Two Flex displays of the same stepped size share one
+ * decoded bitmap; entries bound to active holders are never evicted, and unused entries are
+ * dropped when the last holder unbinds.
  */
 class WallpaperBitmapCache(
     private val store: WallpaperStore,
-    maxEntries: Int = 4,
+    maxBytes: Long = MAX_WALLPAPER_CACHE_BYTES,
 ) {
-    private val cache = SizedWallpaperCache<DecodedWallpaper>(maxEntries)
+    private val cache = SizedWallpaperCache<DecodedWallpaper>(maxBytes)
     private val mutex = Mutex()
 
     suspend fun load(revision: Long, viewWidth: Int, viewHeight: Int): DecodedWallpaper? {
@@ -219,16 +224,25 @@ class WallpaperBitmapCache(
                 cache.get(key)?.let { return@withLock it }
                 val decoded = decodeForSize(file, target.width, target.height) ?: return@withLock null
                 val sample = sampleVisibleCrop(decoded, viewWidth, viewHeight)
-                val entry = DecodedWallpaper(decoded.asImageBitmap(), sample)
+                val bytes = decoded.byteCount.toLong().coerceAtLeast(bitmapBytes(decoded.width, decoded.height))
+                val entry = DecodedWallpaper(key, decoded.asImageBitmap(), sample)
                 // Guard against a reset/replace that raced with decoding.
                 val after = store.state.value
                 if (!after.hasWallpaper || after.revision != revision) {
                     return@withLock null
                 }
-                cache.put(key, entry)
+                cache.put(key, entry, bytes)
                 entry
             }
         }
+    }
+
+    fun bind(holder: Any, key: WallpaperCacheKey) {
+        cache.bind(holder, key)
+    }
+
+    fun unbind(holder: Any) {
+        cache.unbind(holder)
     }
 
     fun evictOtherRevisions(revision: Long) {

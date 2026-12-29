@@ -172,6 +172,31 @@ class WallpaperStoreTest {
     }
 
     @Test
+    fun prefs_move_failure_after_image_move_advances_revision_and_reports_truthfully() {
+        val store = WallpaperStore(
+            imageFile = imageFile,
+            prefsFile = prefsFile,
+            moveFile = { temp, target ->
+                if (target == prefsFile) throw IOException("No space left on device")
+                moveAtomically(temp, target)
+            },
+        )
+        val fresh = byteArrayOf(5, 6, 7, 8)
+
+        val result = store.replaceFrom(declaredBytes = fresh.size.toLong()) { out ->
+            out.write(fresh)
+            null
+        }
+        assertEquals(WallpaperImportResult.SavedWithoutPrefs(1L), result)
+        assertEquals(1L, result.savedRevision)
+        assertEquals(WallpaperState(hasWallpaper = true, dimPercent = 35, revision = 1L), store.state.value)
+        assertArrayEquals(fresh, imageFile.readBytes())
+        assertFalse(File(tmp.root, "flex-wallpaper.json.tmp").exists())
+        val text = wallpaperErrorText(result)!!
+        assertFalse(text.contains("previous wallpaper was kept", ignoreCase = true))
+    }
+
+    @Test
     fun missing_or_empty_image_counts_as_no_wallpaper() {
         prefsFile.writeText("""{"dim":50,"revision":2}""")
         assertFalse(WallpaperStore(imageFile, prefsFile).state.value.hasWallpaper)

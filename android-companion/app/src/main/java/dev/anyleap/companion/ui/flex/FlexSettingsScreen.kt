@@ -28,6 +28,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,10 +56,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.anyleap.companion.R
+import dev.anyleap.companion.data.DIM_SAVE_ERROR
 import dev.anyleap.companion.data.MAX_WALLPAPER_DIM
 import dev.anyleap.companion.data.MIN_WALLPAPER_DIM
 import dev.anyleap.companion.data.WALLPAPER_LABEL_SHADE_ALPHA
-import dev.anyleap.companion.data.WallpaperImportResult
+import dev.anyleap.companion.data.WALLPAPER_RESIZE_DEBOUNCE_MS
 import dev.anyleap.companion.data.WallpaperStore
 import dev.anyleap.companion.data.clampDimPercent
 import dev.anyleap.companion.data.flexLine
@@ -76,6 +78,7 @@ import dev.anyleap.companion.ui.theme.rgb
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -105,9 +108,7 @@ fun FlexSettingsScreen(
         scope.launch {
             val result = importer.importFromUri(uri)
             busy = false
-            if (result !is WallpaperImportResult.Saved) {
-                error = wallpaperErrorText(result)
-            }
+            error = wallpaperErrorText(result)
         }
     }
 
@@ -206,7 +207,15 @@ fun FlexSettingsScreen(
                         onValueChange = { dimDraft = clampDimPercent(it.roundToInt()) },
                         onValueChangeFinished = {
                             val next = dimDraft
-                            scope.launch(Dispatchers.IO) { store.setDim(next) }
+                            scope.launch {
+                                val ok = withContext(Dispatchers.IO) { store.setDim(next) }
+                                if (ok) {
+                                    if (error == DIM_SAVE_ERROR) error = null
+                                } else {
+                                    dimDraft = clampDimPercent(store.state.value.dimPercent)
+                                    error = DIM_SAVE_ERROR
+                                }
+                            }
                         },
                         valueRange = MIN_WALLPAPER_DIM.toFloat()..MAX_WALLPAPER_DIM.toFloat(),
                         modifier = Modifier.semantics { contentDescription = "Dim wallpaper" },
@@ -252,14 +261,25 @@ private fun WallpaperPreview(
                 radius = max(wPx.toFloat(), hPx.toFloat()) * 1.15f,
             )
         }
+        val cacheHolder = remember { Any() }
+        DisposableEffect(cache) {
+            onDispose { cache.unbind(cacheHolder) }
+        }
         var shown by remember { mutableStateOf<Pair<Long, DecodedWallpaper>?>(null) }
         LaunchedEffect(hasWallpaper, revision, wPx, hPx) {
             if (!hasWallpaper) {
+                cache.unbind(cacheHolder)
                 shown = null
                 return@LaunchedEffect
             }
+            if (shown?.first == revision) {
+                delay(WALLPAPER_RESIZE_DEBOUNCE_MS)
+            }
             val loaded = cache.load(revision, wPx, hPx)
-            if (loaded != null) shown = revision to loaded
+            if (loaded != null) {
+                cache.bind(cacheHolder, loaded.key)
+                shown = revision to loaded
+            }
         }
         val current = if (hasWallpaper && shown?.first == revision) shown?.second else null
         val dimFraction = clampDimPercent(dimPercent) / 100f

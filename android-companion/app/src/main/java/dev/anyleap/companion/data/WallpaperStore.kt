@@ -13,7 +13,11 @@ import org.json.JSONObject
  * Shared by all AnyFlex activity instances and Settings through [CompanionApp].
  * Stays on this phone, excluded from backups, never sent to a PC, never logged.
  */
-class WallpaperStore(val imageFile: File, private val prefsFile: File) {
+class WallpaperStore(
+    val imageFile: File,
+    private val prefsFile: File,
+    private val moveFile: (File, File) -> Unit = ::moveAtomically,
+) {
     private class Prefs(val dimPercent: Int, val revision: Long)
 
     private val mutableState: MutableStateFlow<WallpaperState>
@@ -52,6 +56,7 @@ class WallpaperStore(val imageFile: File, private val prefsFile: File) {
         val imgTemp = tempFileFor(imageFile)
         val prefsTemp = tempFileFor(prefsFile)
         var failure: WallpaperImportResult? = null
+        var imageReplaced = false
         return try {
             imageFile.parentFile?.mkdirs()
             imgTemp.outputStream().use { out ->
@@ -72,21 +77,38 @@ class WallpaperStore(val imageFile: File, private val prefsFile: File) {
             writeSyncedTemp(prefsFile) { out ->
                 out.write(encodePrefs(current.dimPercent, nextRevision))
             }
-            moveAtomically(imgTemp, imageFile)
-            moveAtomically(prefsTemp, prefsFile)
+            moveFile(imgTemp, imageFile)
+            imageReplaced = true
+            moveFile(prefsTemp, prefsFile)
             mutableState.value = current.copy(hasWallpaper = true, revision = nextRevision)
             WallpaperImportResult.Saved(nextRevision)
         } catch (e: IOException) {
             imgTemp.delete()
             prefsTemp.delete()
-            if (isOutOfSpace(e)) WallpaperImportResult.NoSpace else WallpaperImportResult.Failed
+            if (imageReplaced) {
+                // The new picture is already on disk: advance state so caches drop the old one.
+                mutableState.value = current.copy(hasWallpaper = true, revision = nextRevision)
+                WallpaperImportResult.SavedWithoutPrefs(nextRevision)
+            } else if (isOutOfSpace(e)) {
+                WallpaperImportResult.NoSpace
+            } else {
+                WallpaperImportResult.Failed
+            }
         } catch (e: OutOfMemoryError) {
             imgTemp.delete()
             prefsTemp.delete()
-            WallpaperImportResult.TooLarge
+            if (imageReplaced) {
+                mutableState.value = current.copy(hasWallpaper = true, revision = nextRevision)
+                WallpaperImportResult.SavedWithoutPrefs(nextRevision)
+            } else {
+                WallpaperImportResult.TooLarge
+            }
         } catch (e: Throwable) {
             imgTemp.delete()
             prefsTemp.delete()
+            if (imageReplaced) {
+                mutableState.value = current.copy(hasWallpaper = true, revision = nextRevision)
+            }
             throw e
         }
     }
@@ -101,7 +123,7 @@ class WallpaperStore(val imageFile: File, private val prefsFile: File) {
             val temp = writeSyncedTemp(prefsFile) { out ->
                 out.write(encodePrefs(clamped, current.revision))
             }
-            moveAtomically(temp, prefsFile)
+            moveFile(temp, prefsFile)
             mutableState.value = current.copy(dimPercent = clamped)
             true
         } catch (_: IOException) {
@@ -123,7 +145,7 @@ class WallpaperStore(val imageFile: File, private val prefsFile: File) {
             val temp = writeSyncedTemp(prefsFile) { out ->
                 out.write(encodePrefs(DEFAULT_WALLPAPER_DIM, nextRevision))
             }
-            moveAtomically(temp, prefsFile)
+            moveFile(temp, prefsFile)
             mutableState.value = WallpaperState(
                 hasWallpaper = false,
                 dimPercent = DEFAULT_WALLPAPER_DIM,
