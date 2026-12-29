@@ -181,7 +181,7 @@ Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLE
 
 **Known limits:**
 - Another app on the phone can occupy the helper's sign-in places. **Turn off** then says it failed.
-- The check before the token is sent proves that the other side can write global settings, not that it is `shell`. An app that the user gave that right by hand could pose as `adbd`. It gains nothing today; before step 4 sends pictures or input through the helper, the check must prove more.
+- Closed in step 4: the check before the token is sent proved only that the other side could write global settings, which an app can be granted. It is now a `content call`, over the same connection that starts the helper, to a provider of the Companion that counts it only from the user id of `shell`, which Android tells and no app can imitate. Not tried on a device.
 - A helper whose start was not confirmed, or whose Companion was ended during the start, has a token nobody stored. **Turn off** cannot reach it; it ends after an hour, or when the next helper starts. §4.3 says that **Turn off** also ends older helpers: it does not yet.
 - The helper ends after an hour unused and with a restart, and only it can take the right to write secure settings back. The right then stays until the user sets up again and taps **Turn off**, or takes it back from a computer. The page says so.
 - A helper of an earlier set-up that died leaves how Wireless Debugging was before the first set-up as the state **Turn off** restores.

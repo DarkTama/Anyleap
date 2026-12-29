@@ -4,28 +4,23 @@
 //! Ignored: it needs Wireless Debugging with its pairing dialog open, the two ports forwarded
 //! to this computer, and these variables:
 //! `ANYLEAP_ADB_PAIR_PORT`, `ANYLEAP_ADB_CONNECT_PORT`, `ANYLEAP_ADB_CODE`,
-//! `ANYLEAP_ADB_KEY` and `ANYLEAP_ADB_OTHER_KEY` (files, RSA 2048, PKCS#8 DER),
-//! `ANYLEAP_ADB_PUBLIC_KEY` (the first key in `adb`'s form),
-//! `ANYLEAP_ADB_BASH` and `ANYLEAP_ADB_READ_SETTING` (a shell and a script that prints the
-//! device's global setting `anyleap_shell_check`).
+//! `ANYLEAP_ADB_KEY` and `ANYLEAP_ADB_OTHER_KEY` (files, RSA 2048, PKCS#8 DER) and
+//! `ANYLEAP_ADB_PUBLIC_KEY` (the first key in `adb`'s form).
+//!
+//! The shell check is not proven here: only the Companion's own provider sees who called it.
 
 use super::client::start;
 use super::{adb_answers, adb_certificate, adb_pair, AdbError, ShellCheck, START};
-use std::process::Command;
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
-struct ReadFromDevice;
+struct Taken;
 
-impl ShellCheck for ReadFromDevice {
-    fn seen(&self, nonce: String) -> bool {
-        let output = Command::new(var("ANYLEAP_ADB_BASH"))
-            .args(["-c", &var("ANYLEAP_ADB_READ_SETTING")])
-            .output()
-            .expect("the script that reads the setting");
-        String::from_utf8_lossy(&output.stdout).trim() == nonce
+impl ShellCheck for Taken {
+    fn seen(&self, _: String) -> bool {
+        true
     }
 }
 
@@ -66,13 +61,13 @@ fn pairs_connects_and_starts_on_a_real_adbd() {
         stranger_key,
         program,
         &token,
-        &ReadFromDevice,
+        &Taken,
         START,
     );
     println!("start, key never paired: {result:?}");
     assert_eq!(result, Err(AdbError::NotPaired));
 
-    let result = start(connect, cert, key, program, &token, &ReadFromDevice, START);
+    let result = start(connect, cert, key, program, &token, &Taken, START);
     println!("start, paired key, fixed command: {result:?}");
     assert_eq!(result, Ok(64));
 }
