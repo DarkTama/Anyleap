@@ -259,6 +259,8 @@ pub fn should_use_forwarded_drag_button_inject(was_trapped_or_receiver: bool) ->
 pub const TARGET_DRAG_NEITHER_BTN_CANCEL_MS: u64 = 300;
 pub const TARGET_DRAG_MAX_DURATION_MS: u64 = 60_000;
 pub const TARGET_DRAG_QUERY_STALL_MS: u64 = 1_000;
+/// How long the injected button-down may take to reach the helper window.
+pub const TARGET_DRAG_CLICK_WAIT_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetDragDecision {
@@ -380,6 +382,13 @@ pub fn decide_target_drag_continue(input: TargetDragQueryInput) -> TargetDragDec
     TargetDragDecision::Continue
 }
 
+/// Client button-down messages (left, right, middle, X). Any of them counts:
+/// swapped buttons deliver the other one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_button_down_message(msg: u32) -> bool {
+    matches!(msg, 0x0201 | 0x0204 | 0x0207 | 0x020B)
+}
+
 /// Pure decision: whether `run_target_drag_drop` must emit a matching synthetic
 /// button-up when exiting `DoDragDrop` (whenever we injected a synthetic down).
 pub fn should_release_target_drag_on_exit(
@@ -463,6 +472,10 @@ pub fn classify_target_drag_outcome(
         "hittest_blocked" => (
             DragOutcome::Failed,
             Some("Drag could not start because another window covered the cursor".to_string()),
+        ),
+        "click_not_received" => (
+            DragOutcome::Failed,
+            Some("Drag could not start because the click did not reach AnyLeap".to_string()),
         ),
         "remote_button_up_timeout" | "no_buttons_down_timeout" => (
             DragOutcome::Failed,
@@ -753,11 +766,19 @@ struct TargetDragControl {
     decision_reason: Mutex<Option<&'static str>>,
     done_lock: Mutex<bool>,
     done_cv: Condvar,
+    /// Window under the cursor when `QueryContinueDrag` ended the drag (0 = not seen).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drop_window: AtomicIsize,
+    /// Last effect seen in `GiveFeedback` (`u32::MAX` = never called).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    feedback_effect: AtomicU32,
 }
 
 impl TargetDragControl {
     fn new(seq: u64, drag_id: String, button: u8, track_remote_button: bool) -> Self {
         Self {
+            drop_window: AtomicIsize::new(0),
+            feedback_effect: AtomicU32::new(u32::MAX),
             seq,
             drag_id,
             button,
@@ -1888,6 +1909,10 @@ mod win_ole {
         ctrl: Arc<TargetDragControl>,
     }
 
+    thread_local! {
+        static BUTTON_DOWN_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     unsafe extern "system" fn drag_source_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1896,6 +1921,9 @@ mod win_ole {
     ) -> LRESULT {
         if msg == WM_NCHITTEST_MSG {
             return LRESULT(HTCLIENT_CODE);
+        }
+        if is_button_down_message(msg) {
+            BUTTON_DOWN_SEEN.set(true);
         }
         if msg == WM_TIMER || msg == WM_APP_WAKE_DRAG {
             use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -1998,6 +2026,32 @@ mod win_ole {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    /// Pumps this thread until the helper window has received a button-down.
+    unsafe fn wait_for_button_down(limit: Duration) -> bool {
+        let start = std::time::Instant::now();
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if BUTTON_DOWN_SEEN.get() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    unsafe fn window_under_cursor() -> isize {
+        let Some((x, y)) = super::super::injector::get_cursor_pos() else {
+            return 0;
+        };
+        WindowFromPoint(windows::Win32::Foundation::POINT { x, y }).0 as isize
+    }
+
     fn register_drag_source_class(class_name: PCWSTR) {
         unsafe {
             let hinst =
@@ -2072,6 +2126,10 @@ mod win_ole {
                 max_duration_ms: TARGET_DRAG_MAX_DURATION_MS,
                 neither_down_timeout_ms: TARGET_DRAG_NEITHER_BTN_CANCEL_MS,
             });
+            if decision != TargetDragDecision::Continue {
+                let under = unsafe { window_under_cursor() };
+                self.ctrl.drop_window.store(under, Ordering::Release);
+            }
             match decision {
                 TargetDragDecision::Continue => S_OK,
                 TargetDragDecision::Drop => {
@@ -2085,7 +2143,10 @@ mod win_ole {
             }
         }
 
-        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> windows::core::HRESULT {
+        fn GiveFeedback(&self, dweffect: DROPEFFECT) -> windows::core::HRESULT {
+            self.ctrl
+                .feedback_effect
+                .store(dweffect.0, Ordering::Release);
             DRAGDROP_S_USEDEFAULTCURSORS
         }
     }
@@ -2120,8 +2181,32 @@ mod win_ole {
                 CURRENT_DRAG_CTRL.with(|cell| {
                     *cell.borrow_mut() = None;
                 });
+                // Hidden first: no covering window outlives the drag, and it must
+                // not be what the cursor lookup finds.
+                if let Some(h) = self.hwnd {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
                 if !self.done_logged {
                     self.done_logged = true;
+                    let seen = self.ctrl.drop_window.load(Ordering::Acquire);
+                    let under = if seen != 0 {
+                        seen
+                    } else {
+                        window_under_cursor()
+                    };
+                    let feedback = self.ctrl.feedback_effect.load(Ordering::Acquire);
+                    crate::kvm::debug_log::note(|| {
+                        format!(
+                            "TARGET_DND_END_WINDOW id={} {} feedback_effect={}",
+                            self.ctrl.drag_id,
+                            crate::kvm::debug_log::window_summary(under),
+                            if feedback == u32::MAX {
+                                "none".to_string()
+                            } else {
+                                feedback.to_string()
+                            },
+                        )
+                    });
                     crate::kvm::debug_log::note(|| {
                         format!(
                             "TARGET_DND_DONE id={} hr=0x{:08X} effect={} dropped={} outcome={} reason={}",
@@ -2157,7 +2242,6 @@ mod win_ole {
                         let _ = KillTimer(Some(h), DRAG_WATCHDOG_TIMER_ID);
                         self.timer_armed = false;
                     }
-                    let _ = ShowWindow(h, SW_HIDE);
                     let _ = DestroyWindow(h);
                 }
 
@@ -2483,17 +2567,28 @@ mod win_ole {
                 let raw = h.0 as isize;
                 ctrl.hwnd.store(raw, Ordering::Release);
                 TARGET_DRAG_HWND.store(raw, Ordering::Release);
+                // A moving cursor leaves a small window before the injected click
+                // lands, so cover every screen until the click has arrived.
+                let cover = forwarded_button_inject.then(|| {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                });
                 for attempt in 0..2 {
                     let (px, py) = super::super::injector::get_cursor_pos().unwrap_or((cx, cy));
                     cx = px;
                     cy = py;
+                    let (x, y, w, height) = cover.unwrap_or((cx - 32, cy - 32, 64, 64));
                     let _ = SetWindowPos(
                         h,
                         Some(HWND_TOPMOST),
-                        cx - 32,
-                        cy - 32,
-                        64,
-                        64,
+                        x,
+                        y,
+                        w,
+                        height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     );
                     pump_drag_window_messages();
@@ -2542,28 +2637,27 @@ mod win_ole {
 
                 REMOTE_DRAG_BUTTON.store(button, Ordering::Relaxed);
                 REMOTE_DRAG_BUTTON_DOWN.store(true, Ordering::Release);
+                BUTTON_DOWN_SEEN.set(false); // only the injected click counts
                 let (sent, err) = super::super::injector::inject_mouse_button(button, true);
                 guard.injected_down = sent > 0;
+                // Nothing sent means no click to wait for under the covering window.
+                let received = sent > 0
+                    && wait_for_button_down(Duration::from_millis(TARGET_DRAG_CLICK_WAIT_MS));
                 let vk = vk_for_mouse_button(button) as i32;
-                let mut msg = MSG::default();
-                let mut thread_key_down = false;
-                for _ in 0..20 {
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if (GetKeyState(vk) as u16 & 0x8000) != 0 {
-                        thread_key_down = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
+                let thread_key_down = (GetKeyState(vk) as u16 & 0x8000) != 0;
                 crate::kvm::debug_log::note(|| {
                     format!(
-                        "TARGET_DND_BTN_DOWN id={} button={} sent={sent} err={err} cx={cx} cy={cy} hit_ok={hit_ok} thread_key_down={thread_key_down}",
+                        "TARGET_DND_BTN_DOWN id={} button={} sent={sent} err={err} cx={cx} cy={cy} hit_ok={hit_ok} received={received} thread_key_down={thread_key_down}",
                         ctrl.drag_id, button,
                     )
                 });
+                if !received {
+                    // The click went elsewhere: OLE would get no input. The guard
+                    // releases the button and removes the covering window.
+                    guard.reason = "click_not_received";
+                    guard.run_cleanup();
+                    return;
+                }
             }
 
             // Take explicit capture on our drag window before DoDragDrop, logging if another
@@ -2590,16 +2684,33 @@ mod win_ole {
                 });
 
                 let ex = GetWindowLongW(h, GWL_EXSTYLE);
-                let _ = SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32);
-                let _ = SetWindowPos(
+                // 0 is a failure only when the old style was not 0.
+                let styled =
+                    SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32) != 0 || ex == 0;
+                // Click-through now, and back to the small size at the cursor.
+                let (x, y) = super::super::injector::get_cursor_pos().unwrap_or((cx, cy));
+                let shrunk = SetWindowPos(
                     h,
                     None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    x - 32,
+                    y - 32,
+                    64,
+                    64,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
+                if !styled || shrunk.is_err() {
+                    // Never drag with a window that still covers or catches the drop.
+                    crate::kvm::debug_log::note(|| {
+                        format!(
+                            "TARGET_DND_SHRINK_FAIL id={} click_through={styled} shrunk={}",
+                            ctrl.drag_id,
+                            shrunk.is_ok(),
+                        )
+                    });
+                    guard.reason = "click_not_received";
+                    guard.run_cleanup();
+                    return;
+                }
                 guard.timer_armed = SetTimer(Some(h), DRAG_WATCHDOG_TIMER_ID, 50, None) != 0;
             }
 
@@ -2642,6 +2753,43 @@ mod win_ole {
             guard.reason = reason;
             guard.run_cleanup();
         });
+    }
+
+    #[cfg(test)]
+    mod window_tests {
+        use super::*;
+
+        fn hidden_helper() -> HWND {
+            let class_name = w!("AnyLeapDragSourceTest");
+            register_drag_source_class(class_name);
+            create_drag_source_window(class_name, 0, 0, 1, 1).expect("helper window")
+        }
+
+        #[test]
+        fn button_down_counts_only_when_our_window_received_it() {
+            unsafe {
+                let hwnd = hidden_helper();
+                assert!(!wait_for_button_down(Duration::from_millis(30)));
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)).unwrap();
+                assert!(wait_for_button_down(Duration::from_millis(500)));
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+
+        #[test]
+        fn window_summary_names_class_and_process_without_titles_or_paths() {
+            unsafe {
+                let hwnd = hidden_helper();
+                let line = crate::kvm::debug_log::window_summary(hwnd.0 as isize);
+                assert!(
+                    line.starts_with("class=AnyLeapDragSourceTest proc="),
+                    "{line}"
+                );
+                assert!(line.contains(" ours=true elevated="), "{line}");
+                assert!(!line.contains('\\'), "{line}");
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
     }
 }
 
@@ -3213,6 +3361,15 @@ mod tests {
                 (DragOutcome::Cancelled, None)
             );
         }
+    }
+
+    #[test]
+    fn a_click_that_missed_our_window_is_reported_as_a_failed_drag() {
+        const DRAGDROP_S_CANCEL_U32: u32 = 0x0004_0101;
+        let (outcome, notice) =
+            classify_target_drag_outcome(DRAGDROP_S_CANCEL_U32, 0, "click_not_received");
+        assert_eq!(outcome, DragOutcome::Failed);
+        assert!(notice.is_some_and(|n| n.contains("could not start")));
     }
 
     #[test]
