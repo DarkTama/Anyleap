@@ -23,9 +23,10 @@ internal fun flexWant(
     taskbar: Boolean = true,
     keepOn: Boolean = true,
     restore: Boolean = true,
+    screenOff: Boolean = false,
 ) = FlexWant(
     width.toUInt(), height.toUInt(), density.toUInt(), fps.toUInt(), bitRate.toUInt(),
-    MirrorCodec.H264, home, taskbar, keepOn, restore,
+    MirrorCodec.H264, home, taskbar, keepOn, restore, screenOff,
 )
 
 class FlexWordsTest {
@@ -37,6 +38,17 @@ class FlexWordsTest {
         assertEquals("FLEX 7 1280 720 0 60 8000000 h264 phone 1 0 1", ask.words())
         assertEquals(ask, FlexAsk.parse(ask.words()))
         assertEquals(UInt.MAX_VALUE, FlexAsk.parse(FlexAsk(UInt.MAX_VALUE, flexWant()).words())?.session)
+        // A Flex with the phone's screen dark says so with one fixed word at the end.
+        val dark = FlexAsk(7u, flexWant(screenOff = true))
+        assertEquals("FLEX 7 1280 720 0 60 8000000 h264 anyflex 1 1 1 screen_off", dark.words())
+        assertEquals(dark, FlexAsk.parse(dark.words()))
+        // A line without it still reads as screen on.
+        val light = FlexAsk.parse("FLEX 7 1280 720 0 60 8000000 h264 anyflex 1 1 1")!!
+        assertFalse(light.want.screenOff)
+        for (bad in listOf(
+            "FLEX 7 1280 720 0 60 8000000 h264 anyflex 1 1 1 screen_off 1",
+            "FLEX 7 1280 720 0 60 8000000 h264 anyflex 1 1 1 screen",
+        )) assertNull(bad, FlexAsk.parse(bad))
     }
 
     @Test
@@ -115,6 +127,8 @@ class FlexServerTest {
                 listOf(
                     "log_level=info", "new_display=1280x720/240", "flex_display=true",
                     "vd_system_decorations=false", "keep_active=true", "cleanup=false", "power_on=false",
+                    // A Flex may always control the phone, so its clipboard changes may come to the PC.
+                    "clipboard_autosync=true",
                 ),
             ),
         )
@@ -295,15 +309,18 @@ class FlexInputTest {
     private val mirror = InputGate({ now }, { true })
 
     @Test
-    fun a_flex_gets_nothing_that_acts_on_the_phone_and_back_is_the_key() {
+    fun a_flex_gets_nothing_that_acts_on_the_phones_content_and_back_is_the_key() {
         for (input in listOf(
             ScreenInput.Panel(InputPanel.NOTIFICATIONS),
-            ScreenInput.Screen(false),
             ScreenInput.Key(true, 3u, 0u, 0u),
+            ScreenInput.Key(true, 6u, 0u, 0u),
             ScreenInput.Key(true, 26u, 0u, 0u),
             ScreenInput.Key(true, 120u, 0u, 0u),
             ScreenInput.Key(true, 187u, 0u, 0u),
         )) assertNull(input.toString(), flex.line(input))
+        // The phone's own panel may be turned off and on for a Flex (SPEC-45).
+        assertEquals("S 0", flex.line(ScreenInput.Screen(false)))
+        assertEquals("S 1", flex.line(ScreenInput.Screen(true)))
         assertEquals("K 1 4 0 0", flex.line(ScreenInput.Back(true)))
         assertEquals("K 0 4 0 0", flex.line(ScreenInput.Back(false)))
         assertEquals("K 1 24 0 0", flex.line(ScreenInput.Key(true, 24u, 0u, 0u)))

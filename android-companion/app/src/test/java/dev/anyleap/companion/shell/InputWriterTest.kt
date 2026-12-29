@@ -274,12 +274,50 @@ class InputWriterTest {
         fun toFlex(vararg inputs: ScreenInput) = inputs.forEach { flex.apply(inputLine(it)!!) }
         toFlex(ScreenInput.Resize(800u, 4096u))
         assertEquals(listOf("resize 800x4096"), wrote())
-        // Nothing that acts on the phone itself, and Back is the key.
+        // The phone's own screen may be turned off for a Flex; panels and phone keys may not.
         toFlex(ScreenInput.Screen(false), ScreenInput.Panel(InputPanel.NOTIFICATIONS), key(26))
-        assertTrue(wrote().isEmpty())
+        assertEquals(listOf("display false"), wrote())
         toFlex(ScreenInput.Back(true))
         flex.end()
-        assertEquals(listOf("key down 4", "key up 4"), wrote())
+        assertEquals(listOf("key down 4", "key up 4", "display true"), wrote())
+    }
+
+    @Test fun aScreenOffStartIsSentAtTheStartAndPutBackAtTheEnd() {
+        val off = InputWriter(out, replies, { now }, { slept.add(it) })
+        off.begin(true)
+        assertEquals(listOf("display false"), wrote())
+        off.end()
+        assertEquals(listOf("display true"), wrote())
+        // A screen already turned on by the PC is not turned off again at the end.
+        val on = InputWriter(out, replies, { now }, { slept.add(it) })
+        on.begin(true)
+        wrote()
+        on.apply(inputLine(ScreenInput.Screen(true))!!)
+        assertEquals(listOf("display true"), wrote())
+        on.end()
+        assertEquals(emptyList<String>(), wrote())
+    }
+
+    @Test fun everyClipboardTextThePcWritesIsReported() {
+        val wroteTexts = mutableListOf<String>()
+        val server = object : java.io.OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray) {
+                out.write(b)
+                if (b[0].toInt() == 9) replies.add(DeviceReply.Ack(1))
+            }
+        }
+        replies.add(DeviceReply.Clipboard("before"))
+        val pasting = InputWriter(
+            server, replies, { now }, { slept.add(it); now += it },
+            wroteClipboard = { wroteTexts.add(it) },
+        )
+        pasting.apply(inputLine(ScreenInput.Text("é"))!!)
+        wrote()
+        now += RESTORE_MS
+        pasting.tick()
+        wrote()
+        assertEquals(listOf("é", "before"), wroteTexts)
     }
 
     @Test fun whatTheServerAnswersIsRead() {

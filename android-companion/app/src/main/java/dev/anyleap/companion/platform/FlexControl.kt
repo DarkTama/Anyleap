@@ -20,6 +20,7 @@ import dev.anyleap.companion.data.Session
 import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
+import dev.anyleap.companion.data.clipboardForwardAllowed
 import dev.anyleap.companion.data.flexActRefusal
 import dev.anyleap.companion.data.flexAppCommand
 import dev.anyleap.companion.data.flexDoAnswer
@@ -43,6 +44,8 @@ class FlexControl(
     private val pcName: (pcId: String) -> String?,
     /** Whether the user lets this PC control the phone, as stored right now. */
     private val mayControl: (pcId: String) -> Boolean,
+    /** Text copied on the phone during a Flex it may control, for its owning PC. */
+    private val sendClipboard: (pcId: String, text: String) -> Unit = { _, _ -> },
     /** Null in a build without the phone helper. */
     private val helper: () -> HelperControl?,
 ) {
@@ -198,10 +201,23 @@ class FlexControl(
             awake = ::keepOn,
             onOpened = { on(SessionEvent.Opened(opening)) },
             onEnd = { wasOpen -> handler.post { ended(started, opening, wasOpen) } },
+            clipboard = { text -> clipboardFromPhone(started, opening, text) },
         )
         feed = started
         started.start()
         notices.flex(name(owner), waiting = false)
+    }
+
+    /** A clipboard change seen by the helper, passed on only to the owning PC with control. */
+    private fun clipboardFromPhone(which: MirrorFeed, opening: Int, text: String) {
+        handler.post {
+            if (which !== feed || opening != gen) return@post
+            val running = state as? SessionState.Running ?: return@post
+            if (running.gen != opening) return@post
+            val owner = running.pcId
+            if (!clipboardForwardAllowed(true, true, pc, owner, mayControl(owner))) return@post
+            sendClipboard(owner, text)
+        }
     }
 
     /** The helper or its server ended the stream, or never began it. */

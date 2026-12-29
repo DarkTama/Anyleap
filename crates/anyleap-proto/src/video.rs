@@ -71,6 +71,19 @@ pub struct ScreenWant {
     pub bit_rate: u32,
 }
 
+/// What a mirror through the phone helper asks of the phone besides its picture (SPEC-45).
+/// Every field is optional on the wire; an absent one is off.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct MirrorSettings {
+    /// Keep the phone awake while it is plugged in.
+    pub stay_awake: bool,
+    /// Draw a mark where a finger or click lands on the phone.
+    pub show_touches: bool,
+    /// Turn the phone's physical screen off from the start; it is put back at every end.
+    pub screen_off: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
@@ -203,6 +216,9 @@ pub struct FlexWant {
     pub keep_on: bool,
     /// The phone's launcher is restarted when the Flex ends.
     pub restore_launcher: bool,
+    /// Turn the phone's physical screen off from the start (SPEC-45). Absent: off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen_off: bool,
 }
 
 /// What a PC does in its running Flex, besides input. It names no display or process, and a task
@@ -1501,6 +1517,7 @@ pub(crate) mod tests {
             taskbar: true,
             keep_on: true,
             restore_launcher: true,
+            screen_off: false,
         }
     }
 

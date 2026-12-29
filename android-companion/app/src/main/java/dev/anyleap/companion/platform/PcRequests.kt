@@ -100,7 +100,12 @@ class PcRequests(
                 scope.launch { port.answerNot(request, TransferAnswer.Busy) }
                 return
             }
-            screen().askedMirror(pcId, request, what.want, what.retry, what.sound)
+            screen().askedMirror(
+                pcId, request, what.want, what.retry, what.sound,
+                stayAwake = what.stayAwake,
+                showTouches = what.showTouches,
+                screenOff = what.screenOff,
+            )
             return
         }
         if (what is FromPc.Flex) {

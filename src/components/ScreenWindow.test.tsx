@@ -7,7 +7,7 @@ const calls: Array<[string, Record<string, unknown>]> = [];
 const invokes: Array<{ cmd: string; args: unknown; options: unknown }> = [];
 const answers: Record<string, unknown> = {};
 const channels: Channel[] = [];
-const win = { maximized: false, sizes: [] as Array<[number, number]> };
+const win = { maximized: false, fullscreen: false, sizes: [] as Array<[number, number]> };
 const decoders: FakeDecoder[] = [];
 const reveal = vi.fn(async (..._args: unknown[]) => {});
 let dragHandler: ((e: { payload: unknown }) => void) | null = null;
@@ -28,6 +28,8 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     isMaximized: async () => win.maximized,
+    isFullscreen: async () => win.fullscreen,
+    setFullscreen: async (on: boolean) => void (win.fullscreen = on),
     setSize: async (s: { width: number; height: number }) => void win.sizes.push([s.width, s.height]),
   }),
   LogicalSize: class {
@@ -118,6 +120,7 @@ describe("screen window", () => {
     settings = {};
     reveal.mockClear();
     win.maximized = false;
+    win.fullscreen = false;
     win.sizes = [];
     vi.stubGlobal("VideoDecoder", FakeDecoder);
     vi.stubGlobal("EncodedVideoChunk", class {});
@@ -149,7 +152,19 @@ describe("screen window", () => {
 
   const render = async () => {
     await act(async () => root.render(<ScreenWindow deviceId="abc" name="Test Phone" />));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
   };
+  const DEFAULT_WANT = {
+    max_side: 1280,
+    fps: 60,
+    bit_rate: 8_000_000,
+    stay_awake: true,
+    show_touches: false,
+    screen_off: false,
+  };
+  const startCall = (i = 0) => calls.filter((c) => c[0] === "screen_start")[i][1];
   const text = () => container.textContent ?? "";
   const say = async (message: unknown) => {
     await act(async () => channels[channels.length - 1].onmessage(message));
@@ -177,7 +192,9 @@ describe("screen window", () => {
 
   it("asks the phone when it opens and says what to do there", async () => {
     await render();
-    expect(calls).toEqual([["screen_start", { deviceId: "abc", channel: channels[0], sound: true }]]);
+    expect(calls).toEqual([
+      ["screen_start", { deviceId: "abc", channel: channels[0], sound: true, want: DEFAULT_WANT }],
+    ]);
     await state("asking");
     expect(text()).toContain("Waiting for Test Phone");
     expect(text()).toContain("Tap the notification on the phone, then agree to Android's question.");
@@ -243,9 +260,62 @@ describe("screen window", () => {
     expect(text()).toContain("It was declined on the phone.");
     expect(button("Stop")).toBeUndefined();
     await click("Ask again");
+    await flush();
     expect(calls.map((c) => c[0])).toEqual(["screen_start", "screen_start"]);
     expect(channels).toHaveLength(2);
     expect(text()).not.toContain("declined");
+  });
+
+  it("passes the Mirror settings and starts full screen when they say so", async () => {
+    settings = {
+      maxSize: 0,
+      maxFps: 30,
+      videoBitRate: 4_000_000,
+      stayAwake: false,
+      showTouches: true,
+      turnScreenOff: true,
+      fullscreen: true,
+    };
+    await render();
+    expect(startCall().want).toEqual({
+      max_side: 1920,
+      fps: 30,
+      bit_rate: 4_000_000,
+      stay_awake: false,
+      show_touches: true,
+      screen_off: true,
+    });
+    expect(win.fullscreen).toBe(true);
+  });
+
+  it("offers End call in the bar, sends the key to the phone, and the screen-off toggle follows the start setting", async () => {
+    settings = { turnScreenOff: true };
+    await render();
+    await state("live");
+    await state("live", "control");
+    await picture(720, 1600);
+    const labels = [...container.querySelectorAll('[role="toolbar"] button')].map((b) =>
+      b.getAttribute("aria-label"),
+    );
+    expect(labels).toEqual(expect.arrayContaining(["End call", "Turn phone screen off (keep mirroring)"]));
+    expect(
+      container.querySelector('[aria-label="Turn phone screen off (keep mirroring)"]')?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    await tap("End call");
+    const sent = calls.filter((c) => c[0] === "screen_input").map((c) => c[1].input);
+    expect(sent).toEqual([
+      { kind: "key", down: true, code: 6, repeat: 0, meta: 0 },
+      { kind: "key", down: false, code: 6, repeat: 0, meta: 0 },
+    ]);
+    await tap("Turn phone screen off (keep mirroring)");
+    expect(calls.filter((c) => c[0] === "screen_input").map((c) => c[1].input)).toEqual([
+      { kind: "key", down: true, code: 6, repeat: 0, meta: 0 },
+      { kind: "key", down: false, code: 6, repeat: 0, meta: 0 },
+      { kind: "screen", on: true },
+    ]);
+    // The phone's display is put back at every end.
+    await state("ended", "Stopped on the phone.");
+    expect(startCall).toBeTruthy();
   });
 
   it("stops on request and hears no more of that session", async () => {

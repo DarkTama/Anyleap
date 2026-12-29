@@ -119,6 +119,7 @@ class CompanionApp : Application() {
         ScreenControl(
             this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
             mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+            sendClipboard = { pcId, text -> link.sendMirrorClipboard(pcId, text) },
         ) {
             if (BuildConfig.HELPER) helper else null
         }
@@ -129,6 +130,7 @@ class CompanionApp : Application() {
         FlexControl(
             this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
             mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+            sendClipboard = { pcId, text -> link.sendMirrorClipboard(pcId, text) },
         ) {
             if (BuildConfig.HELPER) helper else null
         }

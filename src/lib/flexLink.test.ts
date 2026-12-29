@@ -37,6 +37,7 @@ describe("flexWant", () => {
       taskbar: true,
       keep_on: true,
       restore_launcher: true,
+      screen_off: false,
     });
   });
 
@@ -51,6 +52,7 @@ describe("flexWant", () => {
     [{ flexDisplaySize: "1920x1080/999" }, { density: 640 }],
     [{ flexHome: "phone" as const, hideVirtualTaskbar: true }, { home: "phone", taskbar: false }],
     [{ keepFlexOn: false, restoreLauncherAfterFlex: false }, { keep_on: false, restore_launcher: false }],
+    [{ turnScreenOff: true }, { screen_off: true }],
   ])("%o gives %o", (patch, expected) => {
     expect(flexWant(settings(patch), [800, 600])).toMatchObject(expected);
   });

@@ -2,7 +2,8 @@
 //! clock, then over the real server on loopback with a stand-in phone.
 use super::camera_tests::{asked, video, WAIT};
 use super::screen::{
-    flex_label, play, session, FlexShown, FlexState, Lookup, Played, Screens, Sink, WANT,
+    flex_label, mirror_request, play, session, FlexShown, FlexState, Lookup, MirrorRequest,
+    MirrorWire, Played, Screens, Sink, WANT,
 };
 use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
@@ -491,7 +492,102 @@ fn mirror(retry: bool) -> FromPc {
         codec: MirrorCodec::H264,
         retry,
         sound: false,
+        stay_awake: false,
+        show_touches: false,
+        screen_off: false,
     }
+}
+
+#[test]
+fn a_mirror_settings_wire_is_clamped_to_the_phones_limits() {
+    // Missing or 0 numbers take the safe default: native at the largest side sent, 60 fps.
+    let d = mirror_request(MirrorWire::default());
+    assert_eq!(
+        (d.want.max_side, d.want.fps, d.want.bit_rate),
+        (1920, 60, 8_000_000)
+    );
+    assert!(!d.settings.stay_awake && !d.settings.show_touches && !d.settings.screen_off);
+    for (wire, expected) in [
+        (
+            MirrorWire {
+                max_side: 100,
+                fps: 0,
+                bit_rate: 1,
+                ..MirrorWire::default()
+            },
+            (640, 60, 500_000),
+        ),
+        (
+            MirrorWire {
+                max_side: 9000,
+                fps: 999,
+                bit_rate: u32::MAX,
+                ..MirrorWire::default()
+            },
+            (1920, 60, 20_000_000),
+        ),
+        (
+            MirrorWire {
+                max_side: 1600,
+                fps: 30,
+                bit_rate: 4_000_000,
+                stay_awake: true,
+                show_touches: true,
+                screen_off: true,
+            },
+            (1600, 30, 4_000_000),
+        ),
+    ] {
+        let got = mirror_request(wire);
+        assert_eq!(
+            (got.want.max_side, got.want.fps, got.want.bit_rate),
+            expected
+        );
+    }
+    let flags = mirror_request(MirrorWire {
+        stay_awake: true,
+        show_touches: true,
+        screen_off: true,
+        ..MirrorWire::default()
+    });
+    assert!(flags.settings.stay_awake && flags.settings.show_touches && flags.settings.screen_off);
+}
+
+#[tokio::test]
+async fn a_mirror_window_asks_the_helper_with_its_own_settings() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let request = MirrorRequest {
+        want: anyleap_proto::video::ScreenWant {
+            max_side: 1600,
+            fps: 30,
+            bit_rate: 4_000_000,
+        },
+        settings: anyleap_proto::video::MirrorSettings {
+            stay_awake: true,
+            show_touches: true,
+            screen_off: true,
+        },
+    };
+    screens.start_mirror(&phone.device_id, lookup(&rig), sink, false, request);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(next(&mut rx).await, waiting_for_the_helper());
+    let (head, _send, _recv) = asked(&phone).await;
+    assert_eq!(
+        head,
+        FromPc::Mirror {
+            want: request.want,
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: false,
+            stay_awake: true,
+            show_touches: true,
+            screen_off: true,
+        }
+    );
+    nothing_more(&phone).await;
 }
 
 fn waiting_for_the_helper() -> Out {
@@ -744,6 +840,9 @@ async fn a_mirror_asked_with_sound_asks_the_phone_for_it_and_marks_it() {
             codec: MirrorCodec::H264,
             retry: false,
             sound: true,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
         }
     );
 }
@@ -793,6 +892,7 @@ fn flex_want() -> FlexWant {
         taskbar: true,
         keep_on: true,
         restore_launcher: true,
+        screen_off: false,
     }
 }
 

@@ -17,8 +17,8 @@ use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use anyleap_proto::video::{
-    cap_cameras, CameraWant, CameraWire, FlexAct, FlexWant, MirrorCodec, ScreenWant, CAMERA_PROTO,
-    CONTROL_MIME, MIRROR_PROTO, SCREEN_PROTO,
+    cap_cameras, CameraWant, CameraWire, FlexAct, FlexWant, MirrorCodec, MirrorSettings,
+    ScreenWant, CAMERA_PROTO, CONTROL_MIME, MIRROR_PROTO, SCREEN_PROTO,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -435,17 +435,20 @@ impl LinkServer {
         want: ScreenWant,
         retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
-        self.open_mirror_with(device_id, want, retry, false).await
+        self.open_mirror_with(device_id, want, retry, false, MirrorSettings::default())
+            .await
     }
 
-    /// `open_mirror` with sound (SPEC-50). Sound is sent only to a phone whose `Control`
-    /// names it; otherwise the mirror goes on without.
+    /// `open_mirror` with sound (SPEC-50) and the phone-side settings of the window (SPEC-45).
+    /// Sound is sent only to a phone whose `Control` names it; otherwise the mirror goes on
+    /// without.
     pub(crate) async fn open_mirror_with(
         &self,
         device_id: &str,
         want: ScreenWant,
         retry: bool,
         want_sound: bool,
+        settings: MirrorSettings,
     ) -> Result<VideoStream, VideoRefusal> {
         let sound = want_sound && self.control(device_id).is_some_and(|c| c.sound);
         let head = FromPc::Mirror {
@@ -453,6 +456,9 @@ impl LinkServer {
             codec: MirrorCodec::H264,
             retry,
             sound,
+            stay_awake: settings.stay_awake,
+            show_touches: settings.show_touches,
+            screen_off: settings.screen_off,
         };
         self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
             .await

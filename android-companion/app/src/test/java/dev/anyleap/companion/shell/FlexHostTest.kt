@@ -156,6 +156,27 @@ class FlexHostTest {
     }
 
     @Test
+    fun a_flex_turns_the_phones_own_screen_off_and_puts_it_back() {
+        val (app, _, control) = flex(FlexAsk(7u, flexWant(screenOff = true)))
+        val server = DataInputStream(control.getInputStream())
+        // Started dark by the setting.
+        assertEquals(10, server.read())
+        assertEquals(false, server.readBoolean())
+        // The bar's button turns it on and off again.
+        app.writeLine("S 1")
+        assertEquals(10, server.read())
+        assertEquals(true, server.readBoolean())
+        app.writeLine("S 0")
+        assertEquals(10, server.read())
+        assertEquals(false, server.readBoolean())
+        // Every end puts the display back before the server goes.
+        app.close()
+        assertEquals(10, server.read())
+        assertEquals(true, server.readBoolean())
+        assertEquals(-1, server.read())
+    }
+
+    @Test
     fun a_command_is_for_the_session_of_the_flex_and_goes_to_its_display() {
         assertEquals("GONE", host.command(FlexCommand.Home(7u)))
         flex()

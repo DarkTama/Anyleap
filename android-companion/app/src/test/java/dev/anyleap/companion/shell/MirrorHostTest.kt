@@ -3,8 +3,10 @@ package dev.anyleap.companion.shell
 import dev.anyleap.companion.data.HelperSession
 import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.KEY_LINE
+import dev.anyleap.companion.data.MAX_CLIPBOARD_NOTE
 import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
+import dev.anyleap.companion.data.NOTE_CLIPBOARD
 import dev.anyleap.companion.data.SERVER_PROCESS
 import dev.anyleap.companion.data.toHex
 import dev.anyleap.companion.data.writeLine
@@ -129,7 +131,7 @@ class MirrorHostTest {
     private fun files() = folder.root.list().orEmpty().toList()
 
     /** Asks [host] for the screen: the Companion's end of the connection, and the serving thread. */
-    private fun ask(host: MirrorHost): Pair<Socket, Thread> {
+    private fun ask(host: MirrorHost, want: MirrorWant = this.want): Pair<Socket, Thread> {
         val app = Socket("127.0.0.1", listener.localPort).apply { soTimeout = 3000 }
         val helper = listener.accept()
         return app to thread(isDaemon = true) { helper.use { host.serve(it, want) } }
@@ -145,8 +147,8 @@ class MirrorHostTest {
     }
 
     /** A server that is at work: its picture and control connections, after `OK`. */
-    private fun started(host: MirrorHost): Triple<Socket, Socket, Socket> {
-        val (app, _) = ask(host)
+    private fun started(host: MirrorHost, want: MirrorWant = this.want): Triple<Socket, Socket, Socket> {
+        val (app, _) = ask(host, want)
         val video = phone.accept()
         video.getOutputStream().write(0)
         val control = phone.accept()
@@ -336,6 +338,115 @@ class MirrorHostTest {
         assertTrue(old.ended())
         assertEquals(-1, first.getInputStream().read())
         second.close()
+    }
+
+    @Test
+    fun mirror_settings_are_applied_and_put_back_when_the_session_ends() {
+        phone.answer = { line ->
+            when (line) {
+                "settings get system show_touches" -> CommandResult(0, "0\n")
+                "settings get global stay_on_while_plugged_in" -> CommandResult(0, "1\n")
+                else -> CommandResult(0, "")
+            }
+        }
+        val host = host()
+        val want = MirrorWant(
+            1600, 60, 8_000_000,
+            stayAwake = true, showTouches = true, screenOff = true, control = true,
+        )
+        val (app, _, control) = started(host, want)
+        val command = phone.commands.single()
+        for (word in listOf("stay_awake=true", "show_touches=true", "clipboard_autosync=true")) {
+            assertTrue(word, word in command)
+        }
+        val server = DataInputStream(control.getInputStream())
+        assertEquals(10, server.read())
+        assertEquals(false, server.readBoolean())
+        host.close()
+        assertEquals(-1, app.getInputStream().read())
+        // The darkened screen is put back before the server goes.
+        assertEquals(10, server.read())
+        assertEquals(true, server.readBoolean())
+        assertEquals(-1, server.read())
+        assertTrue("settings put system show_touches 0" in phone.ran)
+        assertTrue("settings put global stay_on_while_plugged_in 1" in phone.ran)
+    }
+
+    @Test
+    fun show_touches_already_on_is_left_as_it_was() {
+        phone.answer = { line ->
+            if (line == "settings get system show_touches") CommandResult(0, "1\n") else CommandResult(0, "")
+        }
+        val host = host()
+        started(host, MirrorWant(1600, 60, 8_000_000, showTouches = true))
+        host.close()
+        assertTrue(phone.ran.none { it.startsWith("settings put system show_touches") })
+        // A session that asked for no settings reads and writes none.
+        phone.ran.clear()
+        phone.answer = { CommandResult(0, "") }
+        val plain = host()
+        started(plain)
+        plain.close()
+        assertTrue(phone.ran.none { it.startsWith("settings ") })
+    }
+
+    @Test
+    fun a_clipboard_update_reaches_the_app_only_with_control_and_the_text_is_never_logged() {
+        val logs = Collections.synchronizedList(mutableListOf<String>())
+        val host = MirrorHost(folder.root, hash, "5.0.1", phone, START, { logs.add(it) })
+        val (app, _, control) = started(host, MirrorWant(1600, 60, 8_000_000, control = true))
+        val secret = "made-up secret text"
+        DataOutputStream(control.getOutputStream()).apply {
+            writeByte(0)
+            val bytes = secret.toByteArray()
+            writeInt(bytes.size)
+            write(bytes)
+            flush()
+        }
+        val from = DataInputStream(app.getInputStream())
+        assertEquals(Long.MIN_VALUE or NOTE_CLIPBOARD, from.readLong())
+        val size = from.readInt()
+        val bytes = ByteArray(size).also { from.readFully(it) }
+        assertEquals(secret, String(bytes))
+        host.close()
+        assertTrue(logs.none { secret in it })
+    }
+
+    @Test
+    fun a_view_only_mirror_gets_no_clipboard_updates_and_no_screen_off() {
+        val host = host()
+        val (app, _, control) = started(
+            host,
+            MirrorWant(1600, 60, 8_000_000, screenOff = true, control = false),
+        )
+        assertTrue("clipboard_autosync=false" in phone.commands.single())
+        DataOutputStream(control.getOutputStream()).apply {
+            writeByte(0)
+            writeInt(1)
+            write(byteArrayOf(65))
+            flush()
+        }
+        app.soTimeout = 300
+        assertThrows(SocketTimeoutException::class.java) { app.getInputStream().read() }
+        // No display power message either.
+        control.soTimeout = 300
+        assertThrows(SocketTimeoutException::class.java) { control.getInputStream().read() }
+        host.close()
+    }
+
+    @Test
+    fun an_oversize_clipboard_update_is_dropped_and_never_reaches_the_app() {
+        val host = host()
+        val (app, _, control) = started(host, MirrorWant(1600, 60, 8_000_000, control = true))
+        DataOutputStream(control.getOutputStream()).apply {
+            writeByte(0)
+            writeInt(MAX_CLIPBOARD_NOTE + 1)
+            write(ByteArray(MAX_CLIPBOARD_NOTE + 1))
+            flush()
+        }
+        app.soTimeout = 400
+        assertThrows(SocketTimeoutException::class.java) { app.getInputStream().read() }
+        host.close()
     }
 
     @Test

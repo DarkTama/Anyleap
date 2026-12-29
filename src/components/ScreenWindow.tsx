@@ -9,8 +9,12 @@ import { useScreenActions } from "@/components/screen/useScreenActions";
 import { useScreenDrop } from "@/components/screen/useScreenDrop";
 import { useScreenInput } from "@/components/screen/useScreenInput";
 import type { ControlItemId } from "@/lib/controlBarModel";
+import { DEFAULT_MODE_DEFAULTS, resolveLaunchSettings } from "@/lib/modeSettings";
+import { mirrorWant } from "@/lib/mirrorWant";
+import { loadModeDefaults } from "@/lib/persist";
 import { ScreenDecoder } from "@/lib/screenDecoder";
 import { screenStart, screenStop, screenTaken, type ScreenMessage } from "@/lib/tauri";
+import type { CoreSettings } from "@/lib/types";
 import { useAppStore } from "@/store/useAppStore";
 
 const BAR_HEIGHT = 48;
@@ -76,6 +80,9 @@ export function ScreenWindow({
   const session = useRef(0);
   const bar = useRef(BAR_HEIGHT);
   const pressed = useRef<(id: ControlItemId) => void>(() => {});
+  /** The launch settings of the current session, as read from the Mirror mode's saved ones. */
+  const settings = useRef<CoreSettings | null>(null);
+  const first = useRef(true);
   const notice = useScreenNotice();
   const scroll = useAppStore((s) => s.modeDefaults.mirror.scroll);
   useModeDefaults();
@@ -140,7 +147,7 @@ export function ScreenWindow({
     listen();
   }, [listen, letGo]);
 
-  const start = useCallback(() => {
+  const start = useCallback(async () => {
     const mine = ++session.current;
     forget();
     setState("asking");
@@ -148,6 +155,24 @@ export function ScreenWindow({
     setShown(false);
     setControl(false);
     setScreenOff(false);
+    const defaults = await loadModeDefaults()
+      .then((loaded) => loaded.modeDefaults)
+      .catch(() => DEFAULT_MODE_DEFAULTS);
+    if (mine !== session.current) return;
+    const launch = resolveLaunchSettings("mirror", defaults);
+    settings.current = launch;
+    setScreenOff(launch.turnScreenOff ?? false);
+    if (first.current) {
+      first.current = false;
+      if (launch.fullscreen) {
+        try {
+          await getCurrentWindow().setFullscreen(true);
+        } catch (e) {
+          console.warn("[screen] fullscreen", e);
+        }
+      }
+      if (mine !== session.current) return;
+    }
     screenStart(
       deviceId,
       (message: ScreenMessage) => {
@@ -169,12 +194,14 @@ export function ScreenWindow({
         setControl(controls);
         bar.current = controls ? CONTROL_BAR_HEIGHT : BAR_HEIGHT;
       }
-      // The phone's display is on again at every end.
+      // The phone's display is on again at every end; a shown stream follows the setting.
       if (message.state !== "live") setScreenOff(false);
+      else setScreenOff(settings.current?.turnScreenOff ?? false);
       setState(message.state);
       setWhy(message.why);
       },
       sound,
+      mirrorWant(launch),
     ).catch((e) => {
       if (mine !== session.current) return;
       setControl(false);
@@ -184,7 +211,7 @@ export function ScreenWindow({
   }, [deviceId, draw, forget, listen, sound]);
 
   useEffect(() => {
-    if (canShow) start();
+    if (canShow) void start();
     // The window's end ends the session in Rust; here only the decoder is let go.
     return () => {
       session.current++;
@@ -278,7 +305,7 @@ export function ScreenWindow({
           </button>
         )}
         {canShow && state === "ended" && (
-          <button type="button" className={BUTTON} onClick={start}>
+          <button type="button" className={BUTTON} onClick={() => void start()}>
             Ask again
           </button>
         )}

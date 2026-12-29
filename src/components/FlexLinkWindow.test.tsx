@@ -313,13 +313,44 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     await shortcut("KeyS");
     await shortcut("KeyN");
     expect(inputs().filter((i) => i.kind === "key" && i.down).map((i) => i.code)).toEqual([4, 24]);
-    expect(inputs().some((i) => i.kind === "screen" || i.kind === "panel")).toBe(false);
+    // Screen off works on a Flex (the phone's own panel), panels do not.
+    expect(inputs().filter((i) => i.kind === "screen" || i.kind === "panel")).toEqual([
+      { kind: "screen", on: false },
+    ]);
     expect(sent("flex_link_home")).toEqual([{ deviceId: "abc" }]);
     expect(button("Power")).toBeUndefined();
     expect(button("Recent apps")).toBeUndefined();
+    expect(button("End call")).toBeUndefined();
     expect(button("Screenshot")).toBeTruthy();
     expect(button("Record screen")).toBeTruthy();
     expect(button("Scroll")).toBeTruthy();
+  });
+
+  it("turns the phone's own screen off and back from the bar, and starts dark when the setting says so", async () => {
+    settings = { turnScreenOff: true };
+    await render();
+    expect(sent("flex_link_start")[0].want).toMatchObject({ screen_off: true });
+    await live();
+    const label = "Turn phone screen off (keep mirroring)";
+    expect(button(label)).toBeTruthy();
+    expect(button(label)!.getAttribute("aria-pressed")).toBe("true");
+    await press(label);
+    await press(label);
+    expect(inputs().filter((i) => i.kind === "screen")).toEqual([
+      { kind: "screen", on: true },
+      { kind: "screen", on: false },
+    ]);
+    await state("ended", "Flex has ended.");
+    await state("live");
+    await live();
+    expect(button(label)!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("starts a Flex with the screen off off by default", async () => {
+    await render();
+    expect(sent("flex_link_start")[0].want).toMatchObject({ screen_off: false });
+    await live();
+    expect(button("Turn phone screen off (keep mirroring)")!.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("uses the Flex scroll settings for the wheel in this window", async () => {

@@ -12,6 +12,7 @@ import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
+import dev.anyleap.companion.data.MAX_CLIPBOARD_NOTE
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.TransferPort
@@ -244,6 +245,19 @@ class Link(
 
     /** Called on a link thread: only hands over. Every request gets exactly one answer from [PcRequests]. */
     override fun onPcRequest(pcId: String, request: ULong, what: FromPc) = requests.value.handle(pcId, request, what)
+
+    /** Ids of clipboard texts sent from a mirror, apart from the transfer batches' own. */
+    private val mirrorClipboardIds = java.util.concurrent.atomic.AtomicLong(1L shl 63)
+
+    /**
+     * A phone clipboard copy seen during a Mirror or Flex that may control it (SPEC-45): sent to
+     * that PC as text so its clipboard takes it. Never logged, and bounded in size.
+     */
+    fun sendMirrorClipboard(pcId: String, text: String) {
+        if (text.isEmpty() || text.toByteArray().size > MAX_CLIPBOARD_NOTE) return
+        if (!runCatching { phone.canTransfer(pcId) }.getOrDefault(false)) return
+        phone.sendText(pcId, mirrorClipboardIds.getAndIncrement().toULong(), text, false)
+    }
 
     override fun onFileCopied(request: ULong, complete: Boolean) = requests.value.fileCopied(request, complete)
 

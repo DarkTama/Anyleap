@@ -290,6 +290,18 @@ Settled while building:
 - Show taskbar is read when the Flex is asked for; changed later, it counts at the next one.
 - A load with memory asks for one app after the other; with many processes the last figures are unknown.
 
+### Wave 2: Mirror settings and phone-side parity
+
+Added behind the same flag (QUEUE 19i / 19h), protocol stays 14:
+
+- A Mirror window sends its Mirror mode settings: picture size (0 = native, capped at 1920), frame rate and bit rate, clamped on the PC (`mirror_request` in `screen.rs`, `mirrorWant.ts`) and held to the same fixed bounds on the phone (`MirrorWant.parse`). `stay_awake`, `show_touches` and `screen_off` are optional fields of `FromPc::Mirror`, omitted when off, so older phones and PCs keep working; `FromPc::Flex` carries an optional `screen_off`.
+- The phone passes only fixed server flags: `stay_awake=true`, `show_touches=true`, `clipboard_autosync=true` only for a session that may control, and `clipboard_autosync=true` for Flex. The helper reads the phone's `show_touches` and `stay_on_while_plugged_in` before a session that changes them and puts them back at every end; a darkened screen is put back through the server's display-power message before the server ends.
+- Flex can turn the phone's physical screen off from the bar and at start (`modeDefaults.flex.turnScreenOff`), with the same restore at every end.
+- A clipboard copy on the phone while a controlled Mirror or Flex runs comes to the PC as the existing text transfer (`set_clipboard_text_from_phone`). It is capped at 64 KiB of UTF-8, never logged, and text the PC itself wrote (a paste or the old clipboard put back) is ignored as an echo for 5 s. Only the owning PC of a running session that may control gets it.
+- End call is on the helper Mirror bar as key code 6, through the same input gate as every other input; Flex drops it.
+
+**Not tried:** no emulator or phone and no Rust or Kotlin test run at hand-off; only the TypeScript tests and formatting were run. In particular not: the server honouring `show_touches`/`stay_awake` with `cleanup=false`, clipboard listener messages on the bundled server, the display-power message on a Flex, and the settings put back after a killed helper.
+
 ### Not yet
 
 What Mirror over `adb` does and this way does not yet, each an open follow-up:
@@ -298,14 +310,12 @@ What Mirror over `adb` does and this way does not yet, each an open follow-up:
 |---|---|
 | Phone sound on the PC | the server's audio stream through the helper (QUEUE 19a) |
 | Recording on the PC | the picture and sound of this way written by the PC's recorder |
-| Phone clipboard to the PC by itself | the server's clipboard messages passed back; the Companion's own text transfer (today: the Clipboard tile) could carry them |
 | Pasting a picture | a new step on the phone that puts a received picture on the clipboard; the file transfer could carry the picture, not paste it |
 | Dropping a file on the window | the existing PC to phone file transfer could carry it (to Downloads) |
 | Dropping an app (APK) to install it | an install command of the helper; the file transfer could carry the file |
-| Mirror settings (size, bit rate, codec, stay awake, show touches, full screen, screen off at start) | the settings sent with the request, within fixed limits |
+| Codecs other than H.264 and a bit rate or frame rate outside the fixed bounds | a decoder in the window and wider limits |
 | Scroll speed and paged scrolling | the PC's wheel mapping; no phone change |
 | Physical keyboard mode, a modifier held alone, the tilt gesture | PC input mapping; a physical keyboard needs a device from the server |
-| End call | a key or command for the call, with the call's state told to the PC |
 | The window inside the main window, and the floating bar | PC only: the screen window's surface in the embedded view |
 
 What Flex over `adb` does and this way does not yet:
@@ -314,12 +324,11 @@ What Flex over `adb` does and this way does not yet:
 |---|---|
 | Phone sound on the PC, recording on the PC | as for Mirror |
 | Screenshot, Power, Recents, notifications, End call | commands of the helper that act for this display, not the phone's own screen |
-| Turning the phone's screen off, by button and at start | the server's display power message on the Flex connection, put back at every end |
 | Scroll speed and paged scrolling | the PC's wheel mapping |
 | H.265 and AV1, above 20 Mbit/s or 60 fps | a decoder in the window for them, wider limits |
 | The window inside the main window, and the floating bar | PC only |
 | Show touches, stay awake while plugged in, physical keyboard mode | settings sent with the request; a keyboard device from the server |
-| Phone clipboard to the PC, pasting a picture, dropping a file or an APK | as for Mirror |
+| Pasting a picture, dropping a file or an APK | as for Mirror |
 | The strip that says why AnyFlex is not there | the start's outcome sent to the PC |
 | Apps reopened after a dark display | the list of open apps, kept by the helper |
 

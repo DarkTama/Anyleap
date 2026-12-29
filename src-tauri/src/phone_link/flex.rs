@@ -307,6 +307,7 @@ mod tests {
             taskbar: true,
             keep_on: true,
             restore_launcher: true,
+            screen_off: false,
         };
         FlexState::new(7, want)
     }
