@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import uniffi.anyleap_proto.CameraWire
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.MediaItemWire
+import uniffi.anyleap_proto.ScreenInput
 import uniffi.anyleap_proto.TransferAnswer
 
 /** What the link offers to answer a PC's request. */
