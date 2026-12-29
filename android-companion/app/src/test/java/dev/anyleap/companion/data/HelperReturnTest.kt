@@ -3,6 +3,8 @@ package dev.anyleap.companion.data
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -168,6 +170,29 @@ class HelperReturnTest {
         assertEquals(Verdict.UserTurnedOn, watch.changed(true, "home", 200_000).let { watch.verdict("home", 200_000) })
         watch.changed(false, "home", 201_000)
         assertEquals(Verdict.UserTurnedOff, watch.verdict("home", 204_000))
+    }
+
+    @Test
+    fun a_write_of_ours_read_twice_is_still_ours() {
+        watch.ours(true, 100_000)
+        assertFalse(watch.changed(true, "home", 100_100))
+        assertFalse(watch.changed(true, "home", 100_200))
+        assertNull(watch.verdict("home", 104_000))
+    }
+
+    @Test
+    fun a_forgotten_write_leaves_the_next_change_the_users() {
+        watch.ours(false, 100_000)
+        watch.forget()
+        assertTrue(watch.changed(false, "home", 101_000))
+        assertEquals(Verdict.UserTurnedOff, watch.verdict("home", 104_000))
+    }
+
+    @Test
+    fun a_network_of_a_vpn_is_not_the_wifi() {
+        assertTrue(isOwnWifi(wifi = true, notVpn = true))
+        assertFalse(isOwnWifi(wifi = true, notVpn = false))
+        assertFalse(isOwnWifi(wifi = false, notVpn = true))
     }
 
     @Test

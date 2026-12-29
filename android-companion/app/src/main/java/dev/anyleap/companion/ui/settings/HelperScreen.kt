@@ -82,7 +82,7 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
     var switched by remember { mutableIntStateOf(0) }
     val found by produceState<Found?>(null, state, visits, switched) {
         value = withContext(Dispatchers.IO) {
-            Found(helper.setup.leftover(), helper.canNotify(), helper.setup.startByItself(), helper.usbDebugging())
+            Found(helper.setup.leftover(), helper.canNotify(), helper.setup.startSwitch(), helper.usbDebugging())
         }
     }
 
@@ -159,8 +159,9 @@ fun HelperScreen(helper: HelperControl, onBack: () -> Unit) {
                     }
                     page.startByItself?.let { on ->
                         StartSwitch(on) { wanted ->
+                            val tap = helper.setup.tapped()
                             thread {
-                                helper.setStartByItself(wanted)
+                                helper.setStartByItself(wanted, tap)
                                 // Read again only once it is stored.
                                 activity?.runOnUiThread { switched++ }
                             }

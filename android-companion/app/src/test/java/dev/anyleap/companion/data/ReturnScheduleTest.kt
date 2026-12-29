@@ -79,6 +79,13 @@ class ReturnScheduleTest {
     }
 
     @Test
+    fun switching_wireless_debugging_on_by_hand_ends_a_pause() {
+        failedFourTimes()
+        schedule.wake(Wake.SwitchedOn, now)
+        assertEquals(now + 1_000, schedule.dueAtMs)
+    }
+
+    @Test
     fun another_network_a_long_dark_screen_or_a_tap_start_the_pauses_anew() {
         val resets = listOf<() -> Unit>(
             { schedule.wake(Wake.Network, now) },

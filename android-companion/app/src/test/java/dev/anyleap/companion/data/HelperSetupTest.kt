@@ -12,6 +12,7 @@ import kotlin.concurrent.thread
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -148,7 +149,7 @@ class HelperSetupTest {
         val setup = setup()
         assertEquals(HelperState.Off, setup.state.value)
         setup.check()
-        assertEquals(HelperState.Off, setup.state.value)
+        assertEquals(HelperState.Held(Hold.UnknownNetwork), setup.state.value)
         assertEquals(listOf("ask 3333 Ping"), phone.calls)
     }
 
@@ -160,7 +161,7 @@ class HelperSetupTest {
         assertEquals(HelperState.Ready, setup.state.value)
         phone.answer = null
         setup.check()
-        assertEquals(HelperState.Off, setup.state.value)
+        assertEquals(HelperState.Held(Hold.UnknownNetwork), setup.state.value)
     }
 
     @Test
@@ -177,6 +178,11 @@ class HelperSetupTest {
         setup.check()
         setup.begin()
         setup.code(CODE)
+        assertFalse(setup.restart(asked = true))
+        setup.refreshKey()
+        setup.setStartByItself(false)
+        assertFalse(setup.wifiDebuggingChanged())
+        setup.judge()
         setup.turnOff()
         assertTrue(phone.calls.isEmpty())
         assertTrue(states.isEmpty())

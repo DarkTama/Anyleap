@@ -3,6 +3,12 @@ package dev.anyleap.companion.data
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/**
+ * [seen] when it may be shown: null while the Companion's own visit must not show, and while it is
+ * not yet what is stored [now] (the observer is late).
+ */
+fun <T> unveiled(veiled: Boolean, seen: T, now: () -> T): T? = seen.takeIf { !veiled && it == now() }
+
 /** How long after it closed a connection of the Companion's own still counts. */
 private const val LINGER_MS = 5_000L
 

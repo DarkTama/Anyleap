@@ -62,6 +62,9 @@ fun networkId(gateways: List<String>, prefixes: List<String>, domains: String?):
     return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).toHex()
 }
 
+/** Whether a network is the LAN itself: a VPN over Wi-Fi is not, whatever it says it carries. */
+fun isOwnWifi(wifi: Boolean, notVpn: Boolean): Boolean = wifi && notVpn
+
 /** Tells the user's hand on the Wireless debugging switch from Android's and from our own. */
 class WifiDebuggingWatch {
     /** Our last write, until its change is seen or another one comes. */
@@ -81,18 +84,27 @@ class WifiDebuggingWatch {
         onAt = nowMs.takeIf { on }
     }
 
+    /** Our last write failed or changed nothing: no change is ours. */
     @Synchronized
-    fun changed(on: Boolean, network: String?, nowMs: Long) {
-        val own = mine == on && nowMs - mineAt < REFUSAL_MS
+    fun forget() {
         mine = null
+    }
+
+    /** False for the change of our own write. */
+    @Synchronized
+    fun changed(on: Boolean, network: String?, nowMs: Long): Boolean {
+        val own = mine == on && nowMs - mineAt < REFUSAL_MS
         off = null
         turnedOn = false
-        if (own) return
+        // Kept for a second report of the same write: off and on may be read as two of the on.
+        if (own) return false
+        mine = null
         if (on) {
             turnedOn = true
         } else if (network != null) {
             off = Off(network, nowMs, onAt?.let { nowMs - it < REFUSAL_MS } == true)
         }
+        return true
     }
 
     /** Whether a change still waits to be judged. */

@@ -26,14 +26,25 @@ class HelperRestartTest {
 
     private var now = 1_000_000L
     private var wall = 10 * DAY
+    /** Runs where the set-up reads the clock. */
+    private var onClock: () -> Unit = {}
+    private var onState: (HelperState) -> Unit = {}
     private val own = OwnAdb()
     private val phone = FakePhone()
     private val states = mutableListOf<HelperState>()
     private val files by lazy { HelperFiles(folder.root, wrapper) }
     private val helper by lazy {
         HelperSetup(
-            true, true, files, phone, newKey = { byteArrayOf(1, 2, 3) }, onState = { states.add(it) },
-            clock = { now }, wall = { wall }, own = own,
+            true, true, files, phone, newKey = { byteArrayOf(1, 2, 3) },
+            onState = {
+                states.add(it)
+                onState(it)
+            },
+            clock = {
+                onClock()
+                now
+            },
+            wall = { wall }, own = own,
         )
     }
 
@@ -49,6 +60,8 @@ class HelperRestartTest {
         var net: String? = "home"
         var apk = "apk1"
         var sticks = true
+        /** A write of 0 that changes nothing. */
+        var keepsOn = false
         var connect: Int? = 2222
         /** Ports found only after Wireless debugging was switched off and on. */
         var needsToggle = false
@@ -84,6 +97,7 @@ class HelperRestartTest {
         override fun setWifiDebugging(on: Boolean): Boolean {
             writes.add(on)
             now += writeMs
+            if (!on && keepsOn) return false
             wifiOn = on && sticks
             step("write $on")
             return on == (on && sticks)
@@ -174,7 +188,7 @@ class HelperRestartTest {
         phone.alive.add(9999)
         phone.apk = "apk2"
         helper.check()
-        assertEquals(HelperState.Off, helper.state.value)
+        assertEquals(HelperState.Stopped, helper.state.value)
         assertTrue(helper.restart(asked = false))
         assertTrue("start" in phone.calls)
         assertEquals("apk2", record().apk)
@@ -377,9 +391,11 @@ class HelperRestartTest {
     fun a_return_that_was_ended_goes_no_further() {
         setUpBefore()
         val (running, go) = stopped("write true") { helper.restart(asked = false) }
-        helper.begin()
+        val begun = thread { helper.begin() }
+        waitFor(HelperState.WaitingForCode)
         go.countDown()
         running.join(5000)
+        begun.join(5000)
         assertEquals(listOf("ask 9999 Ping", "write true", "write false"), phone.calls)
     }
 
@@ -523,6 +539,242 @@ class HelperRestartTest {
         phone.during = { veiled = veiled || own.veil.value }
         assertTrue(helper.restart(asked = false))
         assertFalse(veiled)
+    }
+
+    // Nothing writes 1 unless the facts at that moment allow it
+
+    private fun deadAdbd(record: HelperRecord = stored, arrange: FakePhone.() -> Unit = {}) {
+        setUpBefore(record)
+        phone.wifiOn = true
+        phone.connect = null
+        phone.arrange()
+    }
+
+    @Test
+    fun no_off_and_on_on_an_unknown_network() {
+        deadAdbd { net = "guest" }
+        assertFalse(helper.restart(asked = false))
+        assertEquals(emptyList<Boolean>(), phone.writes)
+    }
+
+    @Test
+    fun a_return_ended_between_off_and_on_goes_no_further_and_leaves_it_as_found() {
+        deadAdbd()
+        val (running, go) = stopped("write false") { helper.restart(asked = false) }
+        val begun = thread { helper.begin() }
+        waitFor(HelperState.WaitingForCode)
+        go.countDown()
+        running.join(5000)
+        begun.join(5000)
+        assertTrue(phone.wifiOn)
+        assertEquals(1, phone.calls.count { it == "connect" })
+    }
+
+    @Test
+    fun a_refused_one_after_off_and_on_is_a_refusal_like_any_other() {
+        deadAdbd { sticks = false }
+        assertFalse(helper.restart(asked = false))
+        assertEquals(HelperState.Held(Hold.UnknownNetwork), helper.state.value)
+        assertEquals(emptySet<String>(), record().known)
+        assertEquals(1, phone.calls.count { it == "connect" })
+    }
+
+    @Test
+    fun switched_off_between_the_check_and_the_return_it_stays_off() {
+        setUpBefore()
+        phone.wifiOn = true
+        onState = { if (it == HelperState.Working(Step.Returning)) phone.wifiOn = false }
+        assertFalse(helper.restart(asked = false))
+        assertEquals(emptyList<Boolean>(), phone.writes)
+    }
+
+    @Test
+    fun switched_off_between_the_check_and_the_daily_use_it_stays_off() {
+        setUpBefore(fresh().copy(startByItself = false))
+        phone.wifiOn = true
+        onClock = { phone.wifiOn = false }
+        helper.refreshKey()
+        assertEquals(emptyList<Boolean>(), phone.writes)
+    }
+
+    @Test
+    fun the_switch_turned_off_during_the_ping_is_obeyed() {
+        setUpBefore()
+        phone.during = { if (it == "ask 9999 Ping") helper.setStartByItself(false) }
+        assertFalse(helper.restart(asked = false))
+        assertEquals(HelperState.Held(Hold.SwitchedOff), helper.state.value)
+        assertEquals(emptyList<Boolean>(), phone.writes)
+    }
+
+    @Test
+    fun the_switch_ends_an_unattended_return_and_not_an_asked_one() {
+        setUpBefore()
+        phone.during = { if (it == "connect") helper.setStartByItself(false) }
+        assertFalse(helper.restart(asked = false))
+        assertTrue("start" !in phone.calls)
+        assertFalse(phone.wifiOn)
+        assertTrue(helper.restart(asked = true))
+    }
+
+    @Test
+    fun a_refusal_on_the_daily_use_forgets_the_network_without_the_observer() {
+        setUpBefore(fresh())
+        phone.sticks = false
+        helper.refreshKey()
+        assertEquals(emptySet<String>(), record().known)
+    }
+
+    @Test
+    fun a_write_that_changed_nothing_leaves_the_next_switching_the_users() {
+        setUpBefore()
+        phone.keepsOn = true
+        phone.during = { if (it == "start") now += 11_000 } // our 1 is long ago then
+        assertTrue(helper.restart(asked = false))
+        phone.wifiOn = false // by hand, within the ten seconds
+        now += 1_000
+        assertTrue(helper.wifiDebuggingChanged())
+        now += VERDICT_MS
+        helper.judge()
+        assertTrue(record().userTurnedOff)
+    }
+
+    @Test
+    fun a_set_up_begun_during_the_ping_is_not_overwritten() {
+        setUpBefore()
+        phone.during = { if (it == "ask 9999 Ping") helper.begin() }
+        assertFalse(helper.restart(asked = false))
+        assertEquals(HelperState.WaitingForCode, helper.state.value)
+        assertEquals(emptyList<Boolean>(), phone.writes)
+    }
+
+    @Test
+    fun a_set_up_begun_during_the_daily_use_ends_it() {
+        setUpBefore(fresh())
+        phone.during = { if (it == "connect") helper.begin() }
+        helper.refreshKey()
+        assertEquals(HelperState.WaitingForCode, helper.state.value)
+        assertTrue(phone.calls.none { it.startsWith("refresh") })
+        assertEquals("put back at the tap, and never written again", listOf(true, false), phone.writes)
+    }
+
+    @Test
+    fun superseded_during_the_start_without_usb_debugging_the_setting_is_as_found() {
+        setUpBefore()
+        phone.usb = false
+        phone.during = { if (it == "start") helper.begin() }
+        assertFalse(helper.restart(asked = false))
+        assertFalse(phone.wifiOn)
+        assertEquals(HelperState.WaitingForCode, helper.state.value)
+        assertEquals(3333, record().port)
+    }
+
+    @Test
+    fun turn_off_with_a_dead_adbd_tries_off_and_on_once() {
+        deadAdbd {
+            needsToggle = true
+            connect = 2222
+        }
+        helper.turnOff()
+        assertEquals(HelperState.Off, helper.state.value)
+        assertEquals(listOf(false, true), phone.writes)
+        assertFalse(phone.wifiOn)
+    }
+
+    @Test
+    fun the_quit_of_turn_off_is_not_taken_for_the_users_hand() {
+        setUpBefore()
+        phone.wifiOn = true
+        phone.alive.add(9999)
+        helper.turnOff()
+        assertFalse(phone.wifiOn)
+        assertFalse(helper.wifiDebuggingChanged())
+    }
+
+    @Test
+    fun a_start_that_was_never_confirmed_and_cannot_be_ended_is_not_off() {
+        val unconfirmed = stored.copy(port = null, token = null)
+        val timeout: FakePhone.() -> Unit = { right = false; startError = AdbException.Timeout() }
+        assertEquals(HelperState.Failed(Reason.NotTurnedOff), turnOffOf(unconfirmed, timeout))
+        assertEquals(
+            HelperState.Failed(Reason.NotTurnedOffStillOn),
+            turnOffOf(unconfirmed) { timeout(); wifiOn = true },
+        )
+        assertTrue("still on" in helperText(HelperState.Failed(Reason.NotTurnedOffStillOn)))
+    }
+
+    @Test
+    fun turn_off_does_not_switch_on_what_the_user_switched_off() {
+        val record = stored.copy(wifiWasOn = true, userTurnedOff = true)
+        assertEquals(HelperState.Off, turnOffOf(record) { alive.add(9999) })
+        assertEquals("ask 9999 QuitWifiOff", phone.calls.last())
+        assertEquals(HelperState.Failed(Reason.NotTurnedOff), turnOffOf(record) { alive.clear(); right = true })
+        assertEquals(emptyList<Boolean>(), phone.writes)
+        assertFalse(phone.wifiOn)
+    }
+
+    // What the page shows where nothing returns the helper
+
+    @Test
+    fun without_a_keeper_the_hold_is_said_and_a_switch_that_is_not_heard_is_not_shown() {
+        setUpBefore(stored.copy(startByItself = false))
+        helper.check()
+        assertEquals(HelperState.Stopped, helper.state.value)
+        assertNull(helper.startSwitch())
+        helper.listening = true
+        helper.check()
+        assertEquals(HelperState.Held(Hold.SwitchedOff), helper.state.value)
+        assertEquals(false, helper.startSwitch())
+        phone.developer = false
+        helper.listening = false
+        helper.check()
+        assertEquals(HelperState.Held(Hold.DeveloperOptionsOff), helper.state.value)
+    }
+
+    // Small ones
+
+    @Test
+    fun an_older_tap_stored_late_changes_nothing() {
+        setUpBefore()
+        val first = helper.tapped()
+        val second = helper.tapped()
+        helper.setStartByItself(false, second)
+        helper.setStartByItself(true, first)
+        assertFalse(record().startByItself)
+    }
+
+    @Test
+    fun a_tap_while_offline_does_not_take_back_that_the_user_switched_it_off() {
+        setUpBefore(stored.copy(userTurnedOff = true))
+        phone.onWifi = false
+        assertFalse(helper.restart(asked = true))
+        assertTrue(record().userTurnedOff)
+    }
+
+    @Test
+    fun a_refusal_on_wifi_without_a_router_is_not_said_to_be_no_wifi() {
+        setUpBefore()
+        phone.net = null
+        phone.sticks = false
+        assertFalse(helper.restart(asked = true))
+        assertEquals(HelperState.Held(Hold.UnknownNetwork), helper.state.value)
+    }
+
+    @Test
+    fun a_last_use_in_the_future_is_due() {
+        setUpBefore(fresh().copy(keyUsedAtMs = wall + DAY))
+        helper.refreshKey()
+        assertTrue("refresh 2222" in phone.calls)
+    }
+
+    @Test
+    fun a_record_of_an_older_format_or_cut_short_is_no_record() {
+        setUpBefore()
+        val sealed = folder.root.resolve("helper.sealed")
+        val whole = sealed.readBytes()
+        sealed.writeBytes(whole.copyOf(whole.size - 3))
+        assertNull(files.load())
+        sealed.writeBytes(wrapper.wrap(wrapper.unwrap(whole).also { it[0] = 1 }))
+        assertNull(files.load())
     }
 
     // Turn off

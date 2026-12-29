@@ -12,6 +12,7 @@ import dev.anyleap.companion.data.ForeignWatch
 import dev.anyleap.companion.data.OwnAdb
 import dev.anyleap.companion.data.noticeActive
 import dev.anyleap.companion.data.stateForPcs
+import dev.anyleap.companion.data.unveiled
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +79,10 @@ class DebugMonitor(
             combine(readings, OwnAdb.shared.veil, ::Pair)
                 .collectLatest { (reading, veiled) ->
                     val (enabled, posted, port, links) = reading
+                    if (unveiled(veiled, enabled, ::read) == null) {
+                        if (!veiled) settings.value = read()
+                        return@collectLatest
+                    }
                     val (usb, wifi) = enabled
                     if (!wifi) portFinder.stop() else if (port == null) portFinder.start()
                     val active = noticeActive(posted, usb, wifi)

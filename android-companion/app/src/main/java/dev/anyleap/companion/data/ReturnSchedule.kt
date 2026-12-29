@@ -6,7 +6,7 @@ package dev.anyleap.companion.data
  */
 
 /** What can change whether a return is needed or allowed. */
-enum class Wake { Start, Network, Setting, Judged, Ready, ScreenOn, Switch, Tap }
+enum class Wake { Start, Network, Setting, Judged, Ready, ScreenOn, Switch, SwitchedOn, Tap }
 
 /** How a try ended: the helper runs, it did not work, or it is not to be tried now. */
 enum class Outcome { Ready, Failed, Idle }
@@ -32,7 +32,7 @@ class ReturnSchedule(private val paired: () -> Boolean) {
         if (!paired()) return
         val longDark = wake == Wake.ScreenOn && darkSince?.let { nowMs - it > LONG_DARK_MS } == true
         if (wake == Wake.ScreenOn) darkSince = null
-        if (longDark || wake == Wake.Network || wake == Wake.Switch || wake == Wake.Tap) {
+        if (longDark || wake == Wake.Network || wake == Wake.Switch || wake == Wake.SwitchedOn || wake == Wake.Tap) {
             if (failures > 0) dueAtMs = null
             failures = 0
         }

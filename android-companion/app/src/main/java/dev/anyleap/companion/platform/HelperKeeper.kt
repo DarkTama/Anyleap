@@ -10,20 +10,17 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import dev.anyleap.companion.data.HelperState
-import dev.anyleap.companion.data.Outcome
-import dev.anyleap.companion.data.ReturnSchedule
-import dev.anyleap.companion.data.VERDICT_MS
+import dev.anyleap.companion.data.ReturnDriver
+import dev.anyleap.companion.data.Returns
 import dev.anyleap.companion.data.Wake
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -31,17 +28,31 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Brings the phone helper back while the link service runs (SPEC-45 §4.2): it hears what may have
- * changed, and asks [ReturnSchedule] when to try. Every rule of whether it may is in `HelperSetup`.
- * Made only with the build flag. Logs nothing of the network.
+ * changed and passes it to [ReturnDriver]. Every rule of whether it may is in `HelperSetup`. Made
+ * only with the build flag. Nothing here works on the main thread. Logs nothing of the network.
  */
-class HelperKeeper(private val context: Context, private val control: HelperControl, paired: () -> Boolean) {
+class HelperKeeper(private val context: Context, private val control: HelperControl, private val paired: () -> Boolean) {
     private val setup = control.setup
-    private val schedule = ReturnSchedule(paired)
+    private val driver = ReturnDriver(
+        object : Returns {
+            override fun wifiDebugging() = control.wifiDebugging()
+            override fun changed() = setup.wifiDebuggingChanged()
+            override fun judge() = setup.judge()
+            override fun restart() = setup.restart(asked = false)
+            override fun failed() = setup.state.value is HelperState.Failed
+            override fun refreshKey() = setup.refreshKey()
+        },
+        paired,
+        SystemClock::elapsedRealtime,
+    )
     private val wakes = control.wakes
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
     /** Runs until cancelled. */
-    suspend fun run(): Unit = coroutineScope {
+    suspend fun run(): Unit = withContext(Dispatchers.IO) {
+        // The observer's thread: it goes on while a try blocks, so the user's switching is heard at once.
+        val thread = HandlerThread("helper-keeper").apply { start() }
+        val handler = Handler(thread.looper)
         var lastNetwork: String? = null
         val networks = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -65,27 +76,22 @@ class HelperKeeper(private val context: Context, private val control: HelperCont
             }
         }
         var wifiDebugging = control.wifiDebugging()
-        val settings = object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                val now = control.wifiDebugging()
-                if (now != wifiDebugging) {
-                    wifiDebugging = now
-                    setup.wifiDebuggingChanged()
-                    // A 0 is judged a moment later: the network may be reported gone after it.
-                    launch {
-                        delay(VERDICT_MS + 100)
-                        setup.judge()
-                        wakes.send(Wake.Judged)
-                    }
-                    setup.judge() // a 1 by hand counts at once
+        val settings = object : ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                if (uri != Settings.Global.getUriFor(WIFI_SETTING)) {
+                    wakes.trySend(Wake.Setting)
+                    return
                 }
-                wakes.trySend(Wake.Setting)
+                val now = control.wifiDebugging()
+                if (now == wifiDebugging) return
+                wifiDebugging = now
+                driver.settingChanged()?.let(wakes::trySend)
             }
         }
         val screen = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action == Intent.ACTION_SCREEN_OFF) {
-                    schedule.screenOff(SystemClock.elapsedRealtime())
+                    driver.screenOff()
                 } else {
                     wakes.trySend(Wake.ScreenOn)
                 }
@@ -97,8 +103,9 @@ class HelperKeeper(private val context: Context, private val control: HelperCont
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build(),
             networks,
+            handler,
         )
-        for (name in listOf(Settings.Global.ADB_ENABLED, WIFI_SETTING)) {
+        for (name in listOf(Settings.Global.ADB_ENABLED, WIFI_SETTING, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)) {
             context.contentResolver.registerContentObserver(Settings.Global.getUriFor(name), false, settings)
         }
         ContextCompat.registerReceiver(
@@ -106,35 +113,30 @@ class HelperKeeper(private val context: Context, private val control: HelperCont
             IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        setup.listening = paired()
         try {
             // Also after a set-up by hand: from then on it is looked after.
             launch { setup.state.filter { it == HelperState.Ready }.collect { wakes.send(Wake.Ready) } }
             // The start of the service: a restart of the phone, an app update, a new process.
             wakes.send(Wake.Start)
             while (true) {
-                val wait = schedule.dueAtMs?.let { (it - SystemClock.elapsedRealtime()).coerceAtLeast(0) }
+                val wait = driver.nextAtMs()?.let { (it - SystemClock.elapsedRealtime()).coerceAtLeast(0) }
                 val wake = if (wait == null) wakes.receive() else withTimeoutOrNull(wait) { wakes.receive() }
-                if (wake != null) schedule.wake(wake, SystemClock.elapsedRealtime())
-                if (schedule.take(SystemClock.elapsedRealtime())) {
-                    val outcome = withContext(Dispatchers.IO) { attempt() }
-                    schedule.done(outcome, SystemClock.elapsedRealtime())
+                if (wake != null) driver.wake(wake)
+                setup.listening = paired()
+                if (driver.take()) {
+                    launch {
+                        driver.attempt()
+                        wakes.send(Wake.Ready) // the next time to wait for is new
+                    }
                 }
             }
         } finally {
             connectivity.unregisterNetworkCallback(networks)
             context.contentResolver.unregisterContentObserver(settings)
             context.unregisterReceiver(screen)
+            thread.quitSafely()
+            setup.listening = false
         }
-    }
-
-    private fun attempt(): Outcome {
-        val outcome = when {
-            setup.restart(asked = false) -> Outcome.Ready
-            setup.state.value is HelperState.Failed -> Outcome.Failed
-            else -> Outcome.Idle
-        }
-        // After a failure the pause holds for every visit.
-        if (outcome != Outcome.Failed) setup.refreshKey()
-        return outcome
     }
 }

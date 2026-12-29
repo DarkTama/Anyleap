@@ -1,6 +1,7 @@
 package dev.anyleap.companion.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -67,6 +68,18 @@ class HelperPageTest {
     }
 
     @Test
+    fun a_return_that_failed_does_not_ask_for_a_new_pairing_beside_start_now() {
+        for (reason in Reason.entries) {
+            assertFalse("$reason", "Pair again" in page(HelperState.Failed(reason, returning = true)).status)
+        }
+    }
+
+    @Test
+    fun not_running_without_a_hold_offers_start_now() {
+        assertEquals(HelperAction.StartNow to HelperAction.TurnOff, actions(page(HelperState.Stopped)))
+    }
+
+    @Test
     fun the_switch_is_shown_only_for_a_set_up_that_is_there() {
         assertEquals(null, page(HelperState.Ready).startByItself)
         assertEquals(true, helperPage(HelperState.Ready, true, true, startByItself = true).startByItself)
@@ -84,7 +97,7 @@ class HelperPageTest {
 
     @Test
     fun each_failure_has_its_next_action() {
-        for (reason in Reason.entries - Reason.NotifyBlocked - Reason.NotTurnedOff) {
+        for (reason in Reason.entries - Reason.NotifyBlocked - Reason.NotTurnedOff - Reason.NotTurnedOffStillOn) {
             assertEquals(HelperAction.TryAgain to HelperAction.TurnOff, actions(page(failed(reason))))
         }
         assertEquals(HelperAction.SetUpAgain to HelperAction.TurnOff, actions(page(failed(Reason.NotTurnedOff), leftover = false)))

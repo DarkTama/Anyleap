@@ -69,6 +69,13 @@ class DebugStateForPcsTest {
     }
 
     @Test
+    fun nothing_is_shown_during_our_visit_nor_while_the_observer_is_late() {
+        assertEquals(null, unveiled(veiled = true, seen = "on") { "on" })
+        assertEquals(null, unveiled(veiled = false, seen = "on") { "off" })
+        assertEquals("off", unveiled(veiled = false, seen = "off") { "off" })
+    }
+
+    @Test
     fun a_warning_is_never_raised_over_our_own_connection() {
         val own = OwnAdb()
         val watch = ForeignWatch(own)

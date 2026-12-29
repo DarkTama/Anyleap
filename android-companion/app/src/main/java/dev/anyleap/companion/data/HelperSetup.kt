@@ -13,6 +13,7 @@ import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.RSAPublicKeySpec
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.anyleap_proto.AdbException
@@ -25,7 +26,7 @@ import uniffi.anyleap_proto.AdbException
 enum class Step { Pairing, Finding, Starting, TurningOff, Returning }
 
 enum class Reason {
-    NotifyBlocked, NoPairingPort, NoConnectPort, WrongCode, NotPaired, NotAdbd, NotShell, HelperDidNotStart, Timeout, Io, NotTurnedOff,
+    NotifyBlocked, NoPairingPort, NoConnectPort, WrongCode, NotPaired, NotAdbd, NotShell, HelperDidNotStart, Timeout, Io, NotTurnedOff, NotTurnedOffStillOn,
 }
 
 sealed interface HelperState {
@@ -39,6 +40,8 @@ sealed interface HelperState {
     data class Failed(val reason: Reason, val returning: Boolean = false) : HelperState
     /** Set up, not running, and why. */
     data class Held(val why: Hold) : HelperState
+    /** Set up, not running, and nothing speaks against a return. */
+    data object Stopped : HelperState
     /** Off, but Wireless debugging was turned on for a set-up that never got as far as a helper. */
     data object LeftOn : HelperState
 }
@@ -47,6 +50,7 @@ fun helperText(state: HelperState): String = when (state) {
     HelperState.Unsupported -> "Control from a PC needs Android 11 or newer."
     HelperState.Off -> "Off."
     HelperState.LeftOn -> "Off. Wireless debugging is still on. Turn it off in Developer options."
+    HelperState.Stopped -> "Not running."
     is HelperState.Held -> when (state.why) {
         Hold.NotSetUp -> "Not running: it is not set up."
         Hold.SwitchedOff -> "Not running. It does not start by itself."
@@ -67,7 +71,11 @@ fun helperText(state: HelperState): String = when (state) {
         Step.TurningOff -> "Turning off."
         Step.Returning -> "Starting the helper again."
     }
-    is HelperState.Failed -> when (state.reason) {
+    // A return is tried again with Start now, so it does not ask for a new pairing.
+    is HelperState.Failed -> failureText(state.reason).let { if (state.returning) it.removeSuffix(" Pair again.") else it }
+}
+
+private fun failureText(reason: Reason): String = when (reason) {
         Reason.NotifyBlocked -> "Allow notifications for AnyLeap: the code is typed into one."
         Reason.NoPairingPort -> "No pairing dialog found. Open Pair device with pairing code and keep it open."
         Reason.NoConnectPort -> "Wireless debugging was not found. Check that it is on."
@@ -82,7 +90,7 @@ fun helperText(state: HelperState): String = when (state) {
             "Not turned off completely: the helper did not answer. To take its right back on this phone, " +
                 "set up again, then tap Turn off. From a computer: adb shell pm revoke dev.anyleap.companion android.permission.WRITE_SECURE_SETTINGS. " +
                 "Uninstalling AnyLeap does the same. Check Wireless debugging in Developer options."
-    }
+        Reason.NotTurnedOffStillOn -> failureText(Reason.NotTurnedOff) + " It is still on."
 }
 
 /**
@@ -259,6 +267,11 @@ private const val BY_HAND_MS = 10 * 60_000L
 private const val REFRESH_MS = 24 * 60 * 60_000L
 /** What the user's tap on **Start now** does not wait for. */
 private val ASKED_SKIPS = setOf(Hold.SwitchedOff, Hold.UserTurnedOff, Hold.UnknownNetwork)
+/** What Turn off does not wait for: it never undoes the user's own switching off. */
+private val TURN_OFF_SKIPS = setOf(Hold.SwitchedOff, Hold.UnknownNetwork)
+
+/** How a write of Wireless debugging to 1 went: [Held] was not tried, [Refused] did not stick. */
+private enum class Switched { On, Held, Refused }
 
 /**
  * The calls block and may run on different threads. [turnOff] cancels a running [code] or [restart]
@@ -286,6 +299,22 @@ class HelperSetup(
     /** Counts what ends a running set-up or return: Turn off, and for a return a new set-up. */
     @Volatile
     private var turnedOff = 0
+    /** Counts what ends a return or a daily use of the key: a set-up by hand, and Turn off. */
+    @Volatile
+    private var returnsEnded = 0
+    /** Held around every write of Wireless debugging. */
+    private val writing = Any()
+    /** The visit under way. */
+    @Volatile
+    private var visiting: Visit? = null
+    /** Counts the taps that switched **Start by itself** off: they end an unattended return. */
+    @Volatile
+    private var switchedOff = 0
+    private val taps = AtomicLong()
+    private var lastTap = 0L
+    /** Whether somebody runs who returns the helper: without, the switch would do nothing. */
+    @Volatile
+    var listening = false
     private var returning = false
     /** When the user last did something of a set-up; null once it is done or given up. */
     private var byHandAt: Long? = null
@@ -317,18 +346,32 @@ class HelperSetup(
         if (!runs) return
         fun settled() = current.value.let {
             it == HelperState.Off || it == HelperState.Ready || it == HelperState.LeftOn ||
-                it is HelperState.Held || it is HelperState.Failed && it.returning
+                it is HelperState.Held || it == HelperState.Stopped || it is HelperState.Failed && it.returning
         }
         val before = synchronized(lock) {
             if (!settled()) return
             turnedOff
         }
-        val good = load()?.let(::answers) == true
+        val record = load()
+        val good = record?.let(::answers) == true
+        // Said also where nothing returns the helper by itself: why it does not run, or that it does not.
+        val down = record?.takeIf { !good && it.port != null }
+            ?.let { stored ->
+                val facts = facts(stored)
+                // A switch that is not shown is not named either.
+                val why = Hold.entries.firstOrNull { (listening || it != Hold.SwitchedOff) && holds(it, facts) }
+                why?.let { HelperState.Held(it) } ?: HelperState.Stopped
+            }
         val stillOn = current.value == HelperState.LeftOn && phone.wifiDebugging()
         synchronized(lock) {
             if (before != turnedOff || !settled()) return
             if (current.value == HelperState.LeftOn && !stillOn) set(HelperState.Off)
-            if (good) set(HelperState.Ready) else if (current.value == HelperState.Ready) set(HelperState.Off)
+            when {
+                good -> set(HelperState.Ready)
+                down != null && current.value !is HelperState.Failed -> set(down)
+                current.value == HelperState.Ready -> set(HelperState.Off)
+                else -> Unit
+            }
         }
     }
 
@@ -341,8 +384,7 @@ class HelperSetup(
     fun begin() {
         if (!runs) return
         synchronized(lock) {
-            supersede()
-            if (!idle) return
+            if (!supersede()) return
             if (!phone.canNotify()) return set(HelperState.Failed(Reason.NotifyBlocked))
             byHandAt = clock()
             try {
@@ -358,6 +400,8 @@ class HelperSetup(
             }
             set(HelperState.WaitingForCode)
         }
+        // At the tap, while the user is still on this page: a visit puts nothing back later.
+        visiting?.release(restore = true)
     }
 
     /** The code from the notification: pair, start the helper, sign in. */
@@ -367,8 +411,7 @@ class HelperSetup(
         val run: Int
         val record: HelperRecord
         synchronized(lock) {
-            supersede()
-            if (!idle) return
+            if (!supersede()) return
             byHandAt = clock()
             // Without a record nothing waits for a code: late, or after Turn off.
             record = load() ?: return
@@ -376,9 +419,11 @@ class HelperSetup(
             run = turnedOff
             set(HelperState.Working(Step.Pairing))
         }
+        // The user is at the pairing dialog: nothing is written under it.
+        visiting?.release(restore = false)
         synchronized(work) {
             try {
-                setUp(run, record.wifiWasOn, digits)
+                setUp(run, digits)
             } catch (e: AdbException) {
                 finish(run, HelperState.Failed(reason(e)))
             } catch (e: Exception) {
@@ -388,14 +433,18 @@ class HelperSetup(
         }
     }
 
-    /** A set-up by hand ends a running return; that one puts things back and leaves. */
-    private fun supersede() {
-        if (current.value != HelperState.Working(Step.Returning)) return
-        turnedOff++
-        set(HelperState.Off)
+    /**
+     * A set-up by hand ends a return or a daily use of the key, wherever it is. False when the set-up
+     * itself is not to be taken now. Under [lock].
+     */
+    private fun supersede(): Boolean {
+        if (current.value == HelperState.Working(Step.Returning)) set(HelperState.Off)
+        if (!idle) return false
+        returnsEnded++
+        return true
     }
 
-    private fun setUp(run: Int, wifiWasOn: Boolean, code: String) {
+    private fun setUp(run: Int, code: String) {
         fun fail(reason: Reason) {
             finish(run, HelperState.Failed(reason))
         }
@@ -469,38 +518,117 @@ class HelperSetup(
     )
 
     /**
-     * One visit at `adbd` with the Companion's own key: Wireless debugging is on for it, and is put
-     * back as it was found. Claimed as the Companion's own from the first write to the last.
+     * Why Wireless debugging may not be written to 1 now; null when it may. Everything is read anew.
+     * [skips]: what the user's own tap does not wait for.
      */
-    private inner class Visit {
+    private fun against(skips: Set<Hold>): Hold? {
+        val record = load() ?: return Hold.NotSetUp
+        // A switching off that is not judged yet is the user's until shown otherwise.
+        if (watch.pending && Hold.UserTurnedOff !in skips) return Hold.UserTurnedOff
+        val facts = facts(record).copy(record = true, wifiDebugging = false)
+        return Hold.entries.firstOrNull { it !in skips && holds(it, facts) }
+    }
+
+    /** Android did not keep our 1: on this network it is not tried again. */
+    private fun refused(network: String?): HelperState {
+        if (!phone.wifi()) return HelperState.Held(Hold.NoWifi)
+        if (network != null && phone.network() == network) files.update { it.copy(known = it.known - network) }
+        return HelperState.Held(Hold.UnknownNetwork)
+    }
+
+    /**
+     * One visit at `adbd` with the Companion's own key: Wireless debugging is on for it, and is put
+     * back as it was found. Claimed as the Companion's own from the first write to the last. The only
+     * place that writes the setting; [run] is [returnsEnded] of whoever asks. [sawOn]: the setting
+     * when the caller decided to come; on then and off now is somebody's switching, and stays.
+     */
+    private inner class Visit(private val run: Int, private val skips: Set<Hold>, private val sawOn: Boolean) {
         private val found = phone.wifiDebugging()
+        private val foundOn = phone.network()
+        /** The value we last wrote; null while we wrote nothing. */
+        private var wrote: Boolean? = null
+        /** A set-up took over: from then on nothing is written. */
+        private var released = false
         /** A helper runs that Wireless debugging going off would end without USB debugging. */
         var helperRuns = false
         /** The quit word was taken: that helper writes the setting itself. */
         var handedOver = false
 
-        fun on(): Boolean {
-            if (phone.wifiDebugging()) return true
-            own.turnedOn()
-            return write(true)
+        private val over get() = released || run != returnsEnded
+
+        fun on(): Switched = synchronized(writing) {
+            when {
+                phone.wifiDebugging() -> Switched.On
+                sawOn -> Switched.Held
+                else -> raise()
+            }
         }
 
-        fun write(on: Boolean): Boolean {
+        /** Every write of 1, but for [putBack]: of what we ourselves switched off. Under [writing]. */
+        private fun raise(): Switched {
+            if (over || against(skips) != null) return Switched.Held
+            own.turnedOn()
+            return if (write(true)) Switched.On else Switched.Refused
+        }
+
+        /** Off and on again, for an `adbd` that does not run although the setting reads on; null when not tried. */
+        fun offAndOn(): Switched? {
+            synchronized(writing) {
+                // Off by now means somebody switched it off: that stays, and stays theirs.
+                if (over || !phone.wifiDebugging() || against(skips) != null) return null
+                own.turnedOn()
+                if (!write(false)) return null
+            }
+            // Not held in between: whoever ends this visit comes in here.
+            return synchronized(writing) {
+                if (over) {
+                    Switched.Held
+                } else {
+                    raise().also { if (it == Switched.Refused) wrote = null } // not to be put back
+                }
+            }
+        }
+
+        private fun write(on: Boolean): Boolean {
+            // A write that changes nothing has no change to call ours.
+            if (phone.wifiDebugging() == on) return true
             watch.ours(on, clock())
-            return phone.setWifiDebugging(on)
+            val stuck = phone.setWifiDebugging(on)
+            if (stuck) wrote = on else watch.forget()
+            return stuck
+        }
+
+        private fun putBack() {
+            val ours = wrote ?: return
+            if (ours == found) return
+            // Our own off of a setting that was on: back only where it was on.
+            if (found && (!phone.rightHeld() || phone.network() != foundOn)) return
+            write(found)
+        }
+
+        fun release(restore: Boolean) {
+            synchronized(writing) {
+                if (!released && restore) putBack()
+                released = true
+            }
         }
 
         fun end() {
-            if (!found && !handedOver && phone.wifiDebugging() && (!helperRuns || phone.usbDebugging())) write(false)
+            synchronized(writing) {
+                val keep = !found && helperRuns && !phone.usbDebugging()
+                if (!released && !handedOver && !keep) putBack()
+            }
         }
     }
 
-    private fun <T> visit(block: (Visit) -> T): T = own.during(clock) {
-        val visit = Visit()
+    private fun <T> visit(run: Int, skips: Set<Hold>, sawOn: Boolean, block: (Visit) -> T): T = own.during(clock) {
+        val visit = Visit(run, skips, sawOn)
+        visiting = visit
         try {
             block(visit)
         } finally {
             visit.end()
+            visiting = null
         }
     }
 
@@ -516,71 +644,90 @@ class HelperSetup(
             if (returning || current.value is HelperState.Working || current.value == HelperState.WaitingForCode) return false
             if (!asked && (settingUp || watch.pending)) return false
             returning = true
-            run = turnedOff
+            run = returnsEnded
         }
         return try {
-            synchronized(work) { run == turnedOff && back(run, asked) }
+            synchronized(work) { run == returnsEnded && back(run, asked) }
         } catch (e: AdbException) {
             if (e is AdbException.NotPaired) {
                 files.update { it.copy(keyRefused = true) }
-                finish(run, HelperState.Held(Hold.SetUpAgain))
+                finishReturn(run, HelperState.Held(Hold.SetUpAgain))
             } else {
-                finish(run, HelperState.Failed(reason(e), returning = true))
+                finishReturn(run, HelperState.Failed(reason(e), returning = true))
             }
             false
         } catch (e: Exception) {
             log("return failed: ${e.javaClass.simpleName}")
-            finish(run, HelperState.Failed(Reason.Io, returning = true))
+            finishReturn(run, HelperState.Failed(Reason.Io, returning = true))
             false
         } finally {
             synchronized(lock) { returning = false }
         }
     }
 
-    private fun back(run: Int, asked: Boolean): Boolean {
-        val record = load() ?: return false
-        if (record.port == null || record.token == null) return false
-        // The tap takes back what an earlier switching off said; unattended nothing does.
-        if (asked) files.update { it.copy(userTurnedOff = false) }
-        if (answers(record)) return finish(run, HelperState.Ready)
-        val facts = facts(if (asked) record.copy(userTurnedOff = false) else record)
-        val hold = Hold.entries.firstOrNull { holds(it, facts) && !(asked && it in ASKED_SKIPS) }
-        val key = files.existingKey()
-        if (hold != null || key == null) {
-            finish(run, HelperState.Held(hold ?: Hold.SetUpAgain))
-            return false
-        }
-        if (!finish(run, HelperState.Working(Step.Returning))) return false
-        val end = visit { visit -> reach(run, visit, key) }
-        // Said after the setting is back.
-        return finish(run, end ?: return false) && end == HelperState.Ready
+    /** [finish] for a return. */
+    private fun finishReturn(run: Int, new: HelperState): Boolean = synchronized(lock) {
+        (run == returnsEnded).also { if (it) set(new) }
     }
 
-    /** The state the return ends in; null when a Turn off or a new set-up came in between. */
-    private fun reach(run: Int, visit: Visit, key: ByteArray): HelperState? {
-        val over = { run != turnedOff }
+    private fun back(run: Int, asked: Boolean): Boolean {
+        val switches = switchedOff
+        val before = load() ?: return false
+        if (before.port == null || before.token == null) return false
+        fun ready(): Boolean = finishReturn(run, HelperState.Ready).also {
+            // Only a tap that got there takes back an earlier switching off.
+            if (it && asked) files.update { record -> record.copy(userTurnedOff = false) }
+        }
+        if (answers(before)) return ready()
+        if (run != returnsEnded) return false
+        // The Ping can take long: the switch or the user's hand may have changed meanwhile.
+        val record = load() ?: return false
+        val skips = if (asked) ASKED_SKIPS else emptySet()
+        val facts = facts(record)
+        val hold = Hold.entries.firstOrNull { it !in skips && holds(it, facts) }
+        val key = files.existingKey()
+        if (hold != null || key == null) {
+            finishReturn(run, HelperState.Held(hold ?: Hold.SetUpAgain))
+            return false
+        }
+        if (!finishReturn(run, HelperState.Working(Step.Returning))) return false
+        val over = { run != returnsEnded || !asked && switches != switchedOff }
+        val end = visit(run, skips, facts.wifiDebugging) { visit -> reach(run, skips, over, visit, key) }
+        // Said after the setting is back. Without an end and not superseded, the switch ended it.
+        if (end == HelperState.Ready) return ready()
+        finishReturn(run, end ?: HelperState.Held(Hold.SwitchedOff))
+        return false
+    }
+
+    /** The state the return ends in; null when it was ended. */
+    private fun reach(run: Int, skips: Set<Hold>, over: () -> Boolean, visit: Visit, key: ByteArray): HelperState? {
         fun failed(reason: Reason) = HelperState.Failed(reason, returning = true)
+        fun held() = if (over()) null else HelperState.Held(against(skips) ?: Hold.UserTurnedOff)
         if (over()) return null
         val network = phone.network()
-        if (!visit.on()) {
-            // Android refused this network: it asks once, and never again here.
-            if (phone.network() != network || network == null) return HelperState.Held(Hold.NoWifi)
-            files.update { it.copy(known = it.known - network) }
-            return HelperState.Held(Hold.UnknownNetwork)
+        when (visit.on()) {
+            Switched.Refused -> return refused(network)
+            Switched.Held -> return held()
+            Switched.On -> Unit
         }
         if (over()) return null
         var port = phone.connectPort(over)
-        // Off by now means somebody switched it off meanwhile: that stays.
-        if (port == null && !over() && !toggled && phone.rightHeld() && phone.wifiDebugging()) {
-            toggled = true
-            visit.write(false)
-            visit.write(true)
-            port = phone.connectPort(over)
+        if (port == null && !over() && !toggled && phone.rightHeld()) {
+            val again = visit.offAndOn()
+            if (again != null) {
+                toggled = true
+                when (again) {
+                    Switched.Refused -> return refused(network)
+                    Switched.Held -> return held()
+                    Switched.On -> port = phone.connectPort(over)
+                }
+            }
         }
         if (over()) return null
         startStored(port ?: return failed(Reason.NoConnectPort), key, START_LIMIT_MS)
+        // Ended during the start: the setting goes back, and the stored helper is for who ended it.
+        if (run != returnsEnded) return null
         visit.helperRuns = true
-        if (over()) return null
         val record = load() ?: return null
         if (!answers(record)) {
             visit.helperRuns = false
@@ -599,13 +746,14 @@ class HelperSetup(
         val run: Int
         synchronized(lock) {
             if (returning || current.value is HelperState.Working || settingUp || watch.pending) return
-            run = turnedOff
+            run = returnsEnded
         }
         synchronized(work) {
             val record = load() ?: return
             val now = wall()
-            if (run != turnedOff || now - record.keyUsedAtMs < REFRESH_MS) return
-            if (refreshTriedAt?.let { now - it < REFRESH_MS } == true) return
+            // A last use in the future is a wrong clock: due.
+            if (run != returnsEnded || now - record.keyUsedAtMs in 0 until REFRESH_MS) return
+            if (refreshTriedAt?.let { clock() - it < REFRESH_MS } == true) return
             val facts = facts(record)
             val may = if (facts.wifiDebugging) {
                 facts.record && facts.wifi && facts.developerOptions && !facts.pairedKeyRefused
@@ -614,28 +762,37 @@ class HelperSetup(
             }
             val key = files.existingKey()
             if (!may || key == null) return
-            refreshTriedAt = now
+            refreshTriedAt = clock()
             try {
-                visit { visit ->
+                visit(run, emptySet(), facts.wifiDebugging) { visit ->
                     visit.helperRuns = current.value == HelperState.Ready
                     val network = phone.network()
-                    if (!visit.on()) return@visit
-                    phone.refreshKey(phone.connectPort { run != turnedOff } ?: return@visit, key)
-                    files.update { it.copy(keyUsedAtMs = now, known = it.known.withNewest(network)) }
+                    when (visit.on()) {
+                        Switched.Refused -> refused(network)
+                        Switched.Held -> Unit
+                        Switched.On -> {
+                            val port = phone.connectPort { run != returnsEnded }
+                            if (port != null && run == returnsEnded) {
+                                phone.refreshKey(port, key)
+                                files.update { it.copy(keyUsedAtMs = now, known = it.known.withNewest(network)) }
+                            }
+                        }
+                    }
                 }
             } catch (e: AdbException.NotPaired) {
                 files.update { it.copy(keyRefused = true) }
-                if (current.value != HelperState.Ready) finish(run, HelperState.Held(Hold.SetUpAgain))
+                if (current.value != HelperState.Ready) finishReturn(run, HelperState.Held(Hold.SetUpAgain))
             } catch (e: Exception) {
                 log("key use failed: ${e.javaClass.simpleName}")
             }
         }
     }
 
-    /** From the observer of the Wireless debugging setting; [judge] follows [VERDICT_MS] later. */
-    fun wifiDebuggingChanged() {
-        if (runs) watch.changed(phone.wifiDebugging(), phone.network(), clock())
-    }
+    /**
+     * From the observer of the Wireless debugging setting; [judge] follows [VERDICT_MS] later.
+     * False for the Companion's own write.
+     */
+    fun wifiDebuggingChanged(): Boolean = runs && watch.changed(phone.wifiDebugging(), phone.network(), clock())
 
     fun wifiLost() = watch.lost()
 
@@ -655,11 +812,24 @@ class HelperSetup(
         }
     }
 
-    /** The switch **Start by itself**; null while no helper was started, so there is nothing to switch. */
+    /** The switch **Start by itself** as stored; null while no helper was started. */
     fun startByItself(): Boolean? = load()?.takeIf { it.port != null }?.startByItself
 
-    fun setStartByItself(on: Boolean) {
-        if (enabled) files.update { it.copy(startByItself = on) }
+    /** What the page shows of it: nothing while nobody listens to it. */
+    fun startSwitch(): Boolean? = startByItself().takeIf { listening }
+
+    /** The number of a tap on the switch, taken on the thread of the taps. */
+    fun tapped(): Long = taps.incrementAndGet()
+
+    /** [tap]: an older tap that is stored late changes nothing. */
+    fun setStartByItself(on: Boolean, tap: Long = tapped()) {
+        if (!enabled) return
+        synchronized(taps) {
+            if (tap < lastTap) return
+            lastTap = tap
+            files.update { it.copy(startByItself = on) }
+            if (!on) switchedOff++
+        }
     }
 
     fun turnOff() {
@@ -667,6 +837,7 @@ class HelperSetup(
         synchronized(lock) {
             if (current.value == HelperState.Working(Step.TurningOff)) return
             turnedOff++
+            returnsEnded++
             byHandAt = null
             // Said at once; what follows may have to wait for a running set-up.
             set(HelperState.Working(Step.TurningOff))
@@ -686,21 +857,33 @@ class HelperSetup(
     private fun quit(): HelperState {
         val end = clock() + TURN_OFF_MS
         val record = load()
-        // Only a helper takes the right back and writes Wireless Debugging.
-        val word = if (record?.wifiWasOn == true) HelperWord.QuitWifiOn else HelperWord.QuitWifiOff
-        var done = record?.port != null && record.token != null && phone.ask(record.port, record.token, word) == DONE
+        // Only a helper takes the right back and writes Wireless Debugging. It is not switched on
+        // where the user has switched it off since the set-up.
+        val on = record?.wifiWasOn == true && !record.userTurnedOff && !watch.pending
+        val word = if (on) HelperWord.QuitWifiOn else HelperWord.QuitWifiOff
+        var done = record?.port != null && record.token != null && askToQuit(record.port, record.token, word)
         // No answer from the stored one, or a start that was never confirmed: a new helper ends the
         // older ones, and takes the quit word.
         val used = record != null && (record.port != null || record.keyUsedAtMs != 0L)
         if (!done && used) done = runCatching { startAndQuit(record!!, word, end) }.getOrDefault(false)
-        if (!done && record?.port == null) done = !phone.rightHeld()
+        // Without a start there is nothing but the right to look for.
+        if (!done && !used) done = !phone.rightHeld()
         files.clear()
+        val leftOn = record != null && !record.wifiWasOn && phone.wifiDebugging()
         return when {
-            !done -> HelperState.Failed(Reason.NotTurnedOff)
+            !done -> HelperState.Failed(if (leftOn) Reason.NotTurnedOffStillOn else Reason.NotTurnedOff)
             // No helper ever ran, so nothing may write the setting the user turned on.
-            record != null && !used && !record.wifiWasOn && phone.wifiDebugging() -> HelperState.LeftOn
+            leftOn && !used -> HelperState.LeftOn
             else -> HelperState.Off
         }
+    }
+
+    /** The helper writes the setting after its answer: that write is ours too. */
+    private fun askToQuit(port: Int, token: ByteArray, word: HelperWord): Boolean {
+        val on = word == HelperWord.QuitWifiOn
+        val changes = phone.wifiDebugging() != on
+        if (changes) watch.ours(on, clock())
+        return (phone.ask(port, token, word) == DONE).also { if (!it && changes) watch.forget() }
     }
 
     /** By the rules of a return the user asked for, within [TURN_OFF_MS]. */
@@ -708,14 +891,18 @@ class HelperSetup(
         val facts = facts(record).copy(record = true)
         if (Hold.entries.any { holds(it, facts) && it !in ASKED_SKIPS }) return false
         val key = files.existingKey() ?: return false
-        return visit { visit ->
-            if (!visit.on()) return@visit false
-            val port = phone.connectPort { clock() >= end - SEARCH_END_MS } ?: return@visit false
+        return visit(returnsEnded, TURN_OFF_SKIPS, facts.wifiDebugging) { visit ->
+            if (visit.on() != Switched.On) return@visit false
+            val late = { clock() >= end - SEARCH_END_MS }
+            var port = phone.connectPort(late)
+            if (port == null && !late() && phone.rightHeld() && visit.offAndOn() == Switched.On) {
+                port = phone.connectPort(late)
+            }
             val limit = minOf(START_LIMIT_MS, end - clock() - QUIT_MS)
-            if (limit < LEAST_START_MS) return@visit false
+            if (port == null || limit < LEAST_START_MS) return@visit false
             val token = randomBytes()
             val helper = phone.start(port, key, token.toHex(), limit)
-            (phone.ask(helper, token, word) == DONE).also { visit.handedOver = it }
+            askToQuit(helper, token, word).also { visit.handedOver = it }
         }
     }
 

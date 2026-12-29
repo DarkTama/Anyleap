@@ -54,7 +54,7 @@ class PairingNotice(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setOnlyAlertOnce(true)
         val waits = state == HelperState.WaitingForCode ||
-            state is HelperState.Failed && state.reason != Reason.NotTurnedOff
+            state is HelperState.Failed && state.reason != Reason.NotTurnedOff && state.reason != Reason.NotTurnedOffStillOn
         if (waits) notice.addAction(codeAction())
         return notice.build()
     }

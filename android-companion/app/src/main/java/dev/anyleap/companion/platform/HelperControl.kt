@@ -20,6 +20,7 @@ import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.OwnAdb
 import dev.anyleap.companion.data.Wake
 import dev.anyleap.companion.data.adbPublicKeyOf
+import dev.anyleap.companion.data.isOwnWifi
 import dev.anyleap.companion.data.networkId
 import dev.anyleap.companion.data.newAdbKey
 import dev.anyleap.companion.data.portInUse
@@ -94,9 +95,9 @@ class HelperControl(private val context: Context) : HelperPhone {
         wakes.trySend(Wake.Tap)
     }
 
-    /** The switch **Start by itself**. Blocks. */
-    fun setStartByItself(on: Boolean) {
-        setup.setStartByItself(on)
+    /** The switch **Start by itself**, [tap] from [HelperSetup.tapped]. Blocks. */
+    fun setStartByItself(on: Boolean, tap: Long) {
+        setup.setStartByItself(on, tap)
         wakes.trySend(Wake.Switch)
     }
 
@@ -124,7 +125,11 @@ class HelperControl(private val context: Context) : HelperPhone {
     /** The LAN, also with another network as the default one. */
     @Suppress("DEPRECATION")
     private fun wifiNetwork(): Network? = connectivity.allNetworks.firstOrNull {
-        connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val can = connectivity.getNetworkCapabilities(it) ?: return@firstOrNull false
+        isOwnWifi(
+            can.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+            can.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+        )
     }
 
     override fun wifi() = wifiNetwork() != null

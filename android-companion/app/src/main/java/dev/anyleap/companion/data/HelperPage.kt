@@ -60,6 +60,7 @@ private fun stateOf(state: HelperState, leftover: Boolean, canNotify: Boolean): 
         }
         HelperState.WaitingForCode -> HelperPage(text, HelperAction.DeveloperOptions, HelperAction.TurnOff)
         HelperState.Ready -> HelperPage(text, HelperAction.TurnOff)
+        HelperState.Stopped -> HelperPage(text, HelperAction.StartNow, HelperAction.TurnOff)
         HelperState.LeftOn -> HelperPage(text, HelperAction.OpenSettings, HelperAction.SetUp)
         is HelperState.Held -> HelperPage(
             text,
@@ -78,7 +79,7 @@ private fun stateOf(state: HelperState, leftover: Boolean, canNotify: Boolean): 
         } else when (state.reason) {
             Reason.NotifyBlocked ->
                 HelperPage(text, if (canNotify) HelperAction.SetUp else HelperAction.AllowNotifications, turnOff)
-            Reason.NotTurnedOff -> HelperPage(text, HelperAction.SetUpAgain, HelperAction.TurnOff)
+            Reason.NotTurnedOff, Reason.NotTurnedOffStillOn -> HelperPage(text, HelperAction.SetUpAgain, HelperAction.TurnOff)
             else -> HelperPage(text, HelperAction.TryAgain, HelperAction.TurnOff)
         }
     }

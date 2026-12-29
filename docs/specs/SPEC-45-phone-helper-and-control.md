@@ -195,8 +195,12 @@ Built behind the same flag: the return after a restart of the phone, a change of
 
 Settled while building:
 - Unattended, nothing is tried while a set-up by hand is under way (10 minutes after the user's last step), or while a change of the Wireless Debugging setting is not judged yet.
-- A set-up begun during a return ends that return.
-- Off and on is only tried while the setting still reads on: switched off meanwhile, it stays off.
+- Wireless Debugging is written to 1 only when the facts read anew at that moment allow it; **Start now** skips the switch, the earlier switching off and the unknown network. The one other write of 1 puts back a setting the Companion itself had just switched off, on the same network and with the right.
+- A set-up begun during a return or the daily use of the key ends it: the setting is put back at the tap, and a helper already started is left for the set-up, whose own start ends it.
+- **Start by itself** switched off ends an unattended return, not one asked for.
+- Off and on is only tried while the setting still reads on, also by **Turn off**: switched off meanwhile, it stays off.
+- **Turn off** does not switch Wireless Debugging on after the user switched it off.
+- A VPN is not counted as the Wi-Fi network.
 - A held state is looked at again on the next change, and once a day.
 
 **Not tried:** any emulator or phone. In particular not: that the app's own write of the setting takes effect and is read back after 1.5 s, what Android writes and when on a network that is not allowed, whether the router, address range and domain tell networks apart, the order of the callbacks when Wi-Fi drops, the return after a restart or an update, and `adbd` accepting the daily connection.
@@ -205,6 +209,8 @@ Settled while building:
 - It runs while the link service runs, so with at least one paired PC.
 - Switching Wireless Debugging off while the Companion's process is not running is not seen.
 - Switching it off within 10 s of the Companion's own switching on counts as the network's refusal: the network is forgotten, and **Start now** is needed there.
+- A set-up begun during a start and then given up without a code can leave that helper running where USB debugging keeps `adbd` alive.
+- A switching off that Android has not reported yet when a visit writes is not seen.
 - Two networks with the same router address, range and domain are one. After a refusal on one of them, neither is used without a tap until it has worked there again.
 - **Turn off** plans for 25 s. A helper that accepts a connection and then says nothing can add up to 13 s for its answer.
 - **Start now** tapped while a return is already running does nothing further.

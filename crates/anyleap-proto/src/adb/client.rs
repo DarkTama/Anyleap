@@ -361,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn exported_refresh_starts_nothing() {
+        let (port, seen) = adbd(Adbd {
+            paired: true,
+            helper: Some("ready 40123\n"),
+        });
+        let (cert, key) = client_identity();
+        let check = Box::new(Check(seen.clone()));
+        assert_eq!(adb_refresh_key(port, cert, key, check), Ok(()));
+        assert_eq!(seen.lock().unwrap().services.len(), 2);
+    }
+
+    #[test]
     fn refreshing_a_key_that_is_not_accepted_or_not_shell_is_said() {
         for (paired, error) in [(false, AdbError::NotPaired), (true, AdbError::NotShell)] {
             let (port, seen) = adbd(Adbd {
