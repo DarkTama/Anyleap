@@ -69,9 +69,11 @@ class CameraControl(
                     Log.i(CAMERA_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
-                is SessionEffect.Stream -> encoder?.takeReadEnd()?.let {
-                    Log.i(CAMERA_TAG, "stream begins")
-                    port().answerFile(effect.request, it, null, "video/h264")
+                is SessionEffect.Stream -> encoder?.let { source ->
+                    source.takeReadEnd()?.let {
+                        Log.i(CAMERA_TAG, "stream begins")
+                        port().answerFile(effect.request, it, null, source.mime)
+                    }
                 }
                 is SessionEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
                 SessionEffect.CancelAsk -> notices.cancelAsk()

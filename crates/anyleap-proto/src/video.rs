@@ -56,7 +56,7 @@ pub struct ScreenWant {
     pub bit_rate: u32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct CameraWire {
@@ -65,6 +65,14 @@ pub struct CameraWire {
     pub sizes: Vec<String>,
     pub fps: Vec<u32>,
     pub torch: bool,
+    /// The zoom ratio, below 1, at which this entry opens its camera; absent for the camera
+    /// as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// Sizes this camera records at 60 frames a second in a high-speed session, which `fps`
+    /// does not name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_speed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +137,10 @@ pub fn cap_cameras(mut list: Vec<CameraWire>) -> Vec<CameraWire> {
         cut(&mut c.facing, MAX_WORD);
         c.sizes.retain(|s| s.len() <= MAX_WORD);
         c.sizes.truncate(MAX_SIZES);
+        c.high_speed.retain(|s| s.len() <= MAX_WORD);
+        c.high_speed.truncate(MAX_SIZES);
         c.fps.truncate(MAX_RATES);
+        c.zoom = c.zoom.filter(|&z| z > 0.0 && z < 1.0);
     }
     list
 }
@@ -245,6 +256,16 @@ pub enum VideoEnd {
 /// How long the end of a stream may take to reach the PC.
 const END_WAIT: Duration = Duration::from_secs(5);
 
+/// The mime of the answer: what the app said when it names a lowered frame rate (SPEC-42),
+/// otherwise the plain one.
+fn answer_mime(said: &str) -> String {
+    let lowered = said
+        .strip_prefix("video/h264;fps=")
+        .and_then(|rate| rate.parse::<u32>().ok())
+        .is_some_and(|rate| (1..60).contains(&rate));
+    if lowered { said } else { "video/h264" }.into()
+}
+
 /// Phone side: answers `FromPc::Camera` or `FromPc::Screen` with the packets of `body` until it ends or the PC
 /// gives up. `body` is dropped on return, which is how its writer learns of it.
 ///
@@ -256,6 +277,7 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
     mut send: SendStream,
     mut recv: RecvStream,
     mut body: R,
+    mime: &str,
 ) -> VideoEnd {
     // Above files and lists (-1), level with the control stream.
     let _ = send.set_priority(0);
@@ -289,7 +311,7 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
         let writer = async {
             let answer = TransferAnswer::Bytes {
                 size: None,
-                mime: "video/h264".into(),
+                mime: answer_mime(mime),
             };
             write_frame(&mut send, &answer).await?;
             while let Some(p) = queued.recv().await {
@@ -417,7 +439,7 @@ pub(crate) mod tests {
         let (s, mut r) = p.server.accept_bi().await.unwrap();
         read_head::<String>(&mut r).await.unwrap();
         let (pipe, body) = tokio::io::duplex(64 * 1024);
-        let phone = tokio::spawn(serve_video(s, r, body));
+        let phone = tokio::spawn(serve_video(s, r, body, "video/h264"));
         assert_eq!(
             read_answer(&mut recv).await,
             Some(TransferAnswer::Bytes {
@@ -685,6 +707,83 @@ pub(crate) mod tests {
             sizes: vec!["1280x720".into()],
             fps: vec![30],
             torch: true,
+            zoom: None,
+            high_speed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn high_speed_sizes_are_optional_both_ways_and_capped() {
+        let plain = serde_json::to_string(&camera("0")).unwrap();
+        assert!(!plain.contains("highSpeed"));
+        assert_eq!(
+            serde_json::from_str::<CameraWire>(&plain).unwrap(),
+            camera("0")
+        );
+
+        let mut fast = camera("0");
+        fast.high_speed = vec!["1280x720".into()];
+        let json = serde_json::to_string(&fast).unwrap();
+        assert!(json.contains(r#""highSpeed":["1280x720"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<CameraWire>(&json).unwrap(), fast);
+
+        fast.high_speed = vec!["1280x720".into(); 65];
+        fast.high_speed.insert(0, "s".repeat(17));
+        assert_eq!(cap_cameras(vec![fast])[0].high_speed, vec!["1280x720"; 64]);
+    }
+
+    #[test]
+    fn zoom_on_a_camera_is_optional_both_ways_and_capped_below_one() {
+        let old_json = r#"{"id":"0","facing":"back","sizes":["1280x720"],"fps":[30],"torch":true}"#;
+        let from_old: CameraWire = serde_json::from_str(old_json).unwrap();
+        assert_eq!(from_old, camera("0"));
+        assert!(!serde_json::to_string(&from_old).unwrap().contains("zoom"));
+
+        let mut wide = camera("0@0.6");
+        wide.zoom = Some(0.6);
+        let json = serde_json::to_string(&wide).unwrap();
+        assert!(json.contains(r#""zoom":0.6"#), "{json}");
+        assert_eq!(serde_json::from_str::<CameraWire>(&json).unwrap(), wide);
+
+        // An older PC reads the synthetic id without knowing `zoom` and sends it back as it is.
+        #[derive(Deserialize)]
+        struct OldCameraWire {
+            id: String,
+            facing: String,
+            sizes: Vec<String>,
+            fps: Vec<u32>,
+            torch: bool,
+        }
+        // The high-speed sizes are unknown to it too.
+        let fast = json.replace(r#""zoom":0.6"#, r#""zoom":0.6,"highSpeed":["1280x720"]"#);
+        assert!(serde_json::from_str::<OldCameraWire>(&fast).is_ok());
+        let seen_by_old: OldCameraWire = serde_json::from_str(&json).unwrap();
+        assert_eq!(seen_by_old.id, "0@0.6");
+        assert_eq!(seen_by_old.facing, "back");
+        assert_eq!(seen_by_old.sizes, ["1280x720"]);
+        assert_eq!(seen_by_old.fps, [30]);
+        assert!(seen_by_old.torch);
+        assert!(checked(|w| w.camera_id = Some(seen_by_old.id)).is_some());
+
+        for bad in [0.0, -0.5, 1.0, 1.5, f32::NAN, f32::INFINITY] {
+            let mut c = camera("0");
+            c.zoom = Some(bad);
+            assert_eq!(cap_cameras(vec![c])[0].zoom, None, "{bad}");
+        }
+        assert_eq!(cap_cameras(vec![wide])[0].zoom, Some(0.6));
+    }
+
+    #[test]
+    fn only_a_lowered_frame_rate_changes_the_answer() {
+        assert_eq!(answer_mime("video/h264;fps=30"), "video/h264;fps=30");
+        for said in [
+            "video/h264",
+            "video/h264;fps=60",
+            "video/h264;fps=0",
+            "video/h264;fps=x",
+            "text/plain",
+        ] {
+            assert_eq!(answer_mime(said), "video/h264", "{said}");
         }
     }
 

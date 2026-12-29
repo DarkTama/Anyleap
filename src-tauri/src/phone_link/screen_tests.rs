@@ -427,7 +427,7 @@ async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
     let screens = Screens::default();
     let (mut rx, send, recv) = started(&screens, &rig, &phone).await;
     let (mut pipe, body) = tokio::io::duplex(64 * 1024);
-    let serving = tokio::spawn(serve_video(send, recv, body));
+    let serving = tokio::spawn(serve_video(send, recv, body, "video/h264"));
     assert_eq!(next(&mut rx).await, state("live"));
     let start = Instant::now();
     record(&mut pipe, start, 0..25).await;

@@ -165,6 +165,15 @@ pub struct VideoStream {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
     pub permit: OwnedSemaphorePermit,
+    /// Set when the phone records slower than it was asked to.
+    pub lowered_fps: Option<u32>,
+}
+
+/// The phone names the rate in its answer (`video/h264;fps=30`) when its camera refused the
+/// high-speed session (SPEC-42).
+fn lowered_rate(mime: &str) -> Option<u32> {
+    let rate = mime.split_once(";fps=")?.1.parse().ok()?;
+    (1..60).contains(&rate).then_some(rate)
 }
 
 /// Why the phone's camera or screen did not start. `message` speaks of the camera.
@@ -385,7 +394,12 @@ impl LinkServer {
             return Err(VideoRefusal::NobodyTapped);
         };
         match answer {
-            Some(TransferAnswer::Bytes { .. }) => Ok(VideoStream { send, recv, permit }),
+            Some(TransferAnswer::Bytes { mime, .. }) => Ok(VideoStream {
+                send,
+                recv,
+                permit,
+                lowered_fps: lowered_rate(&mime),
+            }),
             Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
             None if !self.is_live(device_id) => Err(VideoRefusal::Offline),

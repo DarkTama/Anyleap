@@ -1313,8 +1313,8 @@ impl Dialer {
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             // The app's pipe: framed pictures until the camera or the screen stops.
-            Some(Reply::File { file, .. }) if video => {
-                video::serve_video(send, recv, file).await;
+            Some(Reply::File { file, mime, .. }) if video => {
+                video::serve_video(send, recv, file, &mime).await;
             }
             Some(Reply::Sound { player }) if sound => {
                 serve_sound(send, recv, player).await;
@@ -3478,6 +3478,31 @@ mod tests {
     }
 
     #[test]
+    fn a_lowered_frame_rate_of_the_app_reaches_the_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, crate::video::tests::want()));
+        let (request, _) = pc_request(&asked);
+        let from = scratch("camera-30.bin");
+        std::fs::write(&from, crate::video::tests::frame(false, true, 0, b"key")).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264;fps=30".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264;fps=30".into()
+                })
+            );
+        });
+        link.shutdown();
+    }
+
+    #[test]
     fn a_camera_wish_over_the_limits_fails_without_asking_the_app() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
@@ -3589,6 +3614,8 @@ mod tests {
             sizes: vec!["1280x720".into()],
             fps: vec![30],
             torch: true,
+            zoom: None,
+            high_speed: Vec::new(),
         };
         link.answer_cameras(request, vec![camera.clone(); 20]);
         let (answer, bytes) = rt.block_on(async {
