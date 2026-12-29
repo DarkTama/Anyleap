@@ -389,6 +389,8 @@ struct CpuBaseline {
     total_jiffies: u64,
     total_idle: u64,
     by_pid: HashMap<u32, u64>,
+    /// The pids of that reading's `ps`: one that is not in them has started since.
+    ran: HashSet<u32>,
 }
 
 /// Per-session cached slow metrics (memory, battery, thermal) reused between 15 s refreshes.
@@ -430,10 +432,13 @@ pub(crate) fn parse_proc_stat_total_and_idle(text: &str) -> Option<(u64, u64)> {
 impl LoadSamplerState {
     /// Updates the session's CPU baseline and returns `(total_cpu_pct, per_pid_cpu_pct)`.
     /// The first sample returns `None` for every figure because two readings are required.
+    /// A process that was not running at the last one counts from 0; one that could not be
+    /// read this time is not in the answer.
     pub fn sample_cpu(
         &mut self,
         session_id: &str,
         total_and_idle: Option<(u64, u64)>,
+        running: HashSet<u32>,
         pid_jiffies: HashMap<u32, u64>,
     ) -> (Option<f64>, HashMap<u32, Option<f64>>) {
         let Some((total, idle)) = total_and_idle else {
@@ -445,6 +450,7 @@ impl LoadSamplerState {
                 total_jiffies: total,
                 total_idle: idle,
                 by_pid: pid_jiffies.clone(),
+                ran: running,
             },
         );
         let Some(prev) = prev else {
@@ -461,11 +467,14 @@ impl LoadSamplerState {
 
         let mut out = HashMap::with_capacity(pid_jiffies.len());
         for (pid, cur) in pid_jiffies {
-            let pct = prev.by_pid.get(&pid).and_then(|&old| {
-                if cur < old {
-                    return None;
-                }
-                let delta = cur - old;
+            // An empty list is an unread one: nothing is new against it.
+            let old = prev
+                .by_pid
+                .get(&pid)
+                .copied()
+                .or_else(|| (!prev.ran.is_empty() && !prev.ran.contains(&pid)).then_some(0));
+            let pct = old.and_then(|old| {
+                let delta = cur.checked_sub(old)?;
                 Some(((delta as f64) / (total_delta as f64) * 100.0).clamp(0.0, 100.0))
             });
             out.insert(pid, pct);
@@ -538,10 +547,11 @@ pub(crate) fn group_cpu_percent(
     if pids.is_empty() {
         return Some(0.0);
     }
+    // A pid without an entry ended or could not be read, and only it is missing. With none
+    // read at all, or one without an earlier reading, the app's figure is unknown.
     sum_all_known(
-        pids.iter()
-            .map(|pid| per_pid_cpu.get(pid).copied().flatten()),
-        Some(0.0),
+        pids.iter().filter_map(|pid| per_pid_cpu.get(pid).copied()),
+        None,
     )
 }
 
@@ -674,12 +684,13 @@ pub(crate) fn build_load_sample(
 }
 
 async fn read_pid_jiffies(app: &AppHandle, serial: &str, pids: &[u32]) -> HashMap<u32, u64> {
-    if pids.is_empty() {
+    // Past the limit every figure is unknown, never a part of it.
+    if pids.is_empty() || pids.len() > MAX_STAT_PIDS {
         return HashMap::new();
     }
     // One `cat` for all: one per process took the phone about 17 ms each.
     let mut script = String::from("cat");
-    for pid in pids.iter().take(MAX_STAT_PIDS) {
+    for pid in pids {
         script.push_str(&format!(" /proc/{pid}/stat"));
     }
     script.push_str(" 2>/dev/null");
@@ -837,7 +848,8 @@ pub(crate) async fn read_load_sample(
         let mut st = sampler_state()
             .lock()
             .map_err(|_| FlexError::Unavailable("Load state unavailable.".into()))?;
-        st.sample_cpu(session_id, total_and_idle, pid_jiffies)
+        let running = procs.iter().map(|p| p.pid).collect();
+        st.sample_cpu(session_id, total_and_idle, running, pid_jiffies)
     };
 
     // 3. Slow probe (15 s): combine meminfo, battery, current, and thermal into one
@@ -1101,18 +1113,76 @@ shell     2000  6200 app_process
         assert_eq!(p2, Some((2000, 1600)));
 
         // First sample has no baseline -> None, never 0.
-        let first = sampler.sample_cpu("s1", p1, HashMap::from([(10, 50)]));
+        let first = sampler.sample_cpu("s1", p1, HashSet::from([10]), HashMap::from([(10, 50)]));
         assert_eq!(first.0, None);
         assert!(first.1.is_empty());
 
         // Second sample: delta total = 1000, busy = 200 (20%), pid 10 delta = 100 (10%).
-        let second = sampler.sample_cpu("s1", p2, HashMap::from([(10, 150)]));
+        let second = sampler.sample_cpu("s1", p2, HashSet::from([10]), HashMap::from([(10, 150)]));
         assert_eq!(second.0, Some(20.0));
         assert_eq!(second.1.get(&10).copied().flatten(), Some(10.0));
 
         // After an in-place restart, new session id starts fresh with None.
-        let restarted = sampler.sample_cpu("s2", p2, HashMap::from([(10, 150)]));
+        let restarted =
+            sampler.sample_cpu("s2", p2, HashSet::from([10]), HashMap::from([(10, 150)]));
         assert_eq!(restarted.0, None);
+    }
+
+    // Shared with the Companion's `FlexLoadTest`: a process starts between two readings and
+    // another ends.
+    const PS_FIRST: &str = "USER UID PID NAME\n\
+        u0_a332 10332 4100 com.example.browser\n\
+        u0_a332 10332 4120 com.example.browser:tab0\n";
+    const PS_SECOND: &str = "USER UID PID NAME\n\
+        u0_a332 10332 4100 com.example.browser\n\
+        u0_a332 10332 4120 com.example.browser:tab0\n\
+        u0_a332 10332 4300 com.example.browser:tab1\n";
+    const STATS_FIRST: &str = "4100 (a) S 1 1 0 0 -1 0 0 0 0 0 60 40 0 0\n\
+        4120 (b) S 1 1 0 0 -1 0 0 0 0 0 30 20 0 0\n";
+    const STATS_SECOND: &str = "4100 (a) S 1 1 0 0 -1 0 0 0 0 0 90 60 0 0\n\
+        4300 (c) S 1 1 0 0 -1 0 0 0 0 0 20 10 0 0\n";
+
+    fn pids(ps: &str) -> HashSet<u32> {
+        parse_ps_output(ps).iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn a_new_process_counts_from_zero_and_an_ended_one_is_only_left_out() {
+        let mut sampler = LoadSamplerState::default();
+        let first = Some((1000, 800));
+        let second = Some((2000, 1600));
+        sampler.sample_cpu("s", first, pids(PS_FIRST), parse_pid_stats(STATS_FIRST));
+        let (total, per_pid) =
+            sampler.sample_cpu("s", second, pids(PS_SECOND), parse_pid_stats(STATS_SECOND));
+        // 50 of 4100 since the last reading, and all 30 of 4300.
+        assert_eq!(
+            group_cpu_percent(&[4100, 4120, 4300], true, total, &per_pid),
+            Some(8.0)
+        );
+        // Only the ended one: nothing of it could be read.
+        assert_eq!(group_cpu_percent(&[4120], true, total, &per_pid), None);
+    }
+
+    #[test]
+    fn a_process_that_ran_but_was_not_read_leaves_its_app_unknown() {
+        let mut sampler = LoadSamplerState::default();
+        let only_4100 = parse_pid_stats(STATS_FIRST.lines().next().unwrap());
+        sampler.sample_cpu("s", Some((1000, 800)), pids(PS_FIRST), only_4100);
+        let both = parse_pid_stats(STATS_FIRST);
+        let (total, per_pid) = sampler.sample_cpu("s", Some((2000, 1600)), pids(PS_FIRST), both);
+        assert_eq!(
+            group_cpu_percent(&[4100, 4120], true, total, &per_pid),
+            None
+        );
+        // With no list of the last reading, nothing is taken for new.
+        sampler.sample_cpu("t", Some((1000, 800)), HashSet::new(), HashMap::new());
+        let (total, per_pid) = sampler.sample_cpu(
+            "t",
+            Some((2000, 1600)),
+            pids(PS_FIRST),
+            parse_pid_stats(STATS_FIRST),
+        );
+        assert_eq!(group_cpu_percent(&[4100], true, total, &per_pid), None);
     }
 
     #[test]
