@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(display_name("  Pixel 9\n"), "Pixel 9");
         assert_eq!(display_name("\t"), "AnyLeap");
         assert_eq!(display_name("Desk\tPC"), "Desk PC");
-        let long = display_name(&"é".repeat(40));
+        let long = display_name(&"é".repeat(80));
         assert_eq!(long.encode_utf16().count(), 63);
         assert!(wide_field(&long).is_ok());
         let emoji = display_name("a\u{1F600}b");
