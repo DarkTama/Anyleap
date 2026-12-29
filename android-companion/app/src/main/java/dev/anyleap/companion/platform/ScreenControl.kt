@@ -217,8 +217,10 @@ class ScreenControl(
         closeFeed()
         val source = helper() ?: return on(SessionEvent.OpenFailed(gen, false))
         val want = ask.want
-        mirrorGen = gen
         val pc = state.value.owner
+        // Switched off between the request and this opening.
+        if (ask.control && pc != null && !mayControl(pc)) return on(SessionEvent.Stop)
+        mirrorGen = gen
         mirrorPc = pc
         mirrorControl = ask.control
         mirrorGate = if (ask.control && pc != null) {

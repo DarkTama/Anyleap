@@ -166,22 +166,62 @@ class MirrorHostTest {
         app.close()
     }
 
-    @Test
-    fun a_click_reaches_the_server_and_is_lifted_when_the_app_goes() {
-        val (app, video, control) = started(host())
+    /** One message of the server's side: its kind and its action. */
+    private fun DataInputStream.message(): Pair<Int, Int> {
+        val type = read()
+        val action = read()
+        readFully(ByteArray(if (type == 2) 30 else 12))
+        return type to action
+    }
+
+    /** Puts a finger and a key down at a server of [started]. */
+    private fun press(started: Triple<Socket, Socket, Socket>): DataInputStream {
+        val (app, video, control) = started
         video.getOutputStream().write(stream)
         // Its picture is here, so its size is known.
         DataInputStream(app.getInputStream()).readFully(ByteArray(15))
         app.writeLine("T 0 d 10 20 720 1600 1000")
+        app.writeLine("K 1 29 0 0")
         val server = DataInputStream(control.getInputStream())
-        fun touch() = ByteArray(32).also { server.readFully(it) }.let { it[0].toInt() to it[1].toInt() }
-        assertEquals(2 to 0, touch())
-        app.close()
-        // Cancelled and lifted, then the end of what the helper says.
-        assertEquals(2 to 3, touch())
-        assertEquals(2 to 1, touch())
+        assertEquals(2 to 0, server.message())
+        assertEquals(0 to 0, server.message())
+        return server
+    }
+
+    /** Cancelled and lifted, the key let go, then the end of what the helper says. */
+    private fun assertLifted(server: DataInputStream) {
+        assertEquals(2 to 3, server.message())
+        assertEquals(2 to 1, server.message())
+        assertEquals(0 to 1, server.message())
         assertEquals(-1, server.read())
+    }
+
+    // The Companion closes its connection on a broken link, a closed window, Stop, the
+    // permission going off and unpairing.
+    @Test
+    fun what_is_held_is_lifted_when_the_app_goes() {
+        val parts = started(host())
+        val server = press(parts)
+        parts.first.close()
+        assertLifted(server)
         assertTrue(phone.process!!.ended())
+    }
+
+    @Test
+    fun what_is_held_is_lifted_when_the_helper_is_turned_off() {
+        val host = host()
+        val server = press(started(host))
+        host.close()
+        assertLifted(server)
+    }
+
+    @Test
+    fun what_is_held_is_lifted_when_a_new_request_takes_over() {
+        val host = host()
+        val server = press(started(host))
+        val (second, _, _) = started(host)
+        assertLifted(server)
+        second.close()
     }
 
     @Test

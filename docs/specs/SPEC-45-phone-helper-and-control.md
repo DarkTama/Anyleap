@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27). Build steps 2 to 5 are built behind a flag. Step 2 passed on an emulator; step 3 was not tried on an emulator or a phone, and neither on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build steps 2 to 5 are built behind a flag. Step 2 passed on an emulator; steps 3 to 5 were not tried on an emulator or a phone, and none of them on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 

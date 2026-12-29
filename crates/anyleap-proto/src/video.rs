@@ -759,6 +759,46 @@ pub(crate) mod tests {
         assert!(soon(taken.recv()).await.is_none());
     }
 
+    /// The shapes the screen window sends (`src/lib/screenInput.ts`), as literal text.
+    #[test]
+    fn the_shapes_of_the_screen_window_are_read() {
+        let at = r#""at":{"x":1,"y":2,"w":720,"h":1600}"#;
+        let shapes = [
+            format!(r#"{{"kind":"touch","finger":0,"action":"down",{at},"pressure":1000}}"#),
+            format!(r#"{{"kind":"mouse","action":"hover","button":0,"buttons":0,{at}}}"#),
+            format!(r#"{{"kind":"wheel",{at},"dx":0.5,"dy":-1,"buttons":0}}"#),
+            r#"{"kind":"back","down":true}"#.into(),
+            r#"{"kind":"key","down":true,"code":29,"repeat":0,"meta":65}"#.into(),
+            r#"{"kind":"text","text":"a"}"#.into(),
+            r#"{"kind":"panel","what":"notifications"}"#.into(),
+            r#"{"kind":"panel","what":"rotate"}"#.into(),
+            r#"{"kind":"screen","on":false}"#.into(),
+            r#"{"kind":"lift"}"#.into(),
+            r#"{"kind":"held"}"#.into(),
+        ];
+        for json in shapes {
+            let input: ScreenInput = serde_json::from_str(&json).expect(&json);
+            assert_ne!(input, ScreenInput::Other, "{json}");
+        }
+    }
+
+    #[test]
+    fn debug_shows_nothing_of_what_was_typed() {
+        let text = ScreenInput::Text {
+            text: "typed".into(),
+        };
+        let key = ScreenInput::Key {
+            down: true,
+            code: 29,
+            repeat: 0,
+            meta: 0,
+        };
+        assert_eq!(
+            format!("{text:?} {key:?}"),
+            "ScreenInput(..) ScreenInput(..)"
+        );
+    }
+
     #[tokio::test]
     async fn a_view_only_stream_takes_no_input() {
         let (mut cam, mut taken) = served(false).await;
