@@ -1319,6 +1319,10 @@ impl Dialer {
             Some(Reply::Sound { player }) if sound => {
                 serve_sound(send, recv, player).await;
             }
+            // Sound for a request that did not ask for it.
+            Some(Reply::Sound { .. }) => {
+                transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
                 let serving = transfer::serve(send, &answer, Some(file), |_| {}, &cancel);

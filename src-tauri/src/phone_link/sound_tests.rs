@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::time::{advance, pause, timeout};
 
-fn collect_sink() -> (Sink, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+type Events = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+fn collect_sink() -> (Sink, Events) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = Arc::clone(&events);
     let sink: Sink = Arc::new(move |state, why| {
@@ -423,10 +425,8 @@ async fn session_generation_prevents_stale_updates_and_stop_clearing() {
         },
     );
     assert_ne!(gen1, gen2);
-    assert_eq!(
-        stop1_tx_holder.lock().unwrap().take().unwrap().await,
-        Ok(false)
-    );
+    let stopped1 = stop1_tx_holder.lock().unwrap().take().unwrap();
+    assert_eq!(stopped1.await, Ok(false));
 
     // Late Speakers / ended update or finish_gen from gen1 must not clobber gen2.
     sounds.update_state_for("dev1", gen1, None, |s| {
@@ -441,7 +441,9 @@ async fn session_generation_prevents_stale_updates_and_stop_clearing() {
 
     // gen2's stop sender is still intact and delivers Stop(true).
     sounds.stop_with("dev1", |_| {});
-    assert_eq!(stopped2_rx.lock().unwrap().take().unwrap().await, Ok(true));
+    let stopped2: tokio::sync::oneshot::Receiver<bool> =
+        stopped2_rx.lock().unwrap().take().unwrap();
+    assert_eq!(stopped2.await, Ok(true));
     assert_eq!(sounds.state("dev1").state, "idle");
     assert!(!sounds.is_active("dev1"));
 }
@@ -473,7 +475,8 @@ async fn immediate_refusal_after_insert_before_spawn_marks_ended_and_not_active(
         },
     );
 
-    done.lock().unwrap().take().unwrap().await.unwrap();
+    let task = done.lock().unwrap().take().unwrap();
+    task.await.unwrap();
     let st = sounds.state("dev-imm");
     assert_eq!(st.state, "ended");
     assert_eq!(
@@ -566,6 +569,8 @@ async fn lost_reports_had_audio_false_before_any_frame_sent_and_true_after() {
     {
         let rig = rig().await;
         let phone = phone(&rig, PC_SOUND_PROTO).await;
+        // A reset may overtake the answer, so it waits until the PC has read it.
+        let (opened, answer_read) = tokio::sync::oneshot::channel::<()>();
         let phone_task = tokio::spawn(async move {
             let (mut p_send, mut p_recv) = phone.conn.accept_bi().await.unwrap();
             let _ = read_frame::<_, FromPc>(&mut p_recv).await;
@@ -578,6 +583,7 @@ async fn lost_reports_had_audio_false_before_any_frame_sent_and_true_after() {
             )
             .await
             .unwrap();
+            answer_read.await.unwrap();
             let _ = p_send.reset(1u32.into());
             let _ = p_recv.stop(1u32.into());
         });
@@ -587,6 +593,7 @@ async fn lost_reports_had_audio_false_before_any_frame_sent_and_true_after() {
             .open_sound(&phone.device_id, false)
             .await
             .unwrap();
+        opened.send(()).unwrap();
         let played = stream_audio_with(
             stream,
             crate::kvm::audio::CaptureSource::SystemExceptSelf,
