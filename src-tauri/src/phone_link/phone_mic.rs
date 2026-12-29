@@ -6,7 +6,9 @@
 //! state hold counts, states and result codes only: never PCM bytes.
 
 use super::server::{PhoneMicRefusal, PhoneMicStream, RETRY_SECS};
-use anyleap_proto::audio::{JitterBuffer, AUDIO_PACKET_BYTES, PHONE_MIC_PROTO};
+use anyleap_proto::audio::{
+    JitterBuffer, AUDIO_PACKET_BYTES, PHONE_MIC_PROTO, PHONE_TARGET_MIN_MS,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -466,7 +468,9 @@ async fn run(
             }
         };
         mics.update_state(&app, &device_id, gen, "live", None);
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new()));
+        let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(
+            PHONE_TARGET_MIN_MS,
+        )));
         let _output = play_audio_into(Arc::clone(&jitter), output.clone(), Arc::new(|_| {}));
         let no_stop = AtomicBool::new(false);
         let playing = play_stream(stream, Arc::clone(&jitter), &no_stop);

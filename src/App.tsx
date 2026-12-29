@@ -13,6 +13,7 @@ import { useAppStore } from "@/store/useAppStore";
 import {
   getDefaultTransferFolders,
   listSessions,
+  onHelperWindowsChanged,
   onMirrorNotice,
   onSessionExited,
   onSessionReplaced,
@@ -32,6 +33,7 @@ import {
   onPhoneLinkTransfer,
   hideMainWindow,
   flexLinkOpen,
+  screenActiveWindows,
   screenOpen,
   phoneSoundStart,
 } from "@/lib/tauri";
@@ -334,6 +336,7 @@ function App() {
         });
       }),
       onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
+      onHelperWindowsChanged((windows) => useAppStore.getState().setHelperWindows(windows)),
       // SPEC-38: Rust reconnects dropped wireless phones; this shows it and saves a new address.
       listen<Parameters<typeof applyPhoneReconnect>[0]>("phone-reconnect", (e) => {
         void applyPhoneReconnect(e.payload).catch(() => {});
@@ -358,6 +361,9 @@ function App() {
     };
     window.addEventListener("anyleap:open-settings", onWindowOpenSettings);
     window.addEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
+    screenActiveWindows()
+      .then((windows) => useAppStore.getState().setHelperWindows(windows))
+      .catch(() => {});
     listSessions()
       .then((list) => {
         setSessions(list);

@@ -5,10 +5,9 @@ export const MODE_TAB_LABELS: Record<MirrorMode, string> = {
   mirror: "Mirror",
   flex: "Flex",
   camera: "Camera",
-  hifi: "High fidelity",
 };
 
-const ORDER: MirrorMode[] = ["mirror", "flex", "camera", "hifi"];
+const ORDER: MirrorMode[] = ["mirror", "flex", "camera"];
 
 /**
  * Mode tabs (SPEC-28 §10): tablist / tab / tabpanel, Left/Right/Home/End select.

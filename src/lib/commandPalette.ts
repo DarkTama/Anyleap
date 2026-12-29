@@ -198,14 +198,6 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       run: () => ctx.startMode("camera"),
     },
     {
-      id: "mode-hifi",
-      label: "Start High Fidelity mode",
-      group: "Stream",
-      keywords: ["av1", "hevc", "60fps", "gaming", "launch"],
-      disabled: modeReason("hifi"),
-      run: () => ctx.startMode("hifi"),
-    },
-    {
       id: "mode-audio",
       label: "Start Audio only",
       group: "Stream",

@@ -28,7 +28,7 @@ import {
 import { DEFAULT_SETTINGS, PRESET_BUNDLES, type CoreSettings } from "./types";
 
 const CORE_KEYS = Object.keys(DEFAULT_SETTINGS).sort();
-const DISPLAY = ["mirror", "flex", "hifi"] as const;
+const DISPLAY = ["mirror", "flex"] as const;
 
 describe("defaults and resolver", () => {
   it("fresh-install defaults follow SPEC-28 section 5.3", () => {
@@ -37,12 +37,7 @@ describe("defaults and resolver", () => {
     for (const m of ["mirror", "flex"] as const) {
       expect(d[m]).toMatchObject(PRESET_BUNDLES.medium);
     }
-    expect(d.hifi).toMatchObject({
-      maxSize: 0,
-      videoBitRate: 20_000_000,
-      maxFps: 60,
-      videoCodec: "h265",
-    });
+    expect("hifi" in d).toBe(false);
     expect(d.camera).toEqual({
       playAudio: true,
       bitrate: "balanced",
@@ -93,11 +88,10 @@ describe("defaults and resolver", () => {
     expect(normalizeModeDefaults(old).flex.flexHome).toBe("anyflex");
   });
 
-  it("keepMirrorOnPowerPress defaults to true on mirror and false on flex/hifi", () => {
+  it("keepMirrorOnPowerPress defaults to true on mirror and false on flex", () => {
     const d = defaultModeDefaults();
     expect(resolveLaunchSettings("mirror", d).keepMirrorOnPowerPress).toBe(true);
     expect(resolveLaunchSettings("flex", d).keepMirrorOnPowerPress).toBe(false);
-    expect(resolveLaunchSettings("hifi", d).keepMirrorOnPowerPress).toBe(false);
   });
 
   it("keepFlexOn defaults to true on flex, also for older settings, and stays off when set", () => {
@@ -117,24 +111,22 @@ describe("defaults and resolver", () => {
     const d = defaultModeDefaults();
     expect(resolveLaunchSettings("flex", d).flexDisplay).toBe(true);
     expect(resolveLaunchSettings("mirror", d).flexDisplay).toBe(false);
-    expect(resolveLaunchSettings("hifi", d).flexDisplay).toBe(false);
   });
 
   it("switching or resolving modes never mutates another mode", () => {
     const d = defaultModeDefaults();
     const before = structuredClone(d);
-    for (const m of ["flex", "mirror", "hifi", "mirror", "flex"] as const) {
+    for (const m of ["flex", "mirror", "mirror", "flex"] as const) {
       resolveLaunchSettings(m, d);
     }
     expect(d).toEqual(before);
   });
 
-  it("editing mode A leaves B, C, D deep-equal", () => {
+  it("editing mode A leaves B and C deep-equal", () => {
     const d = defaultModeDefaults();
     const before = structuredClone(d);
     const edited: ModeDefaultsV2 = { ...d, mirror: { ...d.mirror, noAudio: true, maxFps: 30 } };
     expect(edited.flex).toEqual(before.flex);
-    expect(edited.hifi).toEqual(before.hifi);
     expect(edited.camera).toEqual(before.camera);
     expect(d).toEqual(before);
   });
@@ -223,12 +215,12 @@ describe("migrateLegacy (SPEC-28 section 5.4)", () => {
     ...over,
   });
 
-  it("(a) default legacy medium gives four modes with equal quality and audio on", () => {
+  it("(a) default legacy medium gives both display modes and camera with equal quality and audio on", () => {
     const { modeDefaults: m, audioNotice } = migrateLegacy(legacy(), "medium");
     expect(audioNotice).toBe(false);
     expect(m.mirror).toMatchObject(PRESET_BUNDLES.medium);
     expect(m.flex).toMatchObject(PRESET_BUNDLES.medium);
-    expect(m.hifi.maxSize).toBe(PRESET_BUNDLES.medium.maxSize);
+    expect("hifi" in m).toBe(false);
     for (const k of DISPLAY) expect(m[k].noAudio).toBe(false);
     expect(m.camera.playAudio).toBe(true);
   });
@@ -240,17 +232,12 @@ describe("migrateLegacy (SPEC-28 section 5.4)", () => {
     expect(audioNotice).toBe(true);
   });
 
-  it("(c) hi-fi signature: mirror/flex = preset bundle, hifi = legacy values", () => {
+  it("(c) hi-fi signature: mirror/flex = preset bundle, hifi mode stays gone", () => {
     const l = legacy({ videoCodec: "av1", videoBitRate: 20_000_000, maxFps: 60, maxSize: 0 });
     const { modeDefaults: m } = migrateLegacy(l, "high");
     expect(m.mirror).toMatchObject(PRESET_BUNDLES.high);
     expect(m.flex).toMatchObject(PRESET_BUNDLES.high);
-    expect(m.hifi).toMatchObject({
-      videoCodec: "av1",
-      videoBitRate: 20_000_000,
-      maxFps: 60,
-      maxSize: 0,
-    });
+    expect("hifi" in m).toBe(false);
   });
 
   it("(d) legacy flexDisplay + unscaled stays on flex only", () => {
@@ -259,18 +246,15 @@ describe("migrateLegacy (SPEC-28 section 5.4)", () => {
       "medium",
     );
     expect(m.flex).toMatchObject({ renderFit: "unscaled", noWindowAspectRatioLock: true });
-    for (const k of ["mirror", "hifi"] as const) {
-      expect(m[k]).toMatchObject({ renderFit: "letterbox", noWindowAspectRatioLock: false });
-    }
+    expect(m.mirror).toMatchObject({ renderFit: "letterbox", noWindowAspectRatioLock: false });
   });
 
-  it("(d2) legacy flexDisplay off: mirror/hifi keep the pair, flex gets constants", () => {
+  it("(d2) legacy flexDisplay off: mirror keeps the pair, flex gets constants", () => {
     const { modeDefaults: m } = migrateLegacy(
       legacy({ flexDisplay: false, renderFit: "letterbox", noWindowAspectRatioLock: true }),
       "medium",
     );
     expect(m.mirror.noWindowAspectRatioLock).toBe(true);
-    expect(m.hifi.noWindowAspectRatioLock).toBe(true);
     expect(m.flex).toMatchObject({ renderFit: "unscaled", noWindowAspectRatioLock: true });
   });
 
@@ -297,7 +281,7 @@ describe("migrateLegacy (SPEC-28 section 5.4)", () => {
     const { modeDefaults: m } = migrateLegacy({ maxFps: 30 }, undefined);
     expect(m.mirror.maxFps).toBe(30);
     expect(m.mirror.stayAwake).toBe(DEFAULT_SETTINGS.stayAwake);
-    expect(m.hifi.maxFps).toBe(60);
+    for (const k of DISPLAY) expect(m[k].maxFps).toBe(30);
   });
 
   it("(h) no migrated mode ever has noAudio === true (random legacy objects)", () => {
@@ -450,8 +434,8 @@ describe("quality derivation and helpers", () => {
       expect(keepsAspectRatio({ noWindowAspectRatioLock: v })).toBe(!v);
     }
   });
-  it("covers all four modes", () => {
-    expect(MIRROR_MODES).toEqual(["mirror", "flex", "camera", "hifi"]);
+  it("covers all three modes", () => {
+    expect(MIRROR_MODES).toEqual(["mirror", "flex", "camera"]);
   });
 });
 
@@ -470,13 +454,6 @@ describe("scroll settings (SPEC-30)", () => {
       speed: "auto",
       touchpadSpeed: 1,
       smooth: true,
-      inertia: "off",
-    });
-    expect(d.hifi.scroll).toEqual({
-      style: "smooth",
-      speed: "auto",
-      touchpadSpeed: 1,
-      smooth: false,
       inertia: "off",
     });
     expect(DEFAULT_SCROLL.camera).toEqual({
@@ -506,13 +483,8 @@ describe("scroll settings (SPEC-30)", () => {
       smooth: true,
       inertia: "off",
     });
-    expect(n.hifi.scroll).toEqual({
-      style: "smooth",
-      speed: 2,
-      touchpadSpeed: 1,
-      smooth: false,
-      inertia: "off",
-    });
+    // A retired `hifi` section in an old file is ignored cleanly.
+    expect("hifi" in n).toBe(false);
   });
 
   it("clamps manual speed and touchpadSpeed and normalizes invalid scroll values", () => {
@@ -578,7 +550,7 @@ describe("scroll settings (SPEC-30)", () => {
 });
 
 describe("audio buffer settings (SPEC-34 phase 1)", () => {
-  it("defaults audioBuffer to auto across mirror, flex, and hifi", () => {
+  it("defaults audioBuffer to auto across mirror and flex", () => {
     const d = defaultModeDefaults();
     for (const m of DISPLAY) {
       expect(d[m].audioBuffer).toBe("auto");
@@ -594,7 +566,6 @@ describe("audio buffer settings (SPEC-34 phase 1)", () => {
     });
     expect(older.mirror.audioBuffer).toBe("auto");
     expect(older.flex.audioBuffer).toBe("auto");
-    expect(older.hifi.audioBuffer).toBe("auto");
 
     const valid = normalizeModeDefaults({
       version: 2,
@@ -604,7 +575,7 @@ describe("audio buffer settings (SPEC-34 phase 1)", () => {
     });
     expect(valid.mirror.audioBuffer).toBe(50);
     expect(valid.flex.audioBuffer).toBe(100);
-    expect(valid.hifi.audioBuffer).toBe(200);
+    expect("hifi" in valid).toBe(false);
   });
 
   it("resolveLaunchSettings passes audioBuffer cleanly without mutating other modes", () => {
@@ -613,13 +584,12 @@ describe("audio buffer settings (SPEC-34 phase 1)", () => {
     const before = structuredClone(d);
     expect(resolveLaunchSettings("flex", d).audioBuffer).toBe(200);
     expect(resolveLaunchSettings("mirror", d).audioBuffer).toBe("auto");
-    expect(resolveLaunchSettings("hifi", d).audioBuffer).toBe("auto");
     expect(d).toEqual(before);
   });
 });
 
 describe("SPEC-29 secure-screen settings", () => {
-  it("secureDetection and wakeOnSecure default on in Mirror, High fidelity and Flex", () => {
+  it("secureDetection and wakeOnSecure default on in Mirror and Flex", () => {
     const d = defaultModeDefaults();
     for (const k of DISPLAY) {
       expect(d[k].secureDetection).toBe(true);

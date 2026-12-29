@@ -30,11 +30,11 @@ pub const AUDIO_PACKET_BYTES: usize = 960;
 pub const SOUND_BACKLOG_MAX_FRAMES: usize = 40;
 
 const FRAME_MS: u32 = AUDIO_FRAME_MS as u32;
-const TARGET_MIN_MS: u32 = 40;
+pub const TARGET_MIN_MS: u32 = 40;
 /// A phone playing PC sound needs room for Wi-Fi bursts and startup pulls from
 /// `AudioTrack`, so its buffer floor is higher than the PC-to-PC bridge's.
 pub const PHONE_TARGET_MIN_MS: u32 = 100;
-const TARGET_MAX_MS: u32 = 150;
+const TARGET_MAX_MS: u32 = 250;
 /// Added to a delay that was seen when the target grows.
 const MARGIN_MS: u32 = 10;
 /// Added when the audio device itself reports an underrun.

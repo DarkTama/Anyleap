@@ -84,7 +84,7 @@ class FlexControl(
     @Suppress("DEPRECATION") // From Android 14 on the system makes this the low-latency mode.
     private val wifi by lazy {
         context.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:flex").apply { setReferenceCounted(false) }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "anyleap:flex").apply { setReferenceCounted(false) }
     }
 
     @Synchronized

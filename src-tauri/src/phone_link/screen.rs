@@ -16,7 +16,7 @@ use anyleap_proto::video::{
     read_packet, FlexWant, MirrorSettings, Receipts, ScreenInput, ScreenWant, FLEX_SIDE,
     MIRROR_PROTO,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncRead;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout_at, Instant};
@@ -63,6 +63,8 @@ pub struct MirrorWire {
 pub(crate) struct MirrorRequest {
     pub want: ScreenWant,
     pub settings: MirrorSettings,
+    /// The stored Mirror `audioBuffer` floor (ms) for the sound that comes with the picture.
+    pub audio_buffer_ms: u32,
 }
 
 impl Default for MirrorRequest {
@@ -70,6 +72,7 @@ impl Default for MirrorRequest {
         Self {
             want: WANT,
             settings: MirrorSettings::default(),
+            audio_buffer_ms: anyleap_proto::audio::PHONE_TARGET_MIN_MS,
         }
     }
 }
@@ -103,6 +106,7 @@ pub(crate) fn mirror_request(wire: MirrorWire) -> MirrorRequest {
             show_touches: wire.show_touches,
             screen_off: wire.screen_off,
         },
+        audio_buffer_ms: anyleap_proto::audio::PHONE_TARGET_MIN_MS,
     }
 }
 /// No retry starts, or keeps waiting, later than this after the loss: the phone still has
@@ -393,6 +397,17 @@ pub(crate) fn flex_label(device_id: &str) -> String {
     format!("{FLEX_PREFIX}{device_id}")
 }
 
+/// Told when a helper Mirror or Flex window starts, stops or ends.
+pub const HELPER_WINDOWS_EVENT: &str = "helper-windows-changed";
+
+/// The phones with an open helper Mirror or Flex window, by device id.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindows {
+    pub mirror: Vec<String>,
+    pub flex: Vec<String>,
+}
+
 struct Entry {
     /// `true` tells the phone; dropping it, or `false`, only lets go of the stream.
     stop: Option<oneshot::Sender<bool>>,
@@ -402,12 +417,16 @@ struct Entry {
     flex: Option<Arc<FlexState>>,
     /// This mirror asked the phone for its sound (SPEC-50).
     sound: bool,
+    /// The window is open and its session has not stopped or ended.
+    active: Arc<AtomicBool>,
 }
 
 /// The sessions: one screen per phone, keyed by its id, and one Flex, keyed by its window.
 pub struct Screens {
     all: Mutex<HashMap<String, Entry>>,
     patience: Duration,
+    /// Set once the app exists, to tell it when the open windows change.
+    app: Mutex<Option<AppHandle>>,
 }
 
 impl Default for Screens {
@@ -421,7 +440,40 @@ impl Screens {
         Self {
             all: Mutex::default(),
             patience,
+            app: Mutex::default(),
         }
+    }
+
+    /// Tells the app on `HELPER_WINDOWS_EVENT` when an open helper window changes.
+    pub fn attach(&self, app: AppHandle) {
+        *self.app.lock().unwrap() = Some(app);
+    }
+
+    /// The phones with an open helper Mirror or Flex window, sorted by device id.
+    pub(crate) fn active_windows(&self) -> ActiveWindows {
+        let all = self.all.lock().unwrap();
+        let mut out = ActiveWindows::default();
+        for (key, entry) in all.iter() {
+            if !entry.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(device_id) = key.strip_prefix(FLEX_PREFIX) {
+                out.flex.push(device_id.to_string());
+            } else {
+                out.mirror.push(key.clone());
+            }
+        }
+        out.mirror.sort();
+        out.flex.sort();
+        out
+    }
+
+    fn notify(&self) {
+        let app = self.app.lock().unwrap().clone();
+        let Some(app) = app else {
+            return;
+        };
+        let _ = app.emit(HELPER_WINDOWS_EVENT, self.active_windows());
     }
 
     /// Starts a session, in place of a running one for this phone. The phone keeps that one
@@ -528,12 +580,16 @@ impl Screens {
         let (stop, stopped) = oneshot::channel();
         let receipts = Slot::default();
         let behind = Arc::new(Mutex::new(Behind::default()));
+        let active = Arc::new(AtomicBool::new(true));
+        let run_active = Arc::clone(&active);
+        let app = self.app.lock().unwrap().clone();
         let entry = Entry {
             stop: Some(stop),
             receipts: receipts.clone(),
             behind: behind.clone(),
             flex: flex.clone(),
             sound,
+            active,
             task: Some(tauri::async_runtime::spawn(run(
                 device_id.to_string(),
                 flex,
@@ -544,9 +600,13 @@ impl Screens {
                 stopped,
                 before,
                 request,
+                run_active,
+                app,
             ))),
         };
         all.insert(key, entry);
+        drop(all);
+        self.notify();
     }
 
     /// The `pts` of the newest picture the window's decoder has taken. Never waits.
@@ -575,18 +635,22 @@ impl Screens {
 
     /// The user stopped or closed the window.
     pub(crate) fn stop(&self, device_id: &str) {
-        let mut all = self.all.lock().unwrap();
-        let Some(entry) = all.get_mut(device_id) else {
-            return;
-        };
-        if let Some(stop) = entry.stop.take() {
-            let _ = stop.send(true);
+        {
+            let mut all = self.all.lock().unwrap();
+            let Some(entry) = all.get_mut(device_id) else {
+                return;
+            };
+            entry.active.store(false, Ordering::Release);
+            if let Some(stop) = entry.stop.take() {
+                let _ = stop.send(true);
+            }
+            // No message follows a stop: what waits for this Flex learns of it here.
+            if let Some(flex) = &entry.flex {
+                flex.shown
+                    .send_replace(FlexShown::Ended("Flex was stopped.".into()));
+            }
         }
-        // No message follows a stop: what waits for this Flex learns of it here.
-        if let Some(flex) = &entry.flex {
-            flex.shown
-                .send_replace(FlexShown::Ended("Flex was stopped.".into()));
-        }
+        self.notify();
     }
 
     /// Ends all and waits until the phones have been told.
@@ -630,6 +694,8 @@ async fn run(
     stopped: oneshot::Receiver<bool>,
     before: Option<JoinHandle<()>>,
     request: MirrorRequest,
+    active: Arc<AtomicBool>,
+    app: Option<AppHandle>,
 ) {
     // A `ScreenEnd` still on its way must not end what is asked for now.
     if let Some(before) = before {
@@ -638,6 +704,7 @@ async fn run(
     // The phone has a session for this PC that only `ScreenEnd` or its own wait ends.
     let held = AtomicBool::new(false);
     let helper = AtomicBool::new(false);
+    let audio_buffer_ms = request.audio_buffer_ms;
     let tell_phone = {
         let open = |retry: bool| {
             let (lookup, device_id, held, request) = (&lookup, &device_id, &held, &request);
@@ -684,6 +751,7 @@ async fn run(
                     device_id.clone(),
                     lookup.clone(),
                     Arc::clone(&sound_stop),
+                    audio_buffer_ms,
                 )
             });
             let given = |pts| behind.lock().unwrap().given(pts);
@@ -711,6 +779,10 @@ async fn run(
         // The stream is dropped here, which the phone sees at once.
     };
     receipts.lock().unwrap().take();
+    active.store(false, Ordering::Release);
+    if let Some(app) = app {
+        app.state::<Screens>().notify();
+    }
     if tell_phone && held.load(Ordering::Acquire) {
         if let Some(server) = lookup() {
             match &flex {
@@ -775,7 +847,8 @@ pub fn screen_start(
         // Fails only when the window is gone, which ends the session by itself.
         let _ = channel.send(body);
     });
-    let request = mirror_request(want.unwrap_or_default());
+    let mut request = mirror_request(want.unwrap_or_default());
+    request.audio_buffer_ms = super::phone_sound::mirror_audio_buffer_ms(&app);
     app.state::<Screens>()
         .start_mirror(&device_id, lookup, sink, sound.unwrap_or(true), request);
 }
@@ -810,6 +883,27 @@ pub fn screen_input(
 #[tauri::command]
 pub fn screen_stop(app: AppHandle, window: tauri::WebviewWindow, device_id: String) {
     app.state::<Screens>().stop(&key(window.label(), device_id));
+}
+
+/// The phones with an open helper Mirror or Flex window.
+#[tauri::command]
+pub fn screen_active_windows(app: AppHandle) -> ActiveWindows {
+    app.state::<Screens>().active_windows()
+}
+
+/// Closes a helper Mirror or Flex window from the main window.
+#[tauri::command]
+pub fn screen_close_window(app: AppHandle, device_id: String, flex: bool) {
+    let label = if flex {
+        flex_label(&device_id)
+    } else {
+        format!("{WINDOW_PREFIX}{device_id}")
+    };
+    let key: &str = if flex { &label } else { &device_id };
+    app.state::<Screens>().stop(key);
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.close();
+    }
 }
 
 /// The window is gone, closed or not: its session ends.

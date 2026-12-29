@@ -291,6 +291,8 @@ pub fn run() {
             phone_link::screen::screen_taken,
             phone_link::screen::screen_input,
             phone_link::screen::screen_stop,
+            phone_link::screen::screen_active_windows,
+            phone_link::screen::screen_close_window,
             phone_link::flex::flex_link_open,
             phone_link::flex::flex_link_start,
             phone_link::flex::flex_link_home,
@@ -357,7 +359,9 @@ pub fn run() {
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
             // --- SPEC-35 ---
-            app.manage(phone_link::screen::Screens::default());
+            let screens = phone_link::screen::Screens::default();
+            screens.attach(app.handle().clone());
+            app.manage(screens);
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
             // SPEC-38: reconnect wireless phones and watch batteries, also with no window.

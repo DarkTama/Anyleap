@@ -229,7 +229,7 @@ fn mutual_exclusion_and_protocol_version() {
         .contains("Mirror with sound"));
     assert!(check_pc_sound_vs_phone_audio(false, false).is_ok());
 
-    for label in ["Mirror", "Flex", "High fidelity"] {
+    for label in ["Mirror", "Flex"] {
         let err = check_mirror_vs_pc_sound(false, true, label).unwrap_err();
         assert!(err.contains("PC sound on this phone"));
         assert!(err.contains(&format!("before starting {label} with sound")));
@@ -243,7 +243,7 @@ fn mutual_exclusion_and_protocol_version() {
     assert!(check_session_args_vs_pc_sound(
         "display",
         &["--no-audio-playback".into()],
-        "High fidelity",
+        "Mirror",
         true,
     )
     .is_ok());

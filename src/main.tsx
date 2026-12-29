@@ -20,7 +20,7 @@ const mirrorMode = (params.get("mode") as SessionMode) || undefined;
 const mirrorFlex = params.get("flex") === "1";
 const rawPreset = params.get("preset");
 const presetMode: DisplayMode | undefined =
-  rawPreset === "mirror" || rawPreset === "flex" || rawPreset === "hifi" ? rawPreset : undefined;
+  rawPreset === "mirror" || rawPreset === "flex" ? rawPreset : undefined;
 // SPEC-43: the view-only screen of a phone, by its Companion id.
 const screenDevice = params.get("screen");
 // SPEC-45: Flex through the phone helper, by the phone's Companion id.

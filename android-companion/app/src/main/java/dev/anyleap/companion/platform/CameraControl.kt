@@ -43,7 +43,7 @@ class CameraControl(
     private val wifi by lazy {
         @Suppress("DEPRECATION") // From Android 14 on the system makes this the low-latency mode.
         context.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:camera").apply { setReferenceCounted(false) }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "anyleap:camera").apply { setReferenceCounted(false) }
     }
 
     @Synchronized

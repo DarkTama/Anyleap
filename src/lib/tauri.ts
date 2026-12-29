@@ -675,6 +675,22 @@ export const screenInput = (deviceId: string, input: ScreenInput) =>
 
 export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });
 
+/** Phones with an open helper Mirror or Flex window (their Companion device ids). */
+export interface ActiveHelperWindows {
+  mirror: string[];
+  flex: string[];
+}
+
+export const screenActiveWindows = () =>
+  invoke<ActiveHelperWindows>("screen_active_windows");
+
+export const onHelperWindowsChanged = (cb: (windows: ActiveHelperWindows) => void) =>
+  listen<ActiveHelperWindows>("helper-windows-changed", (e) => cb(e.payload));
+
+/** Closes a helper Mirror or Flex window from the main window. */
+export const screenCloseWindow = (deviceId: string, flex: boolean) =>
+  invoke<void>("screen_close_window", { deviceId, flex });
+
 // SPEC-45: Flex through the phone helper, for a phone `adb` does not reach. Its window uses
 // `screenTaken`, `screenInput` and `screenStop`, which mean that window's session.
 export const flexLinkOpen = (deviceId: string) => invoke<void>("flex_link_open", { deviceId });

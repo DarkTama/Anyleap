@@ -799,7 +799,7 @@ export function PhoneMirroringSection({
             className="flex items-start justify-between gap-3 rounded-lg border border-gold-400 bg-ink-950 p-3"
           >
             <p className="text-xs text-text-strong">
-              Audio is now on in Mirror, Flex and High fidelity. Turn it off per mode here.
+              Audio is now on in Mirror and Flex. Turn it off per mode here.
             </p>
             <button
               type="button"

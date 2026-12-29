@@ -390,7 +390,7 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<P
 }
 
 /// Pictures are dropped above this much between the newest one and what the PC has read.
-const DROP_ABOVE_US: u64 = 800_000;
+const DROP_ABOVE_US: u64 = 300_000;
 /// Dropping ends at a key frame once the sent and read are closer than this.
 const GO_ON_UNDER_US: u64 = 200_000;
 
@@ -519,7 +519,7 @@ fn answer_mime(said: &str) -> String {
 ///
 /// Reading the pipe, writing the stream and reading the receipts run side by side, so a write
 /// that waits for the network never stops the pipe being read. What waits in between is
-/// bounded by `Pace`: it lets nothing more through 800 ms after the newest picture the PC
+/// bounded by `Pace`: it lets nothing more through 300 ms after the newest picture the PC
 /// has read.
 pub async fn serve_video<R: AsyncRead + Unpin>(
     mut send: SendStream,
@@ -1002,12 +1002,12 @@ pub(crate) mod tests {
             watch_all(&mut cam.recv, &mut receipts).await
         };
         let (_, got) = soon(async { tokio::join!(app, pc) }).await;
-        // What waited for the PC: 800 ms of pictures, whatever the length of the pause.
+        // What waited for the PC: 300 ms of pictures, whatever the length of the pause.
         let gap = got
             .windows(2)
             .position(|w| w[1].pts_us - w[0].pts_us > 500_000)
             .expect("pictures were dropped");
-        assert!(got[gap].pts_us < 900_000, "{}", got[gap].pts_us);
+        assert!(got[gap].pts_us < 400_000, "{}", got[gap].pts_us);
         let after = &got[gap + 1];
         assert!(after.key && after.pts_us > 2_900_000, "{}", after.pts_us);
         // It goes on from there without another gap.
@@ -1023,7 +1023,7 @@ pub(crate) mod tests {
         let mut cam = camera_on().await;
         soon(dump(&mut cam.pipe, 200, 33, 64 * 1024)).await;
         assert!(!cam.phone.is_finished());
-        // Big enough pictures that the first 800 ms alone fill the stream window.
+        // Big enough pictures that the first 300 ms alone fill the stream window.
         soon(dump(&mut cam.pipe, 60, 33, 256 * 1024)).await;
         cam.recv.stop(VarInt::from_u32(1)).unwrap();
         assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Stopped);
@@ -1061,7 +1061,7 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// 61 pictures over two seconds; only those of the first 800 ms may pass.
+    /// 61 pictures over two seconds; only those of the first 300 ms may pass.
     async fn pictures_without_real_receipts(receipts: &[u8], finish: bool) -> usize {
         let mut cam = camera_on().await;
         cam.send.write_all(receipts).await.unwrap();
@@ -1088,8 +1088,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_pc_that_sends_no_receipts_does_not_break_the_phone() {
-        assert_eq!(pictures_without_real_receipts(&[], false).await, 25);
-        assert_eq!(pictures_without_real_receipts(&[], true).await, 25);
+        assert_eq!(pictures_without_real_receipts(&[], false).await, 10);
+        assert_eq!(pictures_without_real_receipts(&[], true).await, 10);
     }
 
     #[tokio::test]
@@ -1097,8 +1097,8 @@ pub(crate) mod tests {
         let mut lies = u64::MAX.to_be_bytes().to_vec();
         lies.extend(10_000_000u64.to_be_bytes());
         lies.extend([1, 2, 3]);
-        assert_eq!(pictures_without_real_receipts(&lies, false).await, 25);
-        assert_eq!(pictures_without_real_receipts(&lies, true).await, 25);
+        assert_eq!(pictures_without_real_receipts(&lies, false).await, 10);
+        assert_eq!(pictures_without_real_receipts(&lies, true).await, 10);
     }
 
     #[tokio::test]
@@ -1363,11 +1363,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn without_a_receipt_800_ms_of_pictures_pass() {
+    fn without_a_receipt_300_ms_of_pictures_pass() {
         let mut pace = Pace::default();
         assert!(feed(&mut pace, 5_000, true));
-        assert!(feed(&mut pace, 5_800, false));
-        assert!(!feed(&mut pace, 5_801, false));
+        assert!(feed(&mut pace, 5_300, false));
+        assert!(!feed(&mut pace, 5_301, false));
         // Nothing was read: not even a key frame goes on.
         assert!(!feed(&mut pace, 9_000, true));
     }
@@ -1376,14 +1376,14 @@ pub(crate) mod tests {
     fn it_goes_on_at_a_key_frame_once_the_pc_has_caught_up() {
         let mut pace = Pace::default();
         assert!(feed(&mut pace, 0, true));
-        assert!(feed(&mut pace, 700, false));
+        assert!(feed(&mut pace, 250, false));
         pace.read(0);
-        assert!(!feed(&mut pace, 801, false));
-        // Still 700 ms between sent and read.
+        assert!(!feed(&mut pace, 301, false));
+        // Still 250 ms between sent and read.
         assert!(!feed(&mut pace, 1_000, true));
-        pace.read(500_000);
+        pace.read(50_000);
         assert!(!feed(&mut pace, 1_500, true), "200 ms is not under 200 ms");
-        pace.read(501_000);
+        pace.read(50_001);
         assert!(!feed(&mut pace, 1_600, false), "not a key frame");
         assert!(feed(&mut pace, 2_000, true));
         pace.read(2_000_000);
@@ -1412,13 +1412,13 @@ pub(crate) mod tests {
         assert!(feed(&mut pace, 0, true));
         pace.read(u64::MAX);
         pace.read(10_000_000);
-        assert!(!feed(&mut pace, 801, false));
+        assert!(!feed(&mut pace, 301, false));
         // Passed but not yet written counts as not sent.
         let mut pace = Pace::default();
         assert!(feed(&mut pace, 0, true));
-        assert!(pace.passes(&pic(500, false)));
-        pace.read(500_000);
-        assert!(!feed(&mut pace, 801, false));
+        assert!(pace.passes(&pic(250, false)));
+        pace.read(250_000);
+        assert!(!feed(&mut pace, 301, false));
     }
 
     #[test]
@@ -1429,8 +1429,8 @@ pub(crate) mod tests {
         assert!(feed(&mut pace, 5_000, false), "the PC had read everything");
         // Its receipt takes a moment: the pictures right behind the first one are not late.
         assert!(feed(&mut pace, 5_016, false));
-        assert!(feed(&mut pace, 5_800, false));
-        assert!(!feed(&mut pace, 5_801, false), "now it is slow");
+        assert!(feed(&mut pace, 5_300, false));
+        assert!(!feed(&mut pace, 5_301, false), "now it is slow");
     }
 
     #[test]
@@ -1473,9 +1473,9 @@ pub(crate) mod tests {
         let link = 500_000 / 8;
         // Encoded no faster than the link carries: under a second.
         assert!(worst_age_ms(link, link) < 1_000);
-        // Eight times as much: what was let through in 800 ms takes eight times as long.
+        // Eight times as much: what was let through in 300 ms takes eight times as long.
         let worst = worst_age_ms(8 * link, link);
-        assert!((5_000..8_000).contains(&worst), "{worst}");
+        assert!((2_000..3_000).contains(&worst), "{worst}");
     }
 
     #[test]
@@ -1602,7 +1602,7 @@ pub(crate) mod tests {
         let mut pace = Pace::default();
         assert!(pace.passes(&picture(true, 0)));
         pace.sent(0);
-        // Not read yet, and more than 800 ms on: dropped.
+        // Not read yet, and more than 300 ms on: dropped.
         assert!(!pace.passes(&picture(false, 900_000)));
         // The receipt comes, then nothing for a minute, then the key frame the phone asks for.
         pace.read(0);
