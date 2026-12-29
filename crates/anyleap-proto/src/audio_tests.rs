@@ -574,9 +574,10 @@ async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
     assert_eq!(listener.ended.load(Ordering::Acquire), 1);
     assert!(listener.clean.load(Ordering::Acquire));
 
-    // Only the newest 40 frames (seq 20..60) arrived, so playback starts at 21, not 1.
+    // Only the newest 40 frames arrived, 21 to 60. The 29th of them is more than the
+    // player keeps, so it skips 21 to stay close (with all 60 it would start at 43).
     let chunk = player.pop_chunk(1);
-    assert_eq!(chunk[0], 21);
+    assert_eq!(chunk[0], 42);
 }
 
 #[tokio::test]
