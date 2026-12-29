@@ -30,6 +30,14 @@ import type {
 
 // --- Commands ---
 
+/** SPEC-49: Windows virtual output driver state. */
+export interface SarStatus {
+  installed: boolean;
+  accessible: boolean;
+}
+
+export const getSarStatus = () => invoke<SarStatus>("get_sar_status");
+
 export const listDevices = () => invoke<DeviceInfo[]>("list_devices");
 
 export const startMirror = async (serial: string, settings: CoreSettings) => {
@@ -686,8 +694,16 @@ export const flexLinkTurned = (deviceId: string, picture: [number, number]) =>
   invoke<void>("flex_link_turned", { deviceId, picture });
 
 // SPEC-48: PC sound on the phone over the Companion.
-export const pcSoundStart = (deviceId: string, alsoPlayOnPc: boolean) =>
-  invoke<void>("pc_sound_start", { deviceId, alsoPlayOnPc });
+export const pcSoundStart = (
+  deviceId: string,
+  alsoPlayOnPc: boolean,
+  mode?: "virtual" | "all_pc",
+) =>
+  invoke<void>("pc_sound_start", {
+    deviceId,
+    alsoPlayOnPc,
+    mode: mode ?? null,
+  });
 
 export const pcSoundStop = (deviceId: string) => invoke<void>("pc_sound_stop", { deviceId });
 

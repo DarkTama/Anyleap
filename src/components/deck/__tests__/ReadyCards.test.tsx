@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadyCards } from "../ReadyCards";
-import { screenOpen } from "@/lib/tauri";
+import { getSarStatus, screenOpen } from "@/lib/tauri";
 import type { FlexSupport } from "@/types/phone";
 
 const mockFlex = vi.fn<(serial: string) => Promise<FlexSupport | null>>();
@@ -13,6 +13,7 @@ vi.mock("@/services/phoneHubService", () => ({
 }));
 vi.mock("@/lib/tauri", () => ({
   screenOpen: vi.fn(async () => {}),
+  getSarStatus: vi.fn(async () => ({ installed: false, accessible: false })),
   onFlexHomeState: vi.fn(async (cb: typeof flexHome) => {
     flexHome = cb;
     return () => {};
@@ -29,6 +30,8 @@ const mockPcSound = {
   why: null as string | null,
   alsoPlayOnPc: false,
   setAlsoPlayOnPc: vi.fn(),
+  mode: "all_pc" as "virtual" | "all_pc",
+  setMode: vi.fn(),
   busy: false,
   toggle: vi.fn(),
 };
@@ -156,6 +159,9 @@ describe("ReadyCards PC sound notices", () => {
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: false, accessible: false });
+    mockPcSound.mode = "all_pc";
+    mockPcSound.alsoPlayOnPc = false;
     box = document.createElement("div");
     document.body.appendChild(box);
     root = createRoot(box);
@@ -330,5 +336,95 @@ describe("ReadyCards Android sound notes and phone microphone", () => {
     expect(
       box.querySelector<HTMLSelectElement>('select[aria-label="Phone microphone output"]')!.disabled,
     ).toBe(true);
+  });
+});
+
+describe("ReadyCards PC sound output device (SPEC-49)", () => {
+  let root: Root;
+  let box: HTMLDivElement;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    mockPcSound.active = false;
+    mockPcSound.state = "idle";
+    mockPcSound.why = null;
+    mockPcSound.alsoPlayOnPc = false;
+    mockPcSound.mode = "virtual";
+    box = document.createElement("div");
+    document.body.appendChild(box);
+    root = createRoot(box);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    box.remove();
+  });
+
+  const showPcSound = async () => {
+    await act(async () => {
+      root.render(
+        <ReadyCards
+          offers={{ adb: false, ready: [{ id: "pcSound", state: "ready" }], missing: [] } as never}
+          running={[]}
+          adbSerial={null}
+          companionId="abc"
+          phoneName="Pixel 9"
+          openPanel={null}
+          busy={false}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onPanel={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+  };
+
+  it("offers Output device and All PC sound and names the phone when SAR is present", async () => {
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: true, accessible: true });
+    await showPcSound();
+    const select = box.querySelector<HTMLSelectElement>('select[aria-label="PC sound output mode"]');
+    expect(select).not.toBeNull();
+    expect(Array.from(select!.options).map((o) => o.textContent)).toEqual([
+      "Output device",
+      "All PC sound",
+    ]);
+    expect(select!.value).toBe("virtual");
+    expect(box.textContent).toContain(
+      "Pick Pixel 9 in Windows Sound or Volume Mixer to send specific apps to this phone.",
+    );
+    expect(box.textContent).not.toContain("Synchronous Audio Router");
+  });
+
+  it("notes the synced 110 ms local playback when Also play on this PC is on", async () => {
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: true, accessible: true });
+    mockPcSound.alsoPlayOnPc = true;
+    await showPcSound();
+    expect(box.textContent).toContain("about 110 ms later to stay in sync");
+    expect(box.textContent).not.toContain("PC speakers play slightly ahead");
+  });
+
+  it("keeps the ahead note in All PC sound mode", async () => {
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: true, accessible: true });
+    mockPcSound.mode = "all_pc";
+    await showPcSound();
+    expect(box.textContent).toContain("PC speakers play slightly ahead of the phone over Wi-Fi.");
+    expect(box.textContent).not.toContain("about 110 ms later");
+  });
+
+  it("keeps the current behavior and notes the optional driver when SAR is absent", async () => {
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: false, accessible: false });
+    await showPcSound();
+    expect(box.querySelector('select[aria-label="PC sound output mode"]')).toBeNull();
+    expect(box.textContent).toContain(
+      "Installing the optional Synchronous Audio Router driver enables a dedicated Windows output device.",
+    );
+    expect(box.textContent).toContain("PC speakers play slightly ahead of the phone over Wi-Fi.");
+  });
+
+  it("says the output device could not be reached when installed but inaccessible", async () => {
+    vi.mocked(getSarStatus).mockResolvedValue({ installed: true, accessible: false });
+    await showPcSound();
+    expect(box.querySelector('select[aria-label="PC sound output mode"]')).toBeNull();
+    expect(box.textContent).toContain("The Windows output device could not be reached.");
   });
 });

@@ -703,6 +703,8 @@ struct AudioController {
     audio_bridge: AtomicBool,
     audio_volume: AtomicU8,
     mute_linked_while_bridging: AtomicBool,
+    /// SPEC-49: Linked PC creates the Main PC's Windows output device.
+    audio_output_device: AtomicBool,
     streaming: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     sent_audio_start: AtomicBool,
@@ -729,6 +731,7 @@ impl AudioController {
             audio_bridge: AtomicBool::new(false),
             audio_volume: AtomicU8::new(100),
             mute_linked_while_bridging: AtomicBool::new(true),
+            audio_output_device: AtomicBool::new(false),
             streaming: Arc::new(AtomicBool::new(false)),
             level_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             sent_audio_start: AtomicBool::new(false),
@@ -815,6 +818,13 @@ pub fn get_audio_state() -> AudioStatePayload {
         level,
         linked_mute: current_linked_mute(),
     }
+}
+
+/// SPEC-49: opt-in Linked PC setting "Show Main PC as a Windows output device".
+pub fn set_output_device(enabled: bool) {
+    controller()
+        .audio_output_device
+        .store(enabled, Ordering::Release);
 }
 
 pub fn set_audio_settings(
@@ -998,21 +1008,45 @@ pub fn on_linked_audio_start(
 
     #[cfg(windows)]
     {
+        let use_sar = crate::sar::resolve_audio_output_device(
+            c.audio_output_device.load(Ordering::Acquire),
+            crate::sar::probe(),
+        );
+        let main_name = if use_sar {
+            crate::kvm::commands::linked_main_name(app_handle)
+                .unwrap_or_else(|| "Main PC".to_string())
+        } else {
+            String::new()
+        };
         let streaming = Arc::clone(&c.streaming);
         let level_bits = Arc::clone(&c.level_bits);
         let session_unsupported = Arc::clone(&c.session_mute_unsupported);
         let capture_gen = Arc::clone(&c.capture_gen);
         std::thread::spawn(move || {
-            wasapi::run_loopback_capture(
-                stop,
-                mute_local,
-                session_unsupported,
-                audio_out_tx,
-                streaming,
-                level_bits,
-                capture_gen,
-                gen,
-            );
+            if use_sar {
+                wasapi::run_linked_sar_capture(
+                    main_name,
+                    stop,
+                    mute_local,
+                    session_unsupported,
+                    audio_out_tx,
+                    streaming,
+                    level_bits,
+                    capture_gen,
+                    gen,
+                );
+            } else {
+                wasapi::run_loopback_capture(
+                    stop,
+                    mute_local,
+                    session_unsupported,
+                    audio_out_tx,
+                    streaming,
+                    level_bits,
+                    capture_gen,
+                    gen,
+                );
+            }
         });
     }
     #[cfg(not(windows))]
@@ -1065,6 +1099,56 @@ pub fn run_pc_sound_capture(
     #[cfg(not(windows))]
     {
         let _ = (session_id, source, stop, mute_speakers);
+        on_event(SoundCaptureEvent::Failed(
+            "PC sound capture is only supported on Windows.".to_string(),
+        ));
+    }
+}
+
+/// Runs a SAR virtual render endpoint for PC sound on the phone (SPEC-49):
+/// each 5 ms chunk goes straight into `SoundQueue`; the PC's physical speakers
+/// are never muted. `mute_speakers` is `false` while "Also play on this PC" is
+/// on, which replays the frames locally after 110 ms.
+pub fn run_pc_sound_virtual_capture(
+    endpoint_name: String,
+    endpoint_id: String,
+    stop: Arc<AtomicBool>,
+    mute_speakers: Arc<AtomicBool>,
+    queue: anyleap_proto::audio::SoundQueue,
+    on_event: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+) {
+    let _queue_guard = QueueCloseGuard(queue.clone());
+    #[cfg(windows)]
+    {
+        on_event(SoundCaptureEvent::Speakers(LINKED_MUTE_UNMUTED));
+        let queue_c = queue.clone();
+        let on_frame: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new({
+            let seq = AtomicU32::new(0u32);
+            move |pcm: &[u8]| {
+                let n = seq.fetch_add(1, Ordering::AcqRel);
+                queue_c.push(n, pcm.to_vec());
+            }
+        });
+        let replay_local: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+            let mute = Arc::clone(&mute_speakers);
+            move || !mute.load(Ordering::Acquire)
+        });
+        let request = crate::sar::EndpointRequest {
+            id: endpoint_id,
+            name: endpoint_name,
+            on_frame,
+            replay_local: Some(replay_local),
+            keep_default: false,
+        };
+        if let Err(msg) = crate::sar::run_endpoint(request, Arc::clone(&stop)) {
+            if !stop.load(Ordering::Acquire) {
+                on_event(SoundCaptureEvent::Failed(msg));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (endpoint_name, endpoint_id, stop, mute_speakers);
         on_event(SoundCaptureEvent::Failed(
             "PC sound capture is only supported on Windows.".to_string(),
         ));
@@ -2405,6 +2489,75 @@ mod wasapi {
                 level_bits.store(0.0f32.to_bits(), Ordering::Release);
                 emit_audio_state(false, 0.0);
             }
+        }
+    }
+
+    /// SPEC-49 Path B: the Linked PC creates a SAR endpoint named after the
+    /// Main PC and sends its 5 ms frames over the existing KVM audio datagram
+    /// sender. The Linked PC's physical speakers are never muted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_linked_sar_capture(
+        main_name: String,
+        stop: Arc<AtomicBool>,
+        _mute_local: bool,
+        _session_unsupported: Arc<AtomicBool>,
+        audio_out_tx: broadcast::Sender<bytes::Bytes>,
+        streaming: Arc<AtomicBool>,
+        level_bits: Arc<AtomicU32>,
+        capture_gen: Arc<AtomicU64>,
+        my_gen: u64,
+    ) {
+        let endpoint = crate::sar::EndpointNaming::pc(&main_name);
+        let seq = AtomicU32::new(0u32);
+        let peak_bits = Arc::new(AtomicU32::new(0u32));
+        let last_emit = Arc::new(Mutex::new(Instant::now()));
+        let peak_c = Arc::clone(&peak_bits);
+        let last_c = Arc::clone(&last_emit);
+        let level_c = Arc::clone(&level_bits);
+        let on_frame: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new(move |pcm: &[u8]| {
+            let n = seq.load(Ordering::Relaxed);
+            if let Some(dg) = encode_audio_datagram(n, pcm) {
+                if audio_out_tx.send(bytes::Bytes::from(dg)).is_ok() {
+                    seq.store(n.wrapping_add(1), Ordering::Relaxed);
+                }
+            }
+            let pk = compute_pcm16_peak(pcm);
+            if pk > f32::from_bits(peak_c.load(Ordering::Relaxed)) {
+                peak_c.store(pk.to_bits(), Ordering::Relaxed);
+            }
+            let due = last_c
+                .lock()
+                .map(|mut at| {
+                    if at.elapsed() >= Duration::from_millis(100) {
+                        *at = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if due {
+                let shown = f32::from_bits(peak_c.swap(0, Ordering::Relaxed));
+                level_c.store(shown.to_bits(), Ordering::Release);
+                emit_audio_state(true, shown);
+            }
+        });
+        let request = crate::sar::EndpointRequest {
+            id: endpoint.id,
+            name: endpoint.name,
+            on_frame,
+            replay_local: None,
+            keep_default: false,
+        };
+        if let Err(e) = crate::sar::run_endpoint(request, Arc::clone(&stop)) {
+            if !stop.load(Ordering::Acquire) {
+                debug_log::note(|| format!("AUDIO_CAPTURE_MODE mode=sar_failed err={e}"));
+            }
+        }
+        if capture_gen.load(Ordering::Acquire) == my_gen {
+            streaming.store(false, Ordering::Release);
+            level_bits.store(0.0f32.to_bits(), Ordering::Release);
+            emit_audio_state(false, 0.0);
         }
     }
 

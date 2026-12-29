@@ -28,6 +28,7 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
+  getSarStatus: vi.fn(async () => ({ installed: false, accessible: false })),
   pcSoundState: vi.fn(async () => ({ deviceId: "", state: "idle", alsoPlayOnPc: false, pcSpeakers: "unmuted" })),
   onPcSoundState: vi.fn(async () => () => {}),
   phoneSoundState: vi.fn(async () => ({ deviceId: "", state: "idle", why: null })),

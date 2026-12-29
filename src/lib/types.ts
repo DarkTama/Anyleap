@@ -292,6 +292,8 @@ export interface PcSoundState {
   state: "idle" | "asking" | "live" | "lost" | "ended";
   alsoPlayOnPc: boolean;
   pcSpeakers: "muted" | "unmuted" | "unsupported";
+  /** SPEC-49: "virtual" (Windows output device) or "all_pc"; empty when idle. */
+  mode?: "virtual" | "all_pc" | "";
   why: string | null;
 }
 

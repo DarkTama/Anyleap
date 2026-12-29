@@ -182,7 +182,7 @@ describe("the four states", () => {
     await press("Start PC sound on this phone");
     expect(calls).toContainEqual([
       "pc_sound_start",
-      { deviceId: "abc", alsoPlayOnPc: false },
+      { deviceId: "abc", alsoPlayOnPc: false, mode: "all_pc" },
     ]);
     await act(async () => {
       main().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
@@ -190,7 +190,7 @@ describe("the four states", () => {
     await press("Start PC sound on this phone");
     expect(calls).toContainEqual([
       "pc_sound_start",
-      { deviceId: "abc", alsoPlayOnPc: true },
+      { deviceId: "abc", alsoPlayOnPc: true, mode: "all_pc" },
     ]);
     await press("Show how");
     expect(main().textContent).toContain("Developer options");

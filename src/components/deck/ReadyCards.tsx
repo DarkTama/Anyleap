@@ -1,12 +1,12 @@
 /** One card for each thing that can start now (SPEC-44 §4). */
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Headphones, Mic, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
 import { useAudioOnly, usePhoneSound } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
 import { usePhoneMic } from "@/components/phone/usePhoneMic";
 import { soundAndroidNote, type CardId, type Offer, type PhoneOffers, type RunningSession } from "@/lib/deviceOffers";
-import { flexLinkOpen, screenOpen } from "@/lib/tauri";
+import { flexLinkOpen, getSarStatus, screenOpen } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
@@ -40,6 +40,8 @@ interface ReadyCardsProps {
   companionId?: string;
   /** The phone's Android version from the Overview, for the sound notes of SPEC-50. */
   androidVersion?: string | null;
+  /** The phone's name, for the Windows output device note (SPEC-49). */
+  phoneName?: string;
   openPanel: "mirror" | "flex" | "camera" | null;
   /** A launch is on its way: no second one. */
   busy: boolean;
@@ -51,10 +53,24 @@ interface ReadyCardsProps {
 export function ReadyCards(props: ReadyCardsProps) {
   const { offers, running, openPanel, companionId, onPanel } = props;
   const [error, setError] = useState<string | null>(null);
+  const [sar, setSar] = useState({ installed: false, accessible: false });
+  useEffect(() => {
+    let alive = true;
+    void getSarStatus()
+      .then((s) => {
+        if (alive) setSar(s);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const sarReady = sar.installed && sar.accessible;
+  const phoneLabel = props.phoneName?.trim() || "the phone";
   const audio = useAudioOnly(props.adbSerial ?? "", setError);
   const linkedAudio = usePhoneSound(companionId ?? "", setError);
   const flex = useFlexSupport(props.adbSerial);
-  const pcSound = usePcSound(companionId, setError);
+  const pcSound = usePcSound(companionId, setError, sarReady ? "virtual" : "all_pc");
   const mic = usePhoneMic(companionId ?? "", setError);
   const audioNote = !offers.adb ? soundAndroidNote(props.androidVersion) : null;
 
@@ -305,6 +321,33 @@ export function ReadyCards(props: ReadyCardsProps) {
               )}
               {id === "pcSound" && state !== "update" && (
                 <>
+                  {sarReady && (
+                    <>
+                      <label className="flex items-center gap-2 text-[11px] text-text-muted">
+                        <span>Output</span>
+                        <select
+                          aria-label="PC sound output mode"
+                          className="min-w-0 flex-1 rounded border border-ink-700 bg-ink-900 px-1 py-0.5 text-[11px] text-text"
+                          value={pcSound.mode}
+                          disabled={pcSound.active}
+                          onChange={(e) =>
+                            pcSound.setMode(e.target.value === "virtual" ? "virtual" : "all_pc")
+                          }
+                        >
+                          <option value="virtual">Output device</option>
+                          <option value="all_pc">All PC sound</option>
+                        </select>
+                      </label>
+                      {pcSound.mode === "virtual" ? (
+                        <p className={NOTE}>
+                          Pick {phoneLabel} in Windows Sound or Volume Mixer to send specific apps
+                          to this phone.
+                        </p>
+                      ) : (
+                        <p className={NOTE}>Every sound on this PC plays on the phone.</p>
+                      )}
+                    </>
+                  )}
                   <label className="flex items-center gap-2 text-[11px] text-text-muted cursor-pointer">
                     <input
                       type="checkbox"
@@ -313,7 +356,22 @@ export function ReadyCards(props: ReadyCardsProps) {
                     />
                     Also play on this PC
                   </label>
-                  <p className={NOTE}>PC speakers play slightly ahead of the phone over Wi-Fi.</p>
+                  {!(sarReady && pcSound.mode === "virtual") && (
+                    <p className={NOTE}>PC speakers play slightly ahead of the phone over Wi-Fi.</p>
+                  )}
+                  {sarReady && pcSound.mode === "virtual" && pcSound.alsoPlayOnPc && (
+                    <p className={NOTE}>
+                      This PC plays the same sound about 110 ms later to stay in sync with the
+                      phone.
+                    </p>
+                  )}
+                  {!sarReady && (
+                    <p className={NOTE}>
+                      {sar.installed
+                        ? "The Windows output device could not be reached."
+                        : "Installing the optional Synchronous Audio Router driver enables a dedicated Windows output device."}
+                    </p>
+                  )}
                   {pcSound.state === "asking" && (
                     <p className={NOTE}>Waiting for Allow on the phone.</p>
                   )}

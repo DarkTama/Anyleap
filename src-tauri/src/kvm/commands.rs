@@ -1795,6 +1795,24 @@ fn linked_peer_of(kvm: &KvmState) -> Option<LinkedPeerInfo> {
     })
 }
 
+/// SPEC-49: the Main PC's name for the Linked PC's Windows output device.
+pub(crate) fn linked_main_name(app: &AppHandle) -> Option<String> {
+    let state = app.try_state::<AppState>()?;
+    let kvm = state.kvm.lock().ok()?;
+    linked_peer_of(&kvm)
+        .map(|p| p.name)
+        .or_else(|| kvm.client.as_ref().map(|c| c.peer_name.clone()))
+        .or_else(|| {
+            kvm.topology
+                .computers
+                .iter()
+                .find(|c| !c.is_local)
+                .map(|c| c.name.clone())
+        })
+        .or_else(|| kvm.connected_peers.first().cloned())
+        .filter(|name| !name.trim().is_empty())
+}
+
 /// SPEC-38: what the cursor badge and the administrator notice need to know.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct CursorFacts {

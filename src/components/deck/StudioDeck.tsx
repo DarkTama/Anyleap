@@ -283,6 +283,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
                 adbSerial={activeSerial}
                 companionId={companion?.deviceId}
                 androidVersion={overview?.androidVersion ?? details?.androidVersion ?? null}
+                phoneName={name}
                 openPanel={openPanel}
                 busy={busy}
                 onStart={(mode) =>

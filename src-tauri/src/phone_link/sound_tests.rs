@@ -661,3 +661,46 @@ async fn lost_reports_had_audio_false_before_any_frame_sent_and_true_after() {
         let _ = timeout(Duration::from_secs(2), phone_task).await;
     }
 }
+
+#[tokio::test]
+async fn virtual_mode_reports_output_device_and_leaves_speakers_unmuted() {
+    let sounds = Arc::new(PcSounds::default());
+    let captured = Arc::new(Mutex::new(None));
+    let init_c = Arc::clone(&captured);
+    let mut gen = 0u64;
+    sounds.start_with_mode(
+        "dev-sar",
+        false,
+        crate::sar::PcSoundMode::Virtual,
+        move |state| *init_c.lock().unwrap() = Some(state.clone()),
+        |g, _stopped, _before, _mute| {
+            gen = g;
+            None
+        },
+    );
+    let initial = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(initial.mode, "virtual");
+    // Output device mode never mutes the PC's physical speakers.
+    assert_eq!(initial.pc_speakers, LINKED_MUTE_UNMUTED);
+    assert!(!initial.also_play_on_pc);
+    sounds.update_state_for("dev-sar", gen, None, |s| {
+        s.state = "live".to_string();
+    });
+    assert_eq!(sounds.state("dev-sar").mode, "virtual");
+    assert_eq!(sounds.state("dev-sar").pc_speakers, LINKED_MUTE_UNMUTED);
+
+    // The all-PC path keeps its mute-by-default behavior.
+    let other = Arc::new(PcSounds::default());
+    let captured_all = Arc::new(Mutex::new(None));
+    let all_c = Arc::clone(&captured_all);
+    other.start_with_mode(
+        "dev-all",
+        false,
+        crate::sar::PcSoundMode::AllPc,
+        move |state| *all_c.lock().unwrap() = Some(state.clone()),
+        |_g, _stopped, _before, _mute| None,
+    );
+    let all = captured_all.lock().unwrap().clone().unwrap();
+    assert_eq!(all.mode, "all_pc");
+    assert_eq!(all.pc_speakers, LINKED_MUTE_MUTED);
+}

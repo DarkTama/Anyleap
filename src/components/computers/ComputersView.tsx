@@ -18,10 +18,12 @@ import {
   Volume2,
 } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { getSarStatus } from "@/lib/tauri";
 import type { DiscoveredPeer } from "@/types/kvm";
 import { useKvmStore } from "@/stores/kvmStore";
 import { TopologyCanvas } from "./TopologyCanvas";
 import { PairingPinModal } from "./PairingPinModal";
+import { WindowsOutputToggle } from "./WindowsOutputToggle";
 import { getComputerRole, getVisibleSections } from "./topologyLayout";
 
 export function ComputersView() {
@@ -52,6 +54,9 @@ export function ComputersView() {
   const continuityMuteLinkedWhileBridging = useKvmStore(
     (s) => s.settings.continuityMuteLinkedWhileBridging
   );
+  const continuityAudioOutputDevice = useKvmStore(
+    (s) => s.settings.continuityAudioOutputDevice
+  );
   const updateSettings = useKvmStore((s) => s.updateSettings);
   const audioState = useKvmStore((s) => s.audioState);
   const autoLink = useKvmStore((s) => s.autoLink);
@@ -59,6 +64,19 @@ export function ComputersView() {
   const setAutoLink = useKvmStore((s) => s.setAutoLink);
 
   const [manualIp, setManualIp] = useState("");
+  const [sarReady, setSarReady] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void getSarStatus()
+      .then((s) => {
+        if (alive) setSarReady(s.installed && s.accessible);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     void init();
@@ -395,9 +413,16 @@ export function ComputersView() {
       )}
 
       {role === "linked" && (
-        <div className="flex items-center gap-2.5 rounded-xl border border-ink-700 bg-ink-900 px-4 py-3 text-xs text-text-muted">
-          <Volume2 className="h-4 w-4 shrink-0 text-text-muted" />
-          <span>Audio bridge is controlled from the Main PC</span>
+        <div className="space-y-3 rounded-xl border border-ink-700 bg-ink-900 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5 text-text-muted">
+            <Volume2 className="h-4 w-4 shrink-0 text-text-muted" />
+            <span>Audio bridge is controlled from the Main PC</span>
+          </div>
+          <WindowsOutputToggle
+            checked={continuityAudioOutputDevice}
+            sarReady={sarReady}
+            onChange={(v) => updateSettings({ continuityAudioOutputDevice: v })}
+          />
         </div>
       )}
 

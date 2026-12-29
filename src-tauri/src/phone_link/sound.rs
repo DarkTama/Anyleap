@@ -10,6 +10,7 @@ use super::server::{LinkServer, SoundRefusal, SoundStream, RETRY_SECS};
 use crate::kvm::audio::{
     run_pc_sound_capture, CaptureSource, SoundCaptureEvent, LINKED_MUTE_MUTED, LINKED_MUTE_UNMUTED,
 };
+use crate::sar::{EndpointNaming, PcSoundMode};
 use anyleap_proto::audio::{send_sound, SoundQueue};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +41,9 @@ pub struct PcSoundState {
     pub also_play_on_pc: bool,
     /// `"muted"` | `"unmuted"` | `"unsupported"`
     pub pc_speakers: String,
+    /// SPEC-49: `"virtual"` (Windows output device) | `"all_pc"` (loopback); empty when idle.
+    #[serde(default)]
+    pub mode: String,
     pub why: Option<String>,
 }
 
@@ -50,6 +54,7 @@ impl PcSoundState {
             state: "idle".to_string(),
             also_play_on_pc: false,
             pc_speakers: LINKED_MUTE_UNMUTED.to_string(),
+            mode: String::new(),
             why: None,
         }
     }
@@ -382,6 +387,31 @@ impl PcSounds {
             Arc<AtomicBool>,
         ) -> Option<JoinHandle<()>>,
     {
+        self.start_with_mode(
+            device_id,
+            also_play_on_pc,
+            PcSoundMode::AllPc,
+            emit,
+            spawn_fn,
+        );
+    }
+
+    pub(crate) fn start_with_mode<E, F>(
+        &self,
+        device_id: &str,
+        also_play_on_pc: bool,
+        mode: PcSoundMode,
+        emit: E,
+        spawn_fn: F,
+    ) where
+        E: FnOnce(&PcSoundState),
+        F: FnOnce(
+            u64,
+            oneshot::Receiver<bool>,
+            Option<JoinHandle<()>>,
+            Arc<AtomicBool>,
+        ) -> Option<JoinHandle<()>>,
+    {
         let gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
         let (stop, stopped) = oneshot::channel();
         let mute_speakers = Arc::new(AtomicBool::new(!also_play_on_pc));
@@ -389,12 +419,13 @@ impl PcSounds {
             device_id: device_id.to_string(),
             state: "asking".to_string(),
             also_play_on_pc,
-            pc_speakers: if also_play_on_pc {
+            pc_speakers: if also_play_on_pc || mode == PcSoundMode::Virtual {
                 LINKED_MUTE_UNMUTED
             } else {
                 LINKED_MUTE_MUTED
             }
             .to_string(),
+            mode: mode.as_str().to_string(),
             why: None,
         };
         let mut all = self.all.lock().unwrap();
@@ -427,23 +458,33 @@ impl PcSounds {
         app: &AppHandle,
         device_id: &str,
         also_play_on_pc: bool,
+        mode: Option<&str>,
     ) -> Result<(), String> {
         check_phone_audio_conflict(app, device_id)?;
+        let resolved = crate::sar::resolve_pc_sound_mode(mode, crate::sar::probe());
+        let naming = (resolved == PcSoundMode::Virtual).then(|| {
+            let phone = phone_display_name(app, device_id);
+            EndpointNaming::phone(&phone, device_id)
+        });
         let lookup: Lookup = {
             let app = app.clone();
             Arc::new(move || super::state(&app).ok()?.server())
         };
         let app_c = app.clone();
         let id_c = device_id.to_string();
-        self.start_with(
+        self.start_with_mode(
             device_id,
             also_play_on_pc,
+            resolved,
             |initial| {
                 let _ = app.emit(PC_SOUND_STATE_EVENT, initial);
             },
             |gen, stopped, before, mute_c| {
                 Some(tauri::async_runtime::spawn(async move {
-                    run(app_c, id_c, gen, lookup, mute_c, stopped, before).await;
+                    run(
+                        app_c, id_c, gen, lookup, mute_c, stopped, before, resolved, naming,
+                    )
+                    .await;
                 }))
             },
         );
@@ -458,7 +499,7 @@ impl PcSounds {
             };
             entry.mute_speakers.store(!also_play, Ordering::Release);
             entry.state.also_play_on_pc = also_play;
-            if also_play {
+            if also_play || entry.state.mode == PcSoundMode::Virtual.as_str() {
                 entry.state.pc_speakers = LINKED_MUTE_UNMUTED.to_string();
             }
             entry.state.clone()
@@ -506,6 +547,7 @@ impl PcSounds {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     app: AppHandle,
     device_id: String,
@@ -514,6 +556,8 @@ async fn run(
     mute_speakers: Arc<AtomicBool>,
     stopped: oneshot::Receiver<bool>,
     before: Option<JoinHandle<()>>,
+    mode: PcSoundMode,
+    naming: Option<EndpointNaming>,
 ) {
     if let Some(before) = before {
         let _ = before.await;
@@ -549,28 +593,44 @@ async fn run(
             let app = app.clone();
             let device_id = device_id.clone();
             let mute_speakers = Arc::clone(&mute_speakers);
+            let naming = naming.clone();
             let held = &held;
             async move {
                 let session_id = format!("{device_id}:{gen}");
-                let played = stream_audio(
-                    stream,
-                    CaptureSource::SystemExceptSelf,
-                    mute_speakers,
-                    Arc::new(move |ev| {
-                        if let SoundCaptureEvent::Speakers(sp) = ev {
-                            app.state::<PcSounds>().update_state_for(
-                                &device_id,
-                                gen,
-                                Some(&app),
-                                |s| {
-                                    s.pc_speakers = sp.to_string();
-                                },
-                            );
-                        }
-                    }),
-                    session_id,
-                )
-                .await;
+                let on_speakers = Arc::new(move |ev| {
+                    if let SoundCaptureEvent::Speakers(sp) = ev {
+                        app.state::<PcSounds>().update_state_for(
+                            &device_id,
+                            gen,
+                            Some(&app),
+                            |s| {
+                                s.pc_speakers = sp.to_string();
+                            },
+                        );
+                    }
+                });
+                let played = match (mode, naming) {
+                    (PcSoundMode::Virtual, Some(ep)) => {
+                        stream_virtual_audio(
+                            stream,
+                            ep.name,
+                            ep.id,
+                            Arc::clone(&mute_speakers),
+                            on_speakers,
+                        )
+                        .await
+                    }
+                    _ => {
+                        stream_audio(
+                            stream,
+                            CaptureSource::SystemExceptSelf,
+                            mute_speakers,
+                            on_speakers,
+                            session_id,
+                        )
+                        .await
+                    }
+                };
                 if matches!(played, Played::Clean) {
                     held.store(false, Ordering::Release);
                 }
@@ -647,6 +707,52 @@ where
         ) + Send
         + 'static,
 {
+    stream_audio_core(stream, on_speakers, move |stop, queue, on_event| {
+        std::thread::spawn(move || {
+            capture(session_id, source, stop, mute_speakers, queue, on_event);
+        })
+    })
+    .await
+}
+
+/// SPEC-49: virtual output capture. `mute_speakers` is `false` while
+/// "Also play on this PC" is on (local replay after 110 ms).
+async fn stream_virtual_audio(
+    stream: SoundStream,
+    endpoint_name: String,
+    endpoint_id: String,
+    mute_speakers: Arc<AtomicBool>,
+    on_speakers: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+) -> Played {
+    stream_audio_core(stream, on_speakers, move |stop, queue, on_event| {
+        std::thread::spawn(move || {
+            crate::kvm::audio::run_pc_sound_virtual_capture(
+                endpoint_name,
+                endpoint_id,
+                stop,
+                mute_speakers,
+                queue,
+                on_event,
+            );
+        })
+    })
+    .await
+}
+
+async fn stream_audio_core<F>(
+    stream: SoundStream,
+    on_speakers: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+    spawn: F,
+) -> Played
+where
+    F: FnOnce(
+            Arc<AtomicBool>,
+            SoundQueue,
+            Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+        ) -> std::thread::JoinHandle<()>
+        + Send
+        + 'static,
+{
     let SoundStream {
         send,
         mut recv,
@@ -659,26 +765,16 @@ where
     let failed_notify = Arc::new(Notify::new());
     let sent_any = AtomicBool::new(false);
 
-    let stop_c = Arc::clone(&stop_capture);
-    let queue_c = queue.clone();
     let failed_c = Arc::clone(&failed);
     let notify_c = Arc::clone(&failed_notify);
-    let thread = std::thread::spawn(move || {
-        capture(
-            session_id,
-            source,
-            stop_c,
-            mute_speakers,
-            queue_c,
-            Arc::new(move |ev| match ev {
-                SoundCaptureEvent::Failed(msg) => {
-                    *failed_c.lock().unwrap() = Some(msg);
-                    notify_c.notify_one();
-                }
-                other => on_speakers(other),
-            }),
-        );
+    let on_event: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync> = Arc::new(move |ev| match ev {
+        SoundCaptureEvent::Failed(msg) => {
+            *failed_c.lock().unwrap() = Some(msg);
+            notify_c.notify_one();
+        }
+        other => on_speakers(other),
     });
+    let thread = spawn(Arc::clone(&stop_capture), queue.clone(), on_event);
     let _guard = CaptureStopGuard {
         stop: stop_capture,
         queue: queue.clone(),
@@ -727,6 +823,19 @@ where
     }
 }
 
+/// The phone's display name for the SAR output device (SPEC-49).
+fn phone_display_name(app: &AppHandle, device_id: &str) -> String {
+    app.try_state::<Arc<super::PhoneLink>>()
+        .and_then(|link| {
+            link.phones()
+                .into_iter()
+                .find(|p| p.phone.device_id == device_id)
+                .map(|p| p.phone.name)
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Phone".to_string())
+}
+
 /// Validates wire parameters for `FromPc::PcSound` (used by unit tests).
 #[cfg(test)]
 pub fn valid_sound_format(sample_rate: u32, channels: u16, frame_ms: u16) -> bool {
@@ -740,9 +849,14 @@ pub fn pc_sound_start(
     app: AppHandle,
     device_id: String,
     also_play_on_pc: Option<bool>,
+    mode: Option<String>,
 ) -> Result<(), String> {
-    app.state::<PcSounds>()
-        .start(&app, &device_id, also_play_on_pc.unwrap_or(false))
+    app.state::<PcSounds>().start(
+        &app,
+        &device_id,
+        also_play_on_pc.unwrap_or(false),
+        mode.as_deref(),
+    )
 }
 
 #[tauri::command]

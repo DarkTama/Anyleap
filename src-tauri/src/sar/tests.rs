@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::AtomicBool;
 
 #[test]
 fn status_serialises_to_the_frontend_names() {
@@ -22,6 +21,8 @@ fn status_default_is_not_installed() {
 #[cfg(not(windows))]
 #[test]
 fn run_endpoint_reports_windows_only_without_windows() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     let request = EndpointRequest {
         id: "AnyLeap-Phone-test".to_string(),
         name: "Test".to_string(),
