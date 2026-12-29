@@ -83,7 +83,9 @@ class CompanionApp : Application() {
 
     /** The one screen session of this process. */
     val screen: ScreenControl by lazy {
-        ScreenControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
+        ScreenControl(this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name }) {
+            if (BuildConfig.HELPER) helper else null
+        }
     }
 
     /** What the user lets the PCs see of the photos. */
@@ -164,6 +166,7 @@ class CompanionApp : Application() {
         // Likewise a camera or screen question of a killed process: nobody waits for its answer.
         runCatching { CameraNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelAsk() }
+        runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

@@ -242,6 +242,10 @@ class Link(
 
     override fun onRequestGone(request: ULong) = requests.value.gone(request)
 
+    override fun onVideoBehind(request: ULong) = requests.value.videoBehind(request)
+
+    override fun onVideoLost(request: ULong) = requests.value.videoLost(request)
+
     override fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String) = phone.answerFile(request, fd, size, mime)
 
     override fun answerBytes(request: ULong, bytes: ByteArray, mime: String) = phone.answerBytes(request, bytes, mime)

@@ -113,7 +113,7 @@ class HelperPageTest {
 
     @Test
     fun nothing_promises_what_this_version_cannot_do() {
-        assertTrue("cannot show or control" in page(HelperState.Ready).status)
+        assertTrue("cannot control" in page(HelperState.Ready).status)
         // It returns by itself now: the page no longer says that a restart ends it.
         assertTrue("restart" !in page(HelperState.Ready).status && "an hour" !in page(HelperState.Ready).status)
     }

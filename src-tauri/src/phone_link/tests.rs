@@ -784,6 +784,8 @@ impl LinkListener for Recorder {
     fn on_pc_request(&self, _: String, _: u64, _: anyleap_proto::transfer::FromPc) {}
     fn on_file_copied(&self, _: u64, _: bool) {}
     fn on_request_gone(&self, _: u64) {}
+    fn on_video_behind(&self, _: u64) {}
+    fn on_video_lost(&self, _: u64) {}
     fn on_add_money(
         &self,
         pc_id: String,

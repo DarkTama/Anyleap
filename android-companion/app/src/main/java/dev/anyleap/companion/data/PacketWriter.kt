@@ -32,18 +32,20 @@ class PacketWriter(
         thread(isDaemon = true, name = "camera-pipe") { run() }
     }
 
-    fun offer(config: Boolean, key: Boolean, ptsUs: Long, payload: ByteArray) {
+    /** False: it did not fit and was dropped, so only a key frame goes on. */
+    fun offer(config: Boolean, key: Boolean, ptsUs: Long, payload: ByteArray): Boolean {
         lock.withLock {
-            if (done) return
+            if (done) return true
             if (!config) {
-                if (dropping && !key) return
+                if (dropping && !key) return false
                 dropping = queued + payload.size > limit
-                if (dropping) return
+                if (dropping) return false
             }
             val flags = (if (config) CONFIG else 0L) or (if (key) KEY else 0L) or (ptsUs and PTS)
             queue.addLast(Packet(flags, payload))
             queued += payload.size
             changed.signal()
+            return true
         }
     }
 

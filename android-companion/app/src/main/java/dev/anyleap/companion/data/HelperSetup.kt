@@ -63,7 +63,7 @@ fun helperText(state: HelperState): String = when (state) {
     }
     HelperState.WaitingForCode ->
         "Open Wireless debugging, then Pair device with pairing code. Keep it open and type the code into the notification."
-    HelperState.Ready -> "Ready. The helper is running. It cannot show or control this phone yet."
+    HelperState.Ready -> "Ready. A paired PC can ask to see this screen. It cannot control this phone yet."
     is HelperState.Working -> when (state.step) {
         Step.Pairing -> "Pairing."
         Step.Finding -> "Looking for Wireless debugging."
@@ -373,6 +373,12 @@ class HelperSetup(
                 else -> Unit
             }
         }
+    }
+
+    /** Where the helper of this package was started and what signs in there; null: none is known. */
+    fun running(): Pair<Int, ByteArray>? {
+        val record = load()?.takeIf { it.apk == phone.apk() } ?: return null
+        return (record.port ?: return null) to (record.token ?: return null)
     }
 
     /** Whether the stored helper is of this package and answers. */

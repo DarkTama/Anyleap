@@ -1,12 +1,19 @@
 package dev.anyleap.companion.shell
 
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.HelperWord
+import dev.anyleap.companion.data.MIRROR_WORD
+import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.Role
+import dev.anyleap.companion.data.SERVER_PROCESS
+import dev.anyleap.companion.data.SHELL_UID
 import dev.anyleap.companion.data.SIGN_IN_MS
 import dev.anyleap.companion.data.deadlineIn
 import dev.anyleap.companion.data.proof
@@ -16,6 +23,7 @@ import dev.anyleap.companion.data.toHex
 import dev.anyleap.companion.data.unhex
 import dev.anyleap.companion.data.writeLine
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -23,6 +31,8 @@ import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipFile
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -58,6 +68,8 @@ class HelperServer(
     private val packagePresent: () -> Boolean,
     private val signInMs: Long = SIGN_IN_MS,
     private val log: (String) -> Unit = {},
+    /** Null: no screen is shown. */
+    private val mirror: MirrorHost? = null,
 ) {
     @Volatile
     private var lastSignIn = clock()
@@ -66,6 +78,10 @@ class HelperServer(
     /** Held while the right is given or taken: none is given once quitting has begun. */
     private val rights = Any()
     private var quitting = false
+
+    /** Connections that show the screen, one still starting included. */
+    private val screens = AtomicInteger()
+    val showsScreen: Boolean get() = screens.get() > 0
 
     /** Accepts until the socket is closed. */
     fun serve() {
@@ -83,8 +99,11 @@ class HelperServer(
         }
     }
 
-    /** The package was removed or updated, or the Companion has not signed in for an hour. */
-    fun expired(): Boolean = !packagePresent() || clock() - lastSignIn >= IDLE_LIMIT_MS
+    /**
+     * The package was removed or updated, or the Companion has not signed in for an hour. A screen
+     * that is shown counts as use.
+     */
+    fun expired(): Boolean = !packagePresent() || !showsScreen && clock() - lastSignIn >= IDLE_LIMIT_MS
 
     private fun handle(socket: Socket) {
         var waiting = true
@@ -123,7 +142,22 @@ class HelperServer(
         return socket.readLineBy(deadline)
     }
 
+    /** The screen, for as long as the connection lasts. */
+    private fun showScreen(socket: Socket, line: String) {
+        val want = MirrorWant.parse(line)
+        if (want == null || mirror == null) return socket.writeLine("NO")
+        screens.incrementAndGet()
+        try {
+            mirror.serve(socket, want)
+        } finally {
+            // Before the count goes down: the hour starts where the screen ends.
+            lastSignIn = clock()
+            screens.decrementAndGet()
+        }
+    }
+
     private fun answer(socket: Socket, word: String) {
+        if (word.substringBefore(' ') == MIRROR_WORD) return showScreen(socket, word)
         when (HelperWord.entries.find { it.name == word }) {
             HelperWord.Ping -> socket.writeLine("PONG")
             HelperWord.Grant -> synchronized(rights) {
@@ -149,6 +183,8 @@ class HelperServer(
      * With USB debugging off that last write ends `adbd`, and the helper with it.
      */
     private fun quit(socket: Socket, wifiOn: Boolean) {
+        // The screen goes first, also one that is still starting.
+        mirror?.close()
         val result = synchronized(rights) {
             quitting = true
             actions.revoke()
@@ -165,7 +201,7 @@ class HelperServer(
 
 /**
  * The processes of [myUid] under [proc], other than [myPid], whose command line is exactly the one
- * the helper is started with.
+ * the helper is started with, or the name of its mirror server.
  */
 fun olderHelpers(proc: File, myPid: Int, myUid: Int, uidOf: (Int) -> Int?): List<Int> {
     val command = listOf("app_process", "/system/bin", Helper::class.java.name)
@@ -173,15 +209,16 @@ fun olderHelpers(proc: File, myPid: Int, myUid: Int, uidOf: (Int) -> Int?): List
         val pid = dir.name.toIntOrNull()?.takeIf { it != myPid } ?: return@mapNotNull null
         // A process may be gone, or not be readable.
         val words = runCatching { File(dir, "cmdline").readText().split('\u0000').dropLastWhile { it.isEmpty() } }.getOrNull()
-        pid.takeIf { words == command && uidOf(pid) == myUid }
+        pid.takeIf { (words == command || words == listOf(SERVER_PROCESS)) && uidOf(pid) == myUid }
     }
 }
 
 /**
  * The program with `shell` rights (SPEC-45 §4.3). The Companion starts it over its own connection
  * to `adbd`: `CLASSPATH=<apk> setsid app_process /system/bin dev.anyleap.companion.shell.Helper`,
- * the token as the first line on standard input. It is not an app component, takes no arguments,
- * listens on loopback only and writes no file. Its log goes to logcat: words and result codes.
+ * the token as the first line on standard input. It is not an app component, takes no arguments
+ * and listens on loopback only. The one file it writes is the mirror server's (`MirrorHost.kt`).
+ * Its log goes to logcat: words and result codes.
  */
 object Helper {
     @JvmStatic
@@ -195,7 +232,15 @@ object Helper {
             Process.killProcess(it)
         }
         val server = ServerSocket(0, MAX_WAITING, InetAddress.getByName("127.0.0.1"))
-        val helper = HelperServer(server, token, DeviceActions, SystemClock::elapsedRealtime, apk::exists) { Log.i(TAG, it) }
+        val log: (String) -> Unit = { Log.i(TAG, it) }
+        val mirror = MirrorHost(
+            File("/data/local/tmp"), BuildConfig.MIRROR_SERVER_SHA256, BuildConfig.MIRROR_SERVER_VERSION,
+            DeviceMirror(apk), log = log,
+        )
+        mirror.sweep()
+        val helper = HelperServer(
+            server, token, DeviceActions, SystemClock::elapsedRealtime, apk::exists, log = log, mirror = mirror,
+        )
         println("ready ${server.localPort}")
         System.out.flush()
         // Let go of the adb stream, so that the helper does not depend on it.
@@ -206,6 +251,7 @@ object Helper {
         thread(isDaemon = true) { helper.serve() }
         while (!helper.expired()) Thread.sleep(LOOK_EVERY_MS)
         Log.i(TAG, "ending, unused or package gone")
+        mirror.close()
         exitProcess(0)
     }
 }
@@ -231,4 +277,47 @@ private object DeviceActions : HelperActions {
         val process = ProcessBuilder(*command).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
         exitCode(process, COMMAND_MS)
     }.getOrDefault(-1)
+}
+
+private class DeviceMirror(private val apk: File) : MirrorPlatform {
+    override fun serverBytes(): ByteArray = ZipFile(apk).use { zip ->
+        val entry = zip.getEntry("assets/$SERVER_ASSET") ?: throw IOException("no server")
+        zip.getInputStream(entry).use { it.readBytes() }
+    }
+
+    override fun create(file: File, bytes: ByteArray) {
+        val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL
+        val fd = Os.open(file.path, flags, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+        try {
+            FileOutputStream(fd).use { it.write(bytes) }
+        } finally {
+            // The stream does not own the descriptor.
+            runCatching { Os.close(fd) }
+        }
+    }
+
+    override fun start(command: List<String>, classpath: File): java.lang.Process =
+        ProcessBuilder(command).redirectErrorStream(true).redirectOutput(File("/dev/null"))
+            .apply { environment()["CLASSPATH"] = classpath.path }
+            .start()
+
+    override fun connect(name: String): MirrorLink? {
+        val socket = LocalSocket()
+        try {
+            socket.connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
+        } catch (e: IOException) {
+            socket.close()
+            return null
+        }
+        if (socket.peerCredentials.uid != SHELL_UID) {
+            socket.close()
+            throw IOException("not the server")
+        }
+        return MirrorLink(socket.inputStream, socket.outputStream, { socket.soTimeout = it }) {
+            // Closing alone does not end a read that waits.
+            runCatching { socket.shutdownInput() }
+            runCatching { socket.shutdownOutput() }
+            socket.close()
+        }
+    }
 }

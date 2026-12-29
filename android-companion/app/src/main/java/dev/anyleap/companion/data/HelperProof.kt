@@ -96,8 +96,39 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
      * The answer, or null when there is none: nothing listens, or what listens cannot prove that it
      * knows the token. Such a listener gets a random number and nothing else.
      */
-    fun ask(word: HelperWord): String? = try {
-        Socket().use { socket ->
+    fun ask(word: HelperWord): String? = signedIn()?.use { socket ->
+        try {
+            socket.writeLine(word.name)
+            socket.readLineBy(deadlineIn(ANSWER_MS))
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    /**
+     * The mirror server's packets on a connection of their own, or null. Closing it ends the
+     * server.
+     */
+    fun mirror(want: MirrorWant, answerMs: Long = ANSWER_MS): Socket? {
+        val socket = signedIn() ?: return null
+        try {
+            socket.writeLine(want.words())
+            if (socket.readLineBy(deadlineIn(answerMs)) == "OK") {
+                // A still screen sends nothing for as long as it is still.
+                socket.soTimeout = 0
+                return socket
+            }
+        } catch (e: IOException) {
+            // No stream.
+        }
+        runCatching { socket.close() }
+        return null
+    }
+
+    /** A connection to what proved that it is the helper, or null. */
+    private fun signedIn(): Socket? {
+        val socket = Socket()
+        val signed = try {
             val deadline = deadlineIn(signInMs)
             socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), signInMs.toInt())
             val app = randomBytes()
@@ -108,18 +139,16 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
             if (reply.size != 3 || reply[0] != "HELPER" || helper == null || theirs == null ||
                 !MessageDigest.isEqual(theirs, proof(token, Role.Helper, port, app, helper))
             ) {
-                null
+                false
             } else {
                 socket.writeLine("APP ${proof(token, Role.App, port, app, helper).toHex()}")
-                if (socket.readLineBy(deadline) != "OK") {
-                    null
-                } else {
-                    socket.writeLine(word.name)
-                    socket.readLineBy(deadlineIn(ANSWER_MS))
-                }
+                socket.readLineBy(deadline) == "OK"
             }
+        } catch (e: IOException) {
+            false
         }
-    } catch (e: IOException) {
-        null
+        if (signed) return socket
+        runCatching { socket.close() }
+        return null
     }
 }

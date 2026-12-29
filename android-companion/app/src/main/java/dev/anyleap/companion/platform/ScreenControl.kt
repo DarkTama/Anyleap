@@ -2,16 +2,24 @@ package dev.anyleap.companion.platform
 
 import android.content.Context
 import android.media.projection.MediaProjection
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import dev.anyleap.companion.data.MirrorFeed
+import dev.anyleap.companion.data.MirrorWant
+import dev.anyleap.companion.data.PacketWriter
 import dev.anyleap.companion.data.SESSION_WAIT_MS
+import dev.anyleap.companion.data.ScreenAsk
 import dev.anyleap.companion.data.Session
 import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
+import dev.anyleap.companion.data.mirrorRefusal
+import dev.anyleap.companion.data.owner
 import dev.anyleap.companion.data.pauses
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,17 +27,21 @@ import kotlinx.coroutines.flow.StateFlow
 import uniffi.anyleap_proto.ScreenWant
 
 /**
- * The one screen session of the process. It follows the camera's rules; what differs is here: the
- * consent's projection is kept while the session waits and released when it ends.
+ * The one screen session of the process. It follows the camera's rules; what differs is here. A
+ * session takes one of two ways: with Android's consent (SPEC-43), whose projection is kept while
+ * the session waits and released when it ends, or through the phone helper (SPEC-45), where each
+ * stream has a mirror server of its own.
  */
 class ScreenControl(
     private val context: Context,
     private val port: () -> RequestPort,
     private val pcName: (pcId: String) -> String?,
+    /** Null in a build without the phone helper. */
+    private val helper: () -> HelperControl?,
 ) {
-    private val session = Session<ScreenWant>(SystemClock::elapsedRealtime)
-    private val mutableState = MutableStateFlow<SessionState<ScreenWant>>(SessionState.Idle)
-    val state: StateFlow<SessionState<ScreenWant>> = mutableState
+    private val session = Session<ScreenAsk>(SystemClock::elapsedRealtime)
+    private val mutableState = MutableStateFlow<SessionState<ScreenAsk>>(SessionState.Idle)
+    val state: StateFlow<SessionState<ScreenAsk>> = mutableState
 
     private val handler = Handler(HandlerThread("screen").apply { start() }.looper)
     private val notices by lazy { ScreenNotices(context) }
@@ -38,14 +50,42 @@ class ScreenControl(
     /** The consent in use, on the screen thread only. */
     private var share: ScreenEncoder? = null
 
+    /** A consent was given and is not released yet: that session goes on that way. */
+    @Volatile
+    private var projected = false
+
+    // The helper's way, on the screen thread only: the stream's source, the pipe's end for Rust,
+    // the request and opening it serves, and the PC named in the notice.
+    private var feed: MirrorFeed? = null
+    private var readEnd: ParcelFileDescriptor? = null
+    private var mirrored: ULong? = null
+    private var mirrorGen = 0
+    private var mirrorPc: String? = null
+
     /** Held while waiting too: the wait's timer stands still while the phone sleeps. */
     private val wake by lazy {
         context.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "anyleap:screen").apply { setReferenceCounted(false) }
     }
 
+    /**
+     * While pictures of the helper's way go to a window the screen stays on, dimmed, as with a
+     * projection. Nothing wakes a screen that is off.
+     */
+    @Suppress("DEPRECATION") // There is no activity whose window could be kept on.
+    private val bright by lazy {
+        context.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "anyleap:screen-on").apply { setReferenceCounted(false) }
+    }
+
+    @Suppress("DEPRECATION") // From Android 14 on the system makes this the low-latency mode.
+    private val wifi by lazy {
+        context.getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:screen").apply { setReferenceCounted(false) }
+    }
+
     @Synchronized
-    fun on(event: SessionEvent<ScreenWant>) {
+    fun on(event: SessionEvent<ScreenAsk>) {
         val effects = session.on(event)
         mutableState.value = session.state
         val pause = pauses(effects)
@@ -54,8 +94,48 @@ class ScreenControl(
     }
 
     /** A PC asks. The token tells this question's notification from an older one. */
-    fun asked(pcId: String, request: ULong, want: ScreenWant, retry: Boolean) =
+    @Synchronized
+    fun asked(pcId: String, request: ULong, want: ScreenWant, retry: Boolean) {
+        // The PC takes Android's way now: what the helper showed it ends first.
+        val live = state.value.let { it is SessionState.Running || it is SessionState.Waiting }
+        if (!projected && live && state.value.owner == pcId) on(SessionEvent.Ended(pcId))
+        ask(pcId, request, ScreenAsk(want, helper = false), retry)
+    }
+
+    /** A PC asks for the screen through the helper. `Gone` sends it Android's way. */
+    @Synchronized
+    fun askedMirror(pcId: String, request: ULong, want: ScreenWant, retry: Boolean) {
+        val ready = helper()?.ready == true
+        val refusal = mirrorRefusal(ready, retry, state.value, pcId, projected, session.refuses(pcId))
+        if (refusal == null) return ask(pcId, request, ScreenAsk(want, helper = true), retry)
+        Log.i(SCREEN_TAG, "answer ${refusal.javaClass.simpleName}")
+        // Not from the link's thread.
+        handler.post { port().answerNot(request, refusal) }
+    }
+
+    private fun ask(pcId: String, request: ULong, want: ScreenAsk, retry: Boolean) =
         on(SessionEvent.Asked(pcId, request, want, random.nextInt(), notices.canAsk(), retry))
+
+    /** The helper's question: the tap alone allows it, Android asks nothing. */
+    fun askingHelper(pcId: String, token: Int) =
+        state.value.let { it is SessionState.Asking && it.pcId == pcId && it.token == token && it.want.helper }
+
+    /** The stream of [request] is behind: a still screen sends a key frame only when asked. */
+    fun behind(request: ULong) {
+        handler.post { if (request == mirrored) feed?.keyFrame() }
+    }
+
+    /** The stream of [request] ended without its source: the session waits for the PC. */
+    fun lost(request: ULong) {
+        handler.post { if (request == mirrored) on(SessionEvent.Broke(mirrorGen)) }
+    }
+
+    /** The notice was swiped away: it stays while the screen is seen. */
+    fun showNotice() {
+        handler.post {
+            mirrorPc?.let { notices.mirror(name(it), state.value is SessionState.Waiting) }
+        }
+    }
 
     fun name(pcId: String): String = pcName(pcId) ?: "a paired PC"
 
@@ -68,7 +148,7 @@ class ScreenControl(
      */
     @Synchronized
     fun granted(pcId: String, token: Int, take: () -> MediaProjection?) {
-        if (!asking(pcId, token)) return
+        if (!asking(pcId, token) || askingHelper(pcId, token)) return
         val projection = try {
             take()
         } catch (e: Exception) {
@@ -76,6 +156,7 @@ class ScreenControl(
             null
         }
         if (projection == null) return on(SessionEvent.Ended(pcId))
+        projected = true
         // Before the tap is told, so that the display is there when the stream is asked for.
         handler.post { begin(projection) }
         on(SessionEvent.Tapped(pcId, token))
@@ -88,6 +169,7 @@ class ScreenControl(
         } catch (e: Exception) {
             Log.i(SCREEN_TAG, "no display ${e.javaClass.simpleName}")
             runCatching { projection.stop() }
+            projected = false
             null
         }
     }
@@ -97,39 +179,108 @@ class ScreenControl(
         if (which !== share) return
         which.release()
         share = null
+        projected = false
         // A question for a new session is left alone.
         on(SessionEvent.SystemStopped)
     }
 
-    private fun run(effect: SessionEffect<ScreenWant>, pause: Boolean) {
+    private fun openMirror(gen: Int, want: ScreenWant) {
+        closeFeed()
+        val source = helper() ?: return on(SessionEvent.OpenFailed(gen, false))
+        mirrorGen = gen
+        mirrorPc = state.value.owner
+        val (read, write) = ParcelFileDescriptor.createPipe()
+        readEnd = read
+        wake.acquire()
+        lateinit var opening: MirrorFeed
+        opening = MirrorFeed(
+            open = {
+                source.openScreen(MirrorWant(want.maxSide.toInt(), want.fps.toInt(), want.bitRate.toInt()))
+            },
+            writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(write), { on(SessionEvent.Broke(gen)) }),
+            awake = ::keepOn,
+            onOpened = { on(SessionEvent.Opened(gen)) },
+            onEnd = { opened -> handler.post { mirrorEnded(opening, gen, opened) } },
+        )
+        feed = opening
+        opening.start()
+        mirrorPc?.let { notices.mirror(name(it), waiting = false) }
+    }
+
+    /** The helper or its server ended the stream, or never began it. */
+    private fun mirrorEnded(which: MirrorFeed, gen: Int, opened: Boolean) {
+        if (which !== feed) return
+        helper()?.lookAgain()
+        val pc = (state.value as? SessionState.Running)?.takeIf { it.gen == gen }?.pcId ?: return
+        // After pictures the end is clean: nobody stopped the PC, and nothing is refused.
+        on(if (opened) SessionEvent.Ended(pc) else SessionEvent.OpenFailed(gen, false))
+    }
+
+    private fun keepOn(on: Boolean) {
+        if (on) {
+            bright.acquire()
+            wifi.acquire()
+        } else {
+            if (bright.isHeld) bright.release()
+            if (wifi.isHeld) wifi.release()
+        }
+    }
+
+    /** Ends the helper's stream, which ends its server and lets the screen go off. */
+    private fun closeFeed() {
+        feed?.close()
+        feed = null
+        runCatching { readEnd?.close() }
+        readEnd = null
+        mirrored = null
+    }
+
+    private fun run(effect: SessionEffect<ScreenAsk>, pause: Boolean) {
         try {
             when (effect) {
                 is SessionEffect.Answer -> {
                     Log.i(SCREEN_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
-                is SessionEffect.Stream -> share?.takeReadEnd()?.let {
-                    Log.i(SCREEN_TAG, "stream begins")
-                    port().answerFile(effect.request, it, null, "video/h264")
+                is SessionEffect.Stream -> {
+                    val end = if (feed == null) {
+                        share?.takeReadEnd()
+                    } else {
+                        mirrored = effect.request
+                        readEnd?.detachFd().also { readEnd = null }
+                    }
+                    end?.let {
+                        Log.i(SCREEN_TAG, "stream begins")
+                        port().answerFile(effect.request, it, null, "video/h264")
+                    }
                 }
                 is SessionEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
                 SessionEffect.CancelAsk -> notices.cancelAsk()
-                is SessionEffect.Open -> {
+                is SessionEffect.Open -> if (effect.want.helper) {
+                    openMirror(effect.gen, effect.want.want)
+                } else {
                     val current = share ?: return on(SessionEvent.OpenFailed(effect.gen, false))
                     wake.acquire()
                     try {
-                        current.send(effect.want, effect.gen)
+                        current.send(effect.want.want, effect.gen)
                     } catch (e: Exception) {
                         Log.i(SCREEN_TAG, "open failed ${e.javaClass.simpleName}")
                         on(SessionEvent.OpenFailed(effect.gen, false))
                     }
                 }
-                SessionEffect.Close -> if (pause) {
-                    share?.pause()
-                } else {
-                    share?.release()
-                    share = null
-                    if (wake.isHeld) wake.release()
+                SessionEffect.Close -> {
+                    closeFeed()
+                    if (pause) {
+                        share?.pause()
+                        mirrorPc?.let { notices.mirror(name(it), waiting = true) }
+                    } else {
+                        share?.release()
+                        share = null
+                        projected = false
+                        mirrorPc = null
+                        notices.cancelMirror()
+                        if (wake.isHeld) wake.release()
+                    }
                 }
                 is SessionEffect.Wait -> handler.postDelayed({ on(SessionEvent.WaitOver(effect.gen)) }, SESSION_WAIT_MS)
             }
