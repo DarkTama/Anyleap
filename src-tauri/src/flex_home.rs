@@ -516,7 +516,7 @@ pub(crate) async fn adb_shell(
 }
 
 /// Like [`adb_shell`], with whether adb exited with 0.
-async fn adb_shell_status(
+pub(crate) async fn adb_shell_status(
     app: &AppHandle,
     args: Vec<String>,
     limit: Duration,
@@ -542,7 +542,7 @@ pub async fn probe_component(app: &AppHandle, serial: &str) -> ComponentProbe {
     }
 }
 
-async fn run_am_start(app: &AppHandle, serial: &str, display_id: u32) -> StartStatus {
+pub(crate) async fn run_am_start(app: &AppHandle, serial: &str, display_id: u32) -> StartStatus {
     match adb_shell_status(app, start_args(serial, display_id), AM_START_LIMIT).await {
         Some((ok, text)) => match classify_am_start(&text) {
             StartStatus::Started if crate::phone_hub::apps::am_command_failed(ok, &text) => {

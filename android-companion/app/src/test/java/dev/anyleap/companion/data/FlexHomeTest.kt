@@ -249,4 +249,35 @@ class FlexHomeTest {
         assertTrue(openedByButton.sheetOpen)
         assertTrue(openedByButton.tabFocus)
     }
+
+    @Test
+    fun menu_key_always_opens_the_all_apps_sheet() {
+        assertEquals(
+            FlexKeyAction.Handle(FlexInput.OpenSheet),
+            routeKey(FlexKeyCode.Menu, text = "", tabFocus = false),
+        )
+        assertEquals(
+            FlexKeyAction.Handle(FlexInput.OpenSheet),
+            routeKey(FlexKeyCode.Menu, text = "", tabFocus = true),
+        )
+        assertEquals(
+            FlexKeyAction.PassThrough,
+            routeKey(FlexKeyCode.Menu, text = "", tabFocus = false, ctrl = true),
+        )
+
+        val opened = FlexState(tabFocus = true).on(FlexInput.OpenSheet, apps, 3).state
+        assertTrue(opened.sheetOpen)
+        assertFalse(opened.tabFocus)
+
+        // Pressing Menu again leaves the sheet open instead of closing it.
+        val stillOpen = opened.on(FlexInput.OpenSheet, apps, 3).state
+        assertTrue(stillOpen.sheetOpen)
+        assertEquals("", stillOpen.query)
+
+        val withQuery = FlexState(query = "ca", sheetOpen = true, selected = "a.cam/.Main")
+            .on(FlexInput.OpenSheet, apps, 3).state
+        assertTrue(withQuery.sheetOpen)
+        assertEquals("ca", withQuery.query)
+        assertEquals("a.cam/.Main", withQuery.selected)
+    }
 }

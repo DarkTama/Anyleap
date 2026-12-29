@@ -4,7 +4,10 @@ mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_adb;
+mod flex_control;
 mod flex_home;
+mod flex_load;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
@@ -127,6 +130,15 @@ pub fn run() {
             commands::stop_mirror,
             commands::list_sessions,
             flex_home::flex_home_state,
+            flex_adb::flex_list_tasks,
+            flex_adb::flex_switch_task,
+            flex_adb::flex_close_task,
+            flex_adb::flex_go_home,
+            flex_adb::flex_all_apps,
+            flex_adb::flex_load_sample,
+            flex_orientation::set_flex_load_panel_open,
+            flex_orientation::set_flex_load_panel_size,
+            flex_orientation::set_flex_taskbar_height,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,
@@ -168,6 +180,7 @@ pub fn run() {
             embed::embed_mirror,
             embed::resize_embedded_mirror,
             embed::set_mirror_overlay_hole,
+            embed::focus_embedded_mirror,
             kvm::commands::kvm_get_status,
             kvm::commands::kvm_start_server,
             kvm::commands::kvm_stop_server,
@@ -456,6 +469,7 @@ pub fn run() {
                         .set_pairing_open(false);
                 }
                 phone_link::screen::window_destroyed(window.app_handle(), label);
+                flex_orientation::remove_window_chrome(label);
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app

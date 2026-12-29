@@ -17,7 +17,7 @@ data class FlexState(
 enum class Direction { Left, Right, Up, Down }
 
 enum class FlexKeyCode {
-    Tab, Escape, Back, Backspace, Enter, Space,
+    Tab, Escape, Back, Backspace, Enter, Space, Menu,
     Left, Right, Up, Down, Other,
 }
 
@@ -48,6 +48,7 @@ sealed interface FlexInput {
     data class Arrow(val direction: Direction) : FlexInput
     data object DismissSheet : FlexInput
     data object ToggleSheet : FlexInput
+    data object OpenSheet : FlexInput
 }
 
 /** Next UI state and, when an app should be launched, its component name. */
@@ -143,6 +144,7 @@ fun routeKey(
         FlexKeyCode.Tab -> if (hasModifier) FlexKeyAction.PassThrough else FlexKeyAction.PassAndHandle(FlexInput.Tab)
         FlexKeyCode.Enter -> if (tabFocus) FlexKeyAction.PassThrough else FlexKeyAction.Handle(FlexInput.Enter)
         FlexKeyCode.Space -> if (hasModifier || tabFocus) FlexKeyAction.PassThrough else FlexKeyAction.Handle(FlexInput.Text(" "))
+        FlexKeyCode.Menu -> if (hasModifier) FlexKeyAction.PassThrough else FlexKeyAction.Handle(FlexInput.OpenSheet)
         FlexKeyCode.Escape -> FlexKeyAction.Handle(FlexInput.Escape)
         FlexKeyCode.Back -> FlexKeyAction.PassThrough
         FlexKeyCode.Backspace -> FlexKeyAction.Handle(FlexInput.Backspace)
@@ -190,6 +192,9 @@ fun FlexState.on(input: FlexInput, apps: List<FlexApp>, columns: Int): FlexResul
         }
         FlexInput.Escape, FlexInput.Back, FlexInput.DismissSheet -> {
             FlexResult(FlexState())
+        }
+        FlexInput.OpenSheet -> {
+            FlexResult(copy(sheetOpen = true, tabFocus = false))
         }
         FlexInput.ToggleSheet -> {
             if (isSheetVisible(this)) {
