@@ -179,9 +179,12 @@ fun parseDisplayTasks(dump: String, display: Int): List<ParsedTask>? {
     return tasks
 }
 
+/** The PC refuses a longer list (`MAX_APPS` there). */
+const val MAX_LISTED_TASKS = 64
+
 /** What the taskbar lists: the open apps in the order opened, without AnyFlex and the launcher. */
 fun taskbarTasks(tasks: List<ParsedTask>): List<ParsedTask> =
-    tasks.filter { !it.isAnyflex && !it.isHome }.sortedBy { it.task }
+    tasks.filter { !it.isAnyflex && !it.isHome }.sortedBy { it.task }.take(MAX_LISTED_TASKS)
 
 fun anyflexInFront(tasks: List<ParsedTask>): Boolean = tasks.firstOrNull { it.front }?.isAnyflex == true
 

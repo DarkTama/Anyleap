@@ -115,6 +115,12 @@ class FlexTasksTest {
 
     /** The Rust test `the_answers_of_the_phone_are_read` reads the same text. */
     @Test
+    fun no_more_tasks_are_listed_than_the_pc_takes() {
+        val many = (1..MAX_LISTED_TASKS + 6).map { ParsedTask(it, "app.n$it", false) }
+        assertEquals((1..MAX_LISTED_TASKS).toList(), taskbarTasks(many).map { it.task })
+    }
+
+    @Test
     fun the_list_is_written_as_the_pc_reads_it() {
         val tasks = listOf(ParsedTask(20, "com.real.notes", false), ParsedTask(25, "com.real.browser", true))
         assertEquals(
