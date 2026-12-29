@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val MIC_TAG = "AnyLeapMic"
 const val MIC_SAMPLE_RATE = 48_000
-const val MIC_CHUNK_FRAMES = 4_800 // 100 ms
+const val MIC_CHUNK_FRAMES = 480 // 10 ms; the AudioRecord ring itself stays at 100 ms
 
 /**
  * Captures the phone's microphone as raw PCM (48 kHz, stereo 16-bit LE, SPEC-51) and writes it

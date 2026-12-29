@@ -1,7 +1,7 @@
 use super::server::{SoundRefusal, RETRY_SECS};
 use super::sound::{
-    check_pc_sound_vs_phone_audio, refusal_text, session, session_with_wall, stream_audio_with,
-    valid_sound_format, PcSounds, Played, Sink,
+    check_pc_sound_vs_phone_audio, check_screen_sound_conflict, refusal_text, session,
+    session_with_wall, stream_audio_with, valid_sound_format, PcSounds, Played, Sink,
 };
 use super::streams_tests::{phone, rig};
 use crate::commands::{check_mirror_vs_pc_sound, check_session_args_vs_pc_sound};
@@ -230,26 +230,54 @@ fn mutual_exclusion_and_protocol_version() {
     assert!(check_pc_sound_vs_phone_audio(false, false).is_ok());
 
     for label in ["Mirror", "Flex"] {
-        let err = check_mirror_vs_pc_sound(false, true, label).unwrap_err();
+        let err = check_mirror_vs_pc_sound(false, true, false, label).unwrap_err();
         assert!(err.contains("PC sound on this phone"));
         assert!(err.contains(&format!("before starting {label} with sound")));
-        assert!(check_mirror_vs_pc_sound(true, true, label).is_ok());
+        assert!(check_mirror_vs_pc_sound(true, true, false, label).is_ok());
+
+        let err = check_mirror_vs_pc_sound(false, false, true, label).unwrap_err();
+        assert!(err.contains("phone's sound on this PC"));
+        assert!(err.contains(&format!("before starting {label} with sound")));
+        assert!(check_mirror_vs_pc_sound(true, false, true, label).is_ok());
     }
 
-    assert!(check_session_args_vs_pc_sound("camera", &[], "Mirror", true).is_ok());
+    assert!(check_session_args_vs_pc_sound("camera", &[], "Mirror", true, true).is_ok());
     assert!(
-        check_session_args_vs_pc_sound("display", &["--no-audio".into()], "Flex", true).is_ok()
+        check_session_args_vs_pc_sound("display", &["--no-audio".into()], "Flex", true, true,)
+            .is_ok()
     );
     assert!(check_session_args_vs_pc_sound(
         "display",
         &["--no-audio-playback".into()],
         "Mirror",
         true,
+        false,
     )
     .is_ok());
-    assert!(check_session_args_vs_pc_sound("display", &[], "Flex", true)
+    assert!(
+        check_session_args_vs_pc_sound("display", &[], "Flex", true, false)
+            .unwrap_err()
+            .contains("starting Flex with sound")
+    );
+    assert!(
+        check_session_args_vs_pc_sound("display", &[], "Mirror", false, true)
+            .unwrap_err()
+            .contains("phone's sound on this PC")
+    );
+
+    assert!(check_screen_sound_conflict(true, false, false, false)
         .unwrap_err()
-        .contains("starting Flex with sound"));
+        .contains("PC sound"));
+    assert!(check_screen_sound_conflict(false, true, false, false)
+        .unwrap_err()
+        .contains("debugging"));
+    assert!(check_screen_sound_conflict(false, false, true, false)
+        .unwrap_err()
+        .contains("Audio only"));
+    assert!(check_screen_sound_conflict(false, false, false, true)
+        .unwrap_err()
+        .contains("microphone"));
+    assert!(check_screen_sound_conflict(false, false, false, false).is_ok());
 
     assert_eq!(PC_SOUND_PROTO, 13);
     assert!(valid_sound_format(48_000, 2, 5));

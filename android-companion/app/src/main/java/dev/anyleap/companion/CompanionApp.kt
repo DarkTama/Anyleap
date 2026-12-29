@@ -263,6 +263,7 @@ class CompanionApp : Application() {
         runCatching { CameraNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelAsk() }
         runCatching { SoundNotices(this).cancelAsk() }
+        runCatching { SoundNotices(this).cancelPhoneSoundAsk() }
         runCatching { MicNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)

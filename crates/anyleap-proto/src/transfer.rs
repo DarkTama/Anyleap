@@ -528,16 +528,31 @@ pub async fn refuse(send: &mut SendStream, recv: &mut RecvStream, why: TransferA
 /// Answers a request with an answer frame and then the bytes of `body` (thumbnail, icon,
 /// original). `body` is `None` for answers that carry no bytes.
 pub async fn serve<F>(
-    mut send: SendStream,
+    send: SendStream,
     answer: &TransferAnswer,
     body: Option<F>,
-    mut report: impl FnMut(TransferState),
+    report: impl FnMut(TransferState),
     cancel: &Cancel,
 ) -> TransferState
 where
     F: AsyncRead + Unpin,
 {
-    let _ = send.set_priority(-1);
+    serve_with_priority(send, answer, body, report, cancel, -1).await
+}
+
+/// `serve` with an explicit QUIC stream priority (`0` realtime for live audio).
+pub async fn serve_with_priority<F>(
+    mut send: SendStream,
+    answer: &TransferAnswer,
+    body: Option<F>,
+    mut report: impl FnMut(TransferState),
+    cancel: &Cancel,
+    priority: i32,
+) -> TransferState
+where
+    F: AsyncRead + Unpin,
+{
+    let _ = send.set_priority(priority);
     if write_frame(&mut send, answer).await.is_err() {
         return failed(TransferAnswer::Failed);
     }

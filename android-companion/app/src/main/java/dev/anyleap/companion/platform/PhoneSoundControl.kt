@@ -9,6 +9,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.SoundEffect
 import dev.anyleap.companion.data.SoundEvent
 import dev.anyleap.companion.data.SoundSession
@@ -47,6 +48,7 @@ class PhoneSoundControl(
     private val notices by lazy { SoundNotices(context) }
     private val random = SecureRandom()
     private val mirrorRequests: MutableSet<ULong> = ConcurrentHashMap.newKeySet()
+    @Volatile
     private var active: Active? = null
 
     private val wake by lazy {
@@ -61,6 +63,7 @@ class PhoneSoundControl(
 
     @Synchronized
     fun on(event: SoundEvent) {
+        if (event is SoundEvent.Gone) mirrorRequests.remove(event.request)
         val effects = session.on(event)
         mutableState.value = session.state
         if (effects.isNotEmpty()) handler.post { effects.forEach(::run) }
@@ -68,6 +71,10 @@ class PhoneSoundControl(
 
     /** Audio only for one PC: per-PC right, or one question per start. */
     fun asked(pcId: String, request: ULong, retry: Boolean) {
+        if (!BuildConfig.HELPER || helper() == null) {
+            port().answerNot(request, TransferAnswer.Gone)
+            return
+        }
         if (pcSoundBusy() || screen().soundActiveOrPending()) {
             port().answerNot(request, TransferAnswer.Busy)
             return
@@ -77,6 +84,10 @@ class PhoneSoundControl(
 
     /** Sound attached to this PC's running helper mirror; validated on the phone. */
     fun askedAttached(pcId: String, request: ULong, retry: Boolean) {
+        if (!BuildConfig.HELPER || helper() == null) {
+            port().answerNot(request, TransferAnswer.Gone)
+            return
+        }
         if (pcSoundBusy()) {
             port().answerNot(request, TransferAnswer.Busy)
             return
@@ -92,7 +103,7 @@ class PhoneSoundControl(
     /** Turning **May send this phone's sound to this PC** off ends Audio only at once. */
     fun hearRevoked(pcId: String) {
         // An attached mirror sound belongs to the control right, not to this one.
-        if (active?.mirror == true) return
+        if (active?.let { it.mirror && it.pcId == pcId } == true) return
         on(SoundEvent.PermissionRevoked(pcId))
     }
 
@@ -119,11 +130,12 @@ class PhoneSoundControl(
         try {
             when (effect) {
                 is SoundEffect.Answer -> {
+                    mirrorRequests.remove(effect.request)
                     Log.i(PHONE_SOUND_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
-                is SoundEffect.NotifyAsk -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
-                SoundEffect.CancelAsk -> notices.cancelAsk()
+                is SoundEffect.NotifyAsk -> notices.askPhoneSound(name(effect.pcId), effect.pcId, effect.token)
+                SoundEffect.CancelAsk -> notices.cancelPhoneSoundAsk()
                 is SoundEffect.PersistAllowed -> persistHear(effect.pcId)
                 is SoundEffect.StartAudio -> start(effect, mirrorRequests.remove(effect.request) == true)
                 is SoundEffect.PauseAudio -> Unit
@@ -141,26 +153,51 @@ class PhoneSoundControl(
     private fun start(effect: SoundEffect.StartAudio, mirror: Boolean) {
         stopActive()
         acquireLocks()
-        val socket: Socket? = if (mirror) {
-            screen().claimSoundAttach(effect.pcId) { helper()?.openMirrorAudio() }
-        } else {
-            helper()?.openSound()
-        }
-        if (socket == null) {
+        var socket: Socket? = null
+        var write: ParcelFileDescriptor? = null
+        var fd = -1
+        var answered = false
+        var attached = false
+        var entry: Active? = null
+        try {
+            socket = if (mirror) {
+                screen().claimSoundAttach(effect.pcId) { helper()?.openMirrorAudio() }
+            } else {
+                helper()?.openSound()
+            }
+            val openSocket = socket
+            if (openSocket == null) {
+                releaseLocks()
+                runCatching { port().answerNot(effect.request, TransferAnswer.Failed) }
+                on(SoundEvent.AudioStartFailed(effect.gen))
+                return
+            }
+            attached = mirror
+            val (read, writeEnd) = ParcelFileDescriptor.createPipe()
+            write = writeEnd
+            fd = read.detachFd()
+            val started = Active(effect.pcId, effect.gen, openSocket, writeEnd, mirror) { gen ->
+                if (active?.gen == gen) on(SoundEvent.StreamEnded(gen))
+            }
+            active = started
+            entry = started
+            // Before the answer: the PC may read the stream at once.
+            port().answerFile(effect.request, fd, null, "audio/pcm")
+            answered = true
+            fd = -1
+            started.start()
+        } catch (e: Exception) {
+            Log.w(PHONE_SOUND_TAG, "start failed ${e.javaClass.simpleName}")
+            runCatching { entry?.stop() }
+            if (active === entry) active = null
+            runCatching { socket?.close() }
+            runCatching { write?.close() }
+            if (!answered && fd >= 0) runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            if (attached) screen().soundDetached()
             releaseLocks()
-            port().answerNot(effect.request, TransferAnswer.Failed)
+            if (!answered) runCatching { port().answerNot(effect.request, TransferAnswer.Failed) }
             on(SoundEvent.AudioStartFailed(effect.gen))
-            return
         }
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        val fd = read.detachFd()
-        val entry = Active(effect.pcId, effect.gen, socket, write, mirror) { gen ->
-            if (active?.gen == gen) on(SoundEvent.StreamEnded(gen))
-        }
-        active = entry
-        // Before the answer: the PC may read the stream at once.
-        port().answerFile(effect.request, fd, null, "audio/pcm")
-        entry.start()
     }
 
     private fun stopActive() {

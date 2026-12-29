@@ -57,6 +57,9 @@ class PcRequests(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<ULong, Job>()
 
+    /** Serializes audio/mirror-sound admission across the controllers, whose streams arrive concurrently. */
+    private val audioAdmission = Any()
+
     /** Requests for a file from a PC: only these have an entry for [Downloads.abandon] to remove. */
     private val fileRequests = ConcurrentHashMap.newKeySet<ULong>()
 
@@ -80,42 +83,56 @@ class PcRequests(
         }
         if (what is FromPc.PcSound) {
             // PC sound on the phone excludes this phone's sound on the PC and the microphone.
-            if (phoneSound().busy() || mic().busy()) {
-                scope.launch { port.answerNot(request, TransferAnswer.Busy) }
-                return
+            val busy = synchronized(audioAdmission) {
+                if (phoneSound().busy() || mic().busy()) {
+                    true
+                } else {
+                    sound().asked(pcId, request, what.retry)
+                    false
+                }
             }
-            sound().asked(pcId, request, what.retry)
+            if (busy) scope.launch { port.answerNot(request, TransferAnswer.Busy) }
             return
         }
         if (what is FromPc.PhoneSound) {
-            if (what.mirror) {
-                phoneSound().askedAttached(pcId, request, what.retry)
-            } else {
-                phoneSound().asked(pcId, request, what.retry)
+            synchronized(audioAdmission) {
+                if (what.mirror) {
+                    phoneSound().askedAttached(pcId, request, what.retry)
+                } else {
+                    phoneSound().asked(pcId, request, what.retry)
+                }
             }
             return
         }
         if (what is FromPc.PhoneMic) {
             // The microphone and PC sound played on this phone exclude each other (SPEC-51).
-            if (sound().busy()) {
-                scope.launch { port.answerNot(request, TransferAnswer.Busy) }
-                return
+            val busy = synchronized(audioAdmission) {
+                if (sound().busy()) {
+                    true
+                } else {
+                    mic().asked(pcId, request, what.retry)
+                    false
+                }
             }
-            mic().asked(pcId, request, what.retry)
+            if (busy) scope.launch { port.answerNot(request, TransferAnswer.Busy) }
             return
         }
         if (what is FromPc.Mirror) {
-            // One source of this phone's sound at a time (SPEC-50).
-            if (what.sound && phoneSound().busyForMirror(pcId)) {
-                scope.launch { port.answerNot(request, TransferAnswer.Busy) }
-                return
+            // One source of this phone's sound at a time (SPEC-50); PC sound excludes it too.
+            val busy = synchronized(audioAdmission) {
+                if (what.sound && (phoneSound().busyForMirror(pcId) || sound().busy())) {
+                    true
+                } else {
+                    screen().askedMirror(
+                        pcId, request, what.want, what.retry, what.sound,
+                        stayAwake = what.stayAwake,
+                        showTouches = what.showTouches,
+                        screenOff = what.screenOff,
+                    )
+                    false
+                }
             }
-            screen().askedMirror(
-                pcId, request, what.want, what.retry, what.sound,
-                stayAwake = what.stayAwake,
-                showTouches = what.showTouches,
-                screenOff = what.screenOff,
-            )
+            if (busy) scope.launch { port.answerNot(request, TransferAnswer.Busy) }
             return
         }
         if (what is FromPc.Flex) {

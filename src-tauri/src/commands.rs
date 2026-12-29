@@ -1306,6 +1306,7 @@ pub(crate) fn spawn_session_inner<'a>(
             &args,
             window.preset.conflict_label(),
             crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+            crate::phone_link::phone_sound::active_for_serial(app, &serial),
         )?;
         if destroy_mirror_window {
             crate::embed::remove_embedded_scrcpy_hwnd(&serial);
@@ -1709,11 +1710,17 @@ async fn ensure_phone_upload_dir_on_device(app: &AppHandle, serial: &str, dir: &
 pub fn check_mirror_vs_pc_sound(
     no_audio: bool,
     pc_sound_active: bool,
+    phone_sound_active: bool,
     label: &str,
 ) -> Result<(), String> {
     if !no_audio && pc_sound_active {
         return Err(format!(
             "Stop PC sound on this phone first before starting {label} with sound."
+        ));
+    }
+    if !no_audio && phone_sound_active {
+        return Err(format!(
+            "Stop the phone's sound on this PC first before starting {label} with sound."
         ));
     }
     Ok(())
@@ -1724,6 +1731,7 @@ pub fn check_session_args_vs_pc_sound(
     args: &[String],
     label: &str,
     pc_sound_active: bool,
+    phone_sound_active: bool,
 ) -> Result<(), String> {
     if mode == "camera" {
         return Ok(());
@@ -1731,7 +1739,7 @@ pub fn check_session_args_vs_pc_sound(
     let no_audio = args
         .iter()
         .any(|a| a == "--no-audio" || a == "--no-audio-playback");
-    check_mirror_vs_pc_sound(no_audio, pc_sound_active, label)
+    check_mirror_vs_pc_sound(no_audio, pc_sound_active, phone_sound_active, label)
 }
 
 /// Launch scrcpy for a device and track the session.
@@ -1748,6 +1756,7 @@ pub async fn start_mirror(
     check_mirror_vs_pc_sound(
         settings.no_audio,
         crate::phone_link::sound::is_pc_sound_active_for_serial(&app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(&app, &serial),
         preset_kind.conflict_label(),
     )?;
     let app_state = app.state::<AppState>();
@@ -2347,7 +2356,9 @@ where
         let _ = wake_phone_default_display(app, serial).await;
     }
 
-    if crate::phone_link::sound::is_pc_sound_active_for_serial(app, serial) {
+    let pc_sound_active = crate::phone_link::sound::is_pc_sound_active_for_serial(app, serial);
+    let phone_sound_active = crate::phone_link::phone_sound::active_for_serial(app, serial);
+    if pc_sound_active || phone_sound_active {
         let conflict = {
             let state = app.state::<AppState>();
             let map = state.sessions.lock().map_err(crate::state::poison_error)?;
@@ -2370,7 +2381,13 @@ where
             })
         };
         if let Some((mode, args, label)) = conflict {
-            check_session_args_vs_pc_sound(&mode, &args, label, true)?;
+            check_session_args_vs_pc_sound(
+                &mode,
+                &args,
+                label,
+                pc_sound_active,
+                phone_sound_active,
+            )?;
         }
     }
 
@@ -6157,6 +6174,7 @@ pub(crate) async fn spawn_app_window(
         &args,
         window.preset.conflict_label(),
         crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(app, &serial),
     )?;
     if !args
         .iter()

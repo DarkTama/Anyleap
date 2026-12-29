@@ -66,6 +66,7 @@ class ScreenControl(
 
     // The helper's way, on the screen thread only: the stream's source, the pipe's end for Rust,
     // the request and opening it serves, and the PC named in the notice.
+    private val lock = Any()
     private var feed: MirrorFeed? = null
     private var readEnd: ParcelFileDescriptor? = null
     private var mirrored: ULong? = null
@@ -74,6 +75,7 @@ class ScreenControl(
     private var mirrorControl = false
     private var mirrorSound = false
     private var soundAttached = false
+    private var soundAttachSeq = 0
     private var mirrorGate: InputGate? = null
 
     /** Where the input of the stream that takes it goes; read on the link's thread. */
@@ -164,31 +166,73 @@ class ScreenControl(
      * Whether this PC may attach sound to its running helper mirror (SPEC-50): only the exact
      * owner of that session, and only when the mirror was started with sound.
      */
-    @Synchronized
-    fun mayAttachSound(pcId: String): Boolean = soundAttachAllowed(
-        mirrorPc, pcId, mirrorSound && feed != null,
-        state.value.let { it is SessionState.Running || it is SessionState.Waiting },
-    )
+    fun mayAttachSound(pcId: String): Boolean = synchronized(lock) {
+        soundAttachAllowed(
+            mirrorPc, pcId, mirrorSound && feed != null,
+            state.value.let { it is SessionState.Running || it is SessionState.Waiting },
+        )
+    }
 
-    /** Takes the one sound attachment of this mirror; null when none is free. */
-    @Synchronized
+    /**
+     * Takes the one sound attachment of this mirror; null when none is free. The reservation is
+     * made under the lock, the helper I/O runs outside it, and the reservation is checked again
+     * afterwards in case the mirror closed or changed while it ran.
+     */
     fun claimSoundAttach(pcId: String, open: () -> java.net.Socket?): java.net.Socket? {
-        if (soundAttached || !mayAttachSound(pcId)) return null
-        val socket = open() ?: return null
-        soundAttached = true
+        val seq: Int
+        val whichFeed: MirrorFeed?
+        synchronized(lock) {
+            if (soundAttached || !soundAttachAllowed(
+                    mirrorPc, pcId, mirrorSound && feed != null,
+                    state.value.let { it is SessionState.Running || it is SessionState.Waiting },
+                )
+            ) return null
+            soundAttached = true
+            seq = ++soundAttachSeq
+            whichFeed = feed
+        }
+        fun release() = synchronized(lock) {
+            if (soundAttachSeq == seq) {
+                soundAttached = false
+                soundAttachSeq++
+            }
+        }
+        val socket = try {
+            open()
+        } catch (e: Exception) {
+            release()
+            throw e
+        }
+        if (socket == null) {
+            release()
+            return null
+        }
+        val kept = synchronized(lock) {
+            val ok = soundAttachSeq == seq && feed === whichFeed && mirrorSound && mirrorPc == pcId &&
+                state.value.let { it is SessionState.Running || it is SessionState.Waiting }
+            if (!ok && soundAttachSeq == seq) {
+                soundAttached = false
+                soundAttachSeq++
+            }
+            ok
+        }
+        if (!kept) {
+            runCatching { socket.close() }
+            return null
+        }
         return socket
     }
 
     /** The sound attachment ended (socket closed). */
-    @Synchronized
-    fun soundDetached() {
+    fun soundDetached() = synchronized(lock) {
         soundAttached = false
     }
 
     /** Whether a sound attaches to this PC's mirror (so an Audio only start is refused). */
-    @Synchronized
-    fun soundActiveOrPending(): Boolean = mirrorSound && feed != null &&
-        (state.value.let { it is SessionState.Running || it is SessionState.Waiting })
+    fun soundActiveOrPending(): Boolean = synchronized(lock) {
+        mirrorSound && feed != null &&
+            state.value.let { it is SessionState.Running || it is SessionState.Waiting }
+    }
 
     private fun ask(pcId: String, request: ULong, want: ScreenAsk, retry: Boolean) {
         // A session without a question needs its notice, which has the Stop.
@@ -204,7 +248,10 @@ class ScreenControl(
 
     /** The permission of this PC is off: its session that could control ends, like Stop. */
     fun controlOff(pcId: String) {
-        handler.post { if (mirrorPc == pcId && mirrorControl) on(SessionEvent.Stop) }
+        handler.post {
+            val ends = synchronized(lock) { mirrorPc == pcId && mirrorControl }
+            if (ends) on(SessionEvent.Stop)
+        }
     }
 
     /** The helper's question: the tap alone allows it, Android asks nothing. */
@@ -213,7 +260,9 @@ class ScreenControl(
 
     /** The stream of [request] is behind: a still screen sends a key frame only when asked. */
     fun behind(request: ULong) {
-        handler.post { if (request == mirrored) feed?.keyFrame() }
+        handler.post {
+            if (request == mirrored) synchronized(lock) { feed }?.keyFrame()
+        }
     }
 
     /** The stream of [request] ended without its source: the session waits for the PC. */
@@ -224,8 +273,11 @@ class ScreenControl(
     /** The notice was swiped away: it stays while the screen is seen. */
     fun showNotice() {
         handler.post {
-            mirrorPc?.let {
-                notices.mirror(name(it), state.value is SessionState.Waiting, mirrorControl, mirrorSound)
+            val info = synchronized(lock) {
+                mirrorPc?.let { Triple(it, mirrorControl, mirrorSound) }
+            }
+            info?.let { (owner, control, sound) ->
+                notices.mirror(name(owner), state.value is SessionState.Waiting, control, sound)
             }
         }
     }
@@ -284,15 +336,18 @@ class ScreenControl(
         val pc = state.value.owner
         // Switched off between the request and this opening.
         if (ask.control && pc != null && !mayControl(pc)) return on(SessionEvent.Stop)
-        mirrorGen = gen
-        mirrorPc = pc
-        mirrorControl = ask.control
-        mirrorSound = ask.sound
-        soundAttached = false
-        mirrorGate = if (ask.control && pc != null) {
-            InputGate(SystemClock::elapsedRealtime, { mayControl(pc) })
+        val gate = if (ask.control && pc != null) {
+            InputGate(SystemClock.elapsedRealtime, { mayControl(pc) })
         } else {
             null
+        }
+        synchronized(lock) {
+            mirrorGen = gen
+            mirrorPc = pc
+            mirrorControl = ask.control
+            mirrorSound = ask.sound
+            soundAttached = false
+            mirrorGate = gate
         }
         val (read, write) = ParcelFileDescriptor.createPipe()
         readEnd = read
@@ -319,26 +374,32 @@ class ScreenControl(
             onEnd = { opened -> handler.post { mirrorEnded(opening, gen, opened) } },
             clipboard = { text -> clipboardFromPhone(opening, gen, text) },
         )
-        feed = opening
+        synchronized(lock) { feed = opening }
         opening.start()
-        mirrorPc?.let { notices.mirror(name(it), waiting = false, control = mirrorControl, sound = mirrorSound) }
+        val info = synchronized(lock) { mirrorPc?.let { Triple(it, mirrorControl, mirrorSound) } }
+        info?.let { (owner, control, sound) ->
+            notices.mirror(name(owner), waiting = false, control = control, sound = sound)
+        }
     }
 
     /** A clipboard change seen by the helper, passed on only to the owning PC with control. */
     private fun clipboardFromPhone(which: MirrorFeed, gen: Int, text: String) {
         handler.post {
-            if (which !== feed || gen != mirrorGen) return@post
+            val (current, control, owner) = synchronized(lock) {
+                Triple(which === feed && gen == mirrorGen, mirrorControl, mirrorPc)
+            }
+            if (!current) return@post
             val running = state.value as? SessionState.Running ?: return@post
             if (running.gen != gen) return@post
             val pc = running.pcId
-            if (!clipboardForwardAllowed(mirrorControl, true, mirrorPc, pc, mayControl(pc))) return@post
+            if (!clipboardForwardAllowed(control, true, owner, pc, mayControl(pc))) return@post
             sendClipboard(pc, text)
         }
     }
 
     /** The helper or its server ended the stream, or never began it. */
     private fun mirrorEnded(which: MirrorFeed, gen: Int, opened: Boolean) {
-        if (which !== feed) return
+        if (!synchronized(lock) { which === feed }) return
         helper()?.lookAgain()
         val pc = (state.value as? SessionState.Running)?.takeIf { it.gen == gen }?.pcId ?: return
         // After pictures the end is clean: nobody stopped the PC, and nothing is refused.
@@ -358,13 +419,17 @@ class ScreenControl(
     /** Ends the helper's stream, which ends its server and lets the screen go off. */
     private fun closeFeed() {
         route = null
-        feed?.close()
-        feed = null
+        val old = synchronized(lock) {
+            val current = feed
+            feed = null
+            mirrorSound = false
+            soundAttached = false
+            current
+        }
+        old?.close()
         runCatching { readEnd?.close() }
         readEnd = null
         mirrored = null
-        mirrorSound = false
-        soundAttached = false
     }
 
     private fun run(effect: SessionEffect<ScreenAsk>, pause: Boolean) {
@@ -375,7 +440,8 @@ class ScreenControl(
                     port().answerNot(effect.request, effect.why)
                 }
                 is SessionEffect.Stream -> {
-                    val end = if (feed == null) {
+                    val hasFeed = synchronized(lock) { feed != null }
+                    val end = if (!hasFeed) {
                         share?.takeReadEnd()
                     } else {
                         mirrored = effect.request
@@ -384,8 +450,7 @@ class ScreenControl(
                     end?.let {
                         Log.i(SCREEN_TAG, "stream begins")
                         // Before the answer: the PC's first input may follow it at once.
-                        val source = feed
-                        val gate = mirrorGate
+                        val (source, gate) = synchronized(lock) { feed to mirrorGate }
                         if (source != null && gate != null) route = Route(effect.request, gate, source)
                         port().answerFile(effect.request, it, null, if (route == null) "video/h264" else CONTROL_MIME)
                     }
@@ -411,14 +476,17 @@ class ScreenControl(
                     closeFeed()
                     if (pause) {
                         share?.pause()
-                        mirrorPc?.let {
-                            notices.mirror(name(it), waiting = true, control = mirrorControl, sound = mirrorSound)
+                        val info = synchronized(lock) {
+                            mirrorPc?.let { Triple(it, mirrorControl, mirrorSound) }
+                        }
+                        info?.let { (owner, control, sound) ->
+                            notices.mirror(name(owner), waiting = true, control = control, sound = sound)
                         }
                     } else {
                         share?.release()
                         share = null
                         projected = false
-                        mirrorPc = null
+                        synchronized(lock) { mirrorPc = null }
                         notices.cancelMirror()
                         if (wake.isHeld) wake.release()
                     }

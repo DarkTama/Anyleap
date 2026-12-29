@@ -1,5 +1,9 @@
 package dev.anyleap.companion.data
 
+import dev.anyleap.companion.platform.PHONE_SOUND_ASK_ID
+import dev.anyleap.companion.platform.PHONE_SOUND_USE_ID
+import dev.anyleap.companion.platform.SOUND_ASK_ID
+import dev.anyleap.companion.platform.SOUND_USE_ID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -52,6 +56,16 @@ class PhoneSoundTest {
         assertFalse("mirror without sound", soundAttachAllowed("a", "a", sound = false, active = true))
         assertFalse("no session", soundAttachAllowed("a", "a", sound = true, active = false))
         assertFalse("no owner", soundAttachAllowed(null, "a", sound = true, active = true))
+    }
+
+    @Test
+    fun phone_sound_has_its_own_ask_and_use_notification_ids() {
+        assertEquals(14, PHONE_SOUND_ASK_ID)
+        assertEquals(11, PHONE_SOUND_USE_ID)
+        // PC sound's use notice no longer replaces the Helper Mirror notice (id 9).
+        assertEquals(15, SOUND_USE_ID)
+        assertEquals(8, SOUND_ASK_ID)
+        assertEquals(4, setOf(SOUND_ASK_ID, SOUND_USE_ID, PHONE_SOUND_USE_ID, PHONE_SOUND_ASK_ID).size)
     }
 
     @Test

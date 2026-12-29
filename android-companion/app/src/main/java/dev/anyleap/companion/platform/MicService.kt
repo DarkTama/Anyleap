@@ -168,16 +168,16 @@ class MicService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStart = startId
+        val gen = intent?.getIntExtra(EXTRA_GEN, 0) ?: 0
+        val pc = intent?.getStringExtra(EXTRA_PC)
+        val token = intent?.getIntExtra(EXTRA_TOKEN, 0) ?: 0
+        val allow = pc != null && intent?.action == MIC_ACTION_ALLOW
         // First of all: a service started this way must reach the foreground.
-        if (!foreground()) {
+        if (!foreground(if (allow) pc else null, token)) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        val gen = intent?.getIntExtra(EXTRA_GEN, 0) ?: 0
-        val pc = intent?.getStringExtra(EXTRA_PC)
-        if (pc != null && intent?.action == MIC_ACTION_ALLOW) {
-            mic.on(MicEvent.Allowed(pc, intent.getIntExtra(EXTRA_TOKEN, 0)))
-        }
+        if (allow) mic.on(MicEvent.Allowed(pc!!, token))
         if (gen != 0) mic.serviceStarted(gen)
         if (!mic.state.value.inSession) {
             Log.i(MIC_TAG, "service for nothing")
@@ -209,7 +209,7 @@ class MicService : Service() {
         return notices.inUse(name, state is MicState.Waiting)
     }
 
-    private fun foreground(): Boolean = try {
+    private fun foreground(pc: String?, token: Int): Boolean = try {
         // The microphone type is known from Android 11 on.
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -217,16 +217,19 @@ class MicService : Service() {
             0
         }
         ServiceCompat.startForeground(this, USE_ID, notice(), type)
+        alive = true
         true
     } catch (e: Exception) {
         // Android 14 refuses without RECORD_AUDIO or from the background.
+        alive = false
         Log.w(MIC_TAG, "foreground refused ${e.javaClass.simpleName}")
-        mic.serviceRefused()
+        mic.serviceRefused(pc, token)
         false
     }
 
     /** Only up to the last start seen: one still on its way keeps the service. */
     private fun end() {
+        alive = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf(lastStart)
     }
@@ -234,6 +237,7 @@ class MicService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        alive = false
         scope.cancel()
         // The system ended it: the microphone goes too.
         if (mic.state.value.inSession) mic.on(MicEvent.Ended(null))
@@ -241,9 +245,24 @@ class MicService : Service() {
     }
 
     companion object {
+        /** True while this service is in the foreground for the current session (main or any thread). */
+        @Volatile
+        private var alive = false
+
+        fun isAlive(): Boolean = alive
+
         fun start(context: Context, gen: Int) = ContextCompat.startForegroundService(
             context,
             Intent(context, MicService::class.java).setAction(ACTION_MIC_START).putExtra(EXTRA_GEN, gen),
+        )
+
+        /** The user's tap on Allow (from the notification or the permission screen): start before it closes. */
+        fun startAllow(context: Context, pcId: String, token: Int) = ContextCompat.startForegroundService(
+            context,
+            Intent(context, MicService::class.java)
+                .setAction(MIC_ACTION_ALLOW)
+                .putExtra(EXTRA_PC, pcId)
+                .putExtra(EXTRA_TOKEN, token),
         )
 
         const val ACTION_MIC_START = "dev.anyleap.companion.MIC_START"

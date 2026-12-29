@@ -858,10 +858,17 @@ pub fn screen_start(
         // Fails only when the window is gone, which ends the session by itself.
         let _ = channel.send(body);
     });
+    let with_sound = sound.unwrap_or(true);
+    if with_sound {
+        if let Err(why) = super::sound::check_screen_start_audio(&app, &device_id) {
+            tell(&sink, "ended", Some(&why));
+            return;
+        }
+    }
     let mut request = mirror_request(want.unwrap_or_default());
     request.audio_buffer_ms = super::phone_sound::mirror_audio_buffer_ms(&app);
     app.state::<Screens>()
-        .start_mirror(&device_id, lookup, sink, sound.unwrap_or(true), request);
+        .start_mirror(&device_id, lookup, sink, with_sound, request);
 }
 
 /// Which session a window means: its Flex, or the screen of the phone it names.

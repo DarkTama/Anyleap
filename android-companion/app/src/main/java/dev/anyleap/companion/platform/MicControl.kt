@@ -75,10 +75,17 @@ class MicControl(
     }
 
     /** Called on the main thread by [MicService] when it could not become a microphone service. */
-    fun serviceRefused() {
+    fun serviceRefused(pcId: String? = null, token: Int = 0) {
         handler.post {
-            val s = mutableState.value as? MicState.Starting ?: return@post
-            on(MicEvent.StartFailed(s.gen, background = true))
+            when (val s = mutableState.value) {
+                is MicState.Starting -> on(MicEvent.StartFailed(s.gen, background = true))
+                // The user tapped Allow, but the service could not start (RECORD_AUDIO revoked):
+                // close the question instead of leaving it up until the PC gives up.
+                is MicState.Asking -> if (pcId != null && s.pcId == pcId && s.token == token) {
+                    on(MicEvent.Declined(pcId, token))
+                }
+                else -> Unit
+            }
         }
     }
 
@@ -112,7 +119,7 @@ class MicControl(
                 MicEffect.CancelAsk -> notices.cancelAsk()
                 is MicEffect.PersistAllowed -> persistMic(effect.pcId)
                 is MicEffect.Start -> start(effect)
-                MicEffect.Stop -> stopCapture()
+                is MicEffect.Stop -> stopCapture(releaseLocks = !effect.holdLocksForWait)
                 is MicEffect.Wait -> handler.postDelayed({ on(MicEvent.WaitOver(effect.gen)) }, effect.ms)
             }
         } catch (e: Exception) {
@@ -142,12 +149,23 @@ class MicControl(
             fail(effect.gen, background = true)
             return
         }
-        try {
-            MicService.start(context, effect.gen)
-        } catch (e: Exception) {
-            // Android 14 refuses a microphone service started from the background.
-            Log.w(MIC_TAG, "service start refused ${e.javaClass.simpleName}")
-            fail(effect.gen, background = true)
+        if (MicService.isAlive()) {
+            // The service is already in front for this session (a tap's Allow started it,
+            // or a retry while waiting): open the capture without a second start request.
+            try {
+                openCapture(effect.gen)
+            } catch (e: Exception) {
+                Log.w(MIC_TAG, "capture start failed ${e.javaClass.simpleName}")
+                fail(effect.gen, background = false)
+            }
+        } else {
+            try {
+                MicService.start(context, effect.gen)
+            } catch (e: Exception) {
+                // Android 14 refuses a microphone service started from the background.
+                Log.w(MIC_TAG, "service start refused ${e.javaClass.simpleName}")
+                fail(effect.gen, background = true)
+            }
         }
     }
 
@@ -170,10 +188,10 @@ class MicControl(
         on(MicEvent.Opened(gen))
     }
 
-    private fun stopCapture() {
+    private fun stopCapture(releaseLocks: Boolean = true) {
         active?.stop()
         active = null
-        releaseLocks()
+        if (releaseLocks) releaseLocks()
     }
 
     /** The open pipe and capture of one start; handler thread only. */

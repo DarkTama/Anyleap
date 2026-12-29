@@ -113,7 +113,8 @@ fn all_serials_for_phone(app: &AppHandle, device_id: &str) -> HashSet<String> {
 }
 
 pub(crate) fn adb_audio_active(app: &AppHandle, device_id: &str) -> bool {
-    adb_audio_state(app, device_id).0
+    let (audio_only, mirror_audio) = adb_audio_state(app, device_id);
+    audio_only || mirror_audio
 }
 
 /// Whether an adb audio-only or mirror-with-sound session of this phone is active.
@@ -154,12 +155,61 @@ pub(crate) fn check_phone_audio_conflict(app: &AppHandle, device_id: &str) -> Re
     let helper_mirror = app
         .try_state::<super::screen::Screens>()
         .is_some_and(|s| s.has_sound(device_id));
+    let mic = app
+        .try_state::<super::phone_mic::PhoneMics>()
+        .is_some_and(|m| m.is_active(device_id));
     if helper_audio || helper_mirror {
         return Err(
             "Stop the phone's sound on this PC first before playing PC sound on it.".to_string(),
         );
     }
+    if mic {
+        return Err(
+            "Stop the phone's microphone on this PC first before playing PC sound on it."
+                .to_string(),
+        );
+    }
     check_pc_sound_vs_phone_audio(audio_only, mirror_audio).map_err(str::to_string)
+}
+
+/// Pure mutual-exclusion rule for starting a helper Mirror with sound on this PC (SPEC-50).
+pub(crate) fn check_screen_sound_conflict(
+    pc_sound: bool,
+    adb_audio: bool,
+    phone_sound: bool,
+    mic: bool,
+) -> Result<(), &'static str> {
+    if pc_sound {
+        return Err("Stop PC sound on this phone first before starting Mirror with sound.");
+    }
+    if adb_audio {
+        return Err("Stop the sound of this phone over debugging first.");
+    }
+    if phone_sound {
+        return Err("Audio only is already playing on another PC or window for this phone.");
+    }
+    if mic {
+        return Err(
+            "Stop the phone's microphone on this PC first before starting Mirror with sound.",
+        );
+    }
+    Ok(())
+}
+
+/// Refuses starting a helper Mirror with sound while another audio source of this phone runs.
+pub(crate) fn check_screen_start_audio(app: &AppHandle, device_id: &str) -> Result<(), String> {
+    let pc_sound = app
+        .try_state::<PcSounds>()
+        .is_some_and(|p| p.is_active(device_id));
+    let (audio_only, mirror_audio) = adb_audio_state(app, device_id);
+    let phone_sound = app
+        .try_state::<super::phone_sound::PhoneSounds>()
+        .is_some_and(|s| s.is_active(device_id));
+    let mic = app
+        .try_state::<super::phone_mic::PhoneMics>()
+        .is_some_and(|m| m.is_active(device_id));
+    check_screen_sound_conflict(pc_sound, audio_only || mirror_audio, phone_sound, mic)
+        .map_err(str::to_string)
 }
 
 /// True when PC sound is active (asking, live, or reconnecting) for the phone matching `serial`.

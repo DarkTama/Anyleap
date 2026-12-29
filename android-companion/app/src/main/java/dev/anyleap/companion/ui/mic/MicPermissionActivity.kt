@@ -37,6 +37,7 @@ import dev.anyleap.companion.data.MicEvent
 import dev.anyleap.companion.data.MicState
 import dev.anyleap.companion.platform.EXTRA_PC
 import dev.anyleap.companion.platform.EXTRA_TOKEN
+import dev.anyleap.companion.platform.MicService
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.Muted
 import dev.anyleap.companion.ui.theme.AnyLeapTheme
@@ -91,7 +92,8 @@ class MicPermissionActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (isFinishing || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
-        if (asking()) mic.on(MicEvent.Allowed(pcId, token))
+        // Start the service while this screen is still in front, like the camera's permission screen.
+        if (asking()) MicService.startAllow(this, pcId, token)
         finish()
     }
 

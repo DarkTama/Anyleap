@@ -55,7 +55,7 @@ sealed interface MicEffect {
     data object CancelAsk : MicEffect
     data class PersistAllowed(val pcId: String) : MicEffect
     data class Start(val pcId: String, val request: ULong, val gen: Int) : MicEffect
-    data object Stop : MicEffect
+    data class Stop(val holdLocksForWait: Boolean = false) : MicEffect
     data class Wait(val gen: Int, val ms: Long = MIC_WAIT_MS) : MicEffect
 }
 
@@ -94,7 +94,7 @@ class MicSession(private val now: () -> Long) {
         (state as? MicState.Waiting)?.let { w ->
             if (now() >= waitEnds) {
                 state = MicState.Idle
-                return listOf(MicEffect.Stop) + asked(e)
+                return listOf(MicEffect.Stop()) + asked(e)
             }
         }
 
@@ -118,15 +118,15 @@ class MicSession(private val now: () -> Long) {
                 listOf(MicEffect.Answer(s.request, TransferAnswer.Failed)) + cancel + next
             }
             is MicState.Starting -> if (s.pcId != e.pcId) busy else {
-                listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop) + begin()
+                listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop()) + begin()
             }
-            is MicState.Live -> if (s.pcId != e.pcId) busy else listOf(MicEffect.Stop) + begin()
+            is MicState.Live -> if (s.pcId != e.pcId) busy else listOf(MicEffect.Stop()) + begin()
             is MicState.Waiting -> when {
                 s.pcId != e.pcId -> busy
                 !e.allowed -> {
                     refused += e.pcId
                     state = MicState.Idle
-                    listOf(MicEffect.Stop, MicEffect.Answer(e.request, TransferAnswer.NotAllowed))
+                    listOf(MicEffect.Stop(), MicEffect.Answer(e.request, TransferAnswer.NotAllowed))
                 }
                 else -> begin()
             }
@@ -154,7 +154,7 @@ class MicSession(private val now: () -> Long) {
         }
         is MicState.Starting -> if (s.request != request) emptyList() else {
             state = MicState.Idle
-            listOf(MicEffect.Stop)
+            listOf(MicEffect.Stop())
         }
         else -> emptyList()
     }
@@ -173,10 +173,10 @@ class MicSession(private val now: () -> Long) {
             // The right is on but Android refused a background start: one tap starts it.
             val t = ++token
             state = MicState.Asking(s.pcId, s.request, t, rightOn = true)
-            listOf(MicEffect.Stop, MicEffect.Ask(s.pcId, t, rightOn = true))
+            listOf(MicEffect.Stop(), MicEffect.Ask(s.pcId, t, rightOn = true))
         } else {
             state = MicState.Idle
-            listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop)
+            listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop())
         }
     }
 
@@ -185,14 +185,14 @@ class MicSession(private val now: () -> Long) {
         if (s.gen != g) return emptyList()
         state = MicState.Waiting(s.pcId, g)
         waitEnds = now() + MIC_WAIT_MS
-        return listOf(MicEffect.Stop, MicEffect.Wait(g))
+        return listOf(MicEffect.Stop(holdLocksForWait = true), MicEffect.Wait(g))
     }
 
     private fun waitOver(g: Int): List<MicEffect> {
         if ((state as? MicState.Waiting)?.gen != g) return emptyList()
         if (now() < waitEnds) return emptyList()
         state = MicState.Idle
-        return listOf(MicEffect.Stop)
+        return listOf(MicEffect.Stop())
     }
 
     private fun revoked(pcId: String): List<MicEffect> {
@@ -205,15 +205,15 @@ class MicSession(private val now: () -> Long) {
             }
             is MicState.Starting -> if (s.pcId != pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Answer(s.request, TransferAnswer.NotAllowed), MicEffect.Stop)
+                listOf(MicEffect.Answer(s.request, TransferAnswer.NotAllowed), MicEffect.Stop())
             }
             is MicState.Live -> if (s.pcId != pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Stop)
+                listOf(MicEffect.Stop())
             }
             is MicState.Waiting -> if (s.pcId != pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Stop)
+                listOf(MicEffect.Stop())
             }
         }
     }
@@ -224,17 +224,17 @@ class MicSession(private val now: () -> Long) {
         is MicState.Starting -> {
             refused += s.pcId
             state = MicState.Idle
-            listOf(MicEffect.Answer(s.request, TransferAnswer.NotAllowed), MicEffect.Stop)
+            listOf(MicEffect.Answer(s.request, TransferAnswer.NotAllowed), MicEffect.Stop())
         }
         is MicState.Live -> {
             refused += s.pcId
             state = MicState.Idle
-            listOf(MicEffect.Stop)
+            listOf(MicEffect.Stop())
         }
         is MicState.Waiting -> {
             refused += s.pcId
             state = MicState.Idle
-            listOf(MicEffect.Stop)
+            listOf(MicEffect.Stop())
         }
     }
 
@@ -248,15 +248,15 @@ class MicSession(private val now: () -> Long) {
             }
             is MicState.Starting -> if (pcId != null && pcId != s.pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop)
+                listOf(MicEffect.Answer(s.request, TransferAnswer.Failed), MicEffect.Stop())
             }
             is MicState.Live -> if (pcId != null && pcId != s.pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Stop)
+                listOf(MicEffect.Stop())
             }
             is MicState.Waiting -> if (pcId != null && pcId != s.pcId) emptyList() else {
                 state = MicState.Idle
-                listOf(MicEffect.Stop)
+                listOf(MicEffect.Stop())
             }
         }
     }

@@ -250,6 +250,14 @@ impl PhoneMics {
             .unwrap_or_else(|| PhoneMicState::idle(device_id))
     }
 
+    pub fn is_active(&self, device_id: &str) -> bool {
+        self.all
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .is_some_and(|e| matches!(e.state.state.as_str(), "asking" | "live" | "lost"))
+    }
+
     fn update_state(
         &self,
         app: &AppHandle,
@@ -407,12 +415,10 @@ async fn run(
     }
     let mics = app.state::<PhoneMics>();
     let mut retry = false;
-    let mut waits = RETRY_SECS.iter();
-    let deadline = Instant::now() + GIVE_UP;
-    let wall_start = SystemTime::now();
+    // Since the first loss that no live stream has made good: deadline, wall clock and waits left.
+    let mut retry_state: Option<(Instant, SystemTime, std::slice::Iter<'static, u64>)> = None;
     let slept =
         |noted: SystemTime| SystemTime::now().duration_since(noted).unwrap_or_default() >= GIVE_UP;
-    let mut noted = SystemTime::now();
     loop {
         mics.update_state(
             &app,
@@ -444,7 +450,7 @@ async fn run(
                     let ok = tokio::select! {
                         biased;
                         _ = &mut stopped => return finish(&mics, &device_id, gen),
-                        w = wait_next(&mut waits, deadline) => w,
+                        w = wait_next(&mut retry_state) => w,
                     };
                     if ok {
                         retry = true;
@@ -468,6 +474,8 @@ async fn run(
             }
         };
         mics.update_state(&app, &device_id, gen, "live", None);
+        let live_started = Instant::now();
+        let mut noted = SystemTime::now();
         let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(
             PHONE_TARGET_MIN_MS,
         )));
@@ -504,17 +512,9 @@ async fn run(
                     mics.update_state(&app, &device_id, gen, "ended", Some(LOST));
                     break;
                 }
-                if frames {
-                    // It played before the loss: the retry round starts over.
-                    waits = RETRY_SECS.iter();
-                }
-                if SystemTime::now()
-                    .duration_since(wall_start)
-                    .unwrap_or_default()
-                    >= GIVE_UP
-                {
-                    mics.update_state(&app, &device_id, gen, "ended", Some(LOST));
-                    break;
+                if reset_retry_after_live(frames, live_started.elapsed()) {
+                    // It played (or was live past the deadline): the retry round starts over.
+                    retry_state = None;
                 }
                 let waited = tokio::select! {
                     biased;
@@ -523,7 +523,7 @@ async fn run(
                         if tell { server.end_phone_mic(&device_id).await; }
                         return finish(&mics, &device_id, gen);
                     }
-                    w = wait_next(&mut waits, deadline) => w,
+                    w = wait_next(&mut retry_state) => w,
                 };
                 if !waited {
                     mics.update_state(&app, &device_id, gen, "ended", Some(LOST));
@@ -540,16 +540,44 @@ fn finish(mics: &PhoneMics, device_id: &str, gen: u64) {
     mics.finish_gen(device_id, gen);
 }
 
-async fn wait_next(waits: &mut std::slice::Iter<'static, u64>, deadline: Instant) -> bool {
+/// Whether a loss after live playback resets the retry deadline (as `sound.rs` does).
+fn reset_retry_after_live(frames: bool, live_for: Duration) -> bool {
+    frames || live_for >= GIVE_UP
+}
+
+async fn wait_next(
+    retry: &mut Option<(Instant, SystemTime, std::slice::Iter<'static, u64>)>,
+) -> bool {
+    let (deadline, wall_start, waits) = retry.get_or_insert_with(|| {
+        (
+            Instant::now() + GIVE_UP,
+            SystemTime::now(),
+            RETRY_SECS.iter(),
+        )
+    });
+    if SystemTime::now()
+        .duration_since(*wall_start)
+        .unwrap_or_default()
+        >= GIVE_UP
+    {
+        return false;
+    }
     let Some(&secs) = waits.next() else {
         return false;
     };
     let at = Instant::now() + Duration::from_secs(secs);
-    if at >= deadline {
+    if at >= *deadline {
         return false;
     }
     sleep(at - Instant::now()).await;
-    Instant::now() < deadline
+    if SystemTime::now()
+        .duration_since(*wall_start)
+        .unwrap_or_default()
+        >= GIVE_UP
+    {
+        return false;
+    }
+    true
 }
 
 #[tauri::command]
@@ -635,6 +663,48 @@ mod tests {
     fn pc_sound_excludes_the_microphone_on_the_pc() {
         assert!(check_mic_conflict(false).is_ok());
         assert!(check_mic_conflict(true).is_err());
+    }
+
+    #[test]
+    fn a_loss_after_live_playback_resets_the_retry_deadline() {
+        assert!(reset_retry_after_live(true, Duration::from_secs(1)));
+        assert!(reset_retry_after_live(false, GIVE_UP));
+        assert!(!reset_retry_after_live(false, Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn wait_next_restarts_its_retry_round_when_cleared() {
+        tokio::time::pause();
+        let mut state = None;
+        assert!(wait_next(&mut state).await);
+        // A live stream clears the state: the next loss waits the first delay again.
+        state = None;
+        assert!(wait_next(&mut state).await);
+    }
+
+    #[test]
+    fn asking_live_or_lost_microphone_sessions_are_active() {
+        let mics = PhoneMics::default();
+        assert!(!mics.is_active("abc"));
+        for state in ["asking", "live", "lost"] {
+            mics.all.lock().unwrap().insert(
+                "abc".into(),
+                Entry {
+                    gen: 1,
+                    stop: None,
+                    task: None,
+                    state: PhoneMicState {
+                        device_id: "abc".into(),
+                        state: state.into(),
+                        why: None,
+                        output: None,
+                    },
+                },
+            );
+            assert!(mics.is_active("abc"), "{state}");
+        }
+        mics.all.lock().unwrap().get_mut("abc").unwrap().state.state = "idle".into();
+        assert!(!mics.is_active("abc"));
     }
 
     #[test]

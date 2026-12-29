@@ -44,13 +44,16 @@ import uniffi.anyleap_proto.TransferAnswer
 private const val SOUND_TAG = "AnyLeapSound"
 private const val SOUND_ASK_CHANNEL = "sound-requests"
 private const val SOUND_USE_CHANNEL = "sound"
-private const val SOUND_ASK_ID = 8
-internal const val SOUND_USE_ID = 9
-internal const val PHONE_SOUND_USE_ID = 11
+const val SOUND_ASK_ID = 8
+const val SOUND_USE_ID = 15
+const val PHONE_SOUND_USE_ID = 11
+const val PHONE_SOUND_ASK_ID = 14
 
 private const val ACTION_SOUND_ALLOW = "dev.anyleap.companion.SOUND_ALLOW"
 private const val ACTION_SOUND_DECLINE = "dev.anyleap.companion.SOUND_DECLINE"
 private const val ACTION_SOUND_STOP = "dev.anyleap.companion.SOUND_STOP"
+private const val ACTION_PHONE_SOUND_ALLOW = "dev.anyleap.companion.PHONE_SOUND_ALLOW"
+private const val ACTION_PHONE_SOUND_DECLINE = "dev.anyleap.companion.PHONE_SOUND_DECLINE"
 private const val ACTION_PHONE_SOUND_STOP = "dev.anyleap.companion.PHONE_SOUND_STOP"
 
 private const val SAMPLE_RATE = 48_000
@@ -104,6 +107,41 @@ class SoundNotices(private val context: Context) {
     }
 
     fun cancelAsk() = manager.cancel(SOUND_ASK_ID)
+
+    /** The question for sending this phone's sound to a PC (SPEC-50); distinct from PC sound. */
+    fun askPhoneSound(name: String, pcId: String, token: Int) {
+        fun put(intent: Intent) = intent.putExtra(EXTRA_PC, pcId).putExtra(EXTRA_TOKEN, token)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val allow = PendingIntent.getBroadcast(
+            context,
+            token,
+            put(Intent(context, SoundActionReceiver::class.java).setAction(ACTION_PHONE_SOUND_ALLOW)),
+            flags,
+        )
+        val decline = PendingIntent.getBroadcast(
+            context,
+            token,
+            put(Intent(context, SoundActionReceiver::class.java).setAction(ACTION_PHONE_SOUND_DECLINE)),
+            flags,
+        )
+        val notice = NotificationCompat.Builder(context, SOUND_ASK_CHANNEL)
+            .setSmallIcon(R.drawable.ic_alert)
+            .setContentTitle("Phone sound request from $name")
+            .setContentText("Send this phone's sound to $name?")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            // Sending the phone's sound out starts from an unlocked phone.
+            .addAction(NotificationCompat.Action.Builder(0, "Allow", allow).setAuthenticationRequired(true).build())
+            .addAction(0, "Decline", decline)
+            .setTimeoutAfter(65_000)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(PHONE_SOUND_ASK_ID, notice)
+        } catch (e: SecurityException) {
+            Log.i(SOUND_TAG, "ask blocked")
+        }
+    }
+
+    fun cancelPhoneSoundAsk() = manager.cancel(PHONE_SOUND_ASK_ID)
 
     /** Ongoing notice of the phone's sound going to a PC (SPEC-50), with Stop. */
     fun phoneSound(name: String, waiting: Boolean): Notification {
@@ -160,14 +198,20 @@ class SoundNotices(private val context: Context) {
 /** Not exported: only the Allow, Decline, and Stop buttons of the sound notices reach it. */
 class SoundActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val sound = (context.applicationContext as CompanionApp).sound
+        val app = context.applicationContext as CompanionApp
         when (intent.action) {
-            ACTION_SOUND_STOP -> sound.on(SoundEvent.Stop)
-            ACTION_PHONE_SOUND_STOP -> (context.applicationContext as CompanionApp).phoneSound.on(SoundEvent.Stop)
-            ACTION_SOUND_ALLOW -> sound.on(
+            ACTION_SOUND_STOP -> app.sound.on(SoundEvent.Stop)
+            ACTION_PHONE_SOUND_STOP -> app.phoneSound.on(SoundEvent.Stop)
+            ACTION_SOUND_ALLOW -> app.sound.on(
                 SoundEvent.Allowed(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )
-            ACTION_SOUND_DECLINE -> sound.on(
+            ACTION_SOUND_DECLINE -> app.sound.on(
+                SoundEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
+            )
+            ACTION_PHONE_SOUND_ALLOW -> app.phoneSound.on(
+                SoundEvent.Allowed(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
+            )
+            ACTION_PHONE_SOUND_DECLINE -> app.phoneSound.on(
                 SoundEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )
         }
@@ -244,15 +288,26 @@ class SoundControl(
                 is SoundEffect.StartAudio -> {
                     stopPlayback(releaseLocks = false)
                     acquireLocks()
-                    val playback = startAudioTrack(effect.gen)
-                    if (playback == null) {
+                    var playback: ActivePlayback? = null
+                    try {
+                        val started = startAudioTrack(effect.gen)
+                        if (started == null) {
+                            releaseLocks()
+                            runCatching { port().answerNot(effect.request, TransferAnswer.Failed) }
+                            on(SoundEvent.AudioStartFailed(effect.gen))
+                        } else {
+                            playback = started
+                            activePlayback = started
+                            port().answerSound(effect.request, started.player)
+                            if (started.initiallyPaused) on(SoundEvent.DelayedFocus(effect.gen))
+                        }
+                    } catch (e: Exception) {
+                        Log.w(SOUND_TAG, "start failed ${e.javaClass.simpleName}")
+                        activePlayback = null
+                        runCatching { playback?.stop() }
                         releaseLocks()
-                        port().answerNot(effect.request, TransferAnswer.Failed)
+                        runCatching { port().answerNot(effect.request, TransferAnswer.Failed) }
                         on(SoundEvent.AudioStartFailed(effect.gen))
-                    } else {
-                        activePlayback = playback
-                        port().answerSound(effect.request, playback.player)
-                        if (playback.initiallyPaused) on(SoundEvent.DelayedFocus(effect.gen))
                     }
                 }
                 is SoundEffect.PauseAudio -> {

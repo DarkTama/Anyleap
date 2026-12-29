@@ -521,12 +521,10 @@ async fn run(
     }
     let sounds = app.state::<PhoneSounds>();
     let mut retry = false;
-    let mut waits = RETRY_SECS.iter();
-    let deadline = Instant::now() + GIVE_UP;
-    let wall_start = SystemTime::now();
+    // Since the first loss that no live stream has made good: deadline, wall clock and waits left.
+    let mut retry_state: Option<(Instant, SystemTime, std::slice::Iter<'static, u64>)> = None;
     let slept =
         |noted: SystemTime| SystemTime::now().duration_since(noted).unwrap_or_default() >= GIVE_UP;
-    let mut noted = SystemTime::now();
     loop {
         sounds.update_state(
             &app,
@@ -558,7 +556,7 @@ async fn run(
                     let ok = tokio::select! {
                         biased;
                         _ = &mut stopped => return finish(&sounds, &device_id, gen),
-                        w = wait_next(&mut waits, deadline) => w,
+                        w = wait_next(&mut retry_state) => w,
                     };
                     if ok {
                         retry = true;
@@ -582,6 +580,8 @@ async fn run(
             }
         };
         sounds.update_state(&app, &device_id, gen, "live", None);
+        let live_started = Instant::now();
+        let mut noted = SystemTime::now();
         let min_ms = mirror_audio_buffer_ms(&app);
         let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(min_ms)));
         let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}));
@@ -621,17 +621,9 @@ async fn run(
                     sounds.update_state(&app, &device_id, gen, "ended", Some(LOST));
                     break;
                 }
-                if frames {
-                    // It played before the loss: the retry round starts over.
-                    waits = RETRY_SECS.iter();
-                }
-                if SystemTime::now()
-                    .duration_since(wall_start)
-                    .unwrap_or_default()
-                    >= GIVE_UP
-                {
-                    sounds.update_state(&app, &device_id, gen, "ended", Some(LOST));
-                    break;
+                if reset_retry_after_live(frames, live_started.elapsed()) {
+                    // It played (or was live past the deadline): the retry round starts over.
+                    retry_state = None;
                 }
                 let waited = tokio::select! {
                     biased;
@@ -640,7 +632,7 @@ async fn run(
                         if tell { server.end_phone_sound(&device_id).await; }
                         return finish(&sounds, &device_id, gen);
                     }
-                    w = wait_next(&mut waits, deadline) => w,
+                    w = wait_next(&mut retry_state) => w,
                 };
                 if !waited {
                     sounds.update_state(&app, &device_id, gen, "ended", Some(LOST));
@@ -657,16 +649,44 @@ fn finish(sounds: &PhoneSounds, device_id: &str, gen: u64) {
     sounds.finish_gen(device_id, gen);
 }
 
-async fn wait_next(waits: &mut std::slice::Iter<'static, u64>, deadline: Instant) -> bool {
+/// Whether a loss after live playback resets the retry deadline (as `sound.rs` does).
+fn reset_retry_after_live(frames: bool, live_for: Duration) -> bool {
+    frames || live_for >= GIVE_UP
+}
+
+async fn wait_next(
+    retry: &mut Option<(Instant, SystemTime, std::slice::Iter<'static, u64>)>,
+) -> bool {
+    let (deadline, wall_start, waits) = retry.get_or_insert_with(|| {
+        (
+            Instant::now() + GIVE_UP,
+            SystemTime::now(),
+            RETRY_SECS.iter(),
+        )
+    });
+    if SystemTime::now()
+        .duration_since(*wall_start)
+        .unwrap_or_default()
+        >= GIVE_UP
+    {
+        return false;
+    }
     let Some(&secs) = waits.next() else {
         return false;
     };
     let at = Instant::now() + Duration::from_secs(secs);
-    if at >= deadline {
+    if at >= *deadline {
         return false;
     }
     sleep(at - Instant::now()).await;
-    Instant::now() < deadline
+    if SystemTime::now()
+        .duration_since(*wall_start)
+        .unwrap_or_default()
+        >= GIVE_UP
+    {
+        return false;
+    }
+    true
 }
 
 /// Runs the sound attached to a helper mirror (Mirror or Show screen). Stops when `stop` is
@@ -742,12 +762,12 @@ pub(crate) fn active_for_serial(app: &AppHandle, serial: &str) -> bool {
                 if sounds.is_active(&cmp.device_id) {
                     return true;
                 }
-            }
-            if app
-                .try_state::<super::screen::Screens>()
-                .is_some_and(|s| s.has_sound(serial))
-            {
-                return true;
+                if app
+                    .try_state::<super::screen::Screens>()
+                    .is_some_and(|s| s.has_sound(&cmp.device_id))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -915,6 +935,23 @@ mod tests {
         }
         // Starting Audio only a second time is refused too.
         assert!(check_phone_sound_conflict(false, false, false, true).is_err());
+    }
+
+    #[test]
+    fn a_loss_after_live_playback_resets_the_retry_deadline() {
+        assert!(reset_retry_after_live(true, Duration::from_secs(1)));
+        assert!(reset_retry_after_live(false, GIVE_UP));
+        assert!(!reset_retry_after_live(false, Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn wait_next_restarts_its_retry_round_when_cleared() {
+        tokio::time::pause();
+        let mut state = None;
+        assert!(wait_next(&mut state).await);
+        // A live stream clears the state: the next loss waits the first delay again.
+        state = None;
+        assert!(wait_next(&mut state).await);
     }
 
     #[test]

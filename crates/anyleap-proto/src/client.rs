@@ -237,7 +237,7 @@ struct Session {
     slots: Slots,
 }
 
-type ControlState = Option<(HashSet<String>, bool, bool, bool)>;
+type ControlState = Option<(HashSet<String>, bool, bool, bool, bool)>;
 
 /// What the app last handed over. Kept so that a new connection gets it at once.
 #[derive(Clone, Default)]
@@ -719,21 +719,27 @@ impl Dialer {
                     let now = control
                         .borrow_and_update()
                         .as_ref()
-                        .map(|(allowed, helper, sound, mic)| {
+                        .map(|(allowed, helper, flex, sound, mic)| {
                             (
                                 allowed.contains(&pc_id),
                                 *helper,
+                                *flex,
                                 *sound,
                                 *mic && session.proto >= PHONE_MIC_PROTO,
                             )
                         });
-                    // An older PC does not know the message.
-                    if now != told_control && session.proto >= MIRROR_PROTO {
+                    // An older PC does not know the message. A companion without the helper
+                    // says nothing of control to a protocol-14 PC, where Control only named
+                    // helper capabilities it does not have.
+                    let speaks_control = session.proto >= MIRROR_PROTO
+                        && (session.proto >= PHONE_MIC_PROTO
+                            || now.is_some_and(|(_, helper, ..)| helper));
+                    if now != told_control && speaks_control {
                         told_control = now;
-                        now.map(|(allowed, helper, sound, mic)| PhoneMsg::Control {
+                        now.map(|(allowed, helper, flex, sound, mic)| PhoneMsg::Control {
                             allowed,
                             helper,
-                            flex: true,
+                            flex,
                             sound,
                             mic,
                         })
@@ -1129,6 +1135,14 @@ fn is_media(head: &FromPc) -> bool {
     )
 }
 
+/// QUIC stream priority for an answer: live audio is realtime (`0`), the rest bulk (`-1`).
+fn stream_priority(head: &FromPc) -> i32 {
+    match head {
+        FromPc::PhoneSound { .. } | FromPc::PhoneMic { .. } => 0,
+        _ => -1,
+    }
+}
+
 /// How long a PC may take to send the head of a stream it opened.
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 /// How long a request of a PC waits for the app before it is let go.
@@ -1325,7 +1339,8 @@ impl Dialer {
         _permit: OwnedSemaphorePermit,
         mut replies: mpsc::UnboundedReceiver<Reply>,
     ) {
-        let _ = send.set_priority(-1);
+        let priority = stream_priority(&head);
+        let _ = send.set_priority(priority);
         let size = match &head {
             FromPc::File { size, .. } => *size,
             _ => None,
@@ -1381,7 +1396,8 @@ impl Dialer {
                     mime,
                 };
                 let body = Some(std::io::Cursor::new(bytes));
-                let serving = transfer::serve(send, &answer, body, |_| {}, &cancel);
+                let serving =
+                    transfer::serve_with_priority(send, &answer, body, |_| {}, &cancel, priority);
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             // The app's pipe: framed pictures until the camera or the screen stops.
@@ -1404,7 +1420,14 @@ impl Dialer {
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
-                let serving = transfer::serve(send, &answer, Some(file), |_| {}, &cancel);
+                let serving = transfer::serve_with_priority(
+                    send,
+                    &answer,
+                    Some(file),
+                    |_| {},
+                    &cancel,
+                    priority,
+                );
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::List { version, items }) => {
@@ -1844,13 +1867,21 @@ impl PhoneLink {
         });
     }
 
-    /// The PCs that may control the phone, whether the helper runs, and whether this phone
-    /// can send its sound and its microphone, for what those PCs show (SPEC-45, SPEC-50,
-    /// SPEC-51).
-    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool, sound: bool, mic: bool) {
+    /// The PCs that may control the phone, whether the helper runs, whether this build can do
+    /// Flex through it, and whether this phone can send its sound and its microphone, for what
+    /// those PCs show (SPEC-45, SPEC-50, SPEC-51).
+    pub fn set_control(
+        &self,
+        pc_ids: Vec<String>,
+        helper: bool,
+        flex: bool,
+        sound: bool,
+        mic: bool,
+    ) {
         let control = Some((
             pc_ids.into_iter().collect::<HashSet<_>>(),
             helper,
+            flex,
             sound,
             mic,
         ));
@@ -2292,7 +2323,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
         let (link, _asked) = new_link();
-        link.set_control(vec!["a".into()], false, false, false);
+        link.set_control(vec!["a".into()], false, true, false, false);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
@@ -2313,10 +2344,10 @@ mod tests {
             told_control(&rt, &mut rb),
             control(false, false, false, false)
         );
-        link.set_control(vec!["a".into()], true, true, true);
+        link.set_control(vec!["a".into()], true, true, true, true);
         assert_eq!(told_control(&rt, &mut ra), control(true, true, true, true));
         assert_eq!(told_control(&rt, &mut rb), control(false, true, true, true));
-        link.set_control(Vec::new(), true, true, true);
+        link.set_control(Vec::new(), true, true, true, true);
         assert_eq!(told_control(&rt, &mut ra), control(false, true, true, true));
         // Nothing changed for the other one.
         assert_eq!(told_control(&rt, &mut rb), None);
@@ -2330,7 +2361,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
         let (link, _asked) = new_link();
-        link.set_control(vec!["a".into()], true, true, true);
+        link.set_control(vec!["a".into()], true, true, true, true);
         link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO));
@@ -2368,11 +2399,70 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
         assert_eq!(told_control(&rt, &mut ra), None);
-        link.set_control(vec!["b".into()], true, false, true);
+        link.set_control(vec!["b".into()], true, true, false, true);
         link.set_pcs(vec![target_of("b", &pb, &eb)]);
         let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO - 1));
         assert_eq!(told_control(&rt, &mut rb), None);
         link.shutdown();
+    }
+
+    #[test]
+    fn a_non_flex_companion_tells_flex_false() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], false, false, false, false);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert_eq!(
+            told_control(&rt, &mut ra),
+            Some(PhoneMsg::Control {
+                allowed: true,
+                helper: false,
+                flex: false,
+                sound: false,
+                mic: false,
+            })
+        );
+        link.shutdown();
+    }
+
+    /// A companion without the helper says nothing of control to a protocol 14 PC, while a
+    /// protocol 15 PC still learns of the microphone only.
+    #[test]
+    fn a_non_helper_companion_says_nothing_of_control_to_a_protocol_14_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(Vec::new(), false, false, false, true);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome_as(&ea, MIRROR_PROTO));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, PHONE_MIC_PROTO));
+        assert_eq!(told_control(&rt, &mut ra), None);
+        assert_eq!(
+            told_control(&rt, &mut rb),
+            Some(PhoneMsg::Control {
+                allowed: false,
+                helper: false,
+                flex: false,
+                sound: false,
+                mic: true,
+            })
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn live_audio_answers_use_realtime_stream_priority() {
+        assert_eq!(
+            stream_priority(&FromPc::PhoneSound {
+                mirror: false,
+                retry: false,
+            }),
+            0
+        );
+        assert_eq!(stream_priority(&FromPc::PhoneMic { retry: false }), 0);
+        assert_eq!(stream_priority(&FromPc::PhoneSoundEnd {}), -1);
     }
 
     /// Asks with `head`, answers with a pipe that stays open and `mime`, sends one input on the

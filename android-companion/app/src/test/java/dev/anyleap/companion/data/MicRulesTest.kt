@@ -1,5 +1,7 @@
 package dev.anyleap.companion.data
 
+import dev.anyleap.companion.platform.MIC_CHUNK_FRAMES
+import dev.anyleap.companion.platform.MIC_SAMPLE_RATE
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -124,7 +126,7 @@ class MicRulesTest {
         val start = rig.allow(token = ask.token).start()
         rig.on(MicEvent.Opened(start.gen))
         val revoked = rig.on(MicEvent.PermissionRevoked("a"))
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), revoked)
+        assertEquals(listOf<MicEffect>(MicEffect.Stop()), revoked)
         assertIs<MicState.Idle>(rig.session.state)
         // The retry is refused until the user starts anew.
         val refused = rig.ask(req = 51u, allowed = false, retry = true)
@@ -139,7 +141,7 @@ class MicRulesTest {
         val start = rig.ask(req = 60u, allowed = true).start()
         rig.on(MicEvent.Opened(start.gen))
         val broke = rig.on(MicEvent.Broke(start.gen))
-        assertTrue(broke.has(MicEffect.Stop))
+        assertTrue(broke.has(MicEffect.Stop(holdLocksForWait = true)))
         assertTrue(broke.has(MicEffect.Wait(start.gen)))
         val waiting = rig.session.state
         assertIs<MicState.Waiting>(waiting)
@@ -156,8 +158,49 @@ class MicRulesTest {
         rig.on(MicEvent.Broke(restarted.gen))
         assertIs<MicState.Waiting>(rig.session.state)
         rig.now += MIC_WAIT_MS
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.WaitOver(restarted.gen)))
+        assertEquals(
+            listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = false)),
+            rig.on(MicEvent.WaitOver(restarted.gen)),
+        )
         assertIs<MicState.Idle>(rig.session.state)
+    }
+
+    @Test
+    fun locks_stay_held_during_the_wait_and_are_released_on_wait_over_stop_or_ended() {
+        fun waiting(): Pair<Rig, Int> {
+            val rig = Rig()
+            rig.ask(req = 150u, allowed = true)
+            val gen = (rig.session.state as MicState.Starting).gen
+            rig.on(MicEvent.Opened(gen))
+            val broke = rig.on(MicEvent.Broke(gen))
+            assertEquals(
+                listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = true), MicEffect.Wait(gen)),
+                broke,
+            )
+            return rig to gen
+        }
+
+        val (onWaitOver, gen) = waiting()
+        onWaitOver.now += MIC_WAIT_MS
+        assertEquals(
+            listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = false)),
+            onWaitOver.on(MicEvent.WaitOver(gen)),
+        )
+        assertIs<MicState.Idle>(onWaitOver.session.state)
+
+        val (onStop, _) = waiting()
+        assertEquals(
+            listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = false)),
+            onStop.on(MicEvent.Stop),
+        )
+        assertIs<MicState.Idle>(onStop.session.state)
+
+        val (onEnded, _) = waiting()
+        assertEquals(
+            listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = false)),
+            onEnded.on(MicEvent.Ended("a")),
+        )
+        assertIs<MicState.Idle>(onEnded.session.state)
     }
 
     @Test
@@ -170,7 +213,7 @@ class MicRulesTest {
         rig.now += MIC_WAIT_MS - 1
         assertTrue(rig.on(MicEvent.WaitOver(gen)).isEmpty())
         rig.now += 1
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.WaitOver(gen)))
+        assertEquals(listOf<MicEffect>(MicEffect.Stop()), rig.on(MicEvent.WaitOver(gen)))
         assertIs<MicState.Idle>(rig.session.state)
     }
 
@@ -184,7 +227,7 @@ class MicRulesTest {
         // The phone slept past the 60 s window: the retry starts a new session.
         rig.now += MIC_WAIT_MS + 1
         val started = rig.ask(req = 71u, allowed = true, retry = true)
-        assertTrue(started.has(MicEffect.Stop))
+        assertTrue(started.has(MicEffect.Stop()))
         assertTrue(started.start().gen > gen)
     }
 
@@ -194,7 +237,7 @@ class MicRulesTest {
         rig.ask(req = 80u, allowed = true)
         val gen = (rig.session.state as MicState.Starting).gen
         rig.on(MicEvent.Opened(gen))
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.Stop))
+        assertEquals(listOf<MicEffect>(MicEffect.Stop()), rig.on(MicEvent.Stop))
         assertIs<MicState.Idle>(rig.session.state)
         val refused = rig.ask(req = 81u, allowed = true, retry = true)
         assertEquals(TransferAnswer.NotAllowed, refused.answer().why)
@@ -211,7 +254,10 @@ class MicRulesTest {
         val gen = (rig.session.state as MicState.Starting).gen
         rig.on(MicEvent.Opened(gen))
         rig.on(MicEvent.Broke(gen))
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.Stop))
+        assertEquals(
+            listOf<MicEffect>(MicEffect.Stop(holdLocksForWait = false)),
+            rig.on(MicEvent.Stop),
+        )
         assertIs<MicState.Idle>(rig.session.state)
         assertEquals(
             TransferAnswer.NotAllowed,
@@ -224,7 +270,7 @@ class MicRulesTest {
         val rig = Rig()
         val first = rig.ask(req = 100u, allowed = true).start()
         val failed = rig.on(MicEvent.StartFailed(first.gen, background = true))
-        assertTrue(failed.has(MicEffect.Stop))
+        assertTrue(failed.has(MicEffect.Stop()))
         val oneTap = failed.ask()
         assertTrue(oneTap.rightOn)
         assertIs<MicState.Asking>(rig.session.state)
@@ -238,7 +284,7 @@ class MicRulesTest {
         // A failure after the tap is final.
         val final = rig.on(MicEvent.StartFailed(second.gen, background = true))
         assertEquals(TransferAnswer.Failed, final.answer().why)
-        assertTrue(final.has(MicEffect.Stop))
+        assertTrue(final.has(MicEffect.Stop()))
         assertIs<MicState.Idle>(rig.session.state)
     }
 
@@ -249,7 +295,7 @@ class MicRulesTest {
         val start = rig.allow(token = ask.token).start()
         val failed = rig.on(MicEvent.StartFailed(start.gen, background = false))
         assertEquals(TransferAnswer.Failed, failed.answer().why)
-        assertTrue(failed.has(MicEffect.Stop))
+        assertTrue(failed.has(MicEffect.Stop()))
         assertIs<MicState.Idle>(rig.session.state)
     }
 
@@ -287,8 +333,15 @@ class MicRulesTest {
         val gen = (rig.session.state as MicState.Starting).gen
         rig.on(MicEvent.Opened(gen))
         assertTrue(rig.on(MicEvent.Ended("b")).isEmpty())
-        assertEquals(listOf<MicEffect>(MicEffect.Stop), rig.on(MicEvent.Ended("a")))
+        assertEquals(listOf<MicEffect>(MicEffect.Stop()), rig.on(MicEvent.Ended("a")))
         assertIs<MicState.Idle>(rig.session.state)
+    }
+
+    @Test
+    fun the_microphone_sends_ten_ms_bursts() {
+        assertEquals(480, MIC_CHUNK_FRAMES)
+        assertEquals(48_000, MIC_SAMPLE_RATE)
+        assertEquals(10, MIC_CHUNK_FRAMES * 1000 / MIC_SAMPLE_RATE)
     }
 
     @Test

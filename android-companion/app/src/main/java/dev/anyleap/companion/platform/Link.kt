@@ -257,7 +257,8 @@ class Link(
     fun sendMirrorClipboard(pcId: String, text: String) {
         if (text.isEmpty() || text.toByteArray().size > MAX_CLIPBOARD_NOTE) return
         if (!runCatching { phone.canTransfer(pcId) }.getOrDefault(false)) return
-        phone.sendText(pcId, mirrorClipboardIds.getAndIncrement().toULong(), text, false)
+        // Never stored in Windows Clipboard History or Cloud Clipboard, nor re-synced by KVM.
+        phone.sendText(pcId, mirrorClipboardIds.getAndIncrement().toULong(), text, true)
     }
 
     override fun onFileCopied(request: ULong, complete: Boolean) = requests.value.fileCopied(request, complete)
@@ -399,12 +400,14 @@ class Link(
         // Before the PCs, so a new session never starts without being told its right.
         phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
         // Only a build with the helper says who may control: a PC offers nothing otherwise.
+        // `flex` says this build carries Flex through the helper (SPEC-45).
         // `sound` says the helper build carries the mirror server's audio path (SPEC-50).
         // `mic` is true in every build (SPEC-51); the core sends it only to protocol 15 PCs.
         val helperBuild = BuildConfig.HELPER
         phone.setControl(
             store.list().filter { helperBuild && it.mayControl }.map { it.pcId },
             helperBuild && helperReady,
+            helperBuild,
             helperBuild,
             true,
         )
