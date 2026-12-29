@@ -487,6 +487,7 @@ impl SoundQueue {
         self.inner.wake.notify_waiters();
     }
 
+    #[cfg(test)]
     pub fn dropped(&self) -> u64 {
         self.inner.backlog.lock().unwrap().dropped()
     }
@@ -513,13 +514,19 @@ impl Default for SoundQueue {
 }
 
 /// Writes queued frames from `queue` to `send` until closed or the stream errors/stops.
-pub async fn send_sound(mut send: SendStream, queue: SoundQueue) -> io::Result<()> {
+/// Sets `sent_any` to `true` once at least one audio frame has been written.
+pub async fn send_sound(
+    mut send: SendStream,
+    queue: SoundQueue,
+    sent_any: &AtomicBool,
+) -> io::Result<()> {
     let _ = send.set_priority(0);
     while let Some((seq, pcm)) = queue.pop().await {
         let Some(frame) = encode_sound_frame(seq, &pcm) else {
             continue;
         };
         send.write_all(&frame).await?;
+        sent_any.store(true, Ordering::Release);
     }
     send.finish().map_err(io::Error::other)?;
     Ok(())
@@ -606,17 +613,6 @@ impl PcSoundPlayer {
             return;
         }
         self.buffer.lock().unwrap().push(seq, pcm, now);
-    }
-
-    pub fn pop_at(&self, now: Instant) -> Vec<u8> {
-        if self.paused.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
-            return silence();
-        }
-        self.buffer.lock().unwrap().pop(now)
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
     }
 
     pub fn is_stopped(&self) -> bool {

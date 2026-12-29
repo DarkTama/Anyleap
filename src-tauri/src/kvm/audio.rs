@@ -33,11 +33,10 @@ pub enum CaptureSource {
     Device(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuteHolder {
     KvmBridge,
-    PcSound,
+    PcSound(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -54,8 +53,11 @@ pub struct MuteMarker {
     pub endpoint_id: String,
     pub prior_muted: bool,
     pub we_applied_mute: bool,
-    /// Features currently holding the shared speaker mute. Empty in pre-SPEC-48 markers.
+    /// Endpoints that could not be restored when unplugged, persisted for next reconnect/restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restore: Vec<String>,
+    /// Active owners in memory only; omitted from `audio_mute_marker.json` for 1.4.0 compatibility.
+    #[serde(skip)]
     pub holders: Vec<MuteHolder>,
 }
 
@@ -174,9 +176,63 @@ pub trait MuteEndpointOps {
 pub struct SpeakerMuteState {
     active: Option<MuteMarker>,
     user_unmuted: bool,
+    unsupported: bool,
+    pending_restore: Vec<String>,
+}
+
+fn push_unique_endpoint(list: &mut Vec<String>, endpoint_id: String) {
+    if !endpoint_id.is_empty() && !list.contains(&endpoint_id) {
+        list.push(endpoint_id);
+    }
 }
 
 impl SpeakerMuteState {
+    fn flush_pending_restore(&mut self, ops: &mut impl MuteEndpointOps) -> bool {
+        let mut restored = false;
+        self.pending_restore
+            .retain(|ep_id| match ops.is_muted(ep_id) {
+                Some(false) => false,
+                Some(true) => {
+                    if ops.set_muted(ep_id, false) {
+                        restored = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => true,
+            });
+        restored
+    }
+
+    fn persist_marker(&self, marker_path: &Path) {
+        if let Some(m) = self.active.as_ref() {
+            if (m.we_applied_mute && !self.user_unmuted && !self.unsupported)
+                || !self.pending_restore.is_empty()
+            {
+                let mut to_write = m.clone();
+                if self.user_unmuted || self.unsupported {
+                    to_write.we_applied_mute = false;
+                }
+                to_write.pending_restore = self.pending_restore.clone();
+                let _ = write_mute_marker_to(marker_path, &to_write);
+            } else {
+                remove_mute_marker_at(marker_path);
+            }
+        } else if !self.pending_restore.is_empty() {
+            let pending_only = MuteMarker {
+                endpoint_id: String::new(),
+                prior_muted: false,
+                we_applied_mute: false,
+                pending_restore: self.pending_restore.clone(),
+                holders: Vec::new(),
+            };
+            let _ = write_mute_marker_to(marker_path, &pending_only);
+        } else {
+            remove_mute_marker_at(marker_path);
+        }
+    }
+
     pub fn acquire(
         &mut self,
         holder: MuteHolder,
@@ -186,39 +242,78 @@ impl SpeakerMuteState {
         if let Some(m) = self.active.as_mut() {
             if !m.holders.contains(&holder) {
                 m.holders.push(holder);
-                if m.we_applied_mute && !self.user_unmuted {
-                    let _ = write_mute_marker_to(marker_path, m);
-                }
             }
-            return if self.user_unmuted {
-                LINKED_MUTE_UNMUTED
-            } else {
-                LINKED_MUTE_MUTED
-            };
+            return self.sync_device(ops, marker_path);
         }
 
+        // Restore any previously unplugged endpoint before sampling default_endpoint().
+        self.flush_pending_restore(ops);
+
         let Some((endpoint_id, prior_muted)) = ops.default_endpoint() else {
+            self.user_unmuted = false;
+            self.unsupported = true;
+            self.active = Some(MuteMarker {
+                endpoint_id: String::new(),
+                prior_muted: false,
+                we_applied_mute: false,
+                pending_restore: self.pending_restore.clone(),
+                holders: vec![holder],
+            });
+            self.persist_marker(marker_path);
             return LINKED_MUTE_UNSUPPORTED;
         };
         self.user_unmuted = false;
+        self.unsupported = false;
         let (should_mute, we_applied, state) = decide_apply_mute(prior_muted, true, true, false);
-        let marker = MuteMarker {
+        let mut marker = MuteMarker {
             endpoint_id: endpoint_id.clone(),
             prior_muted,
             we_applied_mute: we_applied,
+            pending_restore: self.pending_restore.clone(),
             holders: vec![holder],
         };
-        if we_applied {
-            if write_mute_marker_to(marker_path, &marker).is_err() {
-                return LINKED_MUTE_UNSUPPORTED;
-            }
-            if !ops.set_muted(&endpoint_id, true) {
-                remove_mute_marker_at(marker_path);
+        if should_mute {
+            if write_mute_marker_to(marker_path, &marker).is_err()
+                || !ops.set_muted(&endpoint_id, true)
+            {
+                marker.we_applied_mute = false;
+                self.unsupported = true;
+                self.active = Some(marker);
+                self.persist_marker(marker_path);
                 return LINKED_MUTE_UNSUPPORTED;
             }
         }
         self.active = Some(marker);
+        self.persist_marker(marker_path);
         state
+    }
+
+    fn finish_release(&mut self, ops: &mut impl MuteEndpointOps, marker_path: &Path) -> bool {
+        let mut restored = self.flush_pending_restore(ops);
+        let Some(m) = self.active.as_mut() else {
+            self.persist_marker(marker_path);
+            return restored;
+        };
+        if !m.holders.is_empty() {
+            m.pending_restore = self.pending_restore.clone();
+            self.persist_marker(marker_path);
+            return restored;
+        }
+        let m = self.active.take().unwrap();
+        let unmuted_manually = std::mem::take(&mut self.user_unmuted);
+        let was_unsupported = std::mem::take(&mut self.unsupported);
+        if !unmuted_manually && !was_unsupported && !m.endpoint_id.is_empty() {
+            let cur = ops.is_muted(&m.endpoint_id);
+            if decide_restore_mute(Some(&m), cur) {
+                if ops.set_muted(&m.endpoint_id, false) {
+                    restored = true;
+                } else {
+                    push_unique_endpoint(&mut self.pending_restore, m.endpoint_id);
+                }
+            }
+        }
+        self.persist_marker(marker_path);
+        restored
     }
 
     /// Releases `holder`. Restores the endpoint only when the last holder leaves.
@@ -228,28 +323,22 @@ impl SpeakerMuteState {
         ops: &mut impl MuteEndpointOps,
         marker_path: &Path,
     ) -> bool {
-        let Some(m) = self.active.as_mut() else {
-            remove_mute_marker_at(marker_path);
-            return false;
-        };
-        m.holders.retain(|h| *h != holder);
-        if !m.holders.is_empty() {
-            if m.we_applied_mute && !self.user_unmuted {
-                let _ = write_mute_marker_to(marker_path, m);
-            }
-            return false;
+        if let Some(m) = self.active.as_mut() {
+            m.holders.retain(|h| *h != holder);
         }
-        let m = self.active.take().unwrap();
-        let unmuted_manually = std::mem::take(&mut self.user_unmuted);
-        let mut restored = false;
-        if !unmuted_manually {
-            let cur = ops.is_muted(&m.endpoint_id);
-            if decide_restore_mute(Some(&m), cur) {
-                restored = ops.set_muted(&m.endpoint_id, false);
-            }
+        self.finish_release(ops, marker_path)
+    }
+
+    /// Releases every active `MuteHolder::PcSound(_)` session on app exit.
+    pub fn release_all_pc_sounds(
+        &mut self,
+        ops: &mut impl MuteEndpointOps,
+        marker_path: &Path,
+    ) -> bool {
+        if let Some(m) = self.active.as_mut() {
+            m.holders.retain(|h| !matches!(h, MuteHolder::PcSound(_)));
         }
-        remove_mute_marker_at(marker_path);
-        restored
+        self.finish_release(ops, marker_path)
     }
 
     /// Handles manual user unmute (leaving speakers on until next start) and default output
@@ -259,51 +348,96 @@ impl SpeakerMuteState {
         ops: &mut impl MuteEndpointOps,
         marker_path: &Path,
     ) -> &'static str {
-        let Some(m) = self.active.as_mut() else {
-            return LINKED_MUTE_UNMUTED;
-        };
-        if self.user_unmuted {
+        let flushed = self.flush_pending_restore(ops);
+        if self.active.is_none() {
+            if flushed {
+                self.persist_marker(marker_path);
+            }
             return LINKED_MUTE_UNMUTED;
         }
-        let cur_on_held = ops.is_muted(&m.endpoint_id);
-        if m.we_applied_mute && cur_on_held == Some(false) {
+        if self.user_unmuted {
+            if flushed {
+                self.persist_marker(marker_path);
+            }
+            return LINKED_MUTE_UNMUTED;
+        }
+        if self.unsupported {
+            if flushed {
+                self.persist_marker(marker_path);
+            }
+            return LINKED_MUTE_UNSUPPORTED;
+        }
+
+        let Some(m) = self.active.as_ref() else {
+            return LINKED_MUTE_UNMUTED;
+        };
+        let old_id = m.endpoint_id.clone();
+        let old_we_applied = m.we_applied_mute;
+        let old_holders = m.holders.clone();
+        let old_marker = m.clone();
+
+        let cur_on_held = if old_id.is_empty() {
+            None
+        } else {
+            ops.is_muted(&old_id)
+        };
+        if old_we_applied && cur_on_held == Some(false) {
             // User unmuted by hand while playing: leave speakers on until the next start.
             self.user_unmuted = true;
-            m.we_applied_mute = false;
-            remove_mute_marker_at(marker_path);
+            if let Some(m) = self.active.as_mut() {
+                m.we_applied_mute = false;
+            }
+            self.persist_marker(marker_path);
             return LINKED_MUTE_UNMUTED;
         }
+
         let Some((new_id, new_prior)) = ops.default_endpoint() else {
-            return LINKED_MUTE_MUTED;
+            if flushed {
+                self.persist_marker(marker_path);
+            }
+            return if old_id.is_empty() {
+                LINKED_MUTE_UNSUPPORTED
+            } else {
+                LINKED_MUTE_MUTED
+            };
         };
-        if new_id == m.endpoint_id {
+        if new_id == old_id {
+            if flushed {
+                self.persist_marker(marker_path);
+            }
             return LINKED_MUTE_MUTED;
         }
+
         // Default output changed (e.g. headphones plugged in): restore old, mute new.
-        if decide_restore_mute(Some(m), cur_on_held) {
-            let _ = ops.set_muted(&m.endpoint_id, false);
+        if !old_id.is_empty()
+            && decide_restore_mute(Some(&old_marker), cur_on_held)
+            && !ops.set_muted(&old_id, false)
+        {
+            push_unique_endpoint(&mut self.pending_restore, old_id);
         }
         let (should_mute, we_applied, state) = decide_apply_mute(new_prior, true, true, false);
-        let next = MuteMarker {
+        let mut next = MuteMarker {
             endpoint_id: new_id.clone(),
             prior_muted: new_prior,
             we_applied_mute: we_applied,
-            holders: m.holders.clone(),
+            pending_restore: self.pending_restore.clone(),
+            holders: old_holders,
         };
-        if should_mute {
-            if write_mute_marker_to(marker_path, &next).is_err() || !ops.set_muted(&new_id, true) {
-                remove_mute_marker_at(marker_path);
-                self.user_unmuted = true;
-                m.we_applied_mute = false;
-                return LINKED_MUTE_UNSUPPORTED;
-            }
-        } else {
-            remove_mute_marker_at(marker_path);
+        if should_mute
+            && (write_mute_marker_to(marker_path, &next).is_err() || !ops.set_muted(&new_id, true))
+        {
+            next.we_applied_mute = false;
+            self.unsupported = true;
+            self.active = Some(next);
+            self.persist_marker(marker_path);
+            return LINKED_MUTE_UNSUPPORTED;
         }
-        *m = next;
+        self.active = Some(next);
+        self.persist_marker(marker_path);
         state
     }
 
+    #[cfg(test)]
     pub fn holders(&self) -> Vec<MuteHolder> {
         self.active
             .as_ref()
@@ -316,12 +450,18 @@ pub fn restore_crash_marker_with(ops: &mut impl MuteEndpointOps, marker_path: &P
     let Some(m) = read_mute_marker_from(marker_path) else {
         return false;
     };
-    let cur = ops.is_muted(&m.endpoint_id);
-    let restored = if decide_restore_mute(Some(&m), cur) {
-        ops.set_muted(&m.endpoint_id, false)
-    } else {
-        false
-    };
+    let mut restored = false;
+    for ep_id in &m.pending_restore {
+        if ops.is_muted(ep_id) != Some(false) && ops.set_muted(ep_id, false) {
+            restored = true;
+        }
+    }
+    if !m.endpoint_id.is_empty() {
+        let cur = ops.is_muted(&m.endpoint_id);
+        if decide_restore_mute(Some(&m), cur) && ops.set_muted(&m.endpoint_id, false) {
+            restored = true;
+        }
+    }
     remove_mute_marker_at(marker_path);
     restored
 }
@@ -899,47 +1039,41 @@ pub enum SoundCaptureEvent {
     Failed(String),
 }
 
+/// Closes `SoundQueue` on every exit path of `run_pc_sound_capture` so readers never hang.
+struct QueueCloseGuard(anyleap_proto::audio::SoundQueue);
+
+impl Drop for QueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Captures PC audio from `source` into `queue` until `stop` is set (SPEC-48).
 /// Never falls back to endpoint loopback when `source` is `SystemExceptSelf`.
 pub fn run_pc_sound_capture(
+    session_id: String,
     source: CaptureSource,
     stop: Arc<AtomicBool>,
     mute_speakers: Arc<AtomicBool>,
     queue: anyleap_proto::audio::SoundQueue,
     on_event: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
 ) {
+    let _queue_guard = QueueCloseGuard(queue.clone());
     #[cfg(windows)]
-    wasapi::run_pc_sound_capture_win(source, stop, mute_speakers, queue, on_event);
+    wasapi::run_pc_sound_capture_win(session_id, source, stop, mute_speakers, queue, on_event);
     #[cfg(not(windows))]
     {
-        let _ = (source, stop, mute_speakers, queue);
+        let _ = (session_id, source, stop, mute_speakers);
         on_event(SoundCaptureEvent::Failed(
             "PC sound capture is only supported on Windows.".to_string(),
         ));
     }
 }
 
-pub fn acquire_pc_sound_mute() -> &'static str {
-    #[cfg(windows)]
-    {
-        wasapi::acquire_holder_mute(MuteHolder::PcSound)
-    }
-    #[cfg(not(windows))]
-    {
-        LINKED_MUTE_UNSUPPORTED
-    }
-}
-
-pub fn release_pc_sound_mute(reason: &str) {
-    #[cfg(windows)]
-    wasapi::release_holder_mute(MuteHolder::PcSound, reason);
-    #[cfg(not(windows))]
-    let _ = reason;
-}
-
 pub fn on_app_exit() {
     stop_linked_capture("app_exit");
-    release_pc_sound_mute("app_exit");
+    #[cfg(windows)]
+    wasapi::release_all_pc_sound_mutes("app_exit");
     stop_main_playback();
 }
 
@@ -1367,11 +1501,7 @@ mod wasapi {
         fn is_muted(&mut self, endpoint_id: &str) -> Option<bool> {
             unsafe {
                 let wide_id: Vec<u16> = endpoint_id.encode_utf16().chain(Some(0)).collect();
-                let dev = self
-                    .0
-                    .GetDevice(PCWSTR(wide_id.as_ptr()))
-                    .or_else(|_| self.0.GetDefaultAudioEndpoint(eRender, eConsole))
-                    .ok()?;
+                let dev = self.0.GetDevice(PCWSTR(wide_id.as_ptr())).ok()?;
                 let ep_vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
                 ep_vol.GetMute().ok().map(|b| b.as_bool())
             }
@@ -1380,11 +1510,7 @@ mod wasapi {
         fn set_muted(&mut self, endpoint_id: &str, muted: bool) -> bool {
             unsafe {
                 let wide_id: Vec<u16> = endpoint_id.encode_utf16().chain(Some(0)).collect();
-                let dev = self
-                    .0
-                    .GetDevice(PCWSTR(wide_id.as_ptr()))
-                    .or_else(|_| self.0.GetDefaultAudioEndpoint(eRender, eConsole));
-                let Ok(device) = dev else {
+                let Ok(device) = self.0.GetDevice(PCWSTR(wide_id.as_ptr())) else {
                     return false;
                 };
                 let Ok(ep_vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
@@ -1403,7 +1529,7 @@ mod wasapi {
         let state = controller()
             .speaker_mute
             .lock()
-            .map(|mut sm| sm.acquire(holder, &mut ops, &audio_mute_marker_path()))
+            .map(|mut sm| sm.acquire(holder.clone(), &mut ops, &audio_mute_marker_path()))
             .unwrap_or(LINKED_MUTE_UNSUPPORTED);
         debug_log::note(|| format!("AUDIO_MUTE_APPLY holder={holder:?} state={state}"));
         state
@@ -1418,15 +1544,33 @@ mod wasapi {
             .unwrap_or(LINKED_MUTE_UNMUTED)
     }
 
-    pub fn acquire_holder_mute(holder: MuteHolder) -> &'static str {
+    pub fn release_all_pc_sound_mutes(reason: &str) {
         unsafe {
             let _com = ComGuard::init();
-            let Ok(enumerator) =
+            if let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
-                return LINKED_MUTE_UNSUPPORTED;
-            };
-            apply_endpoint_mute(&enumerator, holder)
+            {
+                let mut ops = WinMuteOps(&enumerator);
+                let restored = controller()
+                    .speaker_mute
+                    .lock()
+                    .map(|mut sm| sm.release_all_pc_sounds(&mut ops, &audio_mute_marker_path()))
+                    .unwrap_or(false);
+                if restored {
+                    debug_log::note(|| {
+                        format!("AUDIO_MUTE_RESTORE holder=PcSound(*) source={reason}")
+                    });
+                }
+            } else if let Ok(mut sm) = controller().speaker_mute.lock() {
+                if let Some(m) = sm.active.as_mut() {
+                    m.holders.retain(|h| !matches!(h, MuteHolder::PcSound(_)));
+                    if m.holders.is_empty() {
+                        sm.active = None;
+                        sm.user_unmuted = false;
+                        sm.unsupported = false;
+                    }
+                }
+            }
         }
     }
 
@@ -1440,7 +1584,7 @@ mod wasapi {
                 let restored = controller()
                     .speaker_mute
                     .lock()
-                    .map(|mut sm| sm.release(holder, &mut ops, &audio_mute_marker_path()))
+                    .map(|mut sm| sm.release(holder.clone(), &mut ops, &audio_mute_marker_path()))
                     .unwrap_or(false);
                 if restored {
                     debug_log::note(|| {
@@ -1453,6 +1597,7 @@ mod wasapi {
                     if m.holders.is_empty() {
                         sm.active = None;
                         sm.user_unmuted = false;
+                        sm.unsupported = false;
                     }
                 }
             }
@@ -1478,22 +1623,26 @@ mod wasapi {
     }
 
     struct MuteGuard {
+        holder: MuteHolder,
         held: bool,
     }
 
     impl MuteGuard {
-        fn new() -> Self {
-            Self { held: false }
+        fn new(session_id: String) -> Self {
+            Self {
+                holder: MuteHolder::PcSound(session_id),
+                held: false,
+            }
         }
 
         fn ensure(&mut self, enumerator: &IMMDeviceEnumerator, want: bool) -> Option<&'static str> {
             if want && !self.held {
-                let state = unsafe { apply_endpoint_mute(enumerator, MuteHolder::PcSound) };
+                let state = unsafe { apply_endpoint_mute(enumerator, self.holder.clone()) };
                 self.held = true;
                 Some(state)
             } else if !want && self.held {
                 self.held = false;
-                release_holder_mute(MuteHolder::PcSound, "also_play_on_pc");
+                release_holder_mute(self.holder.clone(), "also_play_on_pc");
                 Some(LINKED_MUTE_UNMUTED)
             } else {
                 None
@@ -1505,7 +1654,7 @@ mod wasapi {
         fn drop(&mut self) {
             if self.held {
                 self.held = false;
-                release_holder_mute(MuteHolder::PcSound, "pc_sound_exit");
+                release_holder_mute(self.holder.clone(), "pc_sound_exit");
             }
         }
     }
@@ -1602,6 +1751,7 @@ mod wasapi {
     }
 
     pub fn run_pc_sound_capture_win(
+        session_id: String,
         source: CaptureSource,
         stop: Arc<AtomicBool>,
         mute_speakers: Arc<AtomicBool>,
@@ -1621,13 +1771,14 @@ mod wasapi {
             };
 
             let our_pid = GetCurrentProcessId();
-            let mut mute_guard = MuteGuard::new();
+            let mut mute_guard = MuteGuard::new(session_id);
             let mut seq: u32 = 0;
             let mut pause_clock = PauseClock::default();
             let mut round_pcm: Vec<u8> = Vec::with_capacity(AUDIO_PACKET_BYTES * 8);
             let mut resampler = ResamplerState::new();
             let mut pcm_accum: Vec<u8> = Vec::with_capacity(AUDIO_PACKET_BYTES * 4);
             let mut trailing_silent_frames = 0u8;
+            let mut last_mute_state = LINKED_MUTE_UNMUTED;
 
             while !stop.load(Ordering::Acquire) {
                 let opened = match &source {
@@ -1659,17 +1810,13 @@ mod wasapi {
                 if let Some(state) =
                     mute_guard.ensure(&enumerator, mute_speakers.load(Ordering::Acquire))
                 {
+                    last_mute_state = state;
                     on_event(SoundCaptureEvent::Speakers(state));
                 }
 
                 resampler.reset();
                 pcm_accum.clear();
                 let mut last_device_check = Instant::now();
-                let mut last_mute_state = if mute_speakers.load(Ordering::Acquire) {
-                    LINKED_MUTE_MUTED
-                } else {
-                    LINKED_MUTE_UNMUTED
-                };
 
                 while !stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -2697,6 +2844,7 @@ mod tests {
             endpoint_id: "ep-1".into(),
             prior_muted: false,
             we_applied_mute: true,
+            pending_restore: Vec::new(),
             holders: Vec::new(),
         };
         assert!(decide_restore_mute(Some(&we_muted), Some(true)));
@@ -2706,6 +2854,7 @@ mod tests {
             endpoint_id: "ep-1".into(),
             prior_muted: true,
             we_applied_mute: false,
+            pending_restore: Vec::new(),
             holders: Vec::new(),
         };
         assert!(!decide_restore_mute(Some(&user_muted), Some(true)));
@@ -2975,6 +3124,7 @@ mod tests {
             endpoint_id: ep_id,
             prior_muted: false,
             we_applied_mute: true,
+            pending_restore: Vec::new(),
             holders: vec![MuteHolder::KvmBridge],
         };
         let marker_path = audio_mute_marker_path();
@@ -2995,8 +3145,9 @@ mod tests {
     }
 
     struct FakeEndpoints {
-        default_id: String,
+        default_id: Option<String>,
         muted: std::collections::HashMap<String, bool>,
+        fail_set_mute_for: std::collections::HashSet<String>,
     }
 
     impl FakeEndpoints {
@@ -3004,16 +3155,18 @@ mod tests {
             let mut muted = std::collections::HashMap::new();
             muted.insert(default_id.to_string(), prior_muted);
             Self {
-                default_id: default_id.to_string(),
+                default_id: Some(default_id.to_string()),
                 muted,
+                fail_set_mute_for: std::collections::HashSet::new(),
             }
         }
     }
 
     impl MuteEndpointOps for FakeEndpoints {
         fn default_endpoint(&mut self) -> Option<(String, bool)> {
-            let m = *self.muted.get(&self.default_id)?;
-            Some((self.default_id.clone(), m))
+            let id = self.default_id.as_ref()?.clone();
+            let m = *self.muted.get(&id)?;
+            Some((id, m))
         }
 
         fn is_muted(&mut self, endpoint_id: &str) -> Option<bool> {
@@ -3021,6 +3174,10 @@ mod tests {
         }
 
         fn set_muted(&mut self, endpoint_id: &str, muted: bool) -> bool {
+            if self.fail_set_mute_for.contains(endpoint_id) || !self.muted.contains_key(endpoint_id)
+            {
+                return false;
+            }
             self.muted.insert(endpoint_id.to_string(), muted);
             true
         }
@@ -3032,22 +3189,28 @@ mod tests {
         let marker_path = dir.join("audio_mute_marker.json");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Both start orders and both stop orders:
+        let phone_a = || MuteHolder::PcSound("phone-a".to_string());
+        let phone_b = || MuteHolder::PcSound("phone-b".to_string());
+
+        // Both start orders and both stop orders across KVM bridge + PC sound:
         for (first, second) in [
-            (MuteHolder::KvmBridge, MuteHolder::PcSound),
-            (MuteHolder::PcSound, MuteHolder::KvmBridge),
+            (MuteHolder::KvmBridge, phone_a()),
+            (phone_a(), MuteHolder::KvmBridge),
         ] {
-            for (stop_first, stop_second) in [(first, second), (second, first)] {
+            for (stop_first, stop_second) in [
+                (first.clone(), second.clone()),
+                (second.clone(), first.clone()),
+            ] {
                 let mut ops = FakeEndpoints::new("ep-a", false);
                 let mut state = SpeakerMuteState::default();
                 assert_eq!(
-                    state.acquire(first, &mut ops, &marker_path),
+                    state.acquire(first.clone(), &mut ops, &marker_path),
                     LINKED_MUTE_MUTED
                 );
                 assert_eq!(ops.is_muted("ep-a"), Some(true));
                 // Second holder sees speakers already muted by first holder and must NOT store prior=true.
                 assert_eq!(
-                    state.acquire(second, &mut ops, &marker_path),
+                    state.acquire(second.clone(), &mut ops, &marker_path),
                     LINKED_MUTE_MUTED
                 );
                 assert_eq!(state.holders().len(), 2);
@@ -3064,10 +3227,33 @@ mod tests {
             }
         }
 
+        // Two phones playing at once: stopping one leaves speakers muted for the other.
+        {
+            let mut ops = FakeEndpoints::new("ep-a", false);
+            let mut state = SpeakerMuteState::default();
+            assert_eq!(
+                state.acquire(phone_a(), &mut ops, &marker_path),
+                LINKED_MUTE_MUTED
+            );
+            assert_eq!(
+                state.acquire(phone_b(), &mut ops, &marker_path),
+                LINKED_MUTE_MUTED
+            );
+            assert_eq!(state.holders().len(), 2);
+            // Marker JSON omits in-memory `holders` and remains 1.4.0-compatible.
+            let raw = std::fs::read_to_string(&marker_path).unwrap();
+            assert!(!raw.contains("holders"));
+
+            assert!(!state.release(phone_a(), &mut ops, &marker_path));
+            assert_eq!(ops.is_muted("ep-a"), Some(true));
+            assert!(state.release(phone_b(), &mut ops, &marker_path));
+            assert_eq!(ops.is_muted("ep-a"), Some(false));
+        }
+
         // Crash with 1 holder and 2 holders:
         for holders in [
-            vec![MuteHolder::PcSound],
-            vec![MuteHolder::KvmBridge, MuteHolder::PcSound],
+            vec![phone_a()],
+            vec![MuteHolder::KvmBridge, phone_a(), phone_b()],
         ] {
             let mut ops = FakeEndpoints::new("ep-a", false);
             let mut state = SpeakerMuteState::default();
@@ -3080,7 +3266,7 @@ mod tests {
             assert!(!marker_path.exists());
         }
 
-        // Legacy pre-update marker without `holders` field still restores speakers.
+        // Legacy 1.4.0 marker without `holders` or `pendingRestore` still restores speakers.
         let mut ops = FakeEndpoints::new("ep-legacy", true);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3100,18 +3286,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anyleap-mute-switch-{}", std::process::id()));
         let marker_path = dir.join("audio_mute_marker.json");
         let _ = std::fs::remove_dir_all(&dir);
+        let phone = || MuteHolder::PcSound("phone-1".to_string());
 
         // Default output switches (headphones plugged in): old device restored, new device muted.
         let mut ops = FakeEndpoints::new("speakers", false);
         ops.muted.insert("headphones".to_string(), false);
         let mut state = SpeakerMuteState::default();
         assert_eq!(
-            state.acquire(MuteHolder::PcSound, &mut ops, &marker_path),
+            state.acquire(phone(), &mut ops, &marker_path),
             LINKED_MUTE_MUTED
         );
         assert_eq!(ops.is_muted("speakers"), Some(true));
 
-        ops.default_id = "headphones".to_string();
+        ops.default_id = Some("headphones".to_string());
         assert_eq!(state.sync_device(&mut ops, &marker_path), LINKED_MUTE_MUTED);
         assert_eq!(ops.is_muted("speakers"), Some(false));
         assert_eq!(ops.is_muted("headphones"), Some(true));
@@ -3126,9 +3313,162 @@ mod tests {
         assert!(!marker_path.exists());
 
         // Switching again or ending keeps them unmuted until next start.
-        assert!(!state.release(MuteHolder::PcSound, &mut ops, &marker_path));
+        assert!(!state.release(phone(), &mut ops, &marker_path));
         assert_eq!(ops.is_muted("headphones"), Some(false));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_when_holder_already_present_syncs_new_default_endpoint() {
+        let dir = std::env::temp_dir().join(format!("anyleap-reacquire-{}", std::process::id()));
+        let marker_path = dir.join("audio_mute_marker.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut ops = FakeEndpoints::new("speakers", false);
+        ops.muted.insert("headphones".to_string(), false);
+        let mut state = SpeakerMuteState::default();
+        assert_eq!(
+            state.acquire(MuteHolder::KvmBridge, &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        assert_eq!(ops.is_muted("speakers"), Some(true));
+
+        // Bridge capture restarts while default output switched without prior release.
+        ops.default_id = Some("headphones".to_string());
+        assert_eq!(
+            state.acquire(MuteHolder::KvmBridge, &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        assert_eq!(ops.is_muted("speakers"), Some(false));
+        assert_eq!(ops.is_muted("headphones"), Some(true));
+
+        assert!(state.release(MuteHolder::KvmBridge, &mut ops, &marker_path));
+        assert_eq!(ops.is_muted("headphones"), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unplugged_device_queues_pending_restore_and_restores_before_next_acquire() {
+        let dir = std::env::temp_dir().join(format!("anyleap-pending-{}", std::process::id()));
+        let marker_path = dir.join("audio_mute_marker.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let phone = || MuteHolder::PcSound("phone-1".to_string());
+        let mut ops = FakeEndpoints::new("usb-headset", false);
+        ops.muted.insert("speakers".to_string(), false);
+        let mut state = SpeakerMuteState::default();
+
+        assert_eq!(
+            state.acquire(phone(), &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        assert_eq!(ops.is_muted("usb-headset"), Some(true));
+
+        // Pull out usb-headset; Windows falls back to speakers.
+        ops.muted.remove("usb-headset");
+        ops.default_id = Some("speakers".to_string());
+        assert_eq!(state.sync_device(&mut ops, &marker_path), LINKED_MUTE_MUTED);
+        assert_eq!(ops.is_muted("speakers"), Some(true));
+
+        // Persisted marker records pending_restore for usb-headset.
+        let disk = read_mute_marker_from(&marker_path).unwrap();
+        assert_eq!(disk.pending_restore, vec!["usb-headset".to_string()]);
+
+        // Plug usb-headset back in (Windows brings it back muted) as default again while playing.
+        ops.muted.insert("usb-headset".to_string(), true);
+        ops.default_id = Some("usb-headset".to_string());
+        assert_eq!(state.sync_device(&mut ops, &marker_path), LINKED_MUTE_MUTED);
+        // Speakers were unmuted, pending_restore was flushed before default_endpoint(),
+        // so usb-headset gets prior_muted=false -> release unmutes usb-headset cleanly.
+        assert_eq!(ops.is_muted("speakers"), Some(false));
+        assert!(read_mute_marker_from(&marker_path)
+            .unwrap()
+            .pending_restore
+            .is_empty());
+        assert!(state.release(phone(), &mut ops, &marker_path));
+        assert_eq!(ops.is_muted("usb-headset"), Some(false));
+
+        // Also test release while still unplugged: pending_restore stays in marker for crash recovery or next acquire.
+        assert_eq!(
+            state.acquire(phone(), &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        ops.muted.remove("usb-headset");
+        ops.default_id = None;
+        assert!(!state.release(phone(), &mut ops, &marker_path));
+        assert_eq!(
+            read_mute_marker_from(&marker_path).unwrap().pending_restore,
+            vec!["usb-headset".to_string()]
+        );
+
+        // Re-plug usb-headset (still muted) and start again -> flush unmutes it BEFORE default_endpoint().
+        ops.muted.insert("usb-headset".to_string(), true);
+        ops.default_id = Some("usb-headset".to_string());
+        assert_eq!(
+            state.acquire(phone(), &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        assert!(state.release(phone(), &mut ops, &marker_path));
+        assert_eq!(ops.is_muted("usb-headset"), Some(false));
+        assert!(!marker_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_device_keeps_unsupported_state_while_holders_remain() {
+        let dir = std::env::temp_dir().join(format!("anyleap-unsup-{}", std::process::id()));
+        let marker_path = dir.join("audio_mute_marker.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let phone = || MuteHolder::PcSound("phone-1".to_string());
+        let mut ops = FakeEndpoints::new("speakers", false);
+        ops.muted.insert("broken-usb".to_string(), false);
+        ops.fail_set_mute_for.insert("broken-usb".to_string());
+
+        let mut state = SpeakerMuteState::default();
+        assert_eq!(
+            state.acquire(phone(), &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+
+        ops.default_id = Some("broken-usb".to_string());
+        assert_eq!(
+            state.sync_device(&mut ops, &marker_path),
+            LINKED_MUTE_UNSUPPORTED
+        );
+        // Subsequent polls while holder remains must stay LINKED_MUTE_UNSUPPORTED, not flip to unmuted.
+        assert_eq!(
+            state.sync_device(&mut ops, &marker_path),
+            LINKED_MUTE_UNSUPPORTED
+        );
+        assert!(!marker_path.exists());
+
+        // Releasing holder clears unsupported state for future sessions.
+        assert!(!state.release(phone(), &mut ops, &marker_path));
+        ops.default_id = Some("speakers".to_string());
+        assert_eq!(
+            state.acquire(phone(), &mut ops, &marker_path),
+            LINKED_MUTE_MUTED
+        );
+        assert!(state.release(phone(), &mut ops, &marker_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_close_guard_closes_queue_on_early_exit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = anyleap_proto::audio::SoundQueue::default();
+            {
+                let _guard = QueueCloseGuard(queue.clone());
+            }
+            assert!(queue.pop().await.is_none());
+        });
     }
 }

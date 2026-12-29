@@ -208,7 +208,15 @@ export function ReadyCards(props: ReadyCardsProps) {
                       </p>
                     )}
                   {pcSound.state === "ended" && pcSound.why && (
-                    <p className="text-[11px] font-medium text-status-warning">{pcSound.why}</p>
+                    <p
+                      className={
+                        pcSound.why === "Stopped on the phone."
+                          ? NOTE
+                          : "text-[11px] font-medium text-status-warning"
+                      }
+                    >
+                      {pcSound.why}
+                    </p>
                   )}
                 </>
               )}

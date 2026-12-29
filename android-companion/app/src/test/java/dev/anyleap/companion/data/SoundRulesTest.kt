@@ -89,6 +89,25 @@ class SoundRulesTest {
     }
 
     @Test
+    fun delayedFocusMarksPausedByCallUntilAudioFocusGain() {
+        session.on(SoundEvent.Asked("pc1", 1u, token = 1, allowed = true, canAsk = true))
+        assertEquals(
+            listOf(SoundEffect.PauseAudio(paused = true)),
+            session.on(SoundEvent.DelayedFocus(gen = 1)),
+        )
+        assertEquals(SoundState.Playing("pc1", 1, pausedByCall = true), session.state)
+
+        // Stale DelayedFocus from an earlier session generation is ignored.
+        assertEquals(emptyList<SoundEffect>(), session.on(SoundEvent.DelayedFocus(gen = 0)))
+
+        assertEquals(
+            listOf(SoundEffect.PauseAudio(paused = false)),
+            session.on(SoundEvent.FocusChanged(FocusState.GAIN)),
+        )
+        assertEquals(SoundState.Playing("pc1", 1, pausedByCall = false), session.state)
+    }
+
+    @Test
     fun callPausesAndResumesWhilePermanentLossStopsSession() {
         session.on(SoundEvent.Asked("pc1", 1u, token = 1, allowed = true, canAsk = true))
 

@@ -1,12 +1,17 @@
 use super::server::{SoundRefusal, RETRY_SECS};
 use super::sound::{
-    check_pc_sound_vs_phone_audio, refusal_text, session, session_with_wall, valid_sound_format,
-    Played, Sink,
+    check_pc_sound_vs_phone_audio, refusal_text, session, session_with_wall, stream_audio_with,
+    valid_sound_format, PcSounds, Played, Sink,
 };
 use super::streams_tests::{phone, rig};
-use crate::commands::check_mirror_vs_pc_sound;
-use crate::kvm::audio::{MuteEndpointOps, MuteHolder, SpeakerMuteState};
-use anyleap_proto::audio::PC_SOUND_PROTO;
+use crate::commands::{check_mirror_vs_pc_sound, check_session_args_vs_pc_sound};
+use crate::kvm::audio::{
+    MuteEndpointOps, MuteHolder, SoundCaptureEvent, SpeakerMuteState, LINKED_MUTE_MUTED,
+    LINKED_MUTE_UNMUTED,
+};
+use anyleap_proto::audio::{read_sound_frame, AUDIO_PACKET_BYTES, PC_SOUND_PROTO};
+use anyleap_proto::framing::{read_frame, write_frame};
+use anyleap_proto::transfer::{FromPc, TransferAnswer};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -221,10 +226,29 @@ fn mutual_exclusion_and_protocol_version() {
         .unwrap_err()
         .contains("Mirror with sound"));
     assert!(check_pc_sound_vs_phone_audio(false, false).is_ok());
-    assert!(check_mirror_vs_pc_sound(false, true)
+
+    for label in ["Mirror", "Flex", "High fidelity"] {
+        let err = check_mirror_vs_pc_sound(false, true, label).unwrap_err();
+        assert!(err.contains("PC sound on this phone"));
+        assert!(err.contains(&format!("before starting {label} with sound")));
+        assert!(check_mirror_vs_pc_sound(true, true, label).is_ok());
+    }
+
+    assert!(check_session_args_vs_pc_sound("camera", &[], "Mirror", true).is_ok());
+    assert!(
+        check_session_args_vs_pc_sound("display", &["--no-audio".into()], "Flex", true).is_ok()
+    );
+    assert!(check_session_args_vs_pc_sound(
+        "display",
+        &["--no-audio-playback".into()],
+        "High fidelity",
+        true,
+    )
+    .is_ok());
+    assert!(check_session_args_vs_pc_sound("display", &[], "Flex", true)
         .unwrap_err()
-        .contains("PC sound on this phone"));
-    assert!(check_mirror_vs_pc_sound(true, true).is_ok());
+        .contains("starting Flex with sound"));
+
     assert_eq!(PC_SOUND_PROTO, 13);
     assert!(valid_sound_format(48_000, 2, 5));
     assert!(!valid_sound_format(44_100, 2, 5));
@@ -359,4 +383,273 @@ async fn speakers_are_put_back_after_task_abort() {
     assert_eq!(ops.lock().unwrap().muted.get("ep-abort"), Some(&false));
     assert!(!marker_path.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn session_generation_prevents_stale_updates_and_stop_clearing() {
+    let sounds = Arc::new(PcSounds::default());
+    let mut gen1 = 0u64;
+    let mut gen2 = 0u64;
+    let (stopped2_rx, stop1_tx_holder) = (
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None::<tokio::sync::oneshot::Receiver<bool>>)),
+    );
+
+    sounds.start_with(
+        "dev1",
+        false,
+        |_| {},
+        |g, stopped, _before, _mute| {
+            gen1 = g;
+            *stop1_tx_holder.lock().unwrap() = Some(stopped);
+            None
+        },
+    );
+    sounds.update_state_for("dev1", gen1, None, |s| {
+        s.state = "live".to_string();
+        s.pc_speakers = LINKED_MUTE_MUTED.to_string();
+    });
+
+    // Restart while active: new generation gets its own entry and stop channel.
+    sounds.start_with(
+        "dev1",
+        true,
+        |_| {},
+        |g, stopped, _before, _mute| {
+            gen2 = g;
+            *stopped2_rx.lock().unwrap() = Some(stopped);
+            None
+        },
+    );
+    assert_ne!(gen1, gen2);
+    assert_eq!(
+        stop1_tx_holder.lock().unwrap().take().unwrap().await,
+        Ok(false)
+    );
+
+    // Late Speakers / ended update or finish_gen from gen1 must not clobber gen2.
+    sounds.update_state_for("dev1", gen1, None, |s| {
+        s.state = "ended".to_string();
+        s.pc_speakers = LINKED_MUTE_MUTED.to_string();
+    });
+    sounds.finish_gen("dev1", gen1);
+    let st = sounds.state("dev1");
+    assert_eq!(st.state, "asking");
+    assert_eq!(st.pc_speakers, LINKED_MUTE_UNMUTED);
+    assert!(sounds.is_active("dev1"));
+
+    // gen2's stop sender is still intact and delivers Stop(true).
+    sounds.stop_with("dev1", |_| {});
+    assert_eq!(stopped2_rx.lock().unwrap().take().unwrap().await, Ok(true));
+    assert_eq!(sounds.state("dev1").state, "idle");
+    assert!(!sounds.is_active("dev1"));
+}
+
+#[tokio::test]
+async fn immediate_refusal_after_insert_before_spawn_marks_ended_and_not_active() {
+    let sounds = Arc::new(PcSounds::default());
+    let done = Arc::new(Mutex::new(None));
+    let done_c = Arc::clone(&done);
+    let sounds_c = Arc::clone(&sounds);
+
+    sounds.start_with(
+        "dev-imm",
+        false,
+        |initial| {
+            assert_eq!(initial.state, "asking");
+        },
+        move |gen, _stopped, _before, _mute| {
+            // Entry already exists in `sounds`, so immediate refusal is preserved.
+            let handle = tokio::spawn(async move {
+                sounds_c.update_state_for("dev-imm", gen, None, |s| {
+                    s.state = "ended".to_string();
+                    s.why = Some(refusal_text(SoundRefusal::TooOld, false).to_string());
+                });
+                sounds_c.finish_gen("dev-imm", gen);
+            });
+            *done_c.lock().unwrap() = Some(handle);
+            None
+        },
+    );
+
+    done.lock().unwrap().take().unwrap().await.unwrap();
+    let st = sounds.state("dev-imm");
+    assert_eq!(st.state, "ended");
+    assert_eq!(
+        st.why.as_deref(),
+        Some("Update the Companion on the phone to play PC sound on it.")
+    );
+    assert!(!sounds.is_active("dev-imm"));
+}
+
+#[tokio::test]
+async fn stop_advances_generation_so_late_speakers_cannot_overwrite_idle() {
+    let sounds = PcSounds::default();
+    let mut gen = 0u64;
+    sounds.start_with(
+        "dev-stop",
+        false,
+        |_| {},
+        |g, _stopped, _before, _mute| {
+            gen = g;
+            None
+        },
+    );
+    sounds.update_state_for("dev-stop", gen, None, |s| {
+        s.state = "live".to_string();
+        s.pc_speakers = LINKED_MUTE_MUTED.to_string();
+    });
+
+    sounds.stop_with("dev-stop", |_| {});
+    assert_eq!(sounds.state("dev-stop").state, "idle");
+
+    // Late Speakers/ended event from the stopping capture thread must be ignored.
+    sounds.update_state_for("dev-stop", gen, None, |s| {
+        s.pc_speakers = LINKED_MUTE_MUTED.to_string();
+    });
+    sounds.update_state_for("dev-stop", gen, None, |s| {
+        s.state = "ended".to_string();
+    });
+    let st = sounds.state("dev-stop");
+    assert_eq!(st.state, "idle");
+    assert_eq!(st.pc_speakers, LINKED_MUTE_UNMUTED);
+}
+
+#[tokio::test]
+async fn capture_failure_before_select_returns_failed_not_clean() {
+    let rig = rig().await;
+    let phone = phone(&rig, PC_SOUND_PROTO).await;
+
+    let phone_task = tokio::spawn(async move {
+        let (mut p_send, mut p_recv) = phone.conn.accept_bi().await.unwrap();
+        let _head = read_frame::<_, FromPc>(&mut p_recv).await.unwrap().unwrap();
+        write_frame(
+            &mut p_send,
+            &TransferAnswer::Bytes {
+                size: None,
+                mime: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        // Keep stream open until PC closes after reporting capture failure.
+        let _ = read_sound_frame(&mut p_recv).await;
+    });
+
+    let stream = rig
+        .server
+        .open_sound(&phone.device_id, false)
+        .await
+        .unwrap();
+    let played = stream_audio_with(
+        stream,
+        crate::kvm::audio::CaptureSource::SystemExceptSelf,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|_| {}),
+        "test:fail".to_string(),
+        |_id, _src, _stop, _mute, queue, on_ev| {
+            // Emit Failed before exiting and closing queue.
+            on_ev(SoundCaptureEvent::Failed("capture broke".to_string()));
+            queue.close();
+        },
+    )
+    .await;
+
+    assert_eq!(played, Played::Failed("capture broke".to_string()));
+    let _ = timeout(Duration::from_secs(2), phone_task).await;
+}
+
+#[tokio::test]
+async fn lost_reports_had_audio_false_before_any_frame_sent_and_true_after() {
+    // Case 1: phone drops stream before any frame is written -> had_audio: false.
+    {
+        let rig = rig().await;
+        let phone = phone(&rig, PC_SOUND_PROTO).await;
+        let phone_task = tokio::spawn(async move {
+            let (mut p_send, mut p_recv) = phone.conn.accept_bi().await.unwrap();
+            let _ = read_frame::<_, FromPc>(&mut p_recv).await;
+            write_frame(
+                &mut p_send,
+                &TransferAnswer::Bytes {
+                    size: None,
+                    mime: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = p_send.reset(1u32.into());
+            let _ = p_recv.stop(1u32.into());
+        });
+
+        let stream = rig
+            .server
+            .open_sound(&phone.device_id, false)
+            .await
+            .unwrap();
+        let played = stream_audio_with(
+            stream,
+            crate::kvm::audio::CaptureSource::SystemExceptSelf,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+            "test:lost0".to_string(),
+            |_id, _src, stop, _mute, queue, _on_ev| {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                queue.close();
+            },
+        )
+        .await;
+        assert_eq!(played, Played::Lost { had_audio: false });
+        let _ = timeout(Duration::from_secs(2), phone_task).await;
+    }
+
+    // Case 2: phone receives at least one frame then drops -> had_audio: true.
+    {
+        let rig = rig().await;
+        let phone = phone(&rig, PC_SOUND_PROTO).await;
+        let phone_task = tokio::spawn(async move {
+            let (mut p_send, mut p_recv) = phone.conn.accept_bi().await.unwrap();
+            let _ = read_frame::<_, FromPc>(&mut p_recv).await;
+            write_frame(
+                &mut p_send,
+                &TransferAnswer::Bytes {
+                    size: None,
+                    mime: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let frame = timeout(Duration::from_secs(2), read_sound_frame(&mut p_recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(frame.is_some());
+            let _ = p_send.reset(1u32.into());
+            let _ = p_recv.stop(1u32.into());
+        });
+
+        let stream = rig
+            .server
+            .open_sound(&phone.device_id, false)
+            .await
+            .unwrap();
+        let played = stream_audio_with(
+            stream,
+            crate::kvm::audio::CaptureSource::SystemExceptSelf,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+            "test:lost1".to_string(),
+            |_id, _src, stop, _mute, queue, _on_ev| {
+                queue.push(0, vec![0u8; AUDIO_PACKET_BYTES]);
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                queue.close();
+            },
+        )
+        .await;
+        assert_eq!(played, Played::Lost { had_audio: true });
+        let _ = timeout(Duration::from_secs(2), phone_task).await;
+    }
 }

@@ -24,7 +24,6 @@ import androidx.core.app.NotificationManagerCompat
 import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.FocusState
-import dev.anyleap.companion.data.SOUND_WAIT_MS
 import dev.anyleap.companion.data.SoundEffect
 import dev.anyleap.companion.data.SoundEvent
 import dev.anyleap.companion.data.SoundSession
@@ -220,6 +219,7 @@ class SoundControl(
                     } else {
                         activePlayback = playback
                         port().answerSound(effect.request, playback.player)
+                        if (playback.initiallyPaused) on(SoundEvent.DelayedFocus(effect.gen))
                     }
                 }
                 is SoundEffect.PauseAudio -> {
@@ -317,7 +317,7 @@ class SoundControl(
         private val focusRequest: AudioFocusRequest,
         private val track: AudioTrack,
         val player: PcSoundPlayer,
-        initiallyPaused: Boolean,
+        val initiallyPaused: Boolean,
     ) {
         private val running = AtomicBoolean(true)
         private val paused = AtomicBoolean(initiallyPaused)
@@ -326,7 +326,7 @@ class SoundControl(
 
         init {
             if (initiallyPaused) {
-                player.setPaused(true)
+                runCatching { player.setPaused(true) }
             } else {
                 track.play()
             }
@@ -335,7 +335,7 @@ class SoundControl(
 
         fun setPaused(value: Boolean) {
             if (paused.getAndSet(value) == value) return
-            player.setPaused(value)
+            runCatching { player.setPaused(value) }
             if (value) {
                 runCatching {
                     track.pause()
@@ -349,54 +349,65 @@ class SoundControl(
 
         fun stop() {
             if (!running.getAndSet(false)) return
-            player.stop()
+            runCatching { player.stop() }
             synchronized(pauseLock) { pauseLock.notifyAll() }
             runCatching {
                 track.pause()
                 track.flush()
                 track.stop()
             }
-            runCatching { thread.join(1000) }
-            runCatching { track.release() }
             runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
-            runCatching { player.close() }
+            // Wait briefly for loop() to exit; loop() owns track.release() and player.close() in finally.
+            runCatching { thread.join(1000) }
         }
 
         private fun loop() {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            var appliedHz = SAMPLE_RATE
-            var lastRateAt = SystemClock.elapsedRealtime()
-            var stepFallback = false
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                var appliedHz = SAMPLE_RATE
+                var lastRateAt = SystemClock.elapsedRealtime()
+                var stepFallback = false
 
-            while (running.get()) {
-                if (paused.get()) {
-                    synchronized(pauseLock) {
-                        if (running.get() && paused.get()) {
-                            runCatching { pauseLock.wait(100) }
+                while (running.get()) {
+                    if (paused.get()) {
+                        synchronized(pauseLock) {
+                            if (running.get() && paused.get()) {
+                                runCatching { pauseLock.wait(100) }
+                            }
+                        }
+                        continue
+                    }
+                    val chunk = runCatching { player.popChunk(CHUNK_FRAMES) }.getOrNull() ?: break
+                    if (!running.get() || paused.get()) continue
+                    val written = runCatching {
+                        track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (written < 0) break
+
+                    val now = SystemClock.elapsedRealtime()
+                    if (!stepFallback && now - lastRateAt >= 1000) {
+                        lastRateAt = now
+                        val speed = runCatching { player.speed() }.getOrNull() ?: break
+                        val wanted = (SAMPLE_RATE.toFloat() * speed).roundToInt()
+                        if (abs(wanted - appliedHz) >= 5) {
+                            if (track.setPlaybackRate(wanted) == AudioTrack.SUCCESS) {
+                                appliedHz = wanted
+                            } else {
+                                stepFallback = true
+                                runCatching { player.setStepMode(true) }
+                            }
                         }
                     }
-                    continue
                 }
-                val chunk = player.popChunk(CHUNK_FRAMES)
-                if (!running.get() || paused.get()) continue
-                val written = runCatching {
-                    track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                }.getOrDefault(-1)
-                if (written < 0) break
-
-                val now = SystemClock.elapsedRealtime()
-                if (!stepFallback && now - lastRateAt >= 1000) {
-                    lastRateAt = now
-                    val wanted = (SAMPLE_RATE.toFloat() * player.speed()).roundToInt()
-                    if (abs(wanted - appliedHz) >= 5) {
-                        if (track.setPlaybackRate(wanted) == AudioTrack.SUCCESS) {
-                            appliedHz = wanted
-                        } else {
-                            stepFallback = true
-                            player.setStepMode(true)
-                        }
-                    }
+            } finally {
+                running.set(false)
+                runCatching {
+                    track.pause()
+                    track.flush()
+                    track.stop()
                 }
+                runCatching { track.release() }
+                runCatching { player.close() }
             }
         }
     }

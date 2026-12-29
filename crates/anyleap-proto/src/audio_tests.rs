@@ -548,7 +548,9 @@ async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
     }
     assert_eq!(queue.dropped(), 20);
     queue.close();
-    send_sound(pc_send, queue).await.unwrap();
+    let sent_any = AtomicBool::new(false);
+    send_sound(pc_send, queue, &sent_any).await.unwrap();
+    assert!(sent_any.load(Ordering::Acquire));
 
     let end = timeout(Duration::from_secs(3), server_task)
         .await

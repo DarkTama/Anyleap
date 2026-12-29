@@ -11,13 +11,11 @@ use crate::kvm::audio::{
     run_pc_sound_capture, CaptureSource, SoundCaptureEvent, LINKED_MUTE_MUTED, LINKED_MUTE_UNMUTED,
     LINKED_MUTE_UNSUPPORTED,
 };
-use anyleap_proto::audio::{
-    send_sound, SoundQueue, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE,
-};
+use anyleap_proto::audio::{send_sound, SoundQueue};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::async_runtime::JoinHandle;
@@ -251,6 +249,7 @@ pub(crate) async fn session_with_wall<S, O, OF, P, PF, W>(
 }
 
 struct Entry {
+    gen: u64,
     stop: Option<oneshot::Sender<bool>>,
     task: Option<JoinHandle<()>>,
     mute_speakers: Arc<AtomicBool>,
@@ -259,12 +258,14 @@ struct Entry {
 
 pub struct PcSounds {
     all: Mutex<HashMap<String, Entry>>,
+    next_gen: AtomicU64,
 }
 
 impl Default for PcSounds {
     fn default() -> Self {
         Self {
             all: Mutex::default(),
+            next_gen: AtomicU64::new(1),
         }
     }
 }
@@ -287,9 +288,10 @@ impl PcSounds {
             .is_some_and(|e| matches!(e.state.state.as_str(), "asking" | "live" | "lost"))
     }
 
-    fn update_state(
+    pub(crate) fn update_state_for(
         &self,
         device_id: &str,
+        gen: u64,
         app: Option<&AppHandle>,
         mut f: impl FnMut(&mut PcSoundState),
     ) {
@@ -298,6 +300,9 @@ impl PcSounds {
             let Some(entry) = all.get_mut(device_id) else {
                 return;
             };
+            if entry.gen != gen {
+                return;
+            }
             f(&mut entry.state);
             entry.state.clone()
         };
@@ -306,22 +311,34 @@ impl PcSounds {
         }
     }
 
-    pub fn start(
+    pub(crate) fn finish_gen(&self, device_id: &str, gen: u64) {
+        if let Some(entry) = self
+            .all
+            .lock()
+            .unwrap()
+            .get_mut(device_id)
+            .filter(|e| e.gen == gen)
+        {
+            entry.stop.take();
+        }
+    }
+
+    pub(crate) fn start_with<E, F>(
         &self,
-        app: &AppHandle,
         device_id: &str,
         also_play_on_pc: bool,
-    ) -> Result<(), String> {
-        check_phone_audio_conflict(app, device_id)?;
-        let before = {
-            let mut all = self.all.lock().unwrap();
-            all.remove(device_id).and_then(|mut old| {
-                if let Some(stop) = old.stop.take() {
-                    let _ = stop.send(false);
-                }
-                old.task.take()
-            })
-        };
+        emit: E,
+        spawn_fn: F,
+    ) where
+        E: FnOnce(&PcSoundState),
+        F: FnOnce(
+            u64,
+            oneshot::Receiver<bool>,
+            Option<JoinHandle<()>>,
+            Arc<AtomicBool>,
+        ) -> Option<JoinHandle<()>>,
+    {
+        let gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
         let (stop, stopped) = oneshot::channel();
         let mute_speakers = Arc::new(AtomicBool::new(!also_play_on_pc));
         let initial = PcSoundState {
@@ -336,24 +353,54 @@ impl PcSounds {
             .to_string(),
             why: None,
         };
-        let _ = app.emit(PC_SOUND_STATE_EVENT, &initial);
+        let mut all = self.all.lock().unwrap();
+        let before = all.remove(device_id).and_then(|mut old| {
+            if let Some(stop) = old.stop.take() {
+                let _ = stop.send(false);
+            }
+            old.task.take()
+        });
+        // Insert Entry before spawning so immediate refusals cannot lose their state update.
+        all.insert(
+            device_id.to_string(),
+            Entry {
+                gen,
+                stop: Some(stop),
+                task: None,
+                mute_speakers: Arc::clone(&mute_speakers),
+                state: initial.clone(),
+            },
+        );
+        emit(&initial);
+        let task = spawn_fn(gen, stopped, before, mute_speakers);
+        if let Some(entry) = all.get_mut(device_id).filter(|e| e.gen == gen) {
+            entry.task = task;
+        }
+    }
+
+    pub fn start(
+        &self,
+        app: &AppHandle,
+        device_id: &str,
+        also_play_on_pc: bool,
+    ) -> Result<(), String> {
+        check_phone_audio_conflict(app, device_id)?;
         let lookup: Lookup = {
             let app = app.clone();
             Arc::new(move || super::state(&app).ok()?.server())
         };
         let app_c = app.clone();
         let id_c = device_id.to_string();
-        let mute_c = Arc::clone(&mute_speakers);
-        let task = tauri::async_runtime::spawn(async move {
-            run(app_c, id_c, lookup, mute_c, stopped, before).await;
-        });
-        self.all.lock().unwrap().insert(
-            device_id.to_string(),
-            Entry {
-                stop: Some(stop),
-                task: Some(task),
-                mute_speakers,
-                state: initial,
+        self.start_with(
+            device_id,
+            also_play_on_pc,
+            |initial| {
+                let _ = app.emit(PC_SOUND_STATE_EVENT, initial);
+            },
+            |gen, stopped, before, mute_c| {
+                Some(tauri::async_runtime::spawn(async move {
+                    run(app_c, id_c, gen, lookup, mute_c, stopped, before).await;
+                }))
             },
         );
         Ok(())
@@ -375,17 +422,25 @@ impl PcSounds {
         let _ = app.emit(PC_SOUND_STATE_EVENT, &updated);
     }
 
-    pub fn stop(&self, app: &AppHandle, device_id: &str) {
+    pub(crate) fn stop_with(&self, device_id: &str, emit: impl FnOnce(&PcSoundState)) {
         let mut all = self.all.lock().unwrap();
         if let Some(entry) = all.get_mut(device_id) {
             if let Some(stop) = entry.stop.take() {
                 let _ = stop.send(true);
             }
+            // Invalidate active session generation so late events cannot overwrite "idle".
+            entry.gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
             entry.state.state = "idle".to_string();
             entry.state.pc_speakers = LINKED_MUTE_UNMUTED.to_string();
             entry.state.why = None;
-            let _ = app.emit(PC_SOUND_STATE_EVENT, &entry.state);
+            emit(&entry.state);
         }
+    }
+
+    pub fn stop(&self, app: &AppHandle, device_id: &str) {
+        self.stop_with(device_id, |state| {
+            let _ = app.emit(PC_SOUND_STATE_EVENT, state);
+        });
     }
 
     pub async fn stop_all(&self) {
@@ -396,6 +451,7 @@ impl PcSounds {
                     if let Some(stop) = entry.stop.take() {
                         let _ = stop.send(true);
                     }
+                    entry.gen = self.next_gen.fetch_add(1, Ordering::AcqRel);
                     entry.task.take()
                 })
                 .collect()
@@ -409,6 +465,7 @@ impl PcSounds {
 async fn run(
     app: AppHandle,
     device_id: String,
+    gen: u64,
     lookup: Lookup,
     mute_speakers: Arc<AtomicBool>,
     stopped: oneshot::Receiver<bool>,
@@ -424,7 +481,7 @@ async fn run(
         let device_id = device_id.clone();
         Arc::new(move |state: &str, why: Option<&str>| {
             app.state::<PcSounds>()
-                .update_state(&device_id, Some(&app), |s| {
+                .update_state_for(&device_id, gen, Some(&app), |s| {
                     s.state = state.to_string();
                     s.why = why.map(str::to_string);
                     if state != "live" {
@@ -450,18 +507,24 @@ async fn run(
             let mute_speakers = Arc::clone(&mute_speakers);
             let held = &held;
             async move {
+                let session_id = format!("{device_id}:{gen}");
                 let played = stream_audio(
                     stream,
                     CaptureSource::SystemExceptSelf,
                     mute_speakers,
                     Arc::new(move |ev| {
                         if let SoundCaptureEvent::Speakers(sp) = ev {
-                            app.state::<PcSounds>()
-                                .update_state(&device_id, Some(&app), |s| {
+                            app.state::<PcSounds>().update_state_for(
+                                &device_id,
+                                gen,
+                                Some(&app),
+                                |s| {
                                     s.pc_speakers = sp.to_string();
-                                });
+                                },
+                            );
                         }
                     }),
+                    session_id,
                 )
                 .await;
                 if matches!(played, Played::Clean) {
@@ -483,10 +546,7 @@ async fn run(
             server.end_sound(&device_id).await;
         }
     }
-    // Clear stop sender if ended naturally so `is_active` reflects ended state cleanly.
-    if let Some(entry) = sounds.all.lock().unwrap().get_mut(&device_id) {
-        entry.stop.take();
-    }
+    sounds.finish_gen(&device_id, gen);
 }
 
 /// Guard ensuring capture thread stops and restores speakers even if the async future is dropped.
@@ -511,7 +571,38 @@ async fn stream_audio(
     source: CaptureSource,
     mute_speakers: Arc<AtomicBool>,
     on_speakers: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+    session_id: String,
 ) -> Played {
+    stream_audio_with(
+        stream,
+        source,
+        mute_speakers,
+        on_speakers,
+        session_id,
+        run_pc_sound_capture,
+    )
+    .await
+}
+
+pub(crate) async fn stream_audio_with<C>(
+    stream: SoundStream,
+    source: CaptureSource,
+    mute_speakers: Arc<AtomicBool>,
+    on_speakers: Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+    session_id: String,
+    capture: C,
+) -> Played
+where
+    C: FnOnce(
+            String,
+            CaptureSource,
+            Arc<AtomicBool>,
+            Arc<AtomicBool>,
+            SoundQueue,
+            Arc<dyn Fn(SoundCaptureEvent) + Send + Sync>,
+        ) + Send
+        + 'static,
+{
     let SoundStream {
         send,
         mut recv,
@@ -522,13 +613,15 @@ async fn stream_audio(
     let stop_capture = Arc::new(AtomicBool::new(false));
     let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let failed_notify = Arc::new(Notify::new());
+    let sent_any = AtomicBool::new(false);
 
     let stop_c = Arc::clone(&stop_capture);
     let queue_c = queue.clone();
     let failed_c = Arc::clone(&failed);
     let notify_c = Arc::clone(&failed_notify);
     let thread = std::thread::spawn(move || {
-        run_pc_sound_capture(
+        capture(
+            session_id,
             source,
             stop_c,
             mute_speakers,
@@ -536,7 +629,7 @@ async fn stream_audio(
             Arc::new(move |ev| match ev {
                 SoundCaptureEvent::Failed(msg) => {
                     *failed_c.lock().unwrap() = Some(msg);
-                    notify_c.notify_waiters();
+                    notify_c.notify_one();
                 }
                 other => on_speakers(other),
             }),
@@ -548,34 +641,54 @@ async fn stream_audio(
         thread: Some(thread),
     };
 
-    let writer = send_sound(send, queue);
+    let writer = send_sound(send, queue, &sent_any);
     let reader = async {
         let mut buf = [0u8; 8];
         loop {
             match recv.read(&mut buf).await {
                 Ok(None) => return Played::Clean,
                 Ok(Some(_)) => {}
-                Err(_) => return Played::Lost { had_audio: true },
+                Err(_) => {
+                    return Played::Lost {
+                        had_audio: sent_any.load(Ordering::Acquire),
+                    }
+                }
             }
         }
     };
     tokio::pin!(writer, reader);
+    let take_failed = || {
+        failed
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| "PC sound capture failed.".to_string())
+    };
     tokio::select! {
-        _ = failed_notify.notified() => {
-            let msg = failed.lock().unwrap().take().unwrap_or_else(|| "PC sound capture failed.".to_string());
-            Played::Failed(msg)
+        biased;
+        _ = failed_notify.notified() => Played::Failed(take_failed()),
+        res = &mut writer => {
+            if let Some(msg) = failed.lock().unwrap().take() {
+                Played::Failed(msg)
+            } else {
+                match res {
+                    Ok(()) => Played::Clean,
+                    Err(_) => Played::Lost {
+                        had_audio: sent_any.load(Ordering::Acquire),
+                    },
+                }
+            }
         }
-        res = &mut writer => match res {
-            Ok(()) => Played::Clean,
-            Err(_) => Played::Lost { had_audio: true },
-        },
         res = &mut reader => res,
     }
 }
 
-/// Validates wire parameters for `FromPc::PcSound`.
+/// Validates wire parameters for `FromPc::PcSound` (used by unit tests).
+#[cfg(test)]
 pub fn valid_sound_format(sample_rate: u32, channels: u16, frame_ms: u16) -> bool {
-    sample_rate == AUDIO_SAMPLE_RATE && channels == AUDIO_CHANNELS && frame_ms == AUDIO_FRAME_MS
+    sample_rate == anyleap_proto::audio::AUDIO_SAMPLE_RATE
+        && channels == anyleap_proto::audio::AUDIO_CHANNELS
+        && frame_ms == anyleap_proto::audio::AUDIO_FRAME_MS
 }
 
 #[tauri::command]

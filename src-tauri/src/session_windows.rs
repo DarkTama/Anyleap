@@ -38,6 +38,14 @@ impl Preset {
             Self::Hifi => "hifi",
         }
     }
+
+    pub(crate) fn conflict_label(self) -> &'static str {
+        match self {
+            Self::Mirror => "Mirror",
+            Self::Flex => "Flex",
+            Self::Hifi => "High fidelity",
+        }
+    }
 }
 
 /// What a session keeps about its window; a restart in place carries it over.

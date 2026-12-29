@@ -45,7 +45,7 @@ class PcRequests(
     private val media: MediaServer,
     private val downloads: Downloads,
     /** Packages the PCs were last sent with a launcher entry: the only ones whose icon may be asked for. */
-    private val launcherApps: (String) -> Boolean,
+    private val launcherApp: (String) -> Boolean,
     private val camera: () -> CameraControl,
     private val screen: () -> ScreenControl,
     private val sound: () -> SoundControl,
@@ -126,7 +126,7 @@ class PcRequests(
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
-        if (!launcherApps(pkg)) return Reply.Not(TransferAnswer.NotAllowed)
+        if (!launcherApp(pkg)) return Reply.Not(TransferAnswer.NotAllowed)
         val px = iconPx(maxPx)
         val bytes = try {
             val drawable = context.packageManager.getApplicationIcon(pkg)

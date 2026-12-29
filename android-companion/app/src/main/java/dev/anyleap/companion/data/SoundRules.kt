@@ -36,6 +36,7 @@ sealed interface SoundEvent {
     data object Stop : SoundEvent
     data class PermissionRevoked(val pcId: String) : SoundEvent
     data class FocusChanged(val focus: FocusState) : SoundEvent
+    data class DelayedFocus(val gen: Int) : SoundEvent
     data class AudioStartFailed(val gen: Int) : SoundEvent
     data class StreamEnded(val gen: Int) : SoundEvent
     /** PC ended normally (`PcSoundEnd` or EOF), unpaired, or link service stopped (`pcId == null`). */
@@ -113,6 +114,13 @@ class SoundSession(private val now: () -> Long) {
             if (ownerPc() == event.pcId) stopCurrent() else emptyList()
         }
         is SoundEvent.FocusChanged -> focusChanged(event.focus)
+        is SoundEvent.DelayedFocus -> {
+            val s = playing(event.gen)
+            if (s == null || s.pausedByCall) emptyList() else {
+                state = s.copy(pausedByCall = true)
+                listOf(SoundEffect.PauseAudio(paused = true))
+            }
+        }
         is SoundEvent.AudioStartFailed -> {
             if ((state as? SoundState.Playing)?.gen != event.gen) emptyList() else {
                 state = SoundState.Idle
