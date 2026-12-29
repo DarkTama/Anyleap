@@ -90,6 +90,19 @@ class FlexWordsTest {
             "FLEXDO 7 APP a.b/.Main 0 --display 0",
         )) assertNull(line, FlexCommand.parse(line))
     }
+
+    @Test
+    fun an_app_that_the_launcher_does_not_list_is_not_opened() {
+        val listed = listOf("app.example.chat" to "app.example.chat/app.example.chat.Main")
+        assertEquals(
+            FlexCommand.App(7u, "app.example.chat/app.example.chat.Main", true),
+            flexAppCommand(7u, "app.example.chat", listed) { true },
+        )
+        for (other in listOf("app.example.cha", "app.example.chat2", "app.example.chat/.Main", "")) {
+            assertNull(flexAppCommand(7u, other, listed) { true })
+        }
+        assertNull(flexAppCommand(7u, "app.example.chat", emptyList()) { true })
+    }
 }
 
 class FlexServerTest {

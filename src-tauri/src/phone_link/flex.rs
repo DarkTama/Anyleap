@@ -46,6 +46,8 @@ fn show_window(app: &AppHandle, device_id: &str) -> Result<(), String> {
         let _ = window.show();
         return window.set_focus().map_err(|e| e.to_string());
     }
+    // A Flex of a window that was closed must not answer for this one.
+    app.state::<Screens>().forget(&label);
     let phone = super::state(app)?
         .phones()
         .into_iter()

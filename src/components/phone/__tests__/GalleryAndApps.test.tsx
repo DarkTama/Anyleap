@@ -781,6 +781,58 @@ describe("GalleryView & AppsView (SPEC-27b Task B4)", () => {
       expect(mockPhoneOpenApp).not.toHaveBeenCalled();
     });
 
+    /** A phone the Companion alone reaches, with what it says of control (SPEC-45). */
+    const linked = (allowed: boolean) =>
+      useAppStore.setState({
+        devices: [
+          {
+            serial: "companion-x",
+            state: "companion",
+            transports: { usb: null, wifi: null },
+            companion: { connected: true, linkQuestion: null, control: { allowed, helper: true, flex: true } },
+          } as never,
+        ],
+      });
+    const openChat = async () => {
+      await act(async () => {
+        root.render(<AppsView serial="companion-x" />);
+      });
+      await flush();
+      return container.querySelector('button[aria-label="Open Chat"]') as HTMLButtonElement;
+    };
+
+    it("offers Open without adb when Flex works through the phone helper", async () => {
+      linked(true);
+      mockPhoneOpenApp.mockResolvedValueOnce({ outcome: "flex", session: null });
+      const open = await openChat();
+      expect(open.disabled).toBe(false);
+      expect(container.textContent).not.toContain("needs debugging");
+      await act(async () => open.click());
+      expect(mockPhoneOpenApp).toHaveBeenCalledWith("companion-x", "app.example.chat");
+      expect(container.textContent).toContain("Opened Chat in your Flex window");
+      useAppStore.setState({ devices: [] });
+    });
+
+    it("says why a Flex for Open did not start", async () => {
+      linked(true);
+      mockPhoneOpenApp.mockRejectedValueOnce("Another computer uses Flex on this phone.");
+      const open = await openChat();
+      await act(async () => open.click());
+      expect(container.querySelector('[role="alert"]')!.textContent).toBe(
+        "Another computer uses Flex on this phone.",
+      );
+      useAppStore.setState({ devices: [] });
+    });
+
+    it("names what the phone lacks for Open without adb", async () => {
+      linked(false);
+      const open = await openChat();
+      expect(open.disabled).toBe(true);
+      expect(open.title).toContain("turn on May control this phone");
+      expect(container.textContent).toContain("turn on May control this phone");
+      useAppStore.setState({ devices: [] });
+    });
+
     it("asks for the icons again when the Companion connects while Apps stays open", async () => {
       let connected = false;
       mockPhoneAppIcon.mockImplementation(() =>

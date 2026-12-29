@@ -103,6 +103,16 @@ fun flexDoAnswer(said: String?): TransferAnswer = when (said) {
     else -> TransferAnswer.Failed
 }
 
+/** **Open app**: only what the phone's launcher lists ([listed]: package and component) goes on;
+ * null refuses. [fill]: the component shows in portrait only. */
+fun flexAppCommand(
+    session: UInt,
+    packageName: String,
+    listed: List<Pair<String, String>>,
+    fill: (String) -> Boolean,
+): FlexCommand.App? = listed.firstOrNull { it.first == packageName }
+    ?.let { FlexCommand.App(session, it.second, fill(it.second)) }
+
 /** What goes to the helper as one argument of `am`: no space, no quote, nothing a shell reads. */
 private val COMPONENT = Regex("[A-Za-z0-9_.]{1,255}/[A-Za-z0-9_.$]{1,255}")
 

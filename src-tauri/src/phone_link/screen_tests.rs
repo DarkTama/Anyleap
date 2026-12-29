@@ -842,5 +842,8 @@ async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
     let (head, mut send, _recv) = asked(&mut phone).await;
     assert_eq!(head, FromPc::FlexEnd { session: 7 });
     answer(&mut send, TransferAnswer::Saved).await;
+    // A new window starts with no Flex to take for its own.
+    screens.forget(&label);
+    assert!(screens.flex(&label).is_none());
     serving.abort();
 }

@@ -21,6 +21,7 @@ import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.data.flexActRefusal
+import dev.anyleap.companion.data.flexAppCommand
 import dev.anyleap.companion.data.flexDoAnswer
 import dev.anyleap.companion.data.isPortraitOnly
 import dev.anyleap.companion.data.mirrorRefusal
@@ -116,12 +117,12 @@ class FlexControl(
     fun act(pcId: String, number: UInt, act: FlexAct): TransferAnswer {
         val command = when (act) {
             is FlexAct.Home -> FlexCommand.Home(number)
-            is FlexAct.Open -> {
-                // Only an app the phone's launcher lists.
-                val entry = launcherEntries(context).find { it.packageName == act.`package` }
-                    ?: return TransferAnswer.NotAllowed
-                FlexCommand.App(number, entry.component, portraitOnly(entry.component))
-            }
+            is FlexAct.Open -> flexAppCommand(
+                number,
+                act.`package`,
+                launcherEntries(context).map { it.packageName to it.component },
+                { portraitOnly(it) },
+            ) ?: return TransferAnswer.NotAllowed
         }
         // Asked last, right before it goes: the permission may have been switched off.
         synchronized(this) { flexActRefusal(mayControl(pcId), state, pcId, live, number) }?.let { return it }
