@@ -1,4 +1,4 @@
-import type { FlexDisplayState, FlexLoadSample } from "./types";
+import type { FlexLoadSample } from "./types";
 
 export const LOAD_CLOSED_INTERVAL_MS = 15_000;
 export const LOAD_OPEN_CPU_INTERVAL_MS = 3_000;
@@ -26,13 +26,9 @@ export function formatBatteryLine(
   if (status === "charging") {
     return `${level}%, charging`;
   }
-  if (
-    status === "discharging" &&
-    currentMa !== null &&
-    currentMa !== undefined &&
-    Number.isFinite(currentMa)
-  ) {
-    return `${level}%, using ${Math.round(Math.abs(currentMa))} mA`;
+  if (status === "discharging") {
+    const known = currentMa !== null && currentMa !== undefined && Number.isFinite(currentMa);
+    return `${level}%, using ${known ? Math.round(Math.abs(currentMa)) : DASH} mA`;
   }
   return `${level}%`;
 }
@@ -58,16 +54,10 @@ export function flexCombinedMem(sample: FlexLoadSample | null): number | null {
   return sample.memAppsMb + sample.memAnyleapMb;
 }
 
-export function isPhoneLocked(state: FlexDisplayState | null): boolean {
-  if (!state) return false;
-  return state.locked === true || state.awake === false;
-}
-
 export interface LoadPollSnapshot {
   panelOpen: boolean;
   hidden: boolean;
   minimized: boolean;
-  locked: boolean;
 }
 
 export function nextLoadIntervalMs(panelOpen: boolean): number {
@@ -75,12 +65,12 @@ export function nextLoadIntervalMs(panelOpen: boolean): number {
 }
 
 export function shouldRunLoadSample(snap: LoadPollSnapshot): boolean {
-  return !snap.hidden && !snap.minimized && !snap.locked;
+  return !snap.hidden && !snap.minimized;
 }
 
 export interface LoadPollerDeps {
   getSnapshot: () => LoadPollSnapshot;
-  readState: () => Promise<FlexDisplayState | null>;
+  /** `null` = the phone is locked, asleep or unknown, and nothing was read on it. */
   readLoad: (includeMemory: boolean) => Promise<FlexLoadSample | null>;
   onSample: (sample: FlexLoadSample) => void;
   now?: () => number;
@@ -90,12 +80,14 @@ export interface LoadPollerDeps {
  * Coordinates SPEC-47 §3 phone load polling:
  * - Closed: every 15 s (CPU + memory)
  * - Open: CPU every 3 s, memory every 15 s
- * - Hidden, minimised, or locked: none
+ * - Hidden or minimised: none. Locked: the backend reads nothing, and is asked
+ *   again every 3 s so that the reading starts by itself after an unlock
  * - Strictly one reading in flight at a time
  */
 export function createLoadPoller(deps: LoadPollerDeps) {
   const now = deps.now ?? (() => Date.now());
   let inFlight = false;
+  let paused = false;
   let lastMemAt = -Infinity;
 
   const tick = async (forceMemory = false): Promise<boolean> => {
@@ -105,20 +97,15 @@ export function createLoadPoller(deps: LoadPollerDeps) {
 
     inFlight = true;
     try {
-      const state = await deps.readState().catch(() => null);
-      if (isPhoneLocked(state)) return false;
-
-      const latest = deps.getSnapshot();
-      if (!shouldRunLoadSample(latest)) return false;
-
-      const t = now();
       const wantMemory =
-        forceMemory || !latest.panelOpen || t - lastMemAt >= LOAD_OPEN_MEM_INTERVAL_MS;
-      const sample = await deps.readLoad(wantMemory);
-      if (sample) {
-        if (wantMemory) lastMemAt = now();
-        deps.onSample(sample);
-      }
+        forceMemory || !snap.panelOpen || now() - lastMemAt >= LOAD_OPEN_MEM_INTERVAL_MS;
+      // A failed read is not a pause: it waits its usual turn.
+      const sample = await deps.readLoad(wantMemory).catch(() => undefined);
+      paused = sample === null;
+      if (paused) lastMemAt = -Infinity;
+      if (!sample) return false;
+      if (wantMemory) lastMemAt = now();
+      deps.onSample(sample);
       return true;
     } finally {
       inFlight = false;
@@ -127,5 +114,8 @@ export function createLoadPoller(deps: LoadPollerDeps) {
 
   return {
     tick,
+    /** How long to wait before the next tick. */
+    delayMs: () =>
+      paused ? LOAD_OPEN_CPU_INTERVAL_MS : nextLoadIntervalMs(deps.getSnapshot().panelOpen),
   };
 }

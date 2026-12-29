@@ -391,10 +391,17 @@ async fn start_on_device(
     Ok(())
 }
 
-fn sessions_for_serial(app: &AppHandle, serial: &str) -> Result<Vec<SessionView>, String> {
+/// The phone's sessions and whether one of them restarts in place.
+fn open_app_snapshot(app: &AppHandle, serial: &str) -> Result<(Vec<SessionView>, bool), String> {
     let state = app.state::<AppState>();
+    // Both under the sessions lock, the order an in-place restart takes them in.
     let map = state.sessions.lock().map_err(crate::state::poison_error)?;
-    Ok(map
+    let restarting = state
+        .restarting_serials
+        .lock()
+        .map_err(crate::state::poison_error)?
+        .contains_key(serial);
+    let sessions = map
         .values()
         .filter(|s| s.serial == serial)
         .map(|s| SessionView {
@@ -403,7 +410,8 @@ fn sessions_for_serial(app: &AppHandle, serial: &str) -> Result<Vec<SessionView>
             args: s.args.clone(),
             display_id: s.display_id,
         })
-        .collect())
+        .collect();
+    Ok((sessions, restarting))
 }
 
 fn flex_home_runtime(
@@ -421,28 +429,41 @@ pub const FLEX_RESTART_WAIT: std::time::Duration = std::time::Duration::from_sec
 pub const FLEX_RESTART_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Picks where to open an app, waiting while a Flex session on the same phone
-/// restarts in place so it never spawns a separate window during the gap.
-pub(crate) async fn resolve_open_app_plan<R, S>(
-    is_restarting: R,
+/// restarts in place so it never spawns a separate window during the gap, and
+/// while a Flex session has not announced its display yet. `snapshot` returns
+/// the phone's sessions and whether one restarts, read together.
+pub(crate) async fn resolve_open_app_plan<S>(
     mut snapshot: S,
     limit: std::time::Duration,
     poll: std::time::Duration,
 ) -> Result<OpenAppPlan, String>
 where
-    R: Fn() -> bool,
-    S: FnMut() -> Result<Vec<SessionView>, String>,
+    S: FnMut() -> Result<(Vec<SessionView>, bool), String>,
 {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        // Check restarting FIRST so a restart finishing between the two reads
-        // can never return a stale pre-restart snapshot as NewWindow.
-        let restarting = is_restarting();
-        let plan = plan_open_app(&snapshot()?);
-        if matches!(plan, OpenAppPlan::Flex { .. }) || !restarting {
+        let (sessions, restarting) = snapshot()?;
+        let plan = plan_open_app(&sessions);
+        let waits = match &plan {
+            OpenAppPlan::Flex { display_id, .. } => display_id.is_none(),
+            _ => restarting,
+        };
+        if !waits {
             return Ok(plan);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("Flex is restarting; try again in a moment".to_string());
+            let virtual_sessions = sessions
+                .iter()
+                .filter(|s| s.mode == "display" && is_flex_args(&s.args))
+                .count();
+            return match plan {
+                // One virtual display only: the caller may look it up.
+                OpenAppPlan::Flex { .. } if virtual_sessions <= 1 => Ok(plan),
+                OpenAppPlan::Flex { .. } => {
+                    Err("Flex display is not ready yet; try again".to_string())
+                }
+                _ => Err("Flex is restarting; try again in a moment".to_string()),
+            };
         }
         tokio::time::sleep(poll).await;
     }
@@ -467,6 +488,7 @@ pub(crate) async fn open_app_on_flex_session(
     if let Some(rt) = runtime.as_ref() {
         crate::flex_home::app_opened(app, session_id, rt);
     }
+    crate::flex_adb::invalidate_activity_dump(serial);
     Ok(())
 }
 
@@ -478,11 +500,7 @@ pub(crate) async fn open_app(
     preset: Option<String>,
 ) -> Result<OpenAppResult, String> {
     let plan = resolve_open_app_plan(
-        || {
-            app.try_state::<AppState>()
-                .is_some_and(|st| st.is_restarting_serial(&serial))
-        },
-        || sessions_for_serial(app, &serial),
+        || open_app_snapshot(app, &serial),
         FLEX_RESTART_WAIT,
         FLEX_RESTART_POLL,
     )
@@ -751,94 +769,61 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn opening_an_app_waits_for_an_in_place_flex_restart() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let tick = Arc::new(AtomicUsize::new(0));
-        let t_r = Arc::clone(&tick);
-        let t_s = Arc::clone(&tick);
-        let plan = resolve_open_app_plan(
-            move || t_r.load(Ordering::SeqCst) < 3,
-            move || {
-                let n = t_s.fetch_add(1, Ordering::SeqCst);
-                if n < 3 {
-                    // During the restart gap only a camera session (or nothing) is visible.
-                    Ok(vec![view("camera", &["--video-source=camera"], None)])
-                } else {
-                    Ok(vec![view(
-                        "display",
-                        &["--new-display=1920x1080/240", "--flex-display"],
-                        Some(19),
-                    )])
-                }
+    /// Answers one snapshot after the other; the last one stays.
+    async fn planned(steps: &[(Vec<SessionView>, bool)]) -> Result<OpenAppPlan, String> {
+        let mut at = 0;
+        resolve_open_app_plan(
+            || {
+                let step = steps[at.min(steps.len() - 1)].clone();
+                at += 1;
+                Ok(step)
             },
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
             std::time::Duration::from_millis(50),
         )
         .await
-        .unwrap();
-        assert_eq!(
-            plan,
-            OpenAppPlan::Flex {
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_an_app_waits_for_an_in_place_flex_restart() {
+        let flex = |display_id| {
+            view(
+                "display",
+                &["--new-display=1920x1080/240", "--flex-display"],
+                display_id,
+            )
+        };
+        let camera = view("camera", &["--video-source=camera"], None);
+        let found = |id| {
+            Ok(OpenAppPlan::Flex {
                 session_id: "s1".into(),
-                display_id: Some(19),
-            }
-        );
+                display_id: id,
+            })
+        };
 
-        // If the restart never finishes before the limit, refuse rather than spawn a rogue window.
-        let err = resolve_open_app_plan(
-            || true,
-            || Ok(vec![]),
-            std::time::Duration::from_millis(120),
-            std::time::Duration::from_millis(40),
-        )
-        .await;
-        assert!(err.is_err());
-
-        // If the restart finishes with no Flex session left, fall through to NewWindow.
-        let failed_restart = resolve_open_app_plan(
-            || false,
-            || Ok(vec![]),
-            std::time::Duration::from_millis(120),
-            std::time::Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
-        assert_eq!(failed_restart, OpenAppPlan::NewWindow);
-
-        // If the restart ends BETWEEN is_restarting() and snapshot(), we must retry
-        // instead of returning a stale empty snapshot as NewWindow.
-        let race_tick = Arc::new(AtomicUsize::new(0));
-        let r_flag = Arc::clone(&race_tick);
-        let s_flag = Arc::clone(&race_tick);
-        let raced = resolve_open_app_plan(
-            move || r_flag.load(Ordering::SeqCst) == 0,
-            move || {
-                let n = s_flag.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    // Restart ended right before this old empty snapshot.
-                    Ok(vec![])
-                } else {
-                    Ok(vec![view(
-                        "display",
-                        &["--new-display=1920x1080/240", "--flex-display"],
-                        Some(21),
-                    )])
-                }
-            },
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_millis(20),
-        )
-        .await
-        .unwrap();
+        // The restart started: the old session is gone and the same read says so.
+        // Then the new one comes, and only later its display.
         assert_eq!(
-            raced,
-            OpenAppPlan::Flex {
-                session_id: "s1".into(),
-                display_id: Some(21),
-            }
+            planned(&[
+                (vec![camera], true),
+                (vec![flex(None)], false),
+                (vec![flex(None)], false),
+                (vec![flex(Some(19))], false),
+            ])
+            .await,
+            found(Some(19))
         );
+        // A restart that never ends refuses rather than opening another window.
+        assert!(planned(&[(vec![], true)]).await.is_err());
+        // One that ended with no Flex session left opens a window.
+        assert_eq!(
+            planned(&[(vec![], false)]).await,
+            Ok(OpenAppPlan::NewWindow)
+        );
+        // A display never announced: one session may be looked up, of two none.
+        assert_eq!(planned(&[(vec![flex(None)], false)]).await, found(None));
+        let mut second = flex(None);
+        second.id = "s2".into();
+        assert!(planned(&[(vec![flex(None), second], false)]).await.is_err());
     }
 }

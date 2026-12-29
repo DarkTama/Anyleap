@@ -22,15 +22,6 @@ pub struct FlexTask {
     pub front: bool,
 }
 
-/// Power and lock state relevant to a Flex session and its polling pace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FlexDisplayState {
-    pub display_on: Option<bool>,
-    pub awake: Option<bool>,
-    pub locked: Option<bool>,
-}
-
 /// Processor and memory cost of one app running in Flex.
 /// `None` means the reading was unavailable and must render as "–", never 0.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,7 +78,8 @@ pub enum FlexError {
     TaskChanged,
     CloseRefused,
     HomeUnavailable,
-    InvalidPackage,
+    /// The phone is locked, asleep or unreachable: no reading is taken.
+    Paused,
     Timeout,
     Unavailable(String),
 }
@@ -104,7 +96,7 @@ impl std::fmt::Display for FlexError {
             }
             Self::CloseRefused => write!(f, "The app did not close."),
             Self::HomeUnavailable => write!(f, "Could not bring AnyFlex to the front."),
-            Self::InvalidPackage => write!(f, "Invalid Android package name."),
+            Self::Paused => write!(f, "The phone is locked."),
             Self::Timeout => write!(f, "The phone did not answer in time."),
             Self::Unavailable(msg) => write!(f, "{msg}"),
         }
@@ -118,10 +110,8 @@ pub trait FlexControl: Send + Sync {
     fn list_tasks<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, Vec<FlexTask>>;
     fn switch_task<'a>(&'a self, session_id: &'a str, task: u32) -> FlexFuture<'a, ()>;
     fn close_task<'a>(&'a self, session_id: &'a str, task: u32) -> FlexFuture<'a, Vec<FlexTask>>;
-    fn open_app<'a>(&'a self, session_id: &'a str, package: &'a str) -> FlexFuture<'a, ()>;
     fn home<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, ()>;
     fn all_apps<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, AllAppsOutcome>;
-    fn state<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, FlexDisplayState>;
     fn load<'a>(
         &'a self,
         session_id: &'a str,
@@ -150,12 +140,7 @@ impl SessionTaskCache {
             .and_then(|map| map.get(session_id).cloned())
     }
 
-    pub fn remove_session(&self, session_id: &str) {
-        if let Ok(mut map) = self.by_session.lock() {
-            map.remove(session_id);
-        }
-    }
-
+    #[cfg(any(windows, test))]
     pub fn retain_sessions(&self, active_session_ids: &[String]) {
         if let Ok(mut map) = self.by_session.lock() {
             map.retain(|id, _| active_session_ids.iter().any(|active| active == id));

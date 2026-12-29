@@ -112,4 +112,58 @@ describe("FlexLoadPanel", () => {
     });
     expect(onClosePanel).toHaveBeenCalledTimes(1);
   });
+
+  it("reports its height below the picture and its width beside it", () => {
+    const onSize = vi.fn();
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ width: 500, height: 392 } as DOMRect);
+    const panel = (narrow: boolean) => (
+      <FlexLoadPanel
+        sample={null}
+        tasks={[]}
+        narrow={narrow}
+        onClosePanel={() => {}}
+        onCloseApp={() => {}}
+        onSize={onSize}
+      />
+    );
+    try {
+      act(() => root.render(panel(true)));
+      expect(onSize).toHaveBeenLastCalledWith(0, 392);
+      // The layout changes while the panel is open.
+      act(() => root.render(panel(false)));
+      expect(onSize).toHaveBeenLastCalledWith(500, 0);
+      act(() => root.render(<div />));
+      expect(onSize).toHaveBeenLastCalledWith(0, 0);
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("gives two open windows of one app one set of numbers", () => {
+    const onCloseApp = vi.fn();
+    const sample = {
+      apps: [{ package: "com.example.docs", cpuPercent: 7, memMb: 512 }],
+    } as unknown as FlexLoadSample;
+    act(() =>
+      root.render(
+        <FlexLoadPanel
+          sample={sample}
+          tasks={[
+            { task: 1, package: "com.example.docs", front: true },
+            { task: 2, package: "com.example.docs", front: false },
+          ]}
+          onClosePanel={() => {}}
+          onCloseApp={onCloseApp}
+        />,
+      ),
+    );
+    const body = host.querySelector("tbody")!;
+    expect(body.textContent!.split("512 MB")).toHaveLength(2);
+    const close = body.querySelectorAll<HTMLButtonElement>('button[aria-label="Close Docs"]');
+    expect(close).toHaveLength(2);
+    act(() => close[1].click());
+    expect(onCloseApp).toHaveBeenCalledWith(2);
+  });
 });

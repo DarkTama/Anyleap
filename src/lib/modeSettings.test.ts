@@ -67,12 +67,12 @@ describe("defaults and resolver", () => {
     }
   });
 
-  it("resolveLaunchSettings returns all 24 CoreSettings keys", () => {
+  it("resolveLaunchSettings returns all 25 CoreSettings keys", () => {
     const d = defaultModeDefaults();
     for (const m of DISPLAY) {
       expect(Object.keys(resolveLaunchSettings(m, d)).sort()).toEqual(CORE_KEYS);
     }
-    expect(CORE_KEYS).toHaveLength(24);
+    expect(CORE_KEYS).toHaveLength(25);
     expect(CORE_KEYS).toContain("audioBuffer");
     expect(CORE_KEYS).toContain("flexHome");
   });

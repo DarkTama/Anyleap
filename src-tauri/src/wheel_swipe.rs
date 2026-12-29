@@ -612,6 +612,18 @@ mod imp {
                     // Flex sessions: query `dumpsys display` at start and every VD_REFRESH_TICKS
                     // for live virtual display id, size, rotation, and density.
                     if *is_flex && (is_new || tick.is_multiple_of(VD_REFRESH_TICKS)) {
+                        let virtual_sessions = sessions
+                            .iter()
+                            .filter(|(_, s, .., flex)| s == serial && *flex)
+                            .count();
+                        // Never take another session's display.
+                        let own = |read: u32| {
+                            crate::flex_orientation::owns_display_reading(
+                                *display_id,
+                                read,
+                                virtual_sessions,
+                            )
+                        };
                         let dump = adb_shell_output(adb, serial, &["dumpsys", "display"]);
                         // Only the Flex window's own display says whether it is dark.
                         let watched = app.try_state::<AppState>().is_some_and(|state| {
@@ -635,7 +647,9 @@ mod imp {
                             if let Some(info) = crate::flex_orientation::parse_virtual_display_info(
                                 &dump,
                                 *display_id,
-                            ) {
+                            )
+                            .filter(|info| own(info.display_id))
+                            {
                                 updated_vd.insert(
                                     session_id.clone(),
                                     (info.display_id, (info.width, info.height)),
@@ -648,7 +662,9 @@ mod imp {
                                 }
                                 flex_orient_obs.push((serial.clone(), session_id.clone(), info));
                                 changed = true;
-                            } else if let Some((did, size)) = parse_virtual_display(&dump) {
+                            } else if let Some((did, size)) =
+                                parse_virtual_display(&dump).filter(|(did, _)| own(*did))
+                            {
                                 updated_vd.insert(session_id.clone(), (did, size));
                                 if let Some(dpi) =
                                     parse_virtual_display_density_for_id(&dump, Some(did))

@@ -43,22 +43,24 @@ From left to right: **Home**, **All apps**, the open apps, **Flex load** (§3).
 
 The button in the bar shows processor and memory of Flex. It opens a panel **beside** the picture.
 
-The Flex display follows the size of its picture, so a smaller picture would make every app lay itself out again, and could turn a portrait-only app. Therefore the window grows to the right by the width of the panel and the picture keeps its size; closing the panel takes the width back. Only where the screen has no room (maximised, full width) the picture gives way, once on opening and once on closing. A window that was moved or resized meanwhile keeps its new place.
+The Flex display follows the size of its picture, so a smaller picture would make every app lay itself out again, and could turn a portrait-only app. Therefore the window grows to the right by the width of the panel and the picture keeps its size; closing the panel takes the width back. In a narrow window that cannot grow, the panel stands below the picture. Only where the screen has no room (maximised, full width) the picture gives way, once on opening and once on closing. A window that was moved or resized meanwhile keeps its new place.
 
 - **Processor** and **Memory** of the whole phone, each as one bar: apps in Flex, AnyLeap (picture to the PC, AnyFlex), rest of the phone, free.
 - A table: each app in Flex with processor, memory and ×; AnyLeap as one line.
-- Battery level and current, temperature with Android's own word for it.
+- Battery level and current, temperature with Android's own word for it. The current is read as microamps, the kernel's documented unit; a value that cannot be in that unit shows "–" and is never converted by guess.
 - Under 1 GB or 12 % of free memory, whichever is less, the button turns to the warning colour and the panel names the app that uses the most. Nothing closes by itself.
 
 ### Honest numbers
 - Processor is the share of all cores, from two readings of `/proc/stat` and `/proc/<pid>/stat`. Memory of an app is its PSS (`dumpsys meminfo`), so shared memory does not count twice.
+- Two open windows of one app share one row of numbers.
+- The mirror server is found by its command line (`com.genymobile.scrcpy.Server`), filtered on the phone; other processes' arguments are not read.
 - An app is counted by its processes. That means the processes of its user id plus its isolated ones (user `u0_i…`, whose name starts with the package; seen on the measured phone). Apps that share a system user id are counted by the process named in the task's `ProcessRecord`, not by that user id.
 - Work that Android does for Flex (composing the picture, video encoding outside our process) counts as rest of the phone. The panel says so in one line.
 - Not shown, because no source was found on the measured phone: graphics load, and battery per app.
 - A value that cannot be read shows "–", never 0.
 
 ### Cost of measuring (measured: 0.3 s for one processor reading, 0.4 s for the memory of one app)
-- Panel closed: every 15 s, only while the window can be seen. Panel open: processor every 3 s, memory every 15 s, one app after the other. Minimised, hidden or phone locked: none.
+- Panel closed: every 15 s, only while the window can be seen. Panel open: processor every 3 s, memory every 15 s, one app after the other. Minimised, hidden or phone locked (or its state unknown): none; the reading starts again by itself.
 - One reading at a time; a slow phone is asked less often, not more.
 - Values stay in memory. They are not stored, logged or sent anywhere.
 

@@ -10,13 +10,30 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 
-use crate::flex_control::{FlexAppLoad, FlexDisplayState, FlexError, FlexLoadSample};
+use crate::flex_control::{FlexAppLoad, FlexError, FlexLoadSample};
 use crate::flex_home::adb_shell;
 use crate::state::AppState;
 
 const LOAD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const LOW_MEMORY_FLOOR_MB: f64 = 1024.0;
 const LOW_MEMORY_RATIO: f64 = 0.12;
+/// Upper limits on what a phone may make this PC work through. Past one of
+/// them the figure is unknown, never a part of it.
+const MAX_PS_ROWS: usize = 8192;
+const MAX_STAT_PIDS: usize = 400;
+const MAX_PIDS_PER_APP: usize = 32;
+/// 1 TB: no phone has more memory.
+const MAX_MEMORY_MB: f64 = 1024.0 * 1024.0;
+const MIRROR_SERVER_CLASS: &str = "com.genymobile.scrcpy.Server";
+/// The kernel documents `current_now` in microamps. Under 10 mA with the screen
+/// working, or over 20 A, the value cannot be in that unit.
+const CURRENT_UA: std::ops::RangeInclusive<u64> = 10_000..=20_000_000;
+const FAST_PROBE_SCRIPT: &str = concat!(
+    "echo __AL_PS__; ps -A -o USER,UID,PID,NAME; ",
+    // Filtered on the phone: no other process's arguments leave it.
+    "echo __AL_SRV__; ps -A -o PID,ARGS | grep -F com.genymobile.scrcpy.Server; ",
+    "echo __AL_STAT__; cat /proc/stat",
+);
 
 /// One row parsed from `ps -A -o USER,UID,PID,NAME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +69,27 @@ pub(crate) fn parse_ps_output(text: &str) -> Vec<ProcEntry> {
             pid,
             name: name.to_string(),
         });
+        if out.len() > MAX_PS_ROWS {
+            return Vec::new();
+        }
     }
     out
+}
+
+/// Pids of the mirror server from `ps -A -o PID,ARGS`. It runs through
+/// `app_process`, so only its arguments name it. The shell that runs the probe
+/// and the `grep` name it too, and are refused by their first argument.
+pub(crate) fn parse_mirror_server_pids(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| {
+            let mut args = line.split_whitespace();
+            let pid = args.next()?.parse::<u32>().ok()?;
+            let program = args.next()?.rsplit('/').next()?;
+            (program.starts_with("app_process") && args.any(|a| a == MIRROR_SERVER_CLASS))
+                .then_some(pid)
+        })
+        .take(MAX_PIDS_PER_APP)
+        .collect()
 }
 
 /// True when `entry` is an Android isolated process (`u0_i...` or appId 90000..=99999).
@@ -123,7 +159,11 @@ pub(crate) fn attribute_app_pids(
 
 /// Attributes PIDs belonging to AnyLeap (the Companion and the mirror server process),
 /// skipping any PID already counted for an app.
-pub(crate) fn attribute_anyleap_pids(procs: &[ProcEntry], claimed: &HashSet<u32>) -> Vec<u32> {
+pub(crate) fn attribute_anyleap_pids(
+    procs: &[ProcEntry],
+    server_pids: &[u32],
+    claimed: &HashSet<u32>,
+) -> Vec<u32> {
     let companion_uid = procs
         .iter()
         .find(|p| p.name == "dev.anyleap.companion" && !is_shared_system_uid(p.uid))
@@ -133,11 +173,7 @@ pub(crate) fn attribute_anyleap_pids(procs: &[ProcEntry], claimed: &HashSet<u32>
             .into_iter()
             .filter(|pid| !claimed.contains(pid))
             .collect();
-    for p in procs {
-        if !claimed.contains(&p.pid) && p.name.contains("scrcpy") {
-            pids.push(p.pid);
-        }
-    }
+    pids.extend(server_pids.iter().filter(|pid| !claimed.contains(*pid)));
     pids.sort_unstable();
     pids.dedup();
     pids
@@ -155,12 +191,16 @@ pub(crate) fn parse_proc_pid_stat_jiffies(text: &str) -> Option<u64> {
     Some(utime.saturating_add(stime))
 }
 
+fn plausible_mb(mb: f64) -> Option<f64> {
+    (0.0..=MAX_MEMORY_MB).contains(&mb).then_some(mb)
+}
+
 /// Parses total and available memory (in MB) from `/proc/meminfo`.
 pub(crate) fn parse_meminfo(text: &str) -> (Option<f64>, Option<f64>) {
     let parse_kb = |key: &str| -> Option<f64> {
         let line = text.lines().find(|l| l.starts_with(key))?;
         let val = line.split_whitespace().nth(1)?.parse::<f64>().ok()?;
-        (val > 0.0).then_some(val / 1024.0)
+        plausible_mb(val / 1024.0).filter(|&mb| mb > 0.0)
     };
     let total = parse_kb("MemTotal:");
     let avail = parse_kb("MemAvailable:");
@@ -173,13 +213,13 @@ pub(crate) fn parse_dumpsys_meminfo_pss_mb(text: &str) -> Option<f64> {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("TOTAL PSS:") {
             let kb = rest.split_whitespace().next()?.replace(',', "");
-            return kb.parse::<f64>().ok().map(|v| v / 1024.0);
+            return plausible_mb(kb.parse::<f64>().ok()? / 1024.0);
         }
         if let Some(rest) = trimmed.strip_prefix("TOTAL ") {
             // Legacy format: "TOTAL <pss> <private_dirty> ..."
             let first = rest.split_whitespace().next()?;
             if let Ok(kb) = first.replace(',', "").parse::<f64>() {
-                return Some(kb / 1024.0);
+                return plausible_mb(kb / 1024.0);
             }
         }
     }
@@ -205,33 +245,61 @@ pub(crate) fn parse_dumpsys_battery(text: &str) -> (Option<u8>, Option<String>, 
                 _ => None,
             };
         } else if let Some(v) = trimmed.strip_prefix("temperature:") {
-            temp_c = v.trim().parse::<f64>().ok().map(|t| t / 10.0);
+            temp_c = v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|t| t / 10.0)
+                .filter(|t| (-40.0..=150.0).contains(t));
         }
     }
     (level, status, temp_c)
 }
 
-/// Splits a combined shell output on exact marker lines.
+/// Start and end of the first line that is exactly `marker`.
+fn marker_line(text: &str, marker: &str) -> Option<(usize, usize)> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == marker {
+            return Some((at, at + line.len()));
+        }
+        at += line.len();
+    }
+    None
+}
+
+/// The part of a combined shell output between two marker lines.
 fn split_section<'a>(raw: &'a str, start_marker: &str, end_marker: Option<&str>) -> &'a str {
-    let after = raw
-        .split_once(start_marker)
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    match end_marker {
-        Some(end) => after.split_once(end).map(|(s, _)| s).unwrap_or(after),
+    let Some((_, from)) = marker_line(raw, start_marker) else {
+        return "";
+    };
+    let after = &raw[from..];
+    match end_marker.and_then(|end| marker_line(after, end)) {
+        Some((to, _)) => &after[..to],
         None => after,
     }
 }
 
+/// What one run of `FAST_PROBE_SCRIPT` says.
+pub(crate) struct FastProbe {
+    pub procs: Option<Vec<ProcEntry>>,
+    pub server_pids: Vec<u32>,
+    pub total_and_idle: Option<(u64, u64)>,
+}
+
 /// Combines `ps` and `/proc/stat` output into one shell command so 3 s CPU ticks
 /// avoid spawning separate processes for each file.
-pub(crate) fn parse_fast_probe(raw: &str) -> (Option<Vec<ProcEntry>>, Option<(u64, u64)>) {
-    let ps_text = split_section(raw, "__AL_PS__", Some("__AL_STAT__"));
-    let stat_text = split_section(raw, "__AL_STAT__", None);
-    let procs = parse_ps_output(ps_text);
-    let ps = (!procs.is_empty()).then_some(procs);
-    let stat = parse_proc_stat_total_and_idle(stat_text);
-    (ps, stat)
+pub(crate) fn parse_fast_probe(raw: &str) -> FastProbe {
+    let procs = parse_ps_output(split_section(raw, "__AL_PS__", Some("__AL_SRV__")));
+    FastProbe {
+        procs: (!procs.is_empty()).then_some(procs),
+        server_pids: parse_mirror_server_pids(split_section(
+            raw,
+            "__AL_SRV__",
+            Some("__AL_STAT__"),
+        )),
+        total_and_idle: parse_proc_stat_total_and_idle(split_section(raw, "__AL_STAT__", None)),
+    }
 }
 
 /// Parses the combined 15 s slow probe (`/proc/meminfo`, battery, current, thermal).
@@ -266,12 +334,13 @@ pub(crate) fn parse_slow_probe(
 }
 
 /// Parses battery current in mA from `/sys/class/power_supply/battery/current_now`.
-/// Android kernels normally report microamps (`µA`).
+/// The unit is the documented one, never guessed from the size of the value.
 pub(crate) fn parse_current_now_ma(text: &str) -> Option<i32> {
     let raw = text.trim().lines().next()?.trim().parse::<i64>().ok()?;
-    let abs = raw.unsigned_abs();
-    let ma = if abs >= 20_000 { abs / 1000 } else { abs };
-    i32::try_from(ma).ok()
+    let ua = raw.unsigned_abs();
+    CURRENT_UA
+        .contains(&ua)
+        .then(|| i32::try_from(ua / 1000).ok())?
 }
 
 /// Maps Android's `Thermal Status` integer to Android's own label.
@@ -410,6 +479,12 @@ impl LoadSamplerState {
         self.slow.get(session_id).cloned().unwrap_or_default()
     }
 
+    /// Readings from before a pause are no baseline for the one after it.
+    pub fn forget_cpu(&mut self, session_id: &str) {
+        self.cpu.remove(session_id);
+    }
+
+    #[cfg(windows)]
     pub fn retain_sessions(&mut self, active_session_ids: &[String]) {
         self.cpu
             .retain(|id, _| active_session_ids.iter().any(|a| a == id));
@@ -423,6 +498,7 @@ fn sampler_state() -> &'static Mutex<LoadSamplerState> {
     STATE.get_or_init(|| Mutex::new(LoadSamplerState::default()))
 }
 
+#[cfg(windows)]
 pub fn retain_sessions(active_session_ids: &[String]) {
     if let Ok(mut st) = sampler_state().lock() {
         st.retain_sessions(active_session_ids);
@@ -479,6 +555,48 @@ pub(crate) fn dedup_tasks_by_package(
         }
     }
     out
+}
+
+/// Gives every listed app its processes, each process to one app only. Returns
+/// them with all pids taken.
+pub(crate) fn attribute_groups(
+    tasks: &[crate::flex_adb::ParsedTask],
+    procs: &[ProcEntry],
+) -> (Vec<(String, Vec<u32>)>, HashSet<u32>) {
+    let mut claimed: HashSet<u32> = HashSet::new();
+    let groups: Vec<(String, Vec<u32>)> = tasks
+        .iter()
+        .map(|task| {
+            let pids: Vec<u32> =
+                attribute_app_pids(&task.package, task.uid, task.process_name.as_deref(), procs)
+                    .into_iter()
+                    .filter(|pid| claimed.insert(*pid))
+                    .collect();
+            (task.package.clone(), pids)
+        })
+        .collect();
+    (groups, claimed)
+}
+
+/// Reads the memory of one group after the other, and stops as soon as nobody
+/// wants the answer any more. `None` = stopped.
+pub(crate) async fn read_memory_while<R, F>(
+    groups: Vec<Vec<u32>>,
+    mut go_on: impl FnMut() -> bool,
+    mut read: R,
+) -> Option<Vec<Option<f64>>>
+where
+    R: FnMut(Vec<u32>) -> F,
+    F: std::future::Future<Output = Option<f64>>,
+{
+    let mut out = Vec::with_capacity(groups.len());
+    for pids in groups {
+        if !go_on() {
+            return None;
+        }
+        out.push(read(pids).await);
+    }
+    go_on().then_some(out)
 }
 
 /// Combines per-app and AnyLeap measurements honestly: missing pieces stay `None`.
@@ -553,61 +671,12 @@ pub(crate) fn build_load_sample(
     }
 }
 
-/// Reads display on/off, awake, and locked state for a Flex session.
-pub(crate) async fn read_display_state(
-    app: &AppHandle,
-    serial: &str,
-    display_id: u32,
-) -> Result<FlexDisplayState, FlexError> {
-    let display_dump = adb_shell(
-        app,
-        ["-s", serial, "shell", "dumpsys", "display"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-    let display_on = display_dump
-        .as_deref()
-        .and_then(|d| crate::flex_orientation::parse_virtual_display_on(d, display_id));
-
-    let power_dump = adb_shell(
-        app,
-        ["-s", serial, "shell", crate::flex_watch::POWER_PROBE_SCRIPT]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        LOAD_CMD_TIMEOUT,
-    )
-    .await;
-
-    let (awake, locked) = match power_dump.as_deref() {
-        Some(raw) => {
-            let (power, window) = raw.split_once("__FL_WIN__").unwrap_or((raw, ""));
-            match crate::flex_watch::parse_phone_power_state(power, window, false) {
-                crate::flex_watch::PhonePowerState::Active => (Some(true), Some(false)),
-                crate::flex_watch::PhonePowerState::Locked => (Some(true), Some(true)),
-                crate::flex_watch::PhonePowerState::Asleep => (Some(false), None),
-                crate::flex_watch::PhonePowerState::Unknown => (None, None),
-            }
-        }
-        None => (None, None),
-    };
-
-    Ok(FlexDisplayState {
-        display_on,
-        awake,
-        locked,
-    })
-}
-
 async fn read_pid_jiffies(app: &AppHandle, serial: &str, pids: &[u32]) -> HashMap<u32, u64> {
     if pids.is_empty() {
         return HashMap::new();
     }
     let mut script = String::new();
-    for pid in pids {
+    for pid in pids.iter().take(MAX_STAT_PIDS) {
         script.push_str(&format!(
             "echo __P_{pid}__; cat /proc/{pid}/stat 2>/dev/null; "
         ));
@@ -652,6 +721,9 @@ async fn read_group_pss_mb(
     if pids.is_empty() {
         return Some(0.0);
     }
+    if pids.len() > MAX_PIDS_PER_APP {
+        return None;
+    }
     let mut total = 0.0;
     for pid in pids {
         let out = adb_shell(
@@ -684,6 +756,28 @@ pub(crate) async fn read_load_sample(
     display_id: u32,
     include_memory: bool,
 ) -> Result<FlexLoadSample, FlexError> {
+    // Asked again between the slow steps: an ended session or a locked phone
+    // stops the reading, and nothing of it is kept.
+    let running = || {
+        app.try_state::<AppState>()
+            .and_then(|st| st.sessions.lock().ok().map(|m| m.contains_key(session_id)))
+            .unwrap_or(false)
+    };
+    let wanted = || running() && crate::flex_watch::load_readable(session_id);
+    let stopped = || {
+        if let Ok(mut st) = sampler_state().lock() {
+            st.forget_cpu(session_id);
+        }
+        if running() {
+            FlexError::Paused
+        } else {
+            FlexError::SessionNotFound
+        }
+    };
+    if !wanted() {
+        return Err(stopped());
+    }
+
     // 1. Read tasks for this Flex display (sharing the cached activity dump).
     //    `None` means the dump was unreadable or this display was missing.
     let dump = crate::flex_adb::read_activity_dump_shared(app, serial, false).await;
@@ -702,44 +796,26 @@ pub(crate) async fn read_load_sample(
     let tasks_known = parsed_tasks.is_some();
 
     // 2. Fast probe (3 s): combine `ps` and `/proc/stat` into one shell call.
-    let fast_raw = adb_shell(
+    let fast = adb_shell(
         app,
-        [
-            "-s",
-            serial,
-            "shell",
-            "echo __AL_PS__; ps -A -o USER,UID,PID,NAME; echo __AL_STAT__; cat /proc/stat",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
+        ["-s", serial, "shell", FAST_PROBE_SCRIPT]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         LOAD_CMD_TIMEOUT,
     )
-    .await;
-    let (procs_opt, total_and_idle) = fast_raw
-        .as_deref()
-        .map(parse_fast_probe)
-        .unwrap_or((None, None));
+    .await
+    .as_deref()
+    .map(parse_fast_probe);
+    let (procs_opt, server_pids, total_and_idle) = match fast {
+        Some(f) => (f.procs, f.server_pids, f.total_and_idle),
+        None => (None, Vec::new(), None),
+    };
     let ps_ok = procs_opt.is_some();
     let procs = procs_opt.unwrap_or_default();
 
-    let mut claimed: HashSet<u32> = HashSet::new();
-    let mut app_pids: Vec<(String, Vec<u32>)> = Vec::new();
-    if let Some(tasks) = &parsed_tasks {
-        for task in tasks {
-            let pids = attribute_app_pids(
-                &task.package,
-                task.uid,
-                task.process_name.as_deref(),
-                &procs,
-            )
-            .into_iter()
-            .filter(|pid| claimed.insert(*pid))
-            .collect::<Vec<_>>();
-            app_pids.push((task.package.clone(), pids));
-        }
-    }
-    let anyleap_pids = attribute_anyleap_pids(&procs, &claimed);
+    let (app_pids, claimed) = attribute_groups(parsed_tasks.as_deref().unwrap_or_default(), &procs);
+    let anyleap_pids = attribute_anyleap_pids(&procs, &server_pids, &claimed);
 
     let mut all_pids: Vec<u32> = app_pids
         .iter()
@@ -749,7 +825,13 @@ pub(crate) async fn read_load_sample(
     all_pids.sort_unstable();
     all_pids.dedup();
 
+    if !wanted() {
+        return Err(stopped());
+    }
     let pid_jiffies = read_pid_jiffies(app, serial, &all_pids).await;
+    if !wanted() {
+        return Err(stopped());
+    }
 
     let (cpu_total_percent, per_pid_cpu) = {
         let mut st = sampler_state()
@@ -793,12 +875,24 @@ pub(crate) async fn read_load_sample(
             .map(parse_slow_probe)
             .unwrap_or((None, None, None, None, None, None, None));
 
-        let mut app_mem_mb = HashMap::new();
-        for (pkg, pids) in &app_pids {
-            let pss = read_group_pss_mb(app, serial, pids, ps_ok).await;
-            app_mem_mb.insert(pkg.clone(), pss);
-        }
-        let anyleap_mem_mb = read_group_pss_mb(app, serial, &anyleap_pids, ps_ok).await;
+        let groups = app_pids
+            .iter()
+            .map(|(_, pids)| pids.clone())
+            .chain(std::iter::once(anyleap_pids.clone()))
+            .collect();
+        let Some(mut memory) = read_memory_while(groups, wanted, move |pids| async move {
+            read_group_pss_mb(app, serial, &pids, ps_ok).await
+        })
+        .await
+        else {
+            return Err(stopped());
+        };
+        let anyleap_mem_mb = memory.pop().flatten();
+        let app_mem_mb = app_pids
+            .iter()
+            .map(|(pkg, _)| pkg.clone())
+            .zip(memory)
+            .collect();
         let next = SlowMetricsCache {
             mem_total_mb,
             mem_free_mb,
@@ -822,11 +916,7 @@ pub(crate) async fn read_load_sample(
     };
 
     // Confirm session still exists before returning (never leak values after stop).
-    let still_running = app
-        .try_state::<AppState>()
-        .and_then(|st| st.sessions.lock().ok().map(|m| m.contains_key(session_id)))
-        .unwrap_or(false);
-    if !still_running {
+    if !running() {
         return Err(FlexError::SessionNotFound);
     }
 
@@ -867,14 +957,14 @@ mod tests {
 USER       UID   PID NAME
 u0_a332  10332  4100 com.example.browser
 u0_a332  10332  4120 com.example.browser:privileged_process0
-u0_i9001 99001  4150 com.example.browser:sandboxed_process0:org.chromium
+u0_i9001 99001  4150 com.example.browser:sandboxed_process0:web
 u0_i9002 99002  4160 com.example.browser2:sandboxed_process0
 u10_i9003 1099003 4170 com.example.browser:sandboxed_process0
 system    1000  1200 system_server
 system    1000  5200 com.android.settings
 system    1000  5300 com.vendor.other
 u0_a400  10400  6100 dev.anyleap.companion
-shell     2000  6200 app_process_scrcpy
+shell     2000  6200 app_process
 ";
         let procs = parse_ps_output(ps);
         assert_eq!(procs.len(), 10);
@@ -897,9 +987,107 @@ shell     2000  6200 app_process_scrcpy
             vec![5200]
         );
 
-        // AnyLeap gets Companion + scrcpy server without double-counting claimed app PIDs.
+        // AnyLeap gets Companion + mirror server without double-counting claimed app PIDs.
         let claimed: HashSet<u32> = [4100, 4120, 4150, 5200].into_iter().collect();
-        assert_eq!(attribute_anyleap_pids(&procs, &claimed), vec![6100, 6200]);
+        assert_eq!(
+            attribute_anyleap_pids(&procs, &[6200], &claimed),
+            vec![6100, 6200]
+        );
+    }
+
+    #[test]
+    fn mirror_server_is_found_by_its_arguments_not_by_its_process_name() {
+        // As Android prints a process started through `app_process`, next to the
+        // probe's own shell and `grep`, which carry the class name too.
+        let text = "\
+ 6200 app_process / com.genymobile.scrcpy.Server 3.3.1 scid=1a2b3c4d log_level=info
+ 6201 /system/bin/app_process64 / com.genymobile.scrcpy.Server 3.3.1
+ 6300 sh -c echo __AL_SRV__; ps -A -o PID,ARGS | grep -F com.genymobile.scrcpy.Server; echo __AL_STAT__
+ 6301 grep -F com.genymobile.scrcpy.Server
+ 6400 app_process / com.example.other.Server
+";
+        assert_eq!(parse_mirror_server_pids(text), vec![6200, 6201]);
+
+        let raw = format!(
+            "__AL_PS__\nshell 2000 6200 app_process\n__AL_SRV__\n{text}__AL_STAT__\ncpu  1 0 1 8\n"
+        );
+        let fast = parse_fast_probe(&raw);
+        assert_eq!(fast.procs.map(|p| p.len()), Some(1));
+        assert_eq!(fast.server_pids, vec![6200, 6201]);
+        // The markers inside the shell's own command line cut nothing.
+        assert_eq!(fast.total_and_idle, Some((10, 8)));
+    }
+
+    #[test]
+    fn numbers_from_the_phone_are_finite_plausible_and_limited() {
+        assert_eq!(parse_current_now_ma("15000\n"), Some(15));
+        // Too small to be microamps: no guess at another unit.
+        assert_eq!(parse_current_now_ma("750\n"), None);
+        assert_eq!(parse_current_now_ma("0\n"), None);
+        assert_eq!(parse_current_now_ma("999999999999\n"), None);
+        for bad in ["NaN", "inf", "-4", "1e30"] {
+            assert_eq!(
+                parse_dumpsys_meminfo_pss_mb(&format!("TOTAL PSS: {bad}")),
+                None,
+                "{bad}"
+            );
+            let (_, _, temp) = parse_dumpsys_battery(&format!("temperature: {bad}0000"));
+            assert_eq!(temp, None, "{bad}");
+        }
+        assert_eq!(parse_meminfo("MemTotal: inf kB").0, None);
+
+        let many = "u0_a1 10001 5 app\n".repeat(MAX_PS_ROWS + 1);
+        assert!(parse_ps_output(&many).is_empty());
+    }
+
+    #[test]
+    fn two_apps_of_one_uid_keep_the_totals_known() {
+        let mk = |task: u32, pkg: &str| crate::flex_adb::ParsedTask {
+            task,
+            package: pkg.to_string(),
+            front: false,
+            is_anyflex: false,
+            is_home: false,
+            process_name: None,
+            uid: Some(10_200),
+        };
+        let procs = parse_ps_output("u0_a200 10200 7 app.one\nu0_a200 10200 8 app.two\n");
+        let (groups, claimed) = attribute_groups(&[mk(1, "app.one"), mk(2, "app.two")], &procs);
+        assert_eq!(
+            groups,
+            vec![
+                ("app.one".to_string(), vec![7, 8]),
+                ("app.two".to_string(), vec![])
+            ]
+        );
+        assert_eq!(claimed.len(), 2);
+        let per_pid = HashMap::from([(7u32, Some(1.0)), (8, Some(2.0))]);
+        assert_eq!(
+            group_cpu_percent(&groups[1].1, true, Some(9.0), &per_pid),
+            Some(0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_reading_stops_between_apps_once_nobody_wants_it() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let read = Cell::new(0);
+        // The session ends while the first app is being read.
+        let out = read_memory_while(
+            vec![vec![1], vec![2], vec![3]],
+            || {
+                asked.set(asked.get() + 1);
+                asked.get() == 1
+            },
+            |_| {
+                read.set(read.get() + 1);
+                std::future::ready(Some(1.0))
+            },
+        )
+        .await;
+        assert_eq!(out, None);
+        assert_eq!(read.get(), 1);
     }
 
     #[test]
@@ -1048,7 +1236,6 @@ shell     2000  6200 app_process_scrcpy
         let mk = |task: u32, pkg: &str| crate::flex_adb::ParsedTask {
             task,
             package: pkg.to_string(),
-            component: format!("{pkg}/.Main"),
             front: false,
             is_anyflex: false,
             is_home: false,
@@ -1068,15 +1255,16 @@ shell     2000  6200 app_process_scrcpy
 __AL_PS__
 USER       UID   PID NAME
 u0_a332  10332  4100 com.example.browser
+__AL_SRV__
 __AL_STAT__
 cpu  100 0 100 800 0 0 0 0 0 0
 ";
-        let (ps, stat) = parse_fast_probe(fast);
-        assert_eq!(ps.unwrap().len(), 1);
-        assert_eq!(stat, Some((1000, 800)));
+        let probe = parse_fast_probe(fast);
+        assert_eq!(probe.procs.unwrap().len(), 1);
+        assert_eq!(probe.total_and_idle, Some((1000, 800)));
 
-        let (ps_empty, _) = parse_fast_probe("__AL_PS__\n__AL_STAT__\ncpu 1 2 3 4\n");
-        assert!(ps_empty.is_none());
+        let empty = parse_fast_probe("__AL_PS__\n__AL_SRV__\n__AL_STAT__\ncpu 1 2 3 4\n");
+        assert!(empty.procs.is_none());
 
         let slow = "\
 __AL_MEM__

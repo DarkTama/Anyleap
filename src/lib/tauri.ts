@@ -21,7 +21,6 @@ import type {
   FlexHomeStateEvent,
   FlexTask,
   AllAppsOutcome,
-  FlexDisplayState,
   FlexLoadSample,
 } from "./types";
 
@@ -112,11 +111,9 @@ export const flexGoHome = (sessionId: string) =>
 export const flexAllApps = (sessionId: string) =>
   invoke<AllAppsOutcome>("flex_all_apps", { sessionId });
 
-export const flexDisplayState = (sessionId: string) =>
-  invoke<FlexDisplayState>("flex_display_state", { sessionId });
-
+/** `null` = nothing was read: the phone is locked, asleep or its state unknown. */
 export const flexLoadSample = (sessionId: string, includeMemory: boolean) =>
-  invoke<FlexLoadSample>("flex_load_sample", { sessionId, includeMemory });
+  invoke<FlexLoadSample | null>("flex_load_sample", { sessionId, includeMemory });
 
 export const setFlexLoadPanelOpen = (
   windowLabel: string,
@@ -129,14 +126,11 @@ export const setFlexLoadPanelOpen = (
     panelWidthPx,
   });
 
+export const setFlexLoadPanelSize = (windowLabel: string, widthPx: number, heightPx: number) =>
+  invoke<void>("set_flex_load_panel_size", { windowLabel, widthPx, heightPx });
+
 export const setFlexTaskbarHeight = (windowLabel: string, heightPx: number) =>
   invoke<void>("set_flex_taskbar_height", { windowLabel, heightPx });
-
-export const phoneListApps = (serial: string) =>
-  invoke<Array<{ package: string; label: string; system: boolean }>>("phone_list_apps", { serial });
-
-export const phoneAppIcon = (serial: string, pkg: string) =>
-  invoke<string | null>("phone_app_icon", { serial, package: pkg });
 
 export interface SessionRestarting {
   id: string;

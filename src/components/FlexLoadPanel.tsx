@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Cpu, Gauge, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { FlexLoadSample, FlexTask } from "@/lib/types";
@@ -112,6 +112,8 @@ export interface FlexLoadPanelProps {
   narrow?: boolean;
   onClosePanel: () => void;
   onCloseApp: (task: number) => void;
+  /** What the panel takes from the picture: its width beside it, its height below; 0, 0 when gone. */
+  onSize?: (widthPx: number, heightPx: number) => void;
 }
 
 /** Side panel showing what Flex costs the phone (SPEC-47 §3). */
@@ -123,7 +125,28 @@ export function FlexLoadPanel({
   narrow = false,
   onClosePanel,
   onCloseApp,
+  onSize,
 }: FlexLoadPanelProps) {
+  const asideRef = useRef<HTMLElement>(null);
+  const onSizeRef = useRef(onSize);
+  onSizeRef.current = onSize;
+  useEffect(() => {
+    const el = asideRef.current;
+    if (!el) return;
+    const report = () => {
+      const rect = el.getBoundingClientRect();
+      if (narrow) onSizeRef.current?.(0, Math.round(rect.height));
+      else onSizeRef.current?.(Math.round(rect.width), 0);
+    };
+    report();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(report);
+    observer?.observe(el);
+    return () => {
+      observer?.disconnect();
+      onSizeRef.current?.(0, 0);
+    };
+  }, [narrow]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -136,11 +159,10 @@ export function FlexLoadPanel({
   }, [onClosePanel]);
 
   const byPkg = new Map((sample?.apps ?? []).map((a) => [a.package, a]));
-  const rows = [...tasks].sort((a, b) => {
-    const ma = byPkg.get(a.package)?.memMb ?? -1;
-    const mb = byPkg.get(b.package)?.memMb ?? -1;
-    return mb - ma;
-  });
+  // One app, one set of numbers, however many windows of it are open.
+  const groups = [...new Set(tasks.map((t) => t.package))]
+    .sort((a, b) => (byPkg.get(b)?.memMb ?? -1) - (byPkg.get(a)?.memMb ?? -1))
+    .map((pkg) => tasks.filter((t) => t.package === pkg));
 
   const topName = sample?.topMemoryApp
     ? displayAppName(sample.topMemoryApp, labels)
@@ -159,6 +181,7 @@ export function FlexLoadPanel({
 
   return (
     <aside
+      ref={asideRef}
       aria-label="Phone load"
       className={cn(
         "shrink-0 overflow-y-auto bg-ink-950 px-3.5 pt-3.5 pb-4 text-[13px] text-text tabular-nums",
@@ -247,7 +270,7 @@ export function FlexLoadPanel({
           </tr>
         </thead>
         <tbody>
-          {rows.map((t) => {
+          {groups.flatMap((group) => group.map((t, index) => {
             const name = displayAppName(t.package, labels);
             const appLoad = byPkg.get(t.package);
             return (
@@ -258,12 +281,16 @@ export function FlexLoadPanel({
                     <span className="truncate">{name}</span>
                   </div>
                 </td>
-                <td className="py-1.5 pl-3 text-right whitespace-nowrap">
-                  {formatCpuPercent(appLoad?.cpuPercent)}
-                </td>
-                <td className="py-1.5 pl-3 text-right whitespace-nowrap">
-                  {formatMemoryMb(appLoad?.memMb)}
-                </td>
+                {index === 0 && (
+                  <>
+                    <td rowSpan={group.length} className="py-1.5 pl-3 text-right whitespace-nowrap">
+                      {formatCpuPercent(appLoad?.cpuPercent)}
+                    </td>
+                    <td rowSpan={group.length} className="py-1.5 pl-3 text-right whitespace-nowrap">
+                      {formatMemoryMb(appLoad?.memMb)}
+                    </td>
+                  </>
+                )}
                 <td className="py-1.5 pl-1 text-right">
                   <button
                     type="button"
@@ -277,7 +304,7 @@ export function FlexLoadPanel({
                 </td>
               </tr>
             );
-          })}
+          }))}
           <tr className="border-t border-ink-800">
             <td className="w-[99%] max-w-0 py-1.5 text-left">
               <div className="flex min-w-0 items-center gap-2">

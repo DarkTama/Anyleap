@@ -78,13 +78,6 @@ export interface FlexTask {
 /** Result of pressing All apps in the Flex taskbar (SPEC-47). */
 export type AllAppsOutcome = "opened" | "openPhoneApps";
 
-/** Display power and lock state for a Flex session (SPEC-47 §3). */
-export interface FlexDisplayState {
-  displayOn: boolean | null;
-  awake: boolean | null;
-  locked: boolean | null;
-}
-
 /** Processor and memory cost of one app running in Flex (SPEC-47 §3). */
 export interface FlexAppLoad {
   package: string;

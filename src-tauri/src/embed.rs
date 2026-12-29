@@ -774,6 +774,12 @@ mod win_embed {
         data.hwnd
     }
 
+    /// The visible top-level window of a process, as a session's own scrcpy
+    /// window is.
+    pub fn window_of_pid(pid: u32) -> Option<isize> {
+        find_hwnd_by_pid(pid, 0)
+    }
+
     unsafe fn point_click_action(
         tauri_hwnd: HWND,
         scrcpy_hwnd: HWND,
@@ -1807,6 +1813,9 @@ mod win_embed {
                 }
                 state.prefer_scrcpy_focus.store(true, Ordering::Release);
                 unsafe {
+                    if !IsWindow(Some(tauri_hwnd)).as_bool() {
+                        return;
+                    }
                     focus_scrcpy_child(tauri_hwnd, scrcpy_hwnd, &state, true);
                 }
             })
@@ -1880,6 +1889,9 @@ pub fn resize_embedded_mirror(
         Err("Embedded mirror is only supported on Windows".to_string())
     }
 }
+
+#[cfg(windows)]
+pub(crate) use win_embed::window_of_pid;
 
 pub fn get_embedded_scrcpy_hwnd(serial: &str) -> Option<isize> {
     #[cfg(windows)]

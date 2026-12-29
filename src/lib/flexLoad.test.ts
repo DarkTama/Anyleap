@@ -50,7 +50,7 @@ describe("flexLoad helpers", () => {
     expect(formatMemoryMb(1536)).toBe("1.5 GB");
 
     expect(formatBatteryLine(null, 750, "discharging")).toBe("–");
-    expect(formatBatteryLine(69, null, "discharging")).toBe("69%");
+    expect(formatBatteryLine(69, null, "discharging")).toBe("69%, using – mA");
     expect(formatBatteryLine(69, -750, "discharging")).toBe("69%, using 750 mA");
     expect(formatBatteryLine(69, 1500, "charging")).toBe("69%, charging");
     expect(formatBatteryLine(69, -1500, "charging")).toBe("69%, charging");
@@ -70,22 +70,20 @@ describe("flexLoad helpers", () => {
   it("uses 15s closed, 3s CPU / 15s memory open, and pauses when hidden, minimised, or locked", async () => {
     expect(nextLoadIntervalMs(false)).toBe(LOAD_CLOSED_INTERVAL_MS);
     expect(nextLoadIntervalMs(true)).toBe(LOAD_OPEN_CPU_INTERVAL_MS);
-    expect(shouldRunLoadSample({ panelOpen: true, hidden: true, minimized: false, locked: false })).toBe(false);
-    expect(shouldRunLoadSample({ panelOpen: true, hidden: false, minimized: true, locked: false })).toBe(false);
-    expect(shouldRunLoadSample({ panelOpen: true, hidden: false, minimized: false, locked: true })).toBe(false);
-    expect(shouldRunLoadSample({ panelOpen: false, hidden: false, minimized: false, locked: false })).toBe(true);
+    expect(shouldRunLoadSample({ panelOpen: true, hidden: true, minimized: false })).toBe(false);
+    expect(shouldRunLoadSample({ panelOpen: true, hidden: false, minimized: true })).toBe(false);
+    expect(shouldRunLoadSample({ panelOpen: false, hidden: false, minimized: false })).toBe(true);
 
     let t = 0;
     let panelOpen = true;
     let hidden = false;
     let minimized = false;
     let locked = false;
-    const readLoad = vi.fn(async (_mem: boolean) => emptySample);
+    const readLoad = vi.fn(async (_mem: boolean) => (locked ? null : emptySample));
     const onSample = vi.fn();
 
     const poller = createLoadPoller({
-      getSnapshot: () => ({ panelOpen, hidden, minimized, locked }),
-      readState: async () => ({ displayOn: true, awake: true, locked }),
+      getSnapshot: () => ({ panelOpen, hidden, minimized }),
       readLoad,
       onSample,
       now: () => t,
@@ -100,7 +98,7 @@ describe("flexLoad helpers", () => {
     await poller.tick();
     expect(readLoad).toHaveBeenLastCalledWith(false);
 
-    // Hidden, minimised, or locked: no readings at all.
+    // Hidden or minimised: no readings at all.
     t = LOAD_OPEN_MEM_INTERVAL_MS;
     hidden = true;
     await poller.tick();
@@ -108,14 +106,20 @@ describe("flexLoad helpers", () => {
     minimized = true;
     await poller.tick();
     minimized = false;
-    locked = true;
-    await poller.tick();
     expect(readLoad).toHaveBeenCalledTimes(2);
 
-    // Unlocked at t=15s: reads memory again.
+    // Locked: nothing is shown, and the backend is asked again soon, panel open or not.
+    locked = true;
+    panelOpen = false;
+    await poller.tick();
+    expect(onSample).toHaveBeenCalledTimes(2);
+    expect(poller.delayMs()).toBe(LOAD_OPEN_CPU_INTERVAL_MS);
+    panelOpen = true;
+
+    // Unlocked: the reading starts by itself, memory included.
     locked = false;
     await poller.tick();
-    expect(readLoad).toHaveBeenCalledTimes(3);
+    expect(readLoad).toHaveBeenCalledTimes(4);
     expect(readLoad).toHaveBeenLastCalledWith(true);
 
     // Closed: always includes memory.
@@ -135,14 +139,12 @@ describe("flexLoad helpers", () => {
       return emptySample;
     });
     const poller = createLoadPoller({
-      getSnapshot: () => ({ panelOpen: true, hidden: false, minimized: false, locked: false }),
-      readState: async () => ({ displayOn: true, awake: true, locked: false }),
+      getSnapshot: () => ({ panelOpen: true, hidden: false, minimized: false }),
       readLoad,
       onSample: vi.fn(),
     });
 
     const first = poller.tick();
-    await Promise.resolve();
     const second = await poller.tick();
     expect(second).toBe(false);
     expect(readLoad).toHaveBeenCalledTimes(1);

@@ -279,8 +279,6 @@ pub struct CoreSettings {
     pub keep_mirror_on_power_press: bool,
     #[serde(default = "default_true")]
     pub keep_flex_on: bool,
-    #[serde(default = "default_true")]
-    pub show_taskbar: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -1189,11 +1187,18 @@ pub(crate) fn update_new_display_args(
         .collect()
 }
 
-fn resolve_flex_restart_args(app: &AppHandle, serial: &str, args: &[String]) -> Vec<String> {
+fn resolve_flex_restart_args(
+    app: &AppHandle,
+    serial: &str,
+    args: &[String],
+    window: Option<crate::flex_orientation::FlexWindow>,
+) -> Vec<String> {
     if !args_is_flex(args) {
         return args.to_vec();
     }
-    let live_size = crate::flex_orientation::get_flex_window_viewport_size(app, serial);
+    let live_size = window.and_then(|window| {
+        crate::flex_orientation::get_flex_window_viewport_size(app, serial, window)
+    });
     update_new_display_args(args, live_size)
 }
 
@@ -2308,7 +2313,10 @@ where
     };
 
     let base_args = transform_args(&old.args)?;
-    let flex_args = resolve_flex_restart_args(app, serial, &base_args);
+    // The restarting session's own window: its process still runs here.
+    let flex_window =
+        crate::flex_orientation::flex_window_of(&old.args, old_window.embedded, old_pid);
+    let flex_args = resolve_flex_restart_args(app, serial, &base_args, flex_window);
     let new_args = apply_window_geometry_args(&flex_args, live_rect.as_ref());
 
     let _ = app.emit(
@@ -3415,6 +3423,24 @@ pub async fn send_keyevent(
     keycode: u32,
     session_id: Option<String>,
 ) -> Result<(), String> {
+    // A named session has to be this phone's and running, whatever the key.
+    if let Some(sid) = session_id.as_deref() {
+        let state = app.state::<AppState>();
+        let sessions = state.sessions.lock().map_err(poison_error)?;
+        resolve_control_session_id(
+            sessions.values().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.serial.as_str(),
+                    s.mode.as_str(),
+                    s.window,
+                    s.started_at,
+                )
+            }),
+            &serial,
+            Some(sid),
+        )?;
+    }
     let mut resolved_session_id = session_id.clone();
     let args = if keycode == 26 && query_phone_wakefulness_asleep(&app, &serial).await {
         resolve_power_key_args(&serial, "mWakefulness=Asleep")
@@ -3492,11 +3518,29 @@ pub async fn send_keyevent(
                     resolved_session_id.as_deref(),
                     app.state::<AppState>().sessions.lock(),
                 ) {
+                    let virtual_sessions = sessions
+                        .values()
+                        .filter(|s| {
+                            s.serial == serial && s.mode != "camera" && args_is_flex(&s.args)
+                        })
+                        .count();
                     if let Some(s) = sessions.get_mut(sid) {
-                        s.display_lookup_done = true;
-                        if let Some((id, size)) = found {
-                            s.display_id = Some(id);
-                            s.virtual_size = Some(size);
+                        match found {
+                            // Whose display this is cannot be told: keep
+                            // nothing, so that it is asked for again.
+                            Some((id, _))
+                                if !crate::flex_orientation::owns_display_reading(
+                                    s.display_id,
+                                    id,
+                                    virtual_sessions,
+                                ) => {}
+                            _ => {
+                                s.display_lookup_done = true;
+                                if let Some((id, size)) = found {
+                                    s.display_id = Some(id);
+                                    s.virtual_size = Some(size);
+                                }
+                            }
                         }
                     }
                 }
@@ -4203,7 +4247,6 @@ other _weird._tcp 10.0.0.6:1234\n";
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
-            show_taskbar: true,
         }
     }
 
@@ -6396,7 +6439,6 @@ mod spec20_tests {
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
-            show_taskbar: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -6432,7 +6474,6 @@ mod spec20_tests {
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
             keep_flex_on: true,
-            show_taskbar: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));

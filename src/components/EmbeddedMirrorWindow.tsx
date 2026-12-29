@@ -22,15 +22,15 @@ import {
   flexCloseTask,
   flexGoHome,
   flexAllApps,
-  flexDisplayState,
   flexLoadSample,
   setFlexLoadPanelOpen,
+  setFlexLoadPanelSize,
   setFlexTaskbarHeight,
   focusEmbeddedMirror,
-  phoneListApps,
-  phoneAppIcon,
   startMirror,
 } from "@/lib/tauri";
+import { phoneListApps } from "@/services/phoneHubService";
+import { appIcons as iconLoader } from "./phone/useAppIcon";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
 import { FlexHomeNotice } from "./FlexHomeNotice";
 import { FlexTaskbar, FLEX_COMPACT_WIDTH, FLEX_TASKBAR_HEIGHT } from "./FlexTaskbar";
@@ -39,7 +39,7 @@ import {
   FlexLoadPanel,
   FLEX_LOAD_PANEL_WIDTH,
 } from "./FlexLoadPanel";
-import { createLoadPoller, nextLoadIntervalMs } from "@/lib/flexLoad";
+import { createLoadPoller } from "@/lib/flexLoad";
 import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
@@ -63,6 +63,9 @@ import type {
   SessionMode,
 } from "@/lib/types";
 
+/** How long a missing app icon waits before it is asked for again. */
+const ICON_RETRY_MS = 30_000;
+
 export function EmbeddedMirrorWindow({
   serial,
   initialMode = "display",
@@ -84,7 +87,7 @@ export function EmbeddedMirrorWindow({
   const [tasks, setTasks] = useState<FlexTask[]>([]);
   const [appLabels, setAppLabels] = useState<Record<string, string>>({});
   const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
-  const requestedIconsRef = useRef<Set<string>>(new Set());
+  const iconAskedAtRef = useRef(new Map<string, number>());
   const tasksInFlightRef = useRef<symbol | null>(null);
   const tasksEpochRef = useRef(0);
   const wakeLoadPollRef = useRef<(() => void) | null>(null);
@@ -175,26 +178,19 @@ export function EmbeddedMirrorWindow({
     };
   }, [isFlexWindow, serial]);
 
-  // Lazily fetch icons for packages shown on the Flex taskbar.
+  // Lazily fetch icons for packages shown on the Flex taskbar. Every read of the
+  // list comes through here, which is what asks again for a missing one.
   useEffect(() => {
-    if (!isFlexWindow || typeof phoneAppIcon !== "function") return;
-    let active = true;
-    for (const t of tasks) {
-      if (requestedIconsRef.current.has(t.package)) continue;
-      requestedIconsRef.current.add(t.package);
-      Promise.resolve(phoneAppIcon(serial, t.package))
-        .then((url) => {
-          if (!active) return;
-          setAppIcons((prev) => ({ ...prev, [t.package]: url ?? null }));
-        })
-        .catch(() => {
-          if (!active) return;
-          setAppIcons((prev) => ({ ...prev, [t.package]: null }));
-        });
+    if (!isFlexWindow) return;
+    for (const { package: pkg } of tasks) {
+      const asked = iconAskedAtRef.current.get(pkg);
+      if (asked !== undefined && Date.now() - asked < ICON_RETRY_MS) continue;
+      iconAskedAtRef.current.set(pkg, Date.now());
+      void iconLoader.load(serial, pkg).then((url) => {
+        if (!url) return;
+        setAppIcons((prev) => (prev[pkg] === url ? prev : { ...prev, [pkg]: url }));
+      });
     }
-    return () => {
-      active = false;
-    };
   }, [isFlexWindow, serial, tasks]);
 
   // Keep the backend informed of the taskbar height for orientation calculations.
@@ -240,16 +236,19 @@ export function EmbeddedMirrorWindow({
     wakeLoadPollRef.current?.();
   }, [win.label]);
 
+  const reportPanelSize = useCallback(
+    (widthPx: number, heightPx: number) => {
+      if (typeof setFlexLoadPanelSize !== "function") return;
+      void setFlexLoadPanelSize(win.label, widthPx, heightPx).catch(() => {});
+    },
+    [win.label],
+  );
+
   // One poller per session: opening or closing the panel keeps the last sample
   // and only changes the pacing timer so readings never overlap.
   useEffect(() => {
     setLoadSample(null);
-    if (
-      !showTaskbar ||
-      !session?.id ||
-      typeof flexLoadSample !== "function" ||
-      typeof flexDisplayState !== "function"
-    ) {
+    if (!showTaskbar || !session?.id || typeof flexLoadSample !== "function") {
       wakeLoadPollRef.current = null;
       return;
     }
@@ -261,9 +260,7 @@ export function EmbeddedMirrorWindow({
         panelOpen: loadPanelOpenRef.current,
         hidden: document.hidden,
         minimized: minimizedRef.current,
-        locked: false,
       }),
-      readState: () => flexDisplayState(sid),
       readLoad: (includeMemory) => flexLoadSample(sid, includeMemory),
       onSample: (sample) => {
         if (!active) return;
@@ -277,7 +274,7 @@ export function EmbeddedMirrorWindow({
       timer = setTimeout(() => {
         if (!active) return;
         void poller.tick(false).finally(schedule);
-      }, nextLoadIntervalMs(loadPanelOpenRef.current));
+      }, poller.delayMs());
     };
     wakeLoadPollRef.current = () => {
       if (!active) return;
@@ -318,6 +315,12 @@ export function EmbeddedMirrorWindow({
     void focusEmbeddedMirror().catch(() => {});
   }, []);
 
+  // A command that fails after its session is gone has nothing to say here.
+  const reportTaskbarError = useCallback((sessionId: string, err: unknown) => {
+    const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+    if (sessionId === currentId) setTaskbarError(String(err));
+  }, []);
+
   const handleTaskHome = useCallback(
     async (fromMouse: boolean) => {
       const sid = sessionRef.current?.id;
@@ -329,10 +332,10 @@ export function EmbeddedMirrorWindow({
         focusPictureIfMouse(fromMouse);
         await refreshTasks(sid, true);
       } catch (err) {
-        setTaskbarError(String(err));
+        reportTaskbarError(sid, err);
       }
     },
-    [refreshTasks, focusPictureIfMouse],
+    [refreshTasks, focusPictureIfMouse, reportTaskbarError],
   );
 
   const handleTaskAllApps = useCallback(
@@ -350,10 +353,10 @@ export function EmbeddedMirrorWindow({
         }
         await refreshTasks(sid, true);
       } catch (err) {
-        setTaskbarError(String(err));
+        reportTaskbarError(sid, err);
       }
     },
-    [serial, refreshTasks, focusPictureIfMouse],
+    [serial, refreshTasks, focusPictureIfMouse, reportTaskbarError],
   );
 
   const handleTaskSwitch = useCallback(
@@ -367,11 +370,11 @@ export function EmbeddedMirrorWindow({
         focusPictureIfMouse(fromMouse);
         await refreshTasks(sid, true);
       } catch (err) {
-        setTaskbarError(String(err));
+        reportTaskbarError(sid, err);
         await refreshTasks(sid, true);
       }
     },
-    [refreshTasks, focusPictureIfMouse],
+    [refreshTasks, focusPictureIfMouse, reportTaskbarError],
   );
 
   const handleTaskClose = useCallback(
@@ -388,11 +391,11 @@ export function EmbeddedMirrorWindow({
           setTasks(updated);
         }
       } catch (err) {
-        setTaskbarError(String(err));
+        reportTaskbarError(sid, err);
         await refreshTasks(sid, true);
       }
     },
-    [refreshTasks],
+    [refreshTasks, reportTaskbarError],
   );
 
   const useMirrorInstead = useCallback(() => {
@@ -854,6 +857,7 @@ export function EmbeddedMirrorWindow({
             narrow={narrowWindow}
             onClosePanel={closeLoadPanel}
             onCloseApp={(task) => void handleTaskClose(task)}
+            onSize={reportPanelSize}
           />
         )}
 

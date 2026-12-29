@@ -11,7 +11,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::flex_control::{
     verify_close_result, verify_close_target, verify_switch_target, AllAppsOutcome, FlexControl,
-    FlexDisplayState, FlexError, FlexFuture, FlexLoadSample, FlexTask, SessionTaskCache,
+    FlexError, FlexFuture, FlexLoadSample, FlexTask, SessionTaskCache,
 };
 use crate::flex_home::{
     adb_shell, adb_shell_status, display_lines, display_task_args, plan_home, run_am_start,
@@ -34,7 +34,6 @@ const ALL_APPS_POLL_STEP: Duration = Duration::from_millis(150);
 pub(crate) struct ParsedTask {
     pub task: u32,
     pub package: String,
-    pub component: String,
     pub front: bool,
     pub is_anyflex: bool,
     pub is_home: bool,
@@ -104,7 +103,8 @@ fn parse_activity_record(line: &str) -> Option<(String, String, Option<u32>, boo
         let clean = tok.trim_end_matches('}');
         if component.is_none() {
             if let Some((pkg, act)) = clean.split_once('/') {
-                if !pkg.is_empty() && !act.is_empty() && pkg.contains('.') {
+                // The name goes on to shell scripts and the page: valid ones only.
+                if !act.is_empty() && validate_app_package(pkg).is_ok() {
                     component = Some((pkg.to_string(), clean.to_string()));
                 }
             }
@@ -133,20 +133,18 @@ pub(crate) fn parse_android_uid_tag(tag: &str) -> Option<u32> {
     let user_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let user_id = user_digits.parse::<u32>().ok()?;
     let suffix = rest[user_digits.len()..].trim_start_matches('_');
-    if let Some(app_num) = suffix.strip_prefix('a') {
-        let app = app_num.parse::<u32>().ok()?;
-        return Some(user_id.saturating_mul(100_000).saturating_add(10_000 + app));
+    // Android prints appId 10000 + n as `a<n>` and isolated 99000 + n as `i<n>`.
+    let (base, number) = match (suffix.strip_prefix('a'), suffix.strip_prefix('i')) {
+        (Some(n), _) => (10_000u32, n),
+        (None, Some(n)) => (99_000u32, n),
+        (None, None) => return None,
+    };
+    let app_id = base.checked_add(number.parse::<u32>().ok()?)?;
+    // Past the user's range it would read as another user's shared system uid.
+    if app_id >= 100_000 {
+        return None;
     }
-    if let Some(iso_num) = suffix.strip_prefix('i') {
-        let iso = iso_num.parse::<u32>().ok()?;
-        let app_id = if iso >= 90_000 {
-            iso
-        } else {
-            99_000u32.saturating_add(iso)
-        };
-        return Some(user_id.saturating_mul(100_000).saturating_add(app_id));
-    }
-    None
+    user_id.checked_mul(100_000)?.checked_add(app_id)
 }
 
 fn parse_process_record(trimmed: &str) -> Option<(String, Option<u32>)> {
@@ -177,27 +175,27 @@ pub(crate) fn parse_display_tasks(dump: &str, display_id: u32) -> Option<Display
     let mut task_indents: Vec<usize> = Vec::new();
     let mut root_tasks: Vec<ParsedTask> = Vec::new();
     let mut current_root: Option<CurrentRoot> = None;
+    let mut roots_seen = 0usize;
 
     struct CurrentRoot {
         task: u32,
         is_home: bool,
+        is_top: bool,
         package: Option<String>,
-        component: Option<String>,
+        is_anyflex: bool,
         process_name: Option<String>,
         uid: Option<u32>,
     }
 
     let flush_root = |cur: &mut Option<CurrentRoot>, out: &mut Vec<ParsedTask>| {
         if let Some(root) = cur.take() {
-            if let (Some(package), Some(component)) = (root.package, root.component) {
-                let is_anyflex = component == COMPONENT;
-                let front = out.is_empty();
+            if let Some(package) = root.package {
                 out.push(ParsedTask {
                     task: root.task,
                     package,
-                    component,
-                    front,
-                    is_anyflex,
+                    // Only the top root task can be in front, listed or not.
+                    front: root.is_top,
+                    is_anyflex: root.is_anyflex,
                     is_home: root.is_home,
                     process_name: root.process_name,
                     uid: root.uid,
@@ -231,11 +229,13 @@ pub(crate) fn parse_display_tasks(dump: &str, display_id: u32) -> Option<Display
                 current_root = Some(CurrentRoot {
                     task: task_id,
                     is_home,
+                    is_top: roots_seen == 0,
                     package: None,
-                    component: None,
+                    is_anyflex: false,
                     process_name: None,
                     uid: None,
                 });
+                roots_seen += 1;
             }
             task_indents.push(indent);
             continue;
@@ -251,7 +251,7 @@ pub(crate) fn parse_display_tasks(dump: &str, display_id: u32) -> Option<Display
                             && root.package.is_none()
                         {
                             root.package = Some(pkg);
-                            root.component = Some(comp);
+                            root.is_anyflex = comp == COMPONENT;
                         }
                     }
                 } else if root.process_name.is_none() && trimmed.contains("ProcessRecord{") {
@@ -292,55 +292,54 @@ pub(crate) fn menu_key_args(serial: &str, display_id: u32) -> Vec<String> {
     crate::commands::keyevent_args(serial, KEYCODE_MENU, Some(display_id))
 }
 
-struct CachedDump {
-    fetched_at: Instant,
-    text: String,
+#[derive(Default)]
+struct CacheSlot {
+    /// A read that began at or before this saw the phone before a command.
+    invalidated_at: Option<Instant>,
+    /// When the read began, and what it got.
+    dump: Option<(Instant, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct ActivityDumpCache {
-    by_serial: Mutex<HashMap<String, CachedDump>>,
+    by_serial: Mutex<HashMap<String, CacheSlot>>,
 }
 
 impl ActivityDumpCache {
     pub fn get_fresh(&self, serial: &str, now: Instant, ttl: Duration) -> Option<String> {
         let map = self.by_serial.lock().ok()?;
-        let entry = map.get(serial)?;
-        if now.saturating_duration_since(entry.fetched_at) < ttl {
-            Some(entry.text.clone())
-        } else {
-            None
+        let (started, text) = map.get(serial)?.dump.as_ref()?;
+        (now.saturating_duration_since(*started) < ttl).then(|| text.clone())
+    }
+
+    /// Stores a read that began at `started`, unless it is older than what is known.
+    pub fn put(&self, serial: &str, started: Instant, text: String) {
+        if let Ok(mut map) = self.by_serial.lock() {
+            let slot = map.entry(serial.to_string()).or_default();
+            if slot.invalidated_at.is_some_and(|at| started <= at)
+                || slot
+                    .dump
+                    .as_ref()
+                    .is_some_and(|(other, _)| *other > started)
+            {
+                return;
+            }
+            slot.dump = Some((started, text));
         }
     }
 
-    pub fn put(&self, serial: &str, now: Instant, text: String) {
+    pub fn invalidate(&self, serial: &str, now: Instant) {
         if let Ok(mut map) = self.by_serial.lock() {
-            map.insert(
-                serial.to_string(),
-                CachedDump {
-                    fetched_at: now,
-                    text,
-                },
-            );
-        }
-    }
-
-    pub fn invalidate(&self, serial: &str) {
-        if let Ok(mut map) = self.by_serial.lock() {
-            map.remove(serial);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn clear(&self) {
-        if let Ok(mut map) = self.by_serial.lock() {
-            map.clear();
+            let slot = map.entry(serial.to_string()).or_default();
+            slot.invalidated_at = Some(now);
+            slot.dump = None;
         }
     }
 }
 
 /// Shared helper for synchronous callers (such as the orientation watch thread)
 /// that want to reuse the cached activity dump read.
+#[cfg(windows)]
 pub(crate) fn read_activity_dump_shared_blocking(
     app: &AppHandle,
     serial: &str,
@@ -351,7 +350,7 @@ pub(crate) fn read_activity_dump_shared_blocking(
 
 /// Drops any cached activity dump for `serial` after a command changes what is in front.
 pub(crate) fn invalidate_activity_dump(serial: &str) {
-    dump_cache().invalidate(serial);
+    dump_cache().invalidate(serial, Instant::now());
 }
 
 fn dump_cache() -> &'static ActivityDumpCache {
@@ -376,11 +375,12 @@ pub(crate) async fn read_activity_dump_shared(
             return Some(cached);
         }
     }
+    let started = Instant::now();
     let text = adb_shell(app, display_task_args(serial), DISPLAY_CHECK_LIMIT).await?;
     if text.trim().is_empty() {
         return None;
     }
-    dump_cache().put(serial, Instant::now(), text.clone());
+    dump_cache().put(serial, started, text.clone());
     Some(text)
 }
 
@@ -550,19 +550,20 @@ impl FlexControl for AdbFlexControl {
             let target = resolve_flex_session(&self.app, session_id)?;
             let last = task_cache().get(session_id).ok_or(FlexError::TaskGone)?;
             verify_switch_target(&last, task)?;
-            let (ok, out) = adb_shell_status(
+            let answer = adb_shell_status(
                 &self.app,
                 focus_task_args(&target.serial, task),
                 AM_START_LIMIT,
             )
-            .await
-            .ok_or(FlexError::Timeout)?;
+            .await;
+            // It may have run even without an answer.
+            invalidate_activity_dump(&target.serial);
+            let (ok, out) = answer.ok_or(FlexError::Timeout)?;
             if am_command_failed(ok, &out) {
                 return Err(FlexError::Unavailable(
                     "Could not switch to that app.".into(),
                 ));
             }
-            invalidate_activity_dump(&target.serial);
             Ok(())
         })
     }
@@ -578,10 +579,11 @@ impl FlexControl for AdbFlexControl {
                 task,
                 || fetch_tasks_for_session(&self.app, session_id, true),
                 |tid| async move {
-                    let (ok, out) =
+                    let answer =
                         adb_shell_status(&app, remove_task_args(&serial, tid), AM_START_LIMIT)
-                            .await
-                            .ok_or(FlexError::Timeout)?;
+                            .await;
+                    invalidate_activity_dump(&serial);
+                    let (ok, out) = answer.ok_or(FlexError::Timeout)?;
                     if am_command_failed(ok, &out) {
                         return Err(FlexError::CloseRefused);
                     }
@@ -589,26 +591,6 @@ impl FlexControl for AdbFlexControl {
                 },
             )
             .await
-        })
-    }
-
-    fn open_app<'a>(&'a self, session_id: &'a str, package: &'a str) -> FlexFuture<'a, ()> {
-        Box::pin(async move {
-            validate_app_package(package).map_err(|_| FlexError::InvalidPackage)?;
-            let target = resolve_flex_session(&self.app, session_id)?;
-            let res = crate::phone_hub::apps::open_app_on_flex_session(
-                &self.app,
-                session_id,
-                &target.serial,
-                target.display_id,
-                package,
-            )
-            .await
-            .map_err(FlexError::Unavailable);
-            if res.is_ok() {
-                invalidate_activity_dump(&target.serial);
-            }
-            res
         })
     }
 
@@ -633,9 +615,7 @@ impl FlexControl for AdbFlexControl {
             )
             .await
             .map_err(FlexError::Unavailable);
-            if res.is_ok() {
-                invalidate_activity_dump(&target.serial);
-            }
+            invalidate_activity_dump(&target.serial);
             res
         })
     }
@@ -673,13 +653,6 @@ impl FlexControl for AdbFlexControl {
         })
     }
 
-    fn state<'a>(&'a self, session_id: &'a str) -> FlexFuture<'a, FlexDisplayState> {
-        Box::pin(async move {
-            let target = resolve_flex_session(&self.app, session_id)?;
-            crate::flex_load::read_display_state(&self.app, &target.serial, target.display_id).await
-        })
-    }
-
     fn load<'a>(
         &'a self,
         session_id: &'a str,
@@ -700,6 +673,7 @@ impl FlexControl for AdbFlexControl {
 }
 
 /// Drops cached task lists and load baselines for sessions that are no longer running.
+#[cfg(windows)]
 pub fn retain_sessions(active_session_ids: &[String]) {
     task_cache().retain_sessions(active_session_ids);
     crate::flex_load::retain_sessions(active_session_ids);
@@ -750,38 +724,19 @@ pub async fn flex_all_apps(app: AppHandle, session_id: String) -> Result<AllApps
 }
 
 #[tauri::command]
-pub async fn flex_open_app(
-    app: AppHandle,
-    session_id: String,
-    package: String,
-) -> Result<(), String> {
-    AdbFlexControl::new(app)
-        .open_app(&session_id, &package)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn flex_display_state(
-    app: AppHandle,
-    session_id: String,
-) -> Result<FlexDisplayState, String> {
-    AdbFlexControl::new(app)
-        .state(&session_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub async fn flex_load_sample(
     app: AppHandle,
     session_id: String,
     include_memory: bool,
-) -> Result<FlexLoadSample, String> {
-    AdbFlexControl::new(app)
+) -> Result<Option<FlexLoadSample>, String> {
+    match AdbFlexControl::new(app)
         .load(&session_id, include_memory)
         .await
-        .map_err(|e| e.to_string())
+    {
+        // Locked, asleep or unknown: nothing was read, and that is no error.
+        Err(FlexError::Paused) => Ok(None),
+        other => other.map(Some).map_err(|e| e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -846,12 +801,32 @@ Display #12 (activities from top to bottom):
     * Hist  #0: ActivityRecord{3 u0 com.direct.app/.Main t45}
 ";
         let parsed = parse_display_tasks(dump, 12).unwrap();
+        // The top root task has no activity of its own, so nothing listed is in front.
         assert_eq!(
             parsed.taskbar_tasks(),
             vec![FlexTask {
                 task: 45,
                 package: "com.direct.app".into(),
-                front: true,
+                front: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_no_package_is_not_listed_and_promotes_nothing() {
+        let dump = "\
+Display #3 (activities from top to bottom):
+  * Task{a #9 type=standard}
+    * Hist  #0: ActivityRecord{1 u0 com.bad;rm.x/.Main t9}
+  * Task{b #8 type=standard}
+    * Hist  #0: ActivityRecord{2 u0 com.example.ok/.Main t8}
+";
+        assert_eq!(
+            parse_display_tasks(dump, 3).unwrap().taskbar_tasks(),
+            vec![FlexTask {
+                task: 8,
+                package: "com.example.ok".into(),
+                front: false,
             }]
         );
     }
@@ -1080,11 +1055,31 @@ Display #7 (activities from top to bottom):
             cache.get_fresh("SER2", t0 + Duration::from_millis(100), ACTIVITY_DUMP_TTL),
             None
         );
-        cache.invalidate("SER1");
+        cache.invalidate("SER1", t0 + Duration::from_millis(100));
         assert_eq!(
             cache.get_fresh("SER1", t0 + Duration::from_millis(100), ACTIVITY_DUMP_TTL),
             None
         );
+    }
+
+    #[test]
+    fn a_read_that_began_before_a_command_does_not_land() {
+        let cache = ActivityDumpCache::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        cache.invalidate("SER1", at(100));
+        // Began before the command, ended after it.
+        cache.put("SER1", at(0), "before".to_string());
+        assert_eq!(cache.get_fresh("SER1", at(150), ACTIVITY_DUMP_TTL), None);
+        cache.put("SER1", at(200), "after".to_string());
+        // A slower read that began earlier does not replace a newer one.
+        cache.put("SER1", at(150), "older".to_string());
+        assert_eq!(
+            cache.get_fresh("SER1", at(250), ACTIVITY_DUMP_TTL),
+            Some("after".to_string())
+        );
+        // Age counts from the start of the read.
+        assert_eq!(cache.get_fresh("SER1", at(1200), ACTIVITY_DUMP_TTL), None);
     }
 
     #[test]
@@ -1115,7 +1110,13 @@ Display #7 (activities from top to bottom):
         assert_eq!(parse_android_uid_tag("u0a332"), Some(10_332));
         assert_eq!(parse_android_uid_tag("u0_a332"), Some(10_332));
         assert_eq!(parse_android_uid_tag("u10a15"), Some(1_010_015));
-        assert_eq!(parse_android_uid_tag("u0_i9001"), Some(99_001));
+        assert_eq!(parse_android_uid_tag("u0_i1"), Some(99_001));
+        assert_eq!(parse_android_uid_tag("u0i999"), Some(99_999));
+        assert_eq!(parse_android_uid_tag("u10_i5"), Some(1_099_005));
+        // Outside the user's range: refused, never another user's system uid.
+        assert_eq!(parse_android_uid_tag("u0_i9001"), None);
+        assert_eq!(parse_android_uid_tag("u0a90000"), None);
+        assert_eq!(parse_android_uid_tag("u0_i4294967295"), None);
         assert_eq!(parse_android_uid_tag("1000"), Some(1_000));
         assert_eq!(parse_android_uid_tag("invalid"), None);
     }
