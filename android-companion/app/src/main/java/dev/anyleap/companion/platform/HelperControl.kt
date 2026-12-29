@@ -17,7 +17,9 @@ import dev.anyleap.companion.data.HelperSession
 import dev.anyleap.companion.data.HelperSetup
 import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HelperWord
+import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.OwnAdb
+import dev.anyleap.companion.data.ShellProof
 import dev.anyleap.companion.data.Wake
 import dev.anyleap.companion.data.adbPublicKeyOf
 import dev.anyleap.companion.data.isOwnWifi
@@ -25,10 +27,11 @@ import dev.anyleap.companion.data.networkId
 import dev.anyleap.companion.data.newAdbKey
 import dev.anyleap.companion.data.portInUse
 import dev.anyleap.companion.data.searchLoopback
-import dev.anyleap.companion.data.within
 import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlinx.coroutines.channels.Channel
 import uniffi.anyleap_proto.ShellCheck
 import uniffi.anyleap_proto.adbCertificate
@@ -39,9 +42,7 @@ import uniffi.anyleap_proto.adbStartHelper
 private const val TAG = "AnyLeapHelper"
 private const val SEARCH_MS = 4_000L
 private const val LOOK_MS = 100L
-private const val SEEN_MS = 900L
 private val SEARCH_PORTS = 30_000..65_535
-private const val CHECK_SETTING = "anyleap_shell_check"
 private const val SETTLE_MS = 1_500L
 /** Hidden from the SDK as a constant; the value of `Settings.Global.ADB_WIFI_ENABLED`. */
 const val WIFI_SETTING = "adb_wifi_enabled"
@@ -88,6 +89,18 @@ class HelperControl(private val context: Context) : HelperPhone {
     }
 
     fun refreshNotice() = notice.show(setup.state.value)
+
+    /** The helper answered at the last look: it can be asked for the screen. */
+    val ready: Boolean get() = setup.state.value == HelperState.Ready
+
+    /** The mirror server's packets on a connection that ends it when closed, or null. Blocks. */
+    fun openScreen(want: MirrorWant): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).mirror(want) }
+
+    /** After a stream that failed or ended by itself: the state follows. Returns at once. */
+    fun lookAgain() {
+        thread { setup.check() }
+    }
 
     /** **Start now** on the page: the user is looking, so Android may ask. Blocks. */
     fun startNow() {
@@ -160,10 +173,9 @@ class HelperControl(private val context: Context) : HelperPhone {
         adbPair(port.toUShort(), code, adbCertificate(key), key, adbPublicKeyOf(key))
     }
 
+    // The call that noted it has returned: the command waits for the provider.
     private val check = object : ShellCheck {
-        override fun seen(nonce: String) = within(SEEN_MS) {
-            Settings.Global.getString(context.contentResolver, CHECK_SETTING) == nonce
-        }
+        override fun seen(nonce: String) = ShellProof.shared.seen(nonce)
     }
 
     override fun start(port: Int, key: ByteArray, token: String, limitMs: Long): Int = own {

@@ -1,11 +1,12 @@
 //! The screen of a phone over the link (SPEC-43): one session per phone for the window that
 //! shows it. It asks the phone, passes the packets to the window, sends back what the
-//! window's decoder has taken, and asks again after a lost stream.
+//! window's decoder has taken, and asks again after a lost stream. A phone with a phone
+//! helper (SPEC-45) is asked for the screen through it, which needs no question of Android's.
 //!
 //! On the channel: JSON `{"state", "why"}` for what happens, raw `[pts_flags][Annex-B]` for a
 //! packet. Logs carry states only.
 use super::server::{LinkServer, VideoRefusal, VideoStream, RETRY_SECS};
-use anyleap_proto::video::{read_packet, Receipts, ScreenWant};
+use anyleap_proto::video::{read_packet, Receipts, ScreenWant, MIRROR_PROTO};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,10 +35,16 @@ const PATIENCE: Duration = Duration::from_secs(90);
 const STUCK: &str = "The window stopped taking pictures, so the phone no longer shows its screen.";
 const STOPPED: &str =
     "The screen is no longer shared. It was stopped on the phone, or the phone was locked.";
+const HELPER_STOPPED: &str =
+    "The screen is no longer shared. It was stopped on the phone, or the phone helper stopped.";
 const LOST: &str = "The connection to the phone was lost. Check that it is on the same Wi-Fi as this PC, then ask again.";
 
-fn refusal_text(why: VideoRefusal) -> &'static str {
+/// `helper`: the phone was asked through its helper, where Android asks nothing.
+fn refusal_text(why: VideoRefusal, helper: bool) -> &'static str {
     match why {
+        VideoRefusal::Declined if helper => "It was declined on the phone. To see the screen, ask again and tap Show screen on the phone.",
+        VideoRefusal::NobodyTapped if helper => "Nobody answered on the phone in time. Ask again, then tap the notification on the phone.",
+        VideoRefusal::NoHelper => "The phone helper is not running. Open AnyLeap Companion on the phone, then ask again.",
         VideoRefusal::TooOld => "Update the Companion on the phone to see its screen.",
         VideoRefusal::Offline => "The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.",
         VideoRefusal::Declined => "It was declined on the phone. To see the screen, ask again, tap Show screen on the phone and agree to Android's question.",
@@ -91,18 +98,24 @@ pub(crate) async fn play<R: AsyncRead + Unpin>(
 }
 
 /// The states of one window's session, from the question to its final end. `open` asks the
-/// phone, told whether the PC asks again by itself; `play` runs the stream it gave.
-pub(crate) async fn session<S, O, OF, P, PF>(sink: &Sink, mut open: O, mut play: P)
-where
+/// phone, told whether the PC asks again by itself; `play` runs the stream it gave. `helper`
+/// is set by `open` when the phone is asked through its helper.
+pub(crate) async fn session<S, O, OF, P, PF>(
+    sink: &Sink,
+    helper: &AtomicBool,
+    mut open: O,
+    mut play: P,
+) where
     O: FnMut(bool) -> OF,
     OF: Future<Output = Result<S, VideoRefusal>>,
     P: FnMut(S) -> PF,
     PF: Future<Output = Played>,
 {
+    let refused = |why| refusal_text(why, helper.load(Ordering::Acquire));
     tell(sink, "asking", None);
     let mut stream = match open(false).await {
         Ok(stream) => stream,
-        Err(why) => return tell(sink, "ended", Some(refusal_text(why))),
+        Err(why) => return tell(sink, "ended", Some(refused(why))),
     };
     // Since the first loss that no stream has made good: the deadline and the waits left.
     let mut retry = None;
@@ -110,7 +123,12 @@ where
         tell(sink, "live", None);
         let started = Instant::now();
         let Played::Lost { pictures } = play(stream).await else {
-            return tell(sink, "ended", Some(STOPPED));
+            let text = if helper.load(Ordering::Acquire) {
+                HELPER_STOPPED
+            } else {
+                STOPPED
+            };
+            return tell(sink, "ended", Some(text));
         };
         tell(sink, "lost", None);
         if pictures || started.elapsed() >= GIVE_UP {
@@ -129,15 +147,42 @@ where
             sleep(at - Instant::now()).await;
             match timeout_at(*deadline, open(true)).await {
                 Ok(Ok(stream)) => break stream,
-                Ok(Err(VideoRefusal::Offline)) => {}
+                // A helper that is away for a moment is waited for like the link.
+                Ok(Err(VideoRefusal::Offline | VideoRefusal::NoHelper)) => {}
                 // Given up here or by `open`: the link is what failed.
                 Err(_) | Ok(Err(VideoRefusal::NobodyTapped)) => {
                     return tell(sink, "ended", Some(LOST))
                 }
-                Ok(Err(why)) => return tell(sink, "ended", Some(refusal_text(why))),
+                Ok(Err(why)) => return tell(sink, "ended", Some(refused(why))),
             }
         };
     }
+}
+
+/// Asks for the screen: through the helper for a phone that knows that way, and Android's
+/// way at once for one that has no helper for it. A retry takes the way of the request it
+/// repeats. The window is told which question waits on the phone.
+async fn open_way(
+    server: &LinkServer,
+    device_id: &str,
+    retry: bool,
+    helper: &AtomicBool,
+    sink: &Sink,
+) -> Result<VideoStream, VideoRefusal> {
+    if !retry && server.speaks(device_id, MIRROR_PROTO).is_ok() {
+        helper.store(true, Ordering::Release);
+        tell(sink, "asking", Some("helper"));
+    }
+    if helper.load(Ordering::Acquire) {
+        match server.open_mirror(device_id, WANT, retry).await {
+            Err(VideoRefusal::NoHelper) if !retry => {
+                helper.store(false, Ordering::Release);
+                tell(sink, "asking", None);
+            }
+            other => return other,
+        }
+    }
+    server.open_screen(device_id, WANT, retry).await
 }
 
 /// The receipts of the running stream, for the window's `screen_taken`.
@@ -283,12 +328,14 @@ async fn run(
     }
     // The phone has a session for this PC that only `ScreenEnd` or its own wait ends.
     let held = AtomicBool::new(false);
+    let helper = AtomicBool::new(false);
     let tell_phone = {
         let open = |retry: bool| {
             let (lookup, device_id, held) = (&lookup, &device_id, &held);
+            let (helper, sink) = (&helper, &sink);
             async move {
                 let server = lookup().ok_or(VideoRefusal::Offline)?;
-                let stream = server.open_screen(device_id, WANT, retry).await?;
+                let stream = open_way(&server, device_id, retry, helper, sink).await?;
                 held.store(true, Ordering::Release);
                 Ok(stream)
             }
@@ -308,7 +355,7 @@ async fn run(
             }
             played
         };
-        let session = session(&sink, open, play_stream);
+        let session = session(&sink, &helper, open, play_stream);
         tokio::pin!(session);
         tokio::select! {
             _ = &mut session => false,

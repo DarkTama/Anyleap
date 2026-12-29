@@ -181,7 +181,7 @@ Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLE
 
 **Known limits:**
 - Another app on the phone can occupy the helper's sign-in places. **Turn off** then says it failed.
-- The check before the token is sent proves that the other side can write global settings, not that it is `shell`. An app that the user gave that right by hand could pose as `adbd`. It gains nothing today; before step 4 sends pictures or input through the helper, the check must prove more.
+- Closed in step 4: the check before the token is sent proved only that the other side could write global settings, which an app can be granted. It is now a `content call`, over the same connection that starts the helper, to a provider of the Companion that counts it only from the user id of `shell`, which Android tells and no app can imitate. Not tried on a device.
 - A helper whose start was not confirmed, or whose Companion was ended during the start, has a token nobody stored. **Turn off** cannot reach it; it ends after an hour, or when the next helper starts. §4.3 says that **Turn off** also ends older helpers: it does not yet.
 - The helper ends after an hour unused and with a restart, and only it can take the right to write secure settings back. The right then stays until the user sets up again and taps **Turn off**, or takes it back from a computer. The page says so.
 - A helper of an earlier set-up that died leaves how Wireless Debugging was before the first set-up as the state **Turn off** restores.
@@ -215,3 +215,19 @@ Settled while building:
 - **Turn off** plans for 25 s. A helper that accepts a connection and then says nothing can add up to 13 s for its answer.
 - **Start now** tapped while a return is already running does nothing further.
 
+### Step 4: the phone's picture through the helper
+
+Built behind the same flag: a paired PC that debugging does not reach sees the whole screen in the window of SPEC-43, through the mirror server the helper runs (protocol 14). The plan is `docs/superpowers/plans/2026-12-29-spec45-step4-picture.md`. Picture only; input and the permission per PC are step 5, so each session is still asked for on the phone, naming the PC, but without Android's second question.
+
+Settled while building:
+- The screen stays on, dimmed, while pictures go to a window, as in SPEC-43. It is released when the session ends, when the link breaks (at once, not after the minute's wait) and when the window takes nothing. A screen switched off by hand is not woken; the session stays.
+- The helper's session has no foreground service of its own: the link service holds the process. Its notification comes back when it is swiped away.
+- A helper or server that ends is a clean end on the PC and refuses nothing. A retry that finds no session on the phone is answered as failed: a retry never puts a new question.
+- A PC that holds a session with Android's consent keeps that way; a PC that asks Android's way ends its own session through the helper first.
+
+**Not tried:** any emulator or phone, and no Kotlin or Rust of this step has been compiled or run where it was written. In particular not: the `content call` proof, that the server loads from a file only its owner reads, its name in the process list, the key frame it sends after a reset on a still screen, the screen staying on without a foreground service of the session, and the download of the server file in a build without it.
+
+**Known limits:**
+- The server takes the first connections to its socket without asking who connects. The name is random and an app cannot list the sockets on the Android versions the helper needs; if another app got there first, the helper's own connection fails and nothing is shown.
+- The helper is taken as ready from its last look (at the start, on the page, every 15 minutes). One that died since fails that request; the next one takes Android's way.
+- A second user or a work profile of the phone is not covered.

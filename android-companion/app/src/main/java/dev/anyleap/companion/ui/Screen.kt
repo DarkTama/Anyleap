@@ -1,6 +1,6 @@
 package dev.anyleap.companion.ui
 
-enum class Screen { Onboarding, Home, Pair, Paired, Pc, Apps, Photos, AnyFlex, Money, MoneySources, Settings, Helper }
+enum class Screen { Onboarding, Home, Pair, Paired, Pc, Apps, Photos, AnyFlex, Money, MoneySources, Settings, Helper, Licences }
 
 /**
  * With no PC there is nothing to show on the PCs tab, so pairing takes its place. This changes the

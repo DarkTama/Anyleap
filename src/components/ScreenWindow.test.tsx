@@ -130,6 +130,16 @@ describe("screen window", () => {
     expect(button("Ask again")).toBeUndefined();
   });
 
+  it("names no question of Android's when the phone is asked through its helper", async () => {
+    await render();
+    await state("asking", "helper");
+    expect(text()).toContain("Waiting for Test Phone. Tap the notification on the phone.");
+    expect(text()).not.toContain("Android");
+    // The phone had no helper after all: the question is back.
+    await state("asking");
+    expect(text()).toContain("then agree to Android's question.");
+  });
+
   it("is view only once live, and says when no new picture comes", async () => {
     await render();
     await state("live");

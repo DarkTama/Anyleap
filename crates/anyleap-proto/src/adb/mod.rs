@@ -45,8 +45,8 @@ impl std::fmt::Display for AdbError {
 
 impl std::error::Error for AdbError {}
 
-/// Implemented by the Companion: true when the global setting it reads holds `nonce`, which
-/// only a process with `shell` rights can have written.
+/// Implemented by the Companion: true when its own provider was just called with `nonce` by a
+/// process with `shell`'s user id.
 ///
 /// `seen` must return promptly: the time limits do not cover it.
 #[cfg_attr(feature = "ffi", uniffi::export(callback_interface))]

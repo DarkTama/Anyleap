@@ -135,14 +135,4 @@ class HelperPortsTest {
             assertNull(searchLoopback(range) { false })
         }
     }
-
-    @Test
-    fun a_slow_read_of_the_setting_counts_as_not_seen() {
-        assertTrue(within(1_000) { true })
-        assertFalse(within(1_000) { false })
-        val before = System.nanoTime()
-        assertFalse(within(200) { Thread.sleep(5_000); true })
-        assertTrue(System.nanoTime() - before < 1_000_000_000L)
-        assertFalse(within(1_000) { error("provider gone") })
-    }
 }

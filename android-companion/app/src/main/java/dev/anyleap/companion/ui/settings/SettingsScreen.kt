@@ -68,6 +68,7 @@ fun SettingsScreen(
     onOpenAnyFlex: () -> Unit,
     onOpenSources: () -> Unit,
     onOpenHelper: () -> Unit,
+    onOpenLicences: () -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -114,6 +115,9 @@ fun SettingsScreen(
             // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
             if (hasPcs && Build.VERSION.SDK_INT >= 33) {
                 item(key = "tile") { ClipboardTileCard() }
+            }
+            if (BuildConfig.HELPER) {
+                item(key = "licences") { NavRow("Licences", "Software the phone helper brings with it", onOpenLicences) }
             }
         }
     }

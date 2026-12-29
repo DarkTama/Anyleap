@@ -6,8 +6,9 @@ use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
 use anyleap_proto::framing::write_frame;
 use anyleap_proto::transfer::{FromPc, TransferAnswer};
-use anyleap_proto::video::{serve_video, SCREEN_PROTO};
+use anyleap_proto::video::{serve_video, MirrorCodec, MIRROR_PROTO, SCREEN_PROTO};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::InvokeResponseBody;
@@ -81,7 +82,8 @@ async fn run(tries: &[Try]) -> (Vec<Out>, Vec<u64>, u64) {
             }
         }
     };
-    session(&sink, open, |played| async move { played }).await;
+    let helper = AtomicBool::new(false);
+    session(&sink, &helper, open, |played| async move { played }).await;
     let at = at.into_inner().unwrap();
     (drain(&mut rx), at, start.elapsed().as_secs())
 }
@@ -427,7 +429,7 @@ async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
     let screens = Screens::default();
     let (mut rx, send, recv) = started(&screens, &rig, &phone).await;
     let (mut pipe, body) = tokio::io::duplex(64 * 1024);
-    let serving = tokio::spawn(serve_video(send, recv, body, "video/h264"));
+    let serving = tokio::spawn(serve_video(send, recv, body, "video/h264", || ()));
     assert_eq!(next(&mut rx).await, state("live"));
     let start = Instant::now();
     record(&mut pipe, start, 0..25).await;
@@ -462,6 +464,151 @@ async fn only_the_requests_the_pc_makes_again_by_itself_are_marked_as_retries() 
             }
         }
     };
-    session(&sink, open, |played| async move { played }).await;
+    let helper = AtomicBool::new(false);
+    session(&sink, &helper, open, |played| async move { played }).await;
     assert_eq!(marked.into_inner().unwrap(), [false, true, true, true]);
+}
+
+// Through the phone helper (SPEC-45).
+
+fn mirror(retry: bool) -> FromPc {
+    FromPc::Mirror {
+        want: WANT,
+        codec: MirrorCodec::H264,
+        retry,
+    }
+}
+
+fn waiting_for_the_helper() -> Out {
+    Out::State("asking".into(), Some("helper".into()))
+}
+
+/// Answers the request the phone holds.
+async fn answer(send: &mut quinn::SendStream, why: TransferAnswer) {
+    write_frame(send, &why).await.unwrap();
+    let _ = send.finish();
+}
+
+/// A session with a phone that has a helper, up to the request it was asked with.
+async fn asked_with_a_helper(
+    screens: &Screens,
+    rig: &Rig,
+    phone: &Phone,
+) -> (
+    mpsc::UnboundedReceiver<Out>,
+    quinn::SendStream,
+    quinn::RecvStream,
+) {
+    let (sink, mut rx) = sink();
+    screens.start(&phone.device_id, lookup(rig), sink);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(next(&mut rx).await, waiting_for_the_helper());
+    let (head, send, recv) = asked(phone).await;
+    assert_eq!(head, mirror(false));
+    (rx, send, recv)
+}
+
+#[tokio::test]
+async fn a_phone_without_a_helper_is_asked_androids_way_at_once() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    answer(&mut send, TransferAnswer::Gone).await;
+    // The window names Android's question again.
+    assert_eq!(next(&mut rx).await, state("asking"));
+    let (head, mut send, _r) = asked(&phone).await;
+    assert_eq!(
+        head,
+        FromPc::Screen {
+            want: WANT,
+            retry: false
+        }
+    );
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("It was declined on the phone. To see the screen, ask again, tap Show screen on the phone and agree to Android's question.")
+    );
+}
+
+#[tokio::test]
+async fn a_no_through_the_helper_names_no_question_of_androids() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("It was declined on the phone. To see the screen, ask again and tap Show screen on the phone.")
+    );
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn a_phone_from_before_the_helper_is_asked_androids_way_only() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO - 1).await;
+    let screens = Screens::default();
+    let (mut rx, _send, _recv) = started(&screens, &rig, &phone).await;
+    assert!(drain(&mut rx).is_empty());
+    let got = rig.server.open_mirror(&phone.device_id, WANT, false).await;
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
+    nothing_more(&phone).await;
+}
+
+/// A lost stream of the helper's way is asked for the same way.
+#[tokio::test]
+async fn a_retry_stays_with_the_helper() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.reset(quinn::VarInt::from_u32(1)).unwrap();
+    assert_eq!(next(&mut rx).await, state("lost"));
+    assert_eq!(asked(&phone).await.0, mirror(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_helper_that_is_away_on_a_retry_is_waited_for() {
+    let away = Try::No(VideoRefusal::NoHelper);
+    let (told, at, _) = run(&[LOSS, away, Try::Yes(Played::Clean)]).await;
+    assert_eq!(at, [0, 2, 7]);
+    assert_eq!(told.last(), Some(&ended(STOPPED)));
+}
+
+#[tokio::test]
+async fn a_window_that_hangs_ends_the_helpers_session_too() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::with_patience(Duration::from_millis(500));
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.write_all(&packet(true, 7, b"key")).await.unwrap();
+    assert_eq!(next(&mut rx).await, on_channel(true, 7, b"key"));
+    let Out::State(name, Some(_)) = next(&mut rx).await else {
+        panic!("no reason")
+    };
+    assert_eq!(name, "ended");
+    assert_eq!(asked(&phone).await.0, FromPc::ScreenEnd {});
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_end_through_the_helper_says_so() {
+    let (sink, mut rx) = sink();
+    let helper = AtomicBool::new(true);
+    let open = |_| async { Ok::<_, VideoRefusal>(()) };
+    session(&sink, &helper, open, |()| async { Played::Clean }).await;
+    assert_eq!(
+        drain(&mut rx),
+        [
+            state("asking"),
+            state("live"),
+            ended("The screen is no longer shared. It was stopped on the phone, or the phone helper stopped.")
+        ]
+    );
 }

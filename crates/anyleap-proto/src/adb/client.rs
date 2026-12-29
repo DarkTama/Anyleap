@@ -27,8 +27,8 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_APK: usize = 512;
 
 const HELPER_CLASS: &str = "dev.anyleap.companion.shell.Helper";
-const CHECK_SETTING: &str = "anyleap_shell_check";
-const CLEANUP: Duration = Duration::from_secs(2);
+/// The Companion's provider that notes who called it (SPEC-45 §4.3).
+const PROOF_URI: &str = "content://dev.anyleap.companion.shellcheck";
 
 struct Message {
     command: u32,
@@ -159,24 +159,23 @@ impl Adb {
         Ok(())
     }
 
-    /// Only a process with `shell` rights can write a global setting that the app then reads.
+    /// The command calls the Companion's own provider with a fresh number. Android tells that
+    /// provider the caller's user id, and it notes the number only when that is `shell`'s: no
+    /// app can imitate it, whatever it was granted. The check holds for this connection only.
     fn shell_check(&mut self, check: &dyn ShellCheck) -> Result<(), AdbError> {
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| AdbError::Io)?;
         let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let written = self.command(&format!("settings put global {CHECK_SETTING} {nonce}"));
-        // A panic of the Companion's callback counts as not seen, and the setting still goes.
-        let seen = written.is_ok()
-            && catch_unwind(AssertUnwindSafe(|| check.seen(nonce))).unwrap_or(false);
-        self.tls.sock.at_least(CLEANUP);
-        let removed = self.command(&format!("settings delete global {CHECK_SETTING}"));
-        written?;
-        if !seen {
-            return Err(AdbError::NotShell);
+        self.command(&format!(
+            "content call --uri {PROOF_URI} --method seen --arg {nonce}"
+        ))?;
+        // A panic of the Companion's callback counts as not seen.
+        match catch_unwind(AssertUnwindSafe(|| check.seen(nonce))) {
+            Ok(true) => Ok(()),
+            _ => Err(AdbError::NotShell),
         }
-        removed
     }
 }
 
@@ -307,15 +306,38 @@ mod tests {
         assert_eq!(run(port, &Check(seen.clone()), LIMIT), Ok(40123));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.input, format!("{}\n", token()).into_bytes());
-        assert_eq!(seen.setting, None);
-        assert!(seen.services[0].starts_with("exec:settings put global anyleap_shell_check "));
+        assert!(is_check(&seen.services[0]), "{}", seen.services[0]);
         assert_eq!(
             seen.services[1..],
-            [
-                "exec:settings delete global anyleap_shell_check",
-                "exec:exec 3<&0; (program <&3 3<&- 2>/dev/null &); sleep 20",
-            ]
+            ["exec:exec 3<&0; (program <&3 3<&- 2>/dev/null &); sleep 20"]
         );
+    }
+
+    fn is_check(service: &str) -> bool {
+        service
+            .strip_prefix(
+                "exec:content call --uri content://dev.anyleap.companion.shellcheck \
+                 --method seen --arg ",
+            )
+            .is_some_and(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    #[test]
+    fn every_connection_needs_its_own_shell_check_before_the_token() {
+        let (port, seen) = adbd(Adbd {
+            paired: true,
+            helper: Some("ready 40123\n"),
+        });
+        assert_eq!(run(port, &Check(seen.clone()), LIMIT), Ok(40123));
+        // The check that passed a moment ago counts for nothing here.
+        assert_eq!(run(port, &NotSeen, LIMIT), Err(AdbError::NotShell));
+        let seen = seen.lock().unwrap();
+        // Check and start on the first connection, only a check on the second.
+        assert_eq!(seen.connections, [1, 1, 2]);
+        assert!(is_check(&seen.services[0]) && is_check(&seen.services[2]));
+        assert_ne!(seen.services[0], seen.services[2], "the same number twice");
+        assert_eq!(seen.input, format!("{}\n", token()).into_bytes());
+        assert_eq!(seen.input_connection, Some(1));
     }
 
     #[test]
@@ -350,14 +372,9 @@ mod tests {
             Ok(())
         );
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.setting, None);
         assert!(seen.input.is_empty());
-        assert_eq!(seen.services.len(), 2, "something was started");
-        assert!(seen.services[0].starts_with("exec:settings put global anyleap_shell_check "));
-        assert_eq!(
-            seen.services[1],
-            "exec:settings delete global anyleap_shell_check"
-        );
+        assert_eq!(seen.services.len(), 1, "something was started");
+        assert!(is_check(&seen.services[0]));
     }
 
     #[test]
@@ -369,7 +386,7 @@ mod tests {
         let (cert, key) = client_identity();
         let check = Box::new(Check(seen.clone()));
         assert_eq!(adb_refresh_key(port, cert, key, check), Ok(()));
-        assert_eq!(seen.lock().unwrap().services.len(), 2);
+        assert_eq!(seen.lock().unwrap().services.len(), 1);
     }
 
     #[test]
@@ -438,7 +455,7 @@ mod tests {
     struct Broken;
     impl ShellCheck for Broken {
         fn seen(&self, _: String) -> bool {
-            panic!("the setting could not be read")
+            panic!("the record could not be read")
         }
     }
 
@@ -452,8 +469,7 @@ mod tests {
             assert_eq!(run(port, check, LIMIT), Err(AdbError::NotShell));
             let seen = seen.lock().unwrap();
             assert!(seen.input.is_empty());
-            assert_eq!(seen.setting, None, "the check's setting is left behind");
-            assert_eq!(seen.services.len(), 2);
+            assert_eq!(seen.services.len(), 1);
         }
     }
 

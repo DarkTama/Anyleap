@@ -106,7 +106,9 @@ class CompanionApp : Application() {
 
     /** The one screen session of this process. */
     val screen: ScreenControl by lazy {
-        ScreenControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
+        ScreenControl(this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name }) {
+            if (BuildConfig.HELPER) helper else null
+        }
     }
 
     /** The one PC sound playback session of this process (SPEC-48). */
@@ -199,6 +201,7 @@ class CompanionApp : Application() {
         runCatching { CameraNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelAsk() }
         runCatching { SoundNotices(this).cancelAsk() }
+        runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.

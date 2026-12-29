@@ -78,6 +78,10 @@ class PcRequests(
             sound().asked(pcId, request, what.retry)
             return
         }
+        if (what is FromPc.Mirror) {
+            screen().askedMirror(pcId, request, what.want, what.retry)
+            return
+        }
         if (what is FromPc.File) fileRequests += request
         // Lazy: the job is stored before it runs, so a quick one removes itself after, not before.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -125,7 +129,7 @@ class PcRequests(
             Reply.Not(TransferAnswer.Saved)
         }
         // Handed over in [handle].
-        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound -> Reply.Not(TransferAnswer.Failed)
+        is FromPc.Camera, is FromPc.Screen, is FromPc.PcSound, is FromPc.Mirror -> Reply.Not(TransferAnswer.Failed)
     }
 
     private fun icon(pkg: String, maxPx: UInt): Reply {
@@ -163,6 +167,10 @@ class PcRequests(
         fileRequests.remove(request)
         scope.launch { port.confirmFile(request, downloads.finish(request.toLong(), complete)) }
     }
+
+    fun videoBehind(request: ULong) = screen().behind(request)
+
+    fun videoLost(request: ULong) = screen().lost(request)
 
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {

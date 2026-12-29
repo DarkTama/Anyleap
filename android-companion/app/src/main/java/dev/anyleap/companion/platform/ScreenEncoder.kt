@@ -42,7 +42,7 @@ class ScreenEncoder(
     context: Context,
     private val projection: MediaProjection,
     private val handler: Handler,
-    private val on: (SessionEvent<ScreenWant>) -> Unit,
+    private val on: (SessionEvent<Nothing>) -> Unit,
     /** Android ended the projection: a lock, its own Stop, another app sharing. */
     private val stopped: (ScreenEncoder) -> Unit,
 ) {

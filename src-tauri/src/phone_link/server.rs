@@ -17,7 +17,8 @@ use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use anyleap_proto::video::{
-    cap_cameras, CameraWant, CameraWire, ScreenWant, CAMERA_PROTO, SCREEN_PROTO,
+    cap_cameras, CameraWant, CameraWire, MirrorCodec, ScreenWant, CAMERA_PROTO, MIRROR_PROTO,
+    SCREEN_PROTO,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -184,6 +185,8 @@ pub enum VideoRefusal {
     Declined,
     NobodyTapped,
     Busy,
+    /// Only for the screen: the phone has no helper that could show it (SPEC-45).
+    NoHelper,
     Failed,
 }
 
@@ -196,7 +199,7 @@ impl VideoRefusal {
             Self::Declined => "The camera was declined on the phone. Press Start Camera again and tap Start camera on the phone.",
             Self::NobodyTapped => "Nobody tapped Start camera on the phone in time. Press Start Camera to ask again.",
             Self::Busy => "Another computer or app is using the phone's camera. Stop it there, then press Start Camera.",
-            Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
+            Self::NoHelper | Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
         }
     }
 }
@@ -376,6 +379,23 @@ impl LinkServer {
             .await
     }
 
+    /// The screen through the phone helper (SPEC-45): no question of Android's. `NoHelper`
+    /// means the phone has none for this and takes `open_screen`.
+    pub async fn open_mirror(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let head = FromPc::Mirror {
+            want,
+            codec: MirrorCodec::H264,
+            retry,
+        };
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
+            .await
+    }
+
     async fn open_video(
         &self,
         device_id: &str,
@@ -402,6 +422,9 @@ impl LinkServer {
             }),
             Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
+            Some(TransferAnswer::Gone) if matches!(head, FromPc::Mirror { .. }) => {
+                Err(VideoRefusal::NoHelper)
+            }
             None if !self.is_live(device_id) => Err(VideoRefusal::Offline),
             _ => Err(VideoRefusal::Failed),
         }
@@ -496,7 +519,7 @@ impl LinkServer {
         }
     }
 
-    fn speaks(&self, device_id: &str, since: u32) -> Result<(), VideoRefusal> {
+    pub(crate) fn speaks(&self, device_id: &str, since: u32) -> Result<(), VideoRefusal> {
         match self.peer_proto(device_id) {
             None => Err(VideoRefusal::Offline),
             Some(proto) if proto < since => Err(VideoRefusal::TooOld),

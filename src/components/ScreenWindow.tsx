@@ -134,7 +134,9 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const message = !canShow
     ? "This PC cannot show the video."
     : state === "asking"
-      ? `Waiting for ${name}. Tap the notification on the phone, then agree to Android's question.`
+      ? why === "helper"
+        ? `Waiting for ${name}. Tap the notification on the phone.`
+        : `Waiting for ${name}. Tap the notification on the phone, then agree to Android's question.`
       : state === "lost"
         ? "The connection was lost. Trying again…"
         : state === "ended"

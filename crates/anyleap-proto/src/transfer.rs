@@ -12,7 +12,7 @@
 //! Logs carry counts, sizes and result codes only: never names or text.
 
 use crate::framing::{read_frame_capped, write_frame};
-use crate::video::{CameraWant, ScreenWant};
+use crate::video::{CameraWant, MirrorCodec, ScreenWant};
 use quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -116,6 +116,15 @@ pub enum FromPc {
         retry: bool,
     },
     PcSoundEnd {},
+    /// The screen through the phone helper (protocol `MIRROR_PROTO`, SPEC-45): answered like
+    /// `Screen`, or `Gone` by a phone that has no helper for it. `ScreenEnd` ends it too.
+    Mirror {
+        want: ScreenWant,
+        codec: MirrorCodec,
+        /// As on `Camera`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
 }
 
 /// The answer frame: after a push it ends the transfer; before bytes it announces them.
@@ -1447,6 +1456,27 @@ pub(crate) mod tests {
         assert_eq!(read, want);
     }
 
+    #[test]
+    fn a_mirror_head_names_the_codec_by_a_fixed_word() {
+        let head = FromPc::Mirror {
+            want: crate::video::ScreenWant {
+                max_side: 1600,
+                fps: 60,
+                bit_rate: 8_000_000,
+            },
+            codec: MirrorCodec::H264,
+            retry: false,
+        };
+        let text = serde_json::to_string(&head).unwrap();
+        assert_eq!(
+            text,
+            r#"{"kind":"mirror","want":{"max_side":1600,"fps":60,"bit_rate":8000000},"codec":"h264"}"#
+        );
+        assert_eq!(serde_json::from_str::<FromPc>(&text).unwrap(), head);
+        let other = text.replace("h264", "h264 --x");
+        assert!(serde_json::from_str::<FromPc>(&other).is_err());
+    }
+
     #[tokio::test]
     async fn an_older_phone_refuses_the_camera_heads_and_stays_connected() {
         let p = pair().await;
@@ -1471,6 +1501,15 @@ pub(crate) mod tests {
                 retry: true,
             },
             FromPc::PcSoundEnd {},
+            FromPc::Mirror {
+                want: crate::video::ScreenWant {
+                    max_side: 1600,
+                    fps: 60,
+                    bit_rate: 8_000_000,
+                },
+                codec: MirrorCodec::H264,
+                retry: false,
+            },
         ] {
             let (mut send, mut recv) = p.client.open_bi().await.unwrap();
             write_frame(&mut send, &head).await.unwrap();

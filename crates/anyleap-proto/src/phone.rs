@@ -8,7 +8,7 @@ use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 13;
+pub const PHONE_PROTO_VERSION: u32 = 14;
 /// The first version that is told what the phone sends (`DataRules`).
 pub const DATA_RULES_PROTO: u32 = 8;
 /// The first version that takes a PC's older Money rows (`AddMoney`).
@@ -790,10 +790,11 @@ mod tests {
         assert_eq!(
             (
                 PHONE_PROTO_VERSION,
+                crate::video::MIRROR_PROTO,
                 crate::audio::PC_SOUND_PROTO,
                 MANUAL_MONEY_PROTO
             ),
-            (13, 13, 10)
+            (14, 14, 13, 10)
         );
     }
 
