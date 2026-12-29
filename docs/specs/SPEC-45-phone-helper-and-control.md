@@ -287,7 +287,6 @@ Settled while building:
 **Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: the forms of the phone's dumps on this way, `am task focus` and `am stack remove` from the helper, the menu key in AnyFlex, reading `/proc` of other apps from the helper, how long a load with memory takes, and the window growing for the panel.
 
 **Known limits:**
-- No taskbar and no load panel in full screen, as the window has no other bars there.
 - Show taskbar is read when the Flex is asked for; changed later, it counts at the next one.
 - A load with memory asks for one app after the other; with many processes the last figures are unknown.
 

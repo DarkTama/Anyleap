@@ -2,6 +2,7 @@
  * the Flex window with the picture, the buttons that work this way, the taskbar and the Phone
  * load panel (SPEC-47), full screen and the resize of the display with the window. */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
 import { FlexLoadMeterButton, FlexLoadPanel } from "@/components/FlexLoadPanel";
@@ -219,7 +220,8 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
       .catch(() => DEFAULT_MODE_DEFAULTS);
     if (mine !== session.current) return;
     settings.current = resolveLaunchSettings("flex", defaults);
-    setTaskbarOn(defaults.flex.showTaskbar ?? true);
+    // Laid out at once: the picture's place is measured below.
+    flushSync(() => setTaskbarOn(defaults.flex.showTaskbar ?? true));
     if (first.current) {
       first.current = false;
       const fixed = fixedSize(settings.current.flexDisplaySize);
@@ -355,7 +357,8 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
   // Only a Flex that takes input has the window to itself, as Right Ctrl + F needs that:
   // at every other state the bar is back, and its Maximize leaves full screen.
   const bare = fullscreen && control;
-  const panel = taskbarOn && !bare && taskbar.panelOpen;
+  // The taskbar and its panel stay in full screen, as in the window over `adb`.
+  const panel = taskbarOn && taskbar.panelOpen;
   // A narrow window has the load panel under the picture, as over `adb`.
   const below = panel && taskbar.narrow;
   const maximize = () =>
@@ -493,7 +496,6 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
         )}
       </div>
       {taskbarOn &&
-        !bare &&
         (control ? (
           <FlexTaskbar
             tasks={taskbar.tasks}

@@ -409,6 +409,14 @@ describe("Flex window without adb (SPEC-45 §8)", () => {
     expect(sent("flex_close_task")).toEqual([{ sessionId, task: 7 }]);
   });
 
+  it("keeps the taskbar in full screen, as the window over adb does", async () => {
+    await render();
+    await live();
+    await shortcut("KeyF");
+    expect(win.fullscreen).toBe(true);
+    expect(bar()).toBeTruthy();
+  });
+
   it("has no taskbar and reads nothing when Show taskbar is off", async () => {
     settings = { showTaskbar: false };
     await render();
