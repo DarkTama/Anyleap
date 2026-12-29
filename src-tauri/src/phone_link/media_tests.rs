@@ -217,6 +217,8 @@ async fn serve_one(conn: quinn::Connection, stand: Arc<Stand>, (send, mut recv):
         | FromPc::PcSoundEnd {}
         | FromPc::PhoneSound { .. }
         | FromPc::PhoneSoundEnd {}
+        | FromPc::PhoneMic { .. }
+        | FromPc::PhoneMicEnd {}
         | FromPc::Flex { .. }
         | FromPc::FlexDo { .. }
         | FromPc::FlexEnd { .. } => {}

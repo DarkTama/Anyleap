@@ -1,11 +1,15 @@
 package dev.anyleap.companion.data
 
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertIs
-import kotlin.test.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 import uniffi.anyleap_proto.TransferAnswer
+
+private inline fun <reified T> assertIs(value: Any?): T {
+    assertTrue("Expected ${T::class.simpleName}, got $value", value is T)
+    return value as T
+}
 
 class MicRulesTest {
     private class Rig {
