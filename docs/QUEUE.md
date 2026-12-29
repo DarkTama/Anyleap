@@ -47,11 +47,11 @@ spec drafted → spec approved → implementation (Orca worker) → verified (te
 | 19 | v2: phone helper, and mirror with control without a PC's `adb` | `docs/specs/SPEC-45-phone-helper-and-control.md`, ADR-0016 | steps 2 and 3 built | The first experiment on a real phone passed (SPEC-45 §3.1), the proof on an emulator and the real phone (§3.2). §8 step 2 (pairing, helper, Turn off, page) is built behind the flag and passed on an emulator, not on a real phone (SPEC-45 "Found while building"). §8 step 3 (the helper returns by itself) is built too and was not tried on an emulator or a phone (SPEC-45 "Found while building"). Next: those runs, then §8 step 4. |
 | 19a | v2: the phone's sound without `adb`, also for Show screen | no spec | queued | On the helper of 19. |
 | 19b | v2: Flex without `adb` | no spec | queued | On the helper of 19. |
-| 19e | AnyFlex, a launcher of our own for the Flex display | `docs/specs/SPEC-46-anyflex-launcher.md` | implemented | Launcher on the phone and the PC side built; not yet in a release. Open: the test block on a real phone. Works with `adb`, so it does not wait for 19. |
-| 19f | v2: Flex taskbar, phone load, and whether a phone supports Flex | `docs/specs/SPEC-47-flex-taskbar-and-support.md` | §4 implemented, rest spec draft | Support state (§4) built, not in a release, not tried on a real phone. Taskbar and load: look approved; next the proof in SPEC-47 §5 on a real phone. |
-| 19c | v2: PC sound to the phone | no spec | queued | Needs no helper. |
+| 19e | AnyFlex, a launcher of our own for the Flex display | `docs/specs/SPEC-46-anyflex-launcher.md` | implemented | Launcher on the phone, the PC side and its own wallpaper (§8) built; not yet in a release. Open: the test block on a real phone. Works with `adb`, so it does not wait for 19. |
+| 19f | v2: Flex taskbar, phone load, and whether a phone supports Flex | `docs/specs/SPEC-47-flex-taskbar-and-support.md` | implemented | Not in a release. Works over `adb`; moves to the helper with 19b. Open on a real phone: All apps, Android 10 to 15, what reading the load costs, the panel with a portrait-only app. |
+| 19c | v2: PC sound to the phone | `docs/specs/SPEC-48-pc-sound-on-the-phone.md` | implemented | Not in a release. Open: the check with Windows and a real phone (start, call, sleep, headphones). |
 | 19d | v2: phone and Linked PC as entries of their own in Windows' output devices | no spec | queued | After 19c. |
-| 19g | v2: camera over the Companion, the missing parts: the 0.6x ultrawide, 60 fps, the phone's microphone | no spec; extends SPEC-42 | queued | Decided 2026-12-28. First a try on a real phone: 0.6x by zoom ratio, 60 fps as high-speed capture. |
+| 19g | v2: camera over the Companion, the missing parts: the 0.6x ultrawide, 60 fps, the phone's microphone | SPEC-42 | first half built | 0.6x and 60 fps built, not tried on a real phone. The microphone comes next. |
 | 20 | v2: the Devices page by what works now | `docs/specs/SPEC-44-devices-page-by-path.md` | implemented | Not in a release. Open: the walk with the real phone (checklist section O). |
 
 ## Out of scope (requires an Android companion app)
