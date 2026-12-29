@@ -941,11 +941,11 @@ async fn active_windows_track_open_helper_mirror_and_flex_until_stopped() {
     let screens = Screens::default();
     assert_eq!(screens.active_windows(), ActiveWindows::default());
 
-    let (sink, _rx) = sink();
+    let (mirror_sink, _rx) = sink();
     screens.start_mirror(
         &phone.device_id,
         lookup(&rig),
-        sink,
+        mirror_sink,
         false,
         MirrorRequest::default(),
     );
@@ -957,11 +957,11 @@ async fn active_windows_track_open_helper_mirror_and_flex_until_stopped() {
         }
     );
 
-    let (sink, _rx) = sink();
+    let (flex_sink, _rx2) = sink();
     screens.start_flex(
         &phone.device_id,
         lookup(&rig),
-        sink,
+        flex_sink,
         FlexState::new(9, flex_want()),
     );
     assert_eq!(
