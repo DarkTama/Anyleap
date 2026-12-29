@@ -363,6 +363,8 @@ async fn run(
             }
         };
         let play_stream = |stream: VideoStream| async {
+            // Whole: a field that is copied would only be borrowed.
+            let stream = stream;
             let VideoStream {
                 send,
                 recv,

@@ -258,6 +258,7 @@ describe("which way Mirror goes (SPEC-45 §8)", () => {
     expect(ids(offers({ device, saved: savedPhone }))).toEqual([
       "mirror:start",
       "camera:start",
+      "pcSound:start",
       "flex:connect",
       "hifi:connect",
     ]);

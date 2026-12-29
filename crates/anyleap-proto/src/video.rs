@@ -401,7 +401,7 @@ fn answer_mime(said: &str) -> String {
         .strip_prefix("video/h264;fps=")
         .and_then(|rate| rate.parse::<u32>().ok())
         .is_some_and(|rate| (1..60).contains(&rate));
-    if lowered { said } else { "video/h264" }.into()
+    if lowered { said } else { VIDEO_MIME }.into()
 }
 
 /// Phone side: answers `FromPc::Camera`, `Screen` or `Mirror` with the packets of `body` until it
