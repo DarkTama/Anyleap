@@ -1,5 +1,5 @@
 use super::*;
-use crate::transfer::tests::pair;
+use crate::transfer::tests::{pair, Pair};
 use crate::transfer::{read_answer, TransferAnswer};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -514,6 +514,21 @@ impl TestSoundListener {
     }
 }
 
+/// A stream whose request was sent and read: the other side sees no stream
+/// before its first bytes.
+async fn sound_streams(
+    p: &Pair,
+) -> (
+    (quinn::SendStream, quinn::RecvStream),
+    (quinn::SendStream, quinn::RecvStream),
+) {
+    let mut pc = p.client.open_bi().await.unwrap();
+    pc.0.write_all(b"head").await.unwrap();
+    let mut phone = p.server.accept_bi().await.unwrap();
+    phone.1.read_exact(&mut [0u8; 4]).await.unwrap();
+    (pc, phone)
+}
+
 struct ListenerHandle(Arc<TestSoundListener>);
 
 impl SoundListener for ListenerHandle {
@@ -529,8 +544,7 @@ async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
     let listener = TestSoundListener::new();
     let player = PcSoundPlayer::new(Box::new(ListenerHandle(Arc::clone(&listener))));
 
-    let (pc_send, mut pc_recv) = p.a.open_bi().await.unwrap();
-    let (phone_send, phone_recv) = p.b.accept_bi().await.unwrap();
+    let ((pc_send, mut pc_recv), (phone_send, phone_recv)) = sound_streams(&p).await;
 
     let server_task = tokio::spawn(serve_sound(phone_send, phone_recv, Arc::clone(&player)));
     assert_eq!(
@@ -571,8 +585,7 @@ async fn phone_stop_closes_stream_cleanly_while_silent() {
     let listener = TestSoundListener::new();
     let player = PcSoundPlayer::new(Box::new(ListenerHandle(Arc::clone(&listener))));
 
-    let (_pc_send, mut pc_recv) = p.a.open_bi().await.unwrap();
-    let (phone_send, phone_recv) = p.b.accept_bi().await.unwrap();
+    let ((_pc_send, mut pc_recv), (phone_send, phone_recv)) = sound_streams(&p).await;
 
     let server_task = tokio::spawn(serve_sound(phone_send, phone_recv, Arc::clone(&player)));
     assert!(matches!(

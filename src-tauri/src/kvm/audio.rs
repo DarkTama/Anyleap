@@ -192,15 +192,11 @@ impl SpeakerMuteState {
         self.pending_restore
             .retain(|ep_id| match ops.is_muted(ep_id) {
                 Some(false) => false,
-                Some(true) => {
-                    if ops.set_muted(ep_id, false) {
-                        restored = true;
-                        false
-                    } else {
-                        true
-                    }
+                Some(true) if ops.set_muted(ep_id, false) => {
+                    restored = true;
+                    false
                 }
-                None => true,
+                _ => true,
             });
         restored
     }
@@ -272,16 +268,15 @@ impl SpeakerMuteState {
             pending_restore: self.pending_restore.clone(),
             holders: vec![holder],
         };
-        if should_mute {
-            if write_mute_marker_to(marker_path, &marker).is_err()
-                || !ops.set_muted(&endpoint_id, true)
-            {
-                marker.we_applied_mute = false;
-                self.unsupported = true;
-                self.active = Some(marker);
-                self.persist_marker(marker_path);
-                return LINKED_MUTE_UNSUPPORTED;
-            }
+        if should_mute
+            && (write_mute_marker_to(marker_path, &marker).is_err()
+                || !ops.set_muted(&endpoint_id, true))
+        {
+            marker.we_applied_mute = false;
+            self.unsupported = true;
+            self.active = Some(marker);
+            self.persist_marker(marker_path);
+            return LINKED_MUTE_UNSUPPORTED;
         }
         self.active = Some(marker);
         self.persist_marker(marker_path);

@@ -9,7 +9,6 @@ use super::linking::SERIAL_PREFIX;
 use super::server::{LinkServer, SoundRefusal, SoundStream, RETRY_SECS};
 use crate::kvm::audio::{
     run_pc_sound_capture, CaptureSource, SoundCaptureEvent, LINKED_MUTE_MUTED, LINKED_MUTE_UNMUTED,
-    LINKED_MUTE_UNSUPPORTED,
 };
 use anyleap_proto::audio::{send_sound, SoundQueue};
 use serde::Serialize;
@@ -20,13 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::AsyncReadExt;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{sleep, timeout_at, Instant};
 
 pub const PC_SOUND_STATE_EVENT: &str = "pc-sound-state";
 /// No retry starts or waits past 55 s after the drop (phone keeps the session for 60 s).
 const GIVE_UP: Duration = Duration::from_secs(55);
+/// How often a running stream notes the time, to notice that the PC slept.
+const AWAKE_NOTE: Duration = Duration::from_secs(5);
 
 const STOPPED_ON_PHONE: &str = "Stopped on the phone.";
 const LOST: &str = "The connection to the phone was lost. Check that it is on the same Wi-Fi as this PC, then start again.";
@@ -207,11 +207,34 @@ pub(crate) async fn session_with_wall<S, O, OF, P, PF, W>(
     loop {
         sink("live", None);
         let started = Instant::now();
-        match play(stream).await {
+        // Clock time jumps over a sleep: a gap between two notes is one.
+        let mut noted = wall_now();
+        let slept =
+            |noted: SystemTime| wall_now().duration_since(noted).unwrap_or_default() >= GIVE_UP;
+        let played = {
+            let playing = play(stream);
+            tokio::pin!(playing);
+            loop {
+                tokio::select! {
+                    biased;
+                    played = &mut playing => break played,
+                    _ = sleep(AWAKE_NOTE) => {
+                        if slept(noted) {
+                            break Played::Lost { had_audio: true };
+                        }
+                        noted = wall_now();
+                    }
+                }
+            }
+        };
+        match played {
             Played::Clean => return sink("ended", Some(STOPPED_ON_PHONE)),
             Played::Failed(msg) => return sink("ended", Some(&msg)),
             Played::Lost { had_audio } => {
                 sink("lost", None);
+                if slept(noted) {
+                    return sink("ended", Some(LOST));
+                }
                 if had_audio || started.elapsed() >= GIVE_UP {
                     retry = None;
                 }
