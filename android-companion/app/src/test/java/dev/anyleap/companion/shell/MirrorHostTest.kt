@@ -3,12 +3,15 @@ package dev.anyleap.companion.shell
 import dev.anyleap.companion.data.HelperSession
 import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.KEY_LINE
+import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.SERVER_PROCESS
 import dev.anyleap.companion.data.toHex
 import dev.anyleap.companion.data.writeLine
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -78,7 +81,10 @@ private class FakePhone : MirrorPlatform {
     override fun connect(name: String): MirrorLink? {
         if (!listening) return null
         val socket = Socket("127.0.0.1", listener.localPort)
-        return MirrorLink(socket.getInputStream(), socket.getOutputStream(), { socket.soTimeout = it }) { socket.close() }
+        val halfClose = { socket.shutdownOutput() }
+        return MirrorLink(socket.getInputStream(), socket.getOutputStream(), { socket.soTimeout = it }, halfClose) {
+            socket.close()
+        }
     }
 
     fun accept(): Socket = listener.accept().apply { soTimeout = 3000 }
@@ -131,19 +137,59 @@ class MirrorHostTest {
 
     private fun Thread.done() = assertFalse(apply { join(3000) }.isAlive)
 
+    /** The codec, the size of the pictures, and one picture, as the server sends them. */
+    private val stream = ByteArrayOutputStream().also {
+        DataOutputStream(it).apply {
+            writeBytes("h264")
+            writeInt(Int.MIN_VALUE)
+            writeInt(720)
+            writeInt(1600)
+            writeLong(5)
+            writeInt(3)
+            write(byteArrayOf(1, 2, 3))
+        }
+    }.toByteArray()
+
     @Test
-    fun what_the_server_sends_in_pieces_reaches_the_app_unchanged_and_its_file_is_gone() {
+    fun what_the_server_sends_in_pieces_reaches_the_app_without_codec_and_size_and_its_file_is_gone() {
         val host = host()
         val (app, video, _) = started(host)
         assertEquals(emptyList<String>(), files())
-        for (b in byteArrayOf(1, 2, 3)) {
+        for (b in stream) {
             video.getOutputStream().write(b.toInt())
             video.getOutputStream().flush()
         }
-        val got = ByteArray(3)
-        var n = 0
-        while (n < 3) n += app.getInputStream().read(got, n, 3 - n)
-        assertArrayEquals(byteArrayOf(1, 2, 3), got)
+        // The picture's header and bytes, and nothing of what came before them.
+        val got = ByteArray(15)
+        DataInputStream(app.getInputStream()).readFully(got)
+        assertArrayEquals(stream.copyOfRange(stream.size - 15, stream.size), got)
+        app.close()
+    }
+
+    @Test
+    fun a_click_reaches_the_server_and_is_lifted_when_the_app_goes() {
+        val (app, video, control) = started(host())
+        video.getOutputStream().write(stream)
+        // Its picture is here, so its size is known.
+        DataInputStream(app.getInputStream()).readFully(ByteArray(15))
+        app.writeLine("T 0 d 10 20 720 1600 1000")
+        val server = DataInputStream(control.getInputStream())
+        fun touch() = ByteArray(32).also { server.readFully(it) }.let { it[0].toInt() to it[1].toInt() }
+        assertEquals(2 to 0, touch())
+        app.close()
+        // Cancelled and lifted, then the end of what the helper says.
+        assertEquals(2 to 3, touch())
+        assertEquals(2 to 1, touch())
+        assertEquals(-1, server.read())
+        assertTrue(phone.process!!.ended())
+    }
+
+    @Test
+    fun a_line_that_is_too_long_is_left_out_whole() {
+        val (app, _, control) = started(host())
+        app.writeLine("P r" + " ".repeat(MAX_INPUT_LINE))
+        app.writeLine("P n")
+        assertEquals(5, control.getInputStream().read())
         app.close()
     }
 

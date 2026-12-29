@@ -92,14 +92,18 @@ class ScreenNotices(private val context: Context) {
 
     fun cancelAsk() = manager.cancel(ASK_ID)
 
+    /** False: the notice of a session, and so its Stop, would not be seen. */
+    fun canShow(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+        manager.getNotificationChannel(USE_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+
     /** While a session through the helper runs or waits. Android 14 lets it be swiped away. */
-    fun mirror(name: String, waiting: Boolean) {
+    fun mirror(name: String, waiting: Boolean, control: Boolean) {
         val swiped = PendingIntent.getBroadcast(
             context, 0, Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_SWIPED),
             PendingIntent.FLAG_IMMUTABLE,
         )
         try {
-            NotificationManagerCompat.from(context).notify(MIRROR_ID, inUse(name, waiting, swiped))
+            NotificationManagerCompat.from(context).notify(MIRROR_ID, inUse(name, waiting, swiped, control))
         } catch (e: SecurityException) {
             Log.i(SCREEN_TAG, "notice not shown")
         }
@@ -108,9 +112,9 @@ class ScreenNotices(private val context: Context) {
     fun cancelMirror() = manager.cancel(MIRROR_ID)
 
     /** While a session runs or waits. */
-    fun inUse(name: String, waiting: Boolean, swiped: PendingIntent? = null): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
+    fun inUse(name: String, waiting: Boolean, swiped: PendingIntent? = null, control: Boolean = false): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
         .setSmallIcon(R.drawable.ic_pc)
-        .setContentTitle(if (waiting) "Waiting for $name" else "Screen seen by $name")
+        .setContentTitle(if (waiting) "Waiting for $name" else if (control) "Controlled by $name" else "Screen seen by $name")
         // While the screen is shared Android 15 and newer hides the text and buttons of private
         // notices, also of the bundle it puts this one into: Stop has to stay in reach.
         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

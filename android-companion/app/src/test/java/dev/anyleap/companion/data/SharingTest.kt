@@ -21,8 +21,9 @@ class SharingTest {
 
     @Test
     fun a_known_pc_paired_again_is_asked_again_with_its_earlier_choices() {
-        val known = paired.copy(sendNotifications = false, sendMoney = true, sendPhotos = true, mayManage = true)
-        val pc = freshPairing(paired, known)
+        val known = paired.copy(sendNotifications = false, sendMoney = true, sendPhotos = true, mayManage = true, mayControl = true)
+        val pc = freshPairing(paired.copy(mayControl = true), known)
+        assertEquals(false, pc.mayControl)
         assertEquals(nothing, pc.sent())
         assertEquals(false, pc.chosen)
         // May manage is never pre-set.

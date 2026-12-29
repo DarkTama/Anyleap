@@ -171,6 +171,13 @@ pub enum PhoneMsg {
     /// Phone -> PC (v8): what this PC is sent. After `Welcome` and after each change, before
     /// the data it allows.
     DataRules(DataRulesWire),
+    /// Phone -> PC (v14): whether this PC may control the phone, and whether the phone helper
+    /// runs (SPEC-45 §4.5). Only from a Companion that has the helper. It is for what the PC
+    /// shows; the phone decides again for every session and every input.
+    Control {
+        allowed: bool,
+        helper: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]

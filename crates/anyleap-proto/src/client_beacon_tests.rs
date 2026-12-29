@@ -49,6 +49,7 @@ impl LinkListener for Watch {
     fn on_request_gone(&self, _: u64) {}
     fn on_video_behind(&self, _: u64) {}
     fn on_video_lost(&self, _: u64) {}
+    fn on_screen_input(&self, _: u64, _: crate::video::ScreenInput) {}
 }
 
 fn free_port() -> u16 {

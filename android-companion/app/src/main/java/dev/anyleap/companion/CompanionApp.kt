@@ -6,6 +6,7 @@ import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.FavouriteStore
 import dev.anyleap.companion.data.FlexNote
 import dev.anyleap.companion.data.ForwardingStore
+import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.MoneyPrefs
@@ -70,7 +71,10 @@ class CompanionApp : Application() {
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
-        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore) {
+        Link(
+            this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers },
+            lazy { pcRequests }, lazy { mediaAccess }, historyStore, controlOff = { screen.controlOff(it) },
+        ) {
             camera.on(SessionEvent.Ended(it))
             screen.on(SessionEvent.Ended(it))
         }
@@ -83,7 +87,10 @@ class CompanionApp : Application() {
 
     /** The one screen session of this process. */
     val screen: ScreenControl by lazy {
-        ScreenControl(this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name }) {
+        ScreenControl(
+            this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+        ) {
             if (BuildConfig.HELPER) helper else null
         }
     }
@@ -168,6 +175,12 @@ class CompanionApp : Application() {
         runCatching { ScreenNotices(this).cancelAsk() }
         runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)
+        if (BuildConfig.HELPER) {
+            scope.launch {
+                helper.setup.state.map { it == HelperState.Ready }.distinctUntilChanged()
+                    .collect { link.setHelperReady(it) }
+            }
+        }
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.
         scope.launch {

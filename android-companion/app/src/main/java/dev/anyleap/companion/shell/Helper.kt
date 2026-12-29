@@ -313,7 +313,8 @@ private class DeviceMirror(private val apk: File) : MirrorPlatform {
             socket.close()
             throw IOException("not the server")
         }
-        return MirrorLink(socket.inputStream, socket.outputStream, { socket.soTimeout = it }) {
+        val halfClose = { socket.shutdownOutput() }
+        return MirrorLink(socket.inputStream, socket.outputStream, { socket.soTimeout = it }, halfClose) {
             // Closing alone does not end a read that waits.
             runCatching { socket.shutdownInput() }
             runCatching { socket.shutdownOutput() }

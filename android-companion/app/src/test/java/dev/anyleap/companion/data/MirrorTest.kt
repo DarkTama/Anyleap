@@ -82,7 +82,7 @@ class MirrorWordsTest {
     @Test fun theServerGetsFixedWordsAndNumbers() {
         val command = serverCommand(want, "5.0.1", 0x1a)
         assertEquals(listOf("app_process", "/", "--nice-name=anyleap_mirror", SERVER_CLASS, "5.0.1", "scid=0000001a"), command.take(6))
-        for (word in listOf("max_size=1600", "max_fps=60", "video_bit_rate=8000000", "audio=false", "power_on=false", "clipboard_autosync=false", "cleanup=false")) {
+        for (word in listOf("max_size=1600", "max_fps=60", "video_bit_rate=8000000", "audio=false", "power_on=false", "clipboard_autosync=false", "cleanup=false", "send_stream_meta=true")) {
             assertTrue(word, word in command)
         }
     }
@@ -256,6 +256,17 @@ class MirrorFeedTest {
         assertEquals(-1, helper.getInputStream().read())
         // Its own close is no end of the other side.
         assertNull(ends.poll(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun linesReachTheHelperInTheOrderTheyWereSent() {
+        val (app, helper) = connection()
+        val feed = feed { app }
+        feed.start()
+        assertTrue(opened.await(3, TimeUnit.SECONDS))
+        listOf("P n", "H", "L").forEach(feed::send)
+        val from = helper.getInputStream()
+        assertEquals(listOf("P n", "H", "L"), List(3) { from.line() })
+        feed.close()
     }
 
     @Test fun anAbsurdSizeEndsItAndReleasesTheScreen() {

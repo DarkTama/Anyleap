@@ -18,7 +18,7 @@ sealed interface SessionState<out W> {
 }
 
 sealed interface SessionEvent<out W> {
-    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean, val retry: Boolean = false) : SessionEvent<W>
+    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean, val retry: Boolean = false, val allowed: Boolean = false) : SessionEvent<W>
     data class Tapped(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Declined(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Gone(val request: ULong) : SessionEvent<Nothing>
@@ -111,6 +111,8 @@ class Session<W>(private val now: () -> Long) {
                 state = SessionState.Idle
                 return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
             }
+            // Allowed beforehand: nothing is asked, the notice of the session tells.
+            if (e.allowed) return listOf(open(e.pcId, e.request, e.want))
             state = SessionState.Asking(e.pcId, e.request, e.token, e.want)
             return listOf(SessionEffect.Notify(e.pcId, e.token))
         }
@@ -119,7 +121,7 @@ class Session<W>(private val now: () -> Long) {
             is SessionState.Asking<W> -> if (s.pcId != e.pcId) busy else {
                 listOf(SessionEffect.Answer(s.request, TransferAnswer.Failed)) + ask().let {
                     // A question that can no longer be shown is taken down.
-                    if (e.canAsk) it else listOf(SessionEffect.CancelAsk) + it
+                    if (e.canAsk && !e.allowed) it else listOf(SessionEffect.CancelAsk) + it
                 }
             }
             is SessionState.Running -> if (s.pcId != e.pcId) busy else {

@@ -115,6 +115,14 @@ fun SharingSwitches(
 fun ManageSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
     SwitchRow("May manage settings", "Lets this PC change AnyLeap settings on this phone.", on, "$pcName may manage settings", onChange)
 
+/** Only in a build with the phone helper. */
+@Composable
+fun ControlSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May control this phone",
+    "Lets this PC see and use the screen through the phone helper without asking here each time. A notification shows it and has Stop.",
+    on, "$pcName may control this phone", onChange,
+)
+
 /** A card that opens another page. */
 @Composable
 fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
