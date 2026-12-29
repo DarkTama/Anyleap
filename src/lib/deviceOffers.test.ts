@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { deviceOffers, mirrorWay, NOTE_ALLOW, NOTE_HELPER, runningOn, type PhoneEntry } from "./deviceOffers";
+import {
+  deviceOffers,
+  flexWay,
+  mirrorWay,
+  NOTE_ALLOW,
+  NOTE_FLEX_ALLOW,
+  NOTE_FLEX_HELPER,
+  NOTE_HELPER,
+  runningOn,
+  type PhoneEntry,
+} from "./deviceOffers";
 import type { CompanionInfo, DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
 const companion: CompanionInfo = {
@@ -267,5 +277,57 @@ describe("which way Mirror goes (SPEC-45 §8)", () => {
   it("says on Show screen what is missing", () => {
     const o = offers({ device: link({ control: { allowed: false, helper: true } }) });
     expect(o.ready.find((c) => c.id === "screen")).toEqual({ id: "screen", state: "start", note: NOTE_ALLOW });
+  });
+});
+
+describe("which way Flex goes (SPEC-45 §8)", () => {
+  const can = { allowed: true, helper: true, flex: true };
+  const way = (patch: Partial<CompanionInfo>, adb = false) => flexWay(adb, { ...companion, ...patch });
+
+  it("adb when it reaches the phone, whatever the phone allows", () => {
+    expect(way({ control: can }, true)).toEqual({ via: "adb" });
+  });
+  it("nothing without a link, or while the link question is open", () => {
+    expect(flexWay(false, undefined)).toEqual({ via: "none" });
+    expect(way({ connected: false, control: can })).toEqual({ via: "none" });
+    expect(way({ linkQuestion: { hwSerial: "HW1", model: "Model A" }, control: can })).toEqual({ via: "none" });
+  });
+  it("nothing for a Companion that says nothing of Flex", () => {
+    expect(way({})).toEqual({ via: "none" });
+    expect(way({ control: null })).toEqual({ via: "none" });
+    expect(way({ control: { allowed: true, helper: true } })).toEqual({ via: "none" });
+    expect(way({ control: { ...can, flex: false } })).toEqual({ via: "none" });
+  });
+  it("the helper when the phone allows it and it runs", () => {
+    expect(way({ control: can })).toEqual({ via: "helper" });
+  });
+  it.each([
+    [{ allowed: false }, NOTE_FLEX_ALLOW],
+    [{ helper: false }, NOTE_FLEX_HELPER],
+    [{ allowed: false, helper: false }, `${NOTE_FLEX_HELPER} ${NOTE_FLEX_ALLOW}`],
+  ])("names what is missing: %o", (patch, note) => {
+    expect(way({ control: { ...can, ...patch } })).toEqual({ via: "missing", note });
+  });
+
+  it("offers Flex over the link", () => {
+    const o = offers({ device: link({ control: can }), saved: savedPhone });
+    expect(o.ready.find((c) => c.id === "flex")).toEqual({ id: "flex", state: "start", link: true });
+    expect(ids(o)).toEqual(["mirror:start", "flex:start", "camera:start", "pcSound:start", "hifi:connect"]);
+  });
+
+  it("shows a Flex card that says what is missing, after what can start", () => {
+    const o = offers({ device: link({ control: { ...can, allowed: false } }) });
+    expect(o.ready.find((c) => c.id === "flex")).toEqual({ id: "flex", state: "missing", note: NOTE_FLEX_ALLOW });
+    expect(o.ready[o.ready.length - 1].id).toBe("flex");
+  });
+
+  it("keeps what is missing on the card that connects adb first", () => {
+    const o = offers({ device: link({ control: { ...can, helper: false } }), saved: savedPhone });
+    expect(o.ready.find((c) => c.id === "flex")).toEqual({ id: "flex", state: "connect", note: NOTE_FLEX_HELPER });
+  });
+
+  it("keeps a running Flex's card", () => {
+    const o = offers({ device: link({ control: { ...can, allowed: false } }), running: ["flex"] });
+    expect(o.ready.find((c) => c.id === "flex")?.state).toBe("running");
   });
 });

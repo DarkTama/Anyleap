@@ -4,11 +4,17 @@
 //! helper (SPEC-45) is asked for the screen through it, which needs no question of Android's.
 //! If the phone lets this PC control it, the window's input goes back on the same stream.
 //!
+//! A Flex (SPEC-45 §8) is a session of the same kind, of its own window and beside a screen
+//! one: the phone makes a display for it, whose size follows the window.
+//!
 //! On the channel: JSON `{"state", "why"}` for what happens, raw `[pts_flags][Annex-B]` for a
 //! packet. `why` of `live` is `control` when the phone takes input. Logs carry states only,
 //! never input.
 use super::server::{LinkServer, VideoRefusal, VideoStream, RETRY_SECS};
-use anyleap_proto::video::{read_packet, Receipts, ScreenInput, ScreenWant, MIRROR_PROTO};
+use crate::flex_orientation::OrientationTracker;
+use anyleap_proto::video::{
+    read_packet, FlexWant, Receipts, ScreenInput, ScreenWant, FLEX_SIDE, MIRROR_PROTO,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +24,7 @@ use tauri::async_runtime::JoinHandle;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncRead;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout_at, Instant};
 
 pub(crate) const WANT: ScreenWant = ScreenWant {
@@ -39,7 +45,21 @@ const STOPPED: &str =
     "The screen is no longer shared. It was stopped on the phone, or the phone was locked.";
 const HELPER_STOPPED: &str =
     "The screen is no longer shared. It was stopped on the phone, or the phone helper stopped.";
+const FLEX_STOPPED: &str =
+    "Flex has ended. It was stopped on the phone, or the phone helper stopped.";
 const LOST: &str = "The connection to the phone was lost. Check that it is on the same Wi-Fi as this PC, then ask again.";
+
+fn flex_refusal_text(why: VideoRefusal) -> &'static str {
+    match why {
+        VideoRefusal::NoHelper => "The phone helper is not running. Open AnyLeap Companion on the phone, then ask again.",
+        VideoRefusal::TooOld => "Update the Companion on the phone to use Flex without debugging.",
+        VideoRefusal::Offline => "The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.",
+        VideoRefusal::Declined | VideoRefusal::ControlRefused => "The phone did not allow it. Check that May control this phone is on for this PC and that the Companion may show notifications, then ask again.",
+        VideoRefusal::NobodyTapped => "The phone did not answer. Open AnyLeap Companion on the phone, then ask again.",
+        VideoRefusal::Busy => "Another computer uses Flex on this phone. Stop it there, then ask again.",
+        VideoRefusal::Failed => "The phone could not start Flex. Open AnyLeap Companion on the phone, then ask again.",
+    }
+}
 
 /// `helper`: the phone was asked through its helper, where Android asks nothing.
 fn refusal_text(why: VideoRefusal, helper: bool) -> &'static str {
@@ -105,6 +125,7 @@ pub(crate) async fn play<R: AsyncRead + Unpin>(
 /// is set by `open` when the phone is asked through its helper.
 pub(crate) async fn session<S, O, OF, P, PF>(
     sink: &Sink,
+    flex: bool,
     helper: &AtomicBool,
     mut open: O,
     mut play: P,
@@ -114,7 +135,13 @@ pub(crate) async fn session<S, O, OF, P, PF>(
     P: FnMut(S) -> PF,
     PF: Future<Output = Played>,
 {
-    let refused = |why| refusal_text(why, helper.load(Ordering::Acquire));
+    let refused = |why| {
+        if flex {
+            flex_refusal_text(why)
+        } else {
+            refusal_text(why, helper.load(Ordering::Acquire))
+        }
+    };
     tell(sink, "asking", None);
     let mut stream = match open(false).await {
         Ok(stream) => stream,
@@ -126,7 +153,9 @@ pub(crate) async fn session<S, O, OF, P, PF>(
         tell(sink, "live", None);
         let started = Instant::now();
         let Played::Lost { pictures } = play(stream).await else {
-            let text = if helper.load(Ordering::Acquire) {
+            let text = if flex {
+                FLEX_STOPPED
+            } else if helper.load(Ordering::Acquire) {
                 HELPER_STOPPED
             } else {
                 STOPPED
@@ -219,15 +248,80 @@ impl Behind {
     }
 }
 
+/// How far a Flex is, for what waits for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FlexShown {
+    Asking,
+    Live,
+    Ended(String),
+}
+
+/// What one Flex has beside a screen session.
+pub(crate) struct FlexState {
+    /// Names it to the phone, which ignores another number.
+    pub(crate) number: u32,
+    /// What it is asked with. A resize changes the size, so that a later try starts with it.
+    pub(crate) want: Mutex<FlexWant>,
+    /// Follows a turn of the display; its times are from `born`.
+    pub(crate) tracker: Mutex<OrientationTracker>,
+    pub(crate) born: Instant,
+    pub(crate) shown: watch::Sender<FlexShown>,
+}
+
+impl FlexState {
+    pub(crate) fn new(number: u32, want: FlexWant) -> Arc<Self> {
+        Arc::new(Self {
+            number,
+            want: Mutex::new(want),
+            tracker: Mutex::default(),
+            born: Instant::now(),
+            shown: watch::Sender::new(FlexShown::Asking),
+        })
+    }
+
+    pub(crate) fn resized(&self, width: u32, height: u32) {
+        if FLEX_SIDE.contains(&width) && FLEX_SIDE.contains(&height) {
+            let mut want = self.want.lock().unwrap();
+            (want.width, want.height) = (width, height);
+        }
+    }
+
+    /// What the window is told goes on: `live` and `ended` are kept.
+    fn heard(&self, body: &InvokeResponseBody) {
+        let InvokeResponseBody::Json(json) = body else {
+            return;
+        };
+        let Ok(told) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        let now = match told["state"].as_str() {
+            Some("live") => FlexShown::Live,
+            Some("ended") => {
+                FlexShown::Ended(told["why"].as_str().unwrap_or(FLEX_STOPPED).to_string())
+            }
+            _ => FlexShown::Asking,
+        };
+        self.shown.send_replace(now);
+    }
+}
+
+/// The window of a Flex through the phone helper, and the key of its session.
+pub(crate) const FLEX_PREFIX: &str = "flexlink-";
+
+pub(crate) fn flex_label(device_id: &str) -> String {
+    format!("{FLEX_PREFIX}{device_id}")
+}
+
 struct Entry {
     /// `true` tells the phone; dropping it, or `false`, only lets go of the stream.
     stop: Option<oneshot::Sender<bool>>,
     task: Option<JoinHandle<()>>,
     receipts: Slot,
     behind: Arc<Mutex<Behind>>,
+    flex: Option<Arc<FlexState>>,
 }
 
-/// The sessions, one per phone.
+/// The sessions: one screen per phone, keyed by its id, and one Flex, keyed by its window.
 pub struct Screens {
     all: Mutex<HashMap<String, Entry>>,
     patience: Duration,
@@ -250,8 +344,45 @@ impl Screens {
     /// Starts a session, in place of a running one for this phone. The phone keeps that one
     /// open for a moment, so the new request puts no question on it.
     pub(crate) fn start(&self, device_id: &str, lookup: Lookup, sink: Sink) {
+        self.replace(device_id.to_string(), device_id, lookup, sink, None);
+    }
+
+    /// The same for the Flex of this phone, which runs beside its screen.
+    pub(crate) fn start_flex(
+        &self,
+        device_id: &str,
+        lookup: Lookup,
+        sink: Sink,
+        flex: Arc<FlexState>,
+    ) {
+        let heard = flex.clone();
+        let sink: Sink = Arc::new(move |body| {
+            heard.heard(&body);
+            sink(body)
+        });
+        self.replace(flex_label(device_id), device_id, lookup, sink, Some(flex));
+    }
+
+    /// The Flex of this key, whether it runs or has ended.
+    pub(crate) fn flex(&self, key: &str) -> Option<Arc<FlexState>> {
+        self.all.lock().unwrap().get(key)?.flex.clone()
+    }
+
+    /// Forgets a session that has ended.
+    pub(crate) fn forget(&self, key: &str) {
+        self.all.lock().unwrap().remove(key);
+    }
+
+    fn replace(
+        &self,
+        key: String,
+        device_id: &str,
+        lookup: Lookup,
+        sink: Sink,
+        flex: Option<Arc<FlexState>>,
+    ) {
         let mut all = self.all.lock().unwrap();
-        let before = all.remove(device_id).and_then(|mut old| {
+        let before = all.remove(&key).and_then(|mut old| {
             // One that `stop` ended has no sender left, and may still be telling the phone.
             if let Some(stop) = old.stop.take() {
                 let _ = stop.send(false);
@@ -265,8 +396,10 @@ impl Screens {
             stop: Some(stop),
             receipts: receipts.clone(),
             behind: behind.clone(),
+            flex: flex.clone(),
             task: Some(tauri::async_runtime::spawn(run(
                 device_id.to_string(),
+                flex,
                 lookup,
                 sink,
                 (receipts, behind, self.patience),
@@ -274,7 +407,7 @@ impl Screens {
                 before,
             ))),
         };
-        all.insert(device_id.to_string(), entry);
+        all.insert(key, entry);
     }
 
     /// The `pts` of the newest picture the window's decoder has taken. Never waits.
@@ -292,6 +425,9 @@ impl Screens {
     pub(crate) fn input(&self, device_id: &str, input: ScreenInput) {
         let all = self.all.lock().unwrap();
         if let Some(entry) = all.get(device_id) {
+            if let (Some(flex), ScreenInput::Resize { width, height }) = (&entry.flex, &input) {
+                flex.resized(*width, *height);
+            }
             if let Some((receipts, true)) = entry.receipts.lock().unwrap().as_ref() {
                 receipts.input(input);
             }
@@ -301,8 +437,16 @@ impl Screens {
     /// The user stopped or closed the window.
     pub(crate) fn stop(&self, device_id: &str) {
         let mut all = self.all.lock().unwrap();
-        if let Some(stop) = all.get_mut(device_id).and_then(|e| e.stop.take()) {
+        let Some(entry) = all.get_mut(device_id) else {
+            return;
+        };
+        if let Some(stop) = entry.stop.take() {
             let _ = stop.send(true);
+        }
+        // No message follows a stop: what waits for this Flex learns of it here.
+        if let Some(flex) = &entry.flex {
+            flex.shown
+                .send_replace(FlexShown::Ended("Flex was stopped.".into()));
         }
     }
 
@@ -338,6 +482,7 @@ async fn hung(behind: &Mutex<Behind>, patience: Duration) {
 
 async fn run(
     device_id: String,
+    flex: Option<Arc<FlexState>>,
     lookup: Lookup,
     sink: Sink,
     (receipts, behind, patience): (Slot, Arc<Mutex<Behind>>, Duration),
@@ -354,10 +499,21 @@ async fn run(
     let tell_phone = {
         let open = |retry: bool| {
             let (lookup, device_id, held) = (&lookup, &device_id, &held);
-            let (helper, sink) = (&helper, &sink);
+            let (helper, sink, flex) = (&helper, &sink, &flex);
             async move {
                 let server = lookup().ok_or(VideoRefusal::Offline)?;
-                let stream = open_way(&server, device_id, retry, helper, sink).await?;
+                let stream = match flex {
+                    Some(flex) => {
+                        if !retry {
+                            tell(sink, "asking", Some("control"));
+                        }
+                        let want = *flex.want.lock().unwrap();
+                        server
+                            .open_flex(device_id, flex.number, want, retry)
+                            .await?
+                    }
+                    None => open_way(&server, device_id, retry, helper, sink).await?,
+                };
                 held.store(true, Ordering::Release);
                 Ok(stream)
             }
@@ -386,7 +542,7 @@ async fn run(
             }
             played
         };
-        let session = session(&sink, &helper, open, play_stream);
+        let session = session(&sink, flex.is_some(), &helper, open, play_stream);
         tokio::pin!(session);
         tokio::select! {
             _ = &mut session => false,
@@ -401,7 +557,10 @@ async fn run(
     receipts.lock().unwrap().take();
     if tell_phone && held.load(Ordering::Acquire) {
         if let Some(server) = lookup() {
-            server.end_screen(&device_id).await;
+            match &flex {
+                Some(flex) => server.end_flex(&device_id, flex.number).await,
+                None => server.end_screen(&device_id).await,
+            }
         }
     }
 }
@@ -452,26 +611,44 @@ pub fn screen_start(app: AppHandle, device_id: String, channel: Channel<InvokeRe
     app.state::<Screens>().start(&device_id, lookup, sink);
 }
 
+/// Which session a window means: its Flex, or the screen of the phone it names.
+fn key(window: &str, device_id: String) -> String {
+    if window == flex_label(&device_id) {
+        window.to_string()
+    } else {
+        device_id
+    }
+}
+
 #[tauri::command]
-pub fn screen_taken(app: AppHandle, device_id: String, pts: u64) {
-    app.state::<Screens>().taken(&device_id, pts);
+pub fn screen_taken(app: AppHandle, window: tauri::WebviewWindow, device_id: String, pts: u64) {
+    app.state::<Screens>()
+        .taken(&key(window.label(), device_id), pts);
 }
 
 /// Not async: two of these must not pass each other.
 #[tauri::command]
-pub fn screen_input(app: AppHandle, device_id: String, input: ScreenInput) {
-    app.state::<Screens>().input(&device_id, input);
+pub fn screen_input(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    device_id: String,
+    input: ScreenInput,
+) {
+    app.state::<Screens>()
+        .input(&key(window.label(), device_id), input);
 }
 
 #[tauri::command]
-pub fn screen_stop(app: AppHandle, device_id: String) {
-    app.state::<Screens>().stop(&device_id);
+pub fn screen_stop(app: AppHandle, window: tauri::WebviewWindow, device_id: String) {
+    app.state::<Screens>().stop(&key(window.label(), device_id));
 }
 
 /// The window is gone, closed or not: its session ends.
 pub(crate) fn window_destroyed(app: &AppHandle, label: &str) {
     if let Some(device_id) = label.strip_prefix(WINDOW_PREFIX) {
         app.state::<Screens>().stop(device_id);
+    } else if label.starts_with(FLEX_PREFIX) {
+        app.state::<Screens>().stop(label);
     }
 }
 

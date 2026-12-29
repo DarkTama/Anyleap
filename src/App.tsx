@@ -31,6 +31,7 @@ import {
   onPhoneLinkReceived,
   onPhoneLinkTransfer,
   hideMainWindow,
+  flexLinkOpen,
   screenOpen,
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
@@ -548,7 +549,10 @@ function App() {
         // Without debugging, a phone that allows it opens in the screen window (SPEC-45).
         const linked = paletteModes(selectedSerial, devices, savedDevices).some((c) => c.id === mode && c.link);
         const companionId = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
-        if (linked && companionId) return void screenOpen(companionId).catch((e) => setError(String(e)));
+        if (linked && companionId) {
+          const open = mode === "flex" ? flexLinkOpen : screenOpen;
+          return void open(companionId).catch((e) => setError(String(e)));
+        }
         // As the Devices page starts it: a saved phone that is offline is connected first.
         if (mode !== "camera") void launchSelected(mode);
       },

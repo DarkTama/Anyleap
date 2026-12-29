@@ -213,3 +213,11 @@ describe("mode commands follow the Devices page", () => {
     );
   });
 });
+
+describe("a mode whose card only says what is missing", () => {
+  it("is off, with the card's words", () => {
+    const modes = [{ id: "flex" as const, state: "missing" as const, note: "Turn it on in the Companion." }];
+    const flex = buildCommands(makeCtx({ modes })).find((c) => c.id === "mode-flex");
+    expect(flex?.disabled).toBe("Turn it on in the Companion.");
+  });
+});

@@ -62,7 +62,13 @@ export function ScreenWindow({ deviceId, name }: { deviceId: string; name: strin
   const session = useRef(0);
   const bar = useRef(BAR_HEIGHT);
   const pressed = useRef<(id: ControlItemId) => void>(() => {});
-  const input = useScreenInput({ deviceId, canvas, active: control, onShortcut: (id) => pressed.current(id) });
+  const input = useScreenInput({
+    deviceId,
+    canvas,
+    active: control,
+    // Full screen is a Flex window's.
+    onShortcut: (id) => void (id !== "fullscreen" && pressed.current(id)),
+  });
   const { forget: letGo } = input;
 
   pressed.current = (id) => {

@@ -18,6 +18,8 @@ export type ScreenInput =
   | { kind: "text"; text: string }
   | { kind: "panel"; what: "notifications" | "rotate" }
   | { kind: "screen"; on: boolean }
+  /** Of a Flex display only. */
+  | { kind: "resize"; width: number; height: number }
   | { kind: "lift" }
   | { kind: "held" };
 

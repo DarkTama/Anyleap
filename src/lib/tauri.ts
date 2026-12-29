@@ -1,4 +1,5 @@
 import type { ScreenInput } from "./screenInput";
+import type { FlexFollow, FlexWant } from "./flexLink";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
@@ -646,6 +647,24 @@ export const screenInput = (deviceId: string, input: ScreenInput) =>
   invoke<void>("screen_input", { deviceId, input });
 
 export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });
+
+// SPEC-45: Flex through the phone helper, for a phone `adb` does not reach. Its window uses
+// `screenTaken`, `screenInput` and `screenStop`, which mean that window's session.
+export const flexLinkOpen = (deviceId: string) => invoke<void>("flex_link_open", { deviceId });
+
+export function flexLinkStart(deviceId: string, want: FlexWant, onMessage: (message: ScreenMessage) => void) {
+  const channel = new Channel<ScreenMessage>();
+  channel.onmessage = onMessage;
+  return invoke<void>("flex_link_start", { deviceId, want, channel });
+}
+
+export const flexLinkHome = (deviceId: string) => invoke<void>("flex_link_home", { deviceId });
+
+export const flexLinkFollow = (deviceId: string, picture: [number, number], area: [number, number]) =>
+  invoke<FlexFollow>("flex_link_follow", { deviceId, picture, area });
+
+export const flexLinkTurned = (deviceId: string, picture: [number, number]) =>
+  invoke<void>("flex_link_turned", { deviceId, picture });
 
 // SPEC-48: PC sound on the phone over the Companion.
 export const pcSoundStart = (deviceId: string, alsoPlayOnPc: boolean) =>

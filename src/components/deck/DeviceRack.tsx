@@ -21,7 +21,7 @@ import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { launchDisplay, reconnectPhone, stopSession } from "./launch";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { resolveBatteryChipData } from "./phoneOverviewStore";
-import { screenOpen } from "@/lib/tauri";
+import { flexLinkOpen, screenOpen } from "@/lib/tauri";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -150,7 +150,8 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
                     label: `Start ${RUNNING_LABEL[mode]}`,
                     run: () => {
                       onSelectDevice(serial);
-                      void run(key, () => screenOpen(device!.companion!.deviceId));
+                      const open = mode === "flex" ? flexLinkOpen : screenOpen;
+                      void run(key, () => open(device!.companion!.deviceId));
                     },
                   }
                 : display

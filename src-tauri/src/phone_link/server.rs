@@ -17,8 +17,8 @@ use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
 use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
 use anyleap_proto::video::{
-    cap_cameras, CameraWant, CameraWire, MirrorCodec, ScreenWant, CAMERA_PROTO, CONTROL_MIME,
-    MIRROR_PROTO, SCREEN_PROTO,
+    cap_cameras, CameraWant, CameraWire, FlexAct, FlexWant, MirrorCodec, ScreenWant, CAMERA_PROTO,
+    CONTROL_MIME, MIRROR_PROTO, SCREEN_PROTO,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -418,6 +418,56 @@ impl LinkServer {
             .await
     }
 
+    /// Flex through the phone helper (SPEC-45 §8). A phone that does not say it can do it is
+    /// sent nothing of it: an older Companion does not know the head.
+    pub(crate) async fn open_flex(
+        &self,
+        device_id: &str,
+        session: u32,
+        want: FlexWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.speaks_flex(device_id)?;
+        let head = FromPc::Flex {
+            session,
+            want,
+            retry,
+        };
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
+            .await
+    }
+
+    /// One command for the Flex of `session`: what the phone answered.
+    pub(crate) async fn flex_do(
+        &self,
+        device_id: &str,
+        session: u32,
+        act: FlexAct,
+    ) -> Result<TransferAnswer, String> {
+        self.speaks_flex(device_id)
+            .map_err(|_| "This phone cannot do that without debugging.".to_string())?;
+        let head = FromPc::FlexDo { session, act };
+        self.request(device_id, head)
+            .await
+            .map(|(answer, _, _)| answer)
+    }
+
+    /// The user closed the Flex window. Best effort, like `end_screen`.
+    pub(crate) async fn end_flex(&self, device_id: &str, session: u32) {
+        if self.speaks_flex(device_id).is_ok() {
+            let end = self.request(device_id, FromPc::FlexEnd { session });
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    fn speaks_flex(&self, device_id: &str) -> Result<(), VideoRefusal> {
+        self.speaks(device_id, MIRROR_PROTO)?;
+        match self.control(device_id) {
+            Some(control) if control.flex => Ok(()),
+            _ => Err(VideoRefusal::TooOld),
+        }
+    }
+
     async fn open_video(
         &self,
         device_id: &str,
@@ -441,11 +491,14 @@ impl LinkServer {
                 recv,
                 permit,
                 lowered_fps: lowered_rate(&mime),
-                control: matches!(head, FromPc::Mirror { .. }) && mime == CONTROL_MIME,
+                control: matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. })
+                    && mime == CONTROL_MIME,
             }),
             Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
-            Some(TransferAnswer::Gone) if matches!(head, FromPc::Mirror { .. }) => {
+            Some(TransferAnswer::Gone)
+                if matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. }) =>
+            {
                 Err(VideoRefusal::NoHelper)
             }
             None if !self.is_live(device_id) => Err(VideoRefusal::Offline),

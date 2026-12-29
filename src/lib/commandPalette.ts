@@ -134,6 +134,7 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
   const modeReason = (mode: MirrorMode) => {
     const card = ctx.modes?.find((c) => c.id === mode);
     if (card?.state === "update") return "Update the Companion on the phone";
+    if (card?.state === "missing") return card.note;
     if (card) return undefined;
     return noDeviceReason ?? "Selected device is offline";
   };

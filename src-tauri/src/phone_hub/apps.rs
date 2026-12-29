@@ -9,6 +9,7 @@ use crate::commands::{
     CoreSettings, SessionInfo,
 };
 use crate::phone_hub::{resolve_device_identity, validate_serial, PhoneHubState};
+use crate::phone_link::linking::SERIAL_PREFIX;
 use crate::state::AppState;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -151,6 +152,16 @@ pub async fn phone_open_app(
 ) -> Result<OpenAppResult, String> {
     validate_serial(&serial)?;
     validate_app_package(&package)?;
+    // A phone that `adb` does not reach: its Flex through the phone helper (SPEC-45).
+    if let Some(device_id) = serial.strip_prefix(SERIAL_PREFIX) {
+        if crate::phone_link::flex::can_flex(&app, device_id) {
+            crate::phone_link::flex::open_app(&app, device_id, &package).await?;
+            return Ok(OpenAppResult {
+                outcome: OpenAppOutcome::Flex,
+                session: None,
+            });
+        }
+    }
     launch_app_window(app, serial, package, settings, preset).await
 }
 

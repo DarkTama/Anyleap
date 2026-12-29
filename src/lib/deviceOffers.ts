@@ -19,13 +19,14 @@ export interface PhoneEntry {
   running: Running[];
 }
 
-export type CardState = "start" | "running" | "update" | "connect";
+/** `missing`: there is no start now; the note says what the phone lacks. */
+export type CardState = "start" | "running" | "update" | "connect" | "missing";
 
 /** One card that can start now. */
 export interface Offer {
   id: CardId;
   state: CardState;
-  /** Mirror without `adb`: it opens the screen window, which the phone lets control it. */
+  /** Mirror or Flex without `adb`: it opens this PC's own window for it. */
   link?: true;
   /** What this PC would need to do more than the card does. */
   note?: string;
@@ -59,6 +60,24 @@ export function mirrorWay(
   return { via: "screen", note };
 }
 
+export const NOTE_FLEX_ALLOW =
+  "To use Flex from here, turn on May control this phone for this PC in the Companion.";
+export const NOTE_FLEX_HELPER = "The phone helper is not running, so Flex needs debugging here.";
+
+/** Which way **Flex** reaches the phone (SPEC-45 §8): `adb` when it does, else the phone
+ * helper when the phone allows it, else what is missing for that. */
+export type FlexWay = { via: "adb" } | { via: "helper" } | { via: "missing"; note: string } | { via: "none" };
+
+export function flexWay(adb: boolean, companion: DeviceInfo["companion"]): FlexWay {
+  if (adb) return { via: "adb" };
+  // A Companion that says nothing of Flex this way is offered nothing of it.
+  if (!companion?.connected || companion.linkQuestion || !companion.control?.flex) return { via: "none" };
+  const { allowed, helper } = companion.control;
+  if (allowed && helper) return { via: "helper" };
+  const note = [!helper && NOTE_FLEX_HELPER, !allowed && NOTE_FLEX_ALLOW].filter(Boolean).join(" ");
+  return { via: "missing", note };
+}
+
 export interface PhoneOffers {
   companion: "connected" | "offline" | "none";
   debugging: "USB" | "Wireless" | "USB and wireless" | "Off" | "Not connected";
@@ -72,6 +91,7 @@ export interface PhoneOffers {
 }
 
 const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio", "pcSound"];
+const later = (state: CardState) => (state === "connect" ? 1 : state === "missing" ? 2 : 0);
 
 export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffers {
   const adb = phonePath(device) === "adb";
@@ -88,6 +108,9 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
     if (way.via === "helper") cards.set("mirror", { state: "start", link: true });
     else if (way.via === "update") cards.set("screen", { state: "update" });
     else if (way.via === "screen") cards.set("screen", { state: "start", note: way.note });
+    const flex = flexWay(adb, companion);
+    if (flex.via === "helper") cards.set("flex", { state: "start", link: true });
+    else if (flex.via === "missing") cards.set("flex", { state: "missing", note: flex.note });
     cards.set("camera", { state: companion!.camera ? "start" : "update" });
   }
   if (link) {
@@ -97,7 +120,7 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
   if (!adb && saved?.host && saved.port && !asked && !debugOff) {
     for (const id of ["mirror", "flex", "hifi"] as const) {
       // What works without connecting stays.
-      if (!cards.get(id)?.link) cards.set(id, { state: "connect" });
+      if (!cards.get(id)?.link) cards.set(id, { state: "connect", note: cards.get(id)?.note });
     }
   }
   for (const id of running) cards.set(id, { state: "running" });
@@ -121,7 +144,7 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
     // What works now comes first.
     ready: ORDER.filter((id) => cards.has(id))
       .map((id) => ({ id, ...cards.get(id)! }))
-      .sort((a, b) => Number(a.state === "connect") - Number(b.state === "connect")),
+      .sort((a, b) => later(a.state) - later(b.state)),
     missing: adb ? (link ? null : "companion") : link ? (asked ? null : "debugging") : "try",
     neverPaired: !adb && !saved && !device?.hw_serial,
   };

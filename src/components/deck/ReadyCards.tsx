@@ -5,7 +5,8 @@ import { useAudioOnly } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
 import type { CardId, Offer, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
-import { screenOpen } from "@/lib/tauri";
+import { flexLinkOpen, screenOpen } from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
 
@@ -22,6 +23,9 @@ const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor 
 /** Mirror without `adb` (SPEC-45): what it does, and what a user of Mirror would miss. */
 const LINK_MIRROR =
   "See and control the phone with mouse and keyboard, without debugging. No sound and no recording this way.";
+
+/** Flex without `adb` (SPEC-45): the same for Flex. */
+const LINK_FLEX = "Phone apps in their own desktop on this PC, without debugging. No sound and no recording this way.";
 
 interface ReadyCardsProps {
   offers: PhoneOffers;
@@ -43,12 +47,17 @@ export function ReadyCards(props: ReadyCardsProps) {
   const flex = useFlexSupport(props.adbSerial);
   const pcSound = usePcSound(companionId, setError);
 
-  const showScreen = () => {
+  const openWindow = (open: (deviceId: string) => Promise<void>) => {
     setError(null);
-    screenOpen(companionId!).catch((e) => setError(String(e)));
+    open(companionId!).catch((e) => setError(String(e)));
+  };
+  const showScreen = () => openWindow(screenOpen);
+  const startLinkFlex = () => {
+    useAppStore.getState().setCurrentMode("flex");
+    openWindow(flexLinkOpen);
   };
 
-  const actions = ({ id, link }: Offer, look: string): ReactNode => {
+  const actions = ({ id, link, state }: Offer, look: string): ReactNode => {
     const session = running.find((r) => r.kind === id);
     const stop = session && (
       <button
@@ -79,7 +88,16 @@ export function ReadyCards(props: ReadyCardsProps) {
       </button>
     );
 
-    // Through the phone helper: the screen window, which has nothing to set here.
+    if (state === "missing") return null;
+    // Through the phone helper, each in its own window. Mirror has nothing to set here.
+    if (link && id === "flex") {
+      return (
+        <>
+          {start("Start Flex", "Start Flex", startLinkFlex)}
+          {panel("flex", "Flex settings")}
+        </>
+      );
+    }
     if (link) return start("Start Mirror", "Start Mirror", showScreen);
 
     switch (id) {
@@ -182,7 +200,13 @@ export function ReadyCards(props: ReadyCardsProps) {
                 {title}
               </h4>
               <p className={`flex-1 ${NOTE}`}>
-                {link ? LINK_MIRROR : id === "camera" && !offers.adb ? `${text} You allow it on the phone.` : text}
+                {link
+                  ? id === "flex"
+                    ? LINK_FLEX
+                    : LINK_MIRROR
+                  : id === "camera" && !offers.adb
+                    ? `${text} You allow it on the phone.`
+                    : text}
               </p>
               {note && <p className="text-[11px] font-medium text-status-warning">{note}</p>}
               {id === "flex" && flex === "supported" && (

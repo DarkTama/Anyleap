@@ -1,14 +1,17 @@
 //! The screen's session (SPEC-43): its states and retry times without a phone, on a paused
 //! clock, then over the real server on loopback with a stand-in phone.
 use super::camera_tests::{asked, video, WAIT};
-use super::screen::{play, session, Lookup, Played, Screens, Sink, WANT};
+use super::screen::{
+    flex_label, play, session, FlexShown, FlexState, Lookup, Played, Screens, Sink, WANT,
+};
 use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
 use anyleap_proto::framing::write_frame;
 use anyleap_proto::phone::PhoneMsg;
 use anyleap_proto::transfer::{FromPc, TransferAnswer};
 use anyleap_proto::video::{
-    serve_video, InputAction, InputPoint, MirrorCodec, ScreenInput, MIRROR_PROTO, SCREEN_PROTO,
+    serve_video, FlexAct, FlexHomeWant, FlexWant, InputAction, InputPoint, MirrorCodec,
+    ScreenInput, MIRROR_PROTO, SCREEN_PROTO,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -86,7 +89,7 @@ async fn run(tries: &[Try]) -> (Vec<Out>, Vec<u64>, u64) {
         }
     };
     let helper = AtomicBool::new(false);
-    session(&sink, &helper, open, |played| async move { played }).await;
+    session(&sink, false, &helper, open, |played| async move { played }).await;
     let at = at.into_inner().unwrap();
     (drain(&mut rx), at, start.elapsed().as_secs())
 }
@@ -476,7 +479,7 @@ async fn only_the_requests_the_pc_makes_again_by_itself_are_marked_as_retries() 
         }
     };
     let helper = AtomicBool::new(false);
-    session(&sink, &helper, open, |played| async move { played }).await;
+    session(&sink, false, &helper, open, |played| async move { played }).await;
     assert_eq!(marked.into_inner().unwrap(), [false, true, true, true]);
 }
 
@@ -613,7 +616,7 @@ async fn a_clean_end_through_the_helper_says_so() {
     let (sink, mut rx) = sink();
     let helper = AtomicBool::new(true);
     let open = |_| async { Ok::<_, VideoRefusal>(()) };
-    session(&sink, &helper, open, |()| async { Played::Clean }).await;
+    session(&sink, false, &helper, open, |()| async { Played::Clean }).await;
     assert_eq!(
         drain(&mut rx),
         [
@@ -747,4 +750,97 @@ async fn a_no_from_a_phone_that_lets_this_pc_control_it_speaks_of_stop() {
         ended("The phone did not allow it. It may have been stopped there, or its notifications are off. Check on the phone, then ask again.")
     );
     nothing_more(&phone).await;
+}
+
+// Flex (SPEC-45 §8), a session of its own beside the screen's.
+
+fn flex_want() -> FlexWant {
+    FlexWant {
+        width: 1200,
+        height: 800,
+        density: 0,
+        fps: 60,
+        bit_rate: 8_000_000,
+        codec: MirrorCodec::H264,
+        home: FlexHomeWant::Anyflex,
+        taskbar: true,
+        keep_on: true,
+        restore_launcher: true,
+    }
+}
+
+#[tokio::test]
+async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let said = PhoneMsg::Control {
+        allowed: true,
+        helper: true,
+        flex: false,
+    };
+    write_frame(&mut phone.control.0, &said).await.unwrap();
+    timeout(WAIT, async {
+        while rig.server.control(&phone.device_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("told");
+    let got = rig
+        .server
+        .open_flex(&phone.device_id, 7, flex_want(), false)
+        .await;
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
+    let act = FlexAct::Home {};
+    assert!(rig.server.flex_do(&phone.device_id, 7, act).await.is_err());
+    rig.server.end_flex(&phone.device_id, 7).await;
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    allow(&rig, &mut phone).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let flex = FlexState::new(7, flex_want());
+    screens.start_flex(&phone.device_id, lookup(&rig), sink, flex.clone());
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, send, recv) = asked(&mut phone).await;
+    assert_eq!(
+        head,
+        FromPc::Flex {
+            session: 7,
+            want: flex_want(),
+            retry: false
+        }
+    );
+    let (_pipe, mut inputs, serving) = serve(send, recv, true);
+    assert_eq!(next(&mut rx).await, state("live"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("live".into(), Some("control".into()))
+    );
+    assert_eq!(*flex.shown.borrow(), FlexShown::Live);
+    let label = flex_label(&phone.device_id);
+    let resize = ScreenInput::Resize {
+        width: 900,
+        height: 600,
+    };
+    screens.input(&label, resize.clone());
+    assert_eq!(timeout(WAIT, inputs.recv()).await.unwrap(), Some(resize));
+    // A later try starts with the size of now.
+    assert_eq!(flex.want.lock().unwrap().width, 900);
+    screens.stop(&label);
+    // What waits for this Flex must not take it for one that runs.
+    assert!(matches!(*flex.shown.borrow(), FlexShown::Ended(_)));
+    let (head, mut send, _recv) = asked(&mut phone).await;
+    assert_eq!(head, FromPc::FlexEnd { session: 7 });
+    answer(&mut send, TransferAnswer::Saved).await;
+    serving.abort();
 }

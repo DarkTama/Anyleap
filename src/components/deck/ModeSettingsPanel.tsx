@@ -97,7 +97,7 @@ function FlexHomeChoice({
   );
 }
 
-function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
+function FlexSettings({ adbSerial, linked }: { adbSerial: string | null; linked?: boolean }) {
   const flex = useAppStore((s) => s.modeDefaults.flex);
   const setError = useAppStore((s) => s.setError);
   const raw = flex.flexDisplaySize || "";
@@ -153,12 +153,15 @@ function FlexSettings({ adbSerial }: { adbSerial: string | null }) {
           checked={flex.keepFlexOn ?? true}
           onChange={(v) => editMode("flex", { keepFlexOn: v })}
         />
-        <Toggle
-          title="Turn phone screen off"
-          hint="Saves battery and protects the display."
-          checked={flex.turnScreenOff}
-          onChange={(v) => editMode("flex", { turnScreenOff: v })}
-        />
+        {/* Not without `adb` yet (SPEC-45). */}
+        {!linked && (
+          <Toggle
+            title="Turn phone screen off"
+            hint="Saves battery and protects the display."
+            checked={flex.turnScreenOff}
+            onChange={(v) => editMode("flex", { turnScreenOff: v })}
+          />
+        )}
       </div>
     </section>
   );
@@ -190,9 +193,12 @@ function MirrorSettings() {
 export function ModeSettingsPanel({
   mode,
   adbSerial,
+  linked,
 }: {
   mode: "mirror" | "flex";
   adbSerial: string | null;
+  /** Flex goes through the phone helper here. */
+  linked?: boolean;
 }) {
-  return mode === "flex" ? <FlexSettings adbSerial={adbSerial} /> : <MirrorSettings />;
+  return mode === "flex" ? <FlexSettings adbSerial={adbSerial} linked={linked} /> : <MirrorSettings />;
 }

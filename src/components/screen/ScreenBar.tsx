@@ -52,10 +52,15 @@ export function ScreenBar({
   deviceId,
   screenOff,
   onPress,
+  only,
+  vertical,
 }: {
   deviceId: string;
   screenOff: boolean;
   onPress: (id: ControlItemId) => void;
+  /** What works in this window, when not all of it does. */
+  only?: ControlItemId[];
+  vertical?: boolean;
 }) {
   const [config, setConfig] = useState<ControlConfig>(DEFAULT_CONTROL_CONFIG);
   const [note, setNote] = useState<string | null>(null);
@@ -76,7 +81,7 @@ export function ScreenBar({
     showScroll: false,
   });
   // What has no icon here does not work this way, and is not shown.
-  const items = [...model.groups.flatMap((g) => g.items), ...model.more].filter((i) => ICONS[i.id]);
+  const items = [...model.groups.flatMap((g) => g.items), ...model.more].filter((i) => ICONS[i.id] && (only?.includes(i.id) ?? true));
 
   const press = (id: ControlItemId) => {
     if (id !== "dnd") return onPress(id);
@@ -87,7 +92,12 @@ export function ScreenBar({
   };
 
   return (
-    <div role="toolbar" aria-label="Phone controls" className="flex flex-wrap items-center justify-center gap-0.5 px-2">
+    <div
+      role="toolbar"
+      aria-label="Phone controls"
+      aria-orientation={vertical ? "vertical" : undefined}
+      className={cn("flex items-center gap-0.5", vertical ? "flex-col py-1" : "flex-wrap justify-center px-2")}
+    >
       {note && (
         <p role="status" className="basis-full text-center text-[11px] text-status-warning">
           {note}

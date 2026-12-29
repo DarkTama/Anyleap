@@ -175,7 +175,9 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
   const hasCamera = offers.ready.some((c) => c.id === "camera" && c.state !== "update");
   const settingsMode =
-    (openPanel === "mirror" || openPanel === "flex") && offers.ready.some((c) => c.id === openPanel && !c.link)
+    (openPanel === "mirror" || openPanel === "flex") &&
+    // Mirror without `adb` has nothing to set; Flex takes its settings either way.
+    offers.ready.some((c) => c.id === openPanel && (!c.link || c.id === "flex"))
       ? openPanel
       : null;
 
@@ -299,7 +301,11 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
             {settingsMode && (
               <div key={settingsMode} ref={reveal}>
-                <ModeSettingsPanel mode={settingsMode} adbSerial={adbSerial} />
+                <ModeSettingsPanel
+                  mode={settingsMode}
+                  adbSerial={adbSerial}
+                  linked={offers.ready.some((c) => c.id === settingsMode && c.link)}
+                />
               </div>
             )}
             {openPanel === "camera" && hasCamera && (

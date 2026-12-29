@@ -28,9 +28,10 @@ import { screenInput } from "@/lib/tauri";
 const BIT = [1, 4, 2, 8, 16];
 
 /** What Right Ctrl and a key do. */
-export type Shortcut = "back" | "home" | "recents" | "power" | "screenOff" | "notifications" | "orientToggle" | "volUp" | "volDown";
+export type Shortcut = "back" | "home" | "recents" | "power" | "screenOff" | "notifications" | "orientToggle" | "volUp" | "volDown" | "fullscreen";
 const SHORTCUTS: Record<string, Shortcut> = {
   KeyB: "back",
+  KeyF: "fullscreen",
   KeyH: "home",
   KeyS: "recents",
   KeyP: "power",
@@ -48,12 +49,15 @@ export function useScreenInput({
   canvas,
   active,
   onShortcut,
+  home,
 }: {
   deviceId: string;
   canvas: RefObject<HTMLCanvasElement | null>;
   /** The phone takes input on the stream shown. */
   active: boolean;
   onShortcut: (what: Shortcut) => void;
+  /** A Flex display's own Home, in place of the phone's Home key. */
+  home?: () => void;
 }) {
   const fingers = useRef(new Fingers());
   /** The mouse's buttons that are down, by the DOM's number, with what each one did. */
@@ -128,6 +132,7 @@ export function useScreenInput({
     } else {
       pressed.current.set(e.button, what);
       if ("back" in what) send({ kind: "back", down: true });
+      else if (what.key === KEYCODE.HOME && home) home();
       else key(what.key, true);
     }
   };
@@ -142,7 +147,7 @@ export function useScreenInput({
       else lift();
     } else if ("back" in what) {
       send({ kind: "back", down: false });
-    } else {
+    } else if (what.key !== KEYCODE.HOME || !home) {
       key(what.key, false);
     }
   };
@@ -308,6 +313,8 @@ export function useScreenInput({
   return {
     send,
     tap,
+    /** Lifts all that is held, here and on the phone. */
+    lift,
     /** The turn of the phone lifts there; what was held here is forgotten with it. */
     forget,
     back: () => tap(KEYCODE.BACK),

@@ -7,6 +7,7 @@ pub(crate) mod camera_tests;
 mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
+pub mod flex;
 pub mod install;
 pub mod linking;
 pub mod media;

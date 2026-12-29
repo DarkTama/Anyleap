@@ -206,6 +206,35 @@ describe("the four states", () => {
     expect(main().textContent).not.toContain("Mirror with control, Flex");
   });
 
+  it("Flex through the phone helper starts from the card and from the list", async () => {
+    answers.flex_link_open = null;
+    await page({ devices: [overLink({ control: { allowed: true, helper: true, flex: true } })] });
+    expect(cards()).toEqual(["Mirror", "Flex", "Camera", "PC sound on this phone"]);
+    expect(main().textContent).toContain("High fidelity, Audio only");
+    expect(main().textContent).not.toContain("Flex, High fidelity");
+    await press("Start Flex");
+    await press("Start Flex", list());
+    expect(calls.filter(([c]) => c === "flex_link_open")).toEqual([
+      ["flex_link_open", { deviceId: "abc" }],
+      ["flex_link_open", { deviceId: "abc" }],
+    ]);
+    // Its settings, without what this way cannot do.
+    await press("Flex settings");
+    expect(main().textContent).toContain("Keep Flex on when the phone is locked");
+    expect(main().textContent).not.toContain("Turn phone screen off");
+    expect(buttons()).not.toContain("Reset Density");
+  });
+
+  it("a Flex card says what the phone lacks, and Needs debugging names Flex", async () => {
+    await page({ devices: [overLink({ control: { allowed: false, helper: true, flex: true } })] });
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone", "Flex"]);
+    const flex = region("Flex")!;
+    expect(flex.textContent).toContain("turn on May control this phone");
+    expect(flex.querySelectorAll("button")).toHaveLength(0);
+    expect(main().textContent).toContain("Mirror with control, Flex, High fidelity, Audio only");
+    expect(buttons(list())).not.toContain("Start Flex");
+  });
+
   it("a dead adb entry does not hide the Companion, whichever address is selected", async () => {
     const address = "192.0.2.10:5555";
     const dead: DeviceInfo = {
