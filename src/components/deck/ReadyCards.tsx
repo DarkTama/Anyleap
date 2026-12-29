@@ -1,6 +1,6 @@
 /** One card for each thing that can start now (SPEC-44 §4). */
 import { useEffect, useState, type ReactNode } from "react";
-import { Headphones, Mic, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
+import { Headphones, Mic, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2 } from "lucide-react";
 import { useAudioOnly, usePhoneSound } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
@@ -14,7 +14,6 @@ import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
 const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor }> = {
   mirror: { title: "Mirror", text: "See and control the phone with mouse and keyboard.", icon: MonitorSmartphone },
   flex: { title: "Flex", text: "Phone apps in their own desktop on this PC.", icon: Monitor },
-  hifi: { title: "High fidelity", text: "Mirror at the highest quality, for games and video.", icon: Zap },
   screen: { title: "Show screen", text: "See the phone's screen. View only, you allow it on the phone.", icon: ScanEye },
   camera: { title: "Camera", text: "Use the phone as this PC's webcam.", icon: Video },
   audio: { title: "Audio only", text: "Play the phone's sound on this PC.", icon: Headphones },
@@ -45,7 +44,7 @@ interface ReadyCardsProps {
   openPanel: "mirror" | "flex" | "camera" | null;
   /** A launch is on its way: no second one. */
   busy: boolean;
-  onStart: (mode: "mirror" | "flex" | "hifi") => void;
+  onStart: (mode: "mirror" | "flex") => void;
   onStop: (session: RunningSession) => void;
   onPanel: (panel: "mirror" | "flex" | "camera" | null) => void;
 }
@@ -144,8 +143,6 @@ export function ReadyCards(props: ReadyCardsProps) {
           </>
         );
       }
-      case "hifi":
-        return start("Start", "Start High fidelity", () => props.onStart("hifi"), props.busy);
       case "screen":
         return start("Show screen", "Show screen", showScreen);
       case "camera":
@@ -244,7 +241,7 @@ export function ReadyCards(props: ReadyCardsProps) {
     <section className="space-y-2" aria-label="Ready to use">
       <h3 className={HEADING}>Ready to use</h3>
       {offers.ready.some((c) => c.state === "connect") && (
-        <p className={NOTE}>Mirror, Flex and High fidelity connect to the phone first.</p>
+        <p className={NOTE}>Mirror and Flex connect to the phone first.</p>
       )}
       {error && (
         <p role="alert" className="text-xs text-status-danger">

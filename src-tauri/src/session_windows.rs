@@ -16,16 +16,15 @@ pub(crate) enum Preset {
     #[default]
     Mirror,
     Flex,
-    Hifi,
 }
 
 impl Preset {
     /// What the start asked for; a caller that says nothing gets it from the Flex setting.
+    /// A retired preset name (for example from an old window) falls back to Mirror or Flex.
     pub(crate) fn of(asked: Option<&str>, flex: bool) -> Self {
         match asked {
             Some("mirror") => Self::Mirror,
             Some("flex") => Self::Flex,
-            Some("hifi") => Self::Hifi,
             _ if flex => Self::Flex,
             _ => Self::Mirror,
         }
@@ -35,7 +34,6 @@ impl Preset {
         match self {
             Self::Mirror => "mirror",
             Self::Flex => "flex",
-            Self::Hifi => "hifi",
         }
     }
 
@@ -43,7 +41,6 @@ impl Preset {
         match self {
             Self::Mirror => "Mirror",
             Self::Flex => "Flex",
-            Self::Hifi => "High fidelity",
         }
     }
 }
@@ -603,7 +600,8 @@ mod tests {
     fn a_start_without_a_preset_takes_it_from_the_flex_setting() {
         assert_eq!(Preset::of(None, true), Preset::Flex);
         assert_eq!(Preset::of(None, false), Preset::Mirror);
-        assert_eq!(Preset::of(Some("hifi"), false), Preset::Hifi);
+        assert_eq!(Preset::of(Some("hifi"), false), Preset::Mirror);
+        assert_eq!(Preset::of(Some("hifi"), true), Preset::Flex);
         assert_eq!(Preset::of(Some("x&flex=1"), false), Preset::Mirror);
     }
 

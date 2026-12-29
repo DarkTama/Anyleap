@@ -304,7 +304,7 @@ impl AdaptiveTimer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollKind {
-    /// Mirror and High fidelity: the physical display is mirrored.
+    /// Mirror: the physical display is mirrored.
     Screen,
     /// Flex: apps run on a virtual display.
     Flex,

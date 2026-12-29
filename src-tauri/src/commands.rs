@@ -4537,6 +4537,11 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         let with_phone = format!(r#"{unknown}, "flexHome": "phone"}}"#);
         let parsed: CoreSettings = serde_json::from_str(&with_phone).unwrap();
         assert_eq!(parsed.flex_home, FlexHome::Phone);
+        // A retired High fidelity key in an old settings file is ignored.
+        let with_legacy =
+            format!(r#"{unknown}, "high_fidelity": true, "hifi": {{"maxFps": 60}}}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_legacy).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
     }
 
     #[test]
@@ -4559,7 +4564,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
 
     #[test]
     fn flex_uses_sdk_keyboard_without_ime_policy_while_mirror_keeps_uhid() {
-        // Mirror / High fidelity (`flex_display = false`) keep today's behaviour.
+        // Mirror (`flex_display = false`) keeps today's behaviour.
         let mut mirror_off = base_settings();
         mirror_off.flex_display = false;
         mirror_off.no_keyboard_ime = false;

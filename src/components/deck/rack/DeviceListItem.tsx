@@ -8,7 +8,6 @@ import { BatteryChip } from "./DeviceConditionChips";
 const RUNNING_CHIP: Record<Running, string> = {
   mirror: "Mirroring",
   flex: "Mirroring",
-  hifi: "Mirroring",
   camera: "Camera on",
   audio: "Audio on",
 };

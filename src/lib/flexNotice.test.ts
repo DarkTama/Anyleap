@@ -30,8 +30,8 @@ describe("the first Flex session", () => {
 
 describe("a start", () => {
   it("tells Rust which preset the session window is for", async () => {
-    useAppStore.setState({ currentMode: "hifi" });
+    useAppStore.setState({ currentMode: "mirror" });
     await startMirror("DEV1", {} as CoreSettings);
-    expect(invoke).toHaveBeenLastCalledWith("start_mirror", expect.objectContaining({ preset: "hifi" }));
+    expect(invoke).toHaveBeenLastCalledWith("start_mirror", expect.objectContaining({ preset: "mirror" }));
   });
 });

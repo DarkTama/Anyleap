@@ -13,7 +13,7 @@ function makeCtx(overrides: Partial<CommandPaletteContext> = {}): CommandPalette
   return {
     selectedSerial: "ABC123",
     hasOnlineDevice: true,
-    modes: (["mirror", "flex", "hifi", "camera"] as const).map((id) => ({ id, state: "start" })),
+    modes: (["mirror", "flex", "camera"] as const).map((id) => ({ id, state: "start" })),
     hasActiveSession: false,
     isRecording: false,
     kvmRunning: false,
@@ -217,10 +217,15 @@ describe("mode commands follow the Devices page", () => {
 
   it("starts the display modes of a saved phone that is offline", () => {
     const modes = paletteModes(saved.lastSerial, [], [saved]);
-    for (const id of ["mode-mirror", "mode-flex", "mode-hifi"]) {
+    for (const id of ["mode-mirror", "mode-flex"]) {
       expect(disabled(modes, id)).toBeUndefined();
     }
     expect(disabled(modes, "mode-camera")).toBeTruthy();
+  });
+
+  it("no longer offers the retired High Fidelity command", () => {
+    const ids = buildCommands(makeCtx()).map((c) => c.id);
+    expect(ids).not.toContain("mode-hifi");
   });
 
   it("asks for a newer Companion", () => {

@@ -65,7 +65,7 @@ const link = (patch: Partial<CompanionInfo>, device: Partial<DeviceInfo> = {}) =
   companion: { ...companion, ...patch },
 });
 
-const ADB_ALL = ["mirror:start", "flex:start", "hifi:start", "camera:start", "audio:start"];
+const ADB_ALL = ["mirror:start", "flex:start", "camera:start", "audio:start"];
 
 describe("what is offered (SPEC-44 §4)", () => {
   it("debugging with the Companion: everything, nothing missing", () => {
@@ -135,7 +135,7 @@ describe("what is offered (SPEC-44 §4)", () => {
 
   it("a saved phone that adb is not connected to has only the connect-first starts", () => {
     const o = offers({ saved: savedPhone });
-    expect(o.ready.map((r) => r.state)).toEqual(["connect", "connect", "connect"]);
+    expect(o.ready.map((r) => r.state)).toEqual(["connect", "connect"]);
     expect(o.openPhone).toBe(false);
     expect(o.missing).toBe("try");
     expect(o.neverPaired).toBe(false);
@@ -145,7 +145,6 @@ describe("what is offered (SPEC-44 §4)", () => {
     expect(ids(offers({ saved: savedPhone, running: ["flex"] }))).toEqual([
       "flex:running",
       "mirror:connect",
-      "hifi:connect",
     ]);
     expect(ids(offers({ device: overLink, running: ["mirror", "camera"] }))).toEqual([
       "mirror:running",
@@ -228,7 +227,7 @@ describe("what runs on this phone", () => {
 });
 
 describe("a saved wireless phone adb does not reach (SPEC-44 §4)", () => {
-  const CONNECT = ["mirror:connect", "flex:connect", "hifi:connect"];
+  const CONNECT = ["mirror:connect", "flex:connect"];
 
   it("offers the display modes, which connect first", () => {
     const o = offers({ saved: savedPhone });
@@ -307,7 +306,6 @@ describe("which way Mirror goes (SPEC-45 §8)", () => {
       "camera:start",
       "pcSound:start",
       "flex:connect",
-      "hifi:connect",
     ]);
   });
 
@@ -349,7 +347,7 @@ describe("which way Flex goes (SPEC-45 §8)", () => {
   it("offers Flex over the link", () => {
     const o = offers({ device: link({ control: can }), saved: savedPhone });
     expect(o.ready.find((c) => c.id === "flex")).toEqual({ id: "flex", state: "start", link: true });
-    expect(ids(o)).toEqual(["mirror:start", "flex:start", "camera:start", "pcSound:start", "hifi:connect"]);
+    expect(ids(o)).toEqual(["mirror:start", "flex:start", "camera:start", "pcSound:start"]);
   });
 
   it("shows a Flex card that says what is missing, after what can start", () => {

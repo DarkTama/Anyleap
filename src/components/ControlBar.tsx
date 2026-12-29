@@ -125,7 +125,7 @@ export function ControlBar({
   /** Scroll quick-settings popover; hidden in Camera automatically. */
   showScroll?: boolean;
   sessionMode?: SessionMode;
-  /** Active display mode preset ("mirror" | "flex" | "hifi") whose scroll settings are edited. */
+  /** Active display mode preset ("mirror" | "flex") whose scroll settings are edited. */
   displayMode?: DisplayMode;
   /** `collapsed` only applies on the floating control window. */
   surface?: ControlSurface;

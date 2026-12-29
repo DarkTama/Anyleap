@@ -9,7 +9,7 @@ import {
 import type { MirrorMode } from "./modeSettings";
 import type { DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
-export type CardId = "mirror" | "flex" | "hifi" | "screen" | "camera" | "audio" | "pcSound" | "mic";
+export type CardId = "mirror" | "flex" | "screen" | "camera" | "audio" | "pcSound" | "mic";
 /** What can be running. The view-only screen, PC sound and the microphone have their own controls. */
 export type Running = Exclude<CardId, "screen" | "pcSound" | "mic">;
 
@@ -111,7 +111,7 @@ export interface PhoneOffers {
   neverPaired: boolean;
 }
 
-const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio", "mic", "pcSound"];
+const ORDER: CardId[] = ["mirror", "flex", "screen", "camera", "audio", "mic", "pcSound"];
 const later = (state: CardState) => (state === "connect" ? 1 : state === "missing" ? 2 : 0);
 
 export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffers {
@@ -145,7 +145,7 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
   }
   // A reconnect can only work with a known address, and with debugging not off.
   if (!adb && saved?.host && saved.port && !asked && !debugOff) {
-    for (const id of ["mirror", "flex", "hifi"] as const) {
+    for (const id of ["mirror", "flex"] as const) {
       // What works without connecting stays.
       if (!cards.get(id)?.link) cards.set(id, { state: "connect", note: cards.get(id)?.note });
     }
