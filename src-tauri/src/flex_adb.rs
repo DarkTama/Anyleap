@@ -871,7 +871,7 @@ Display #8 (activities from top to bottom):
 
     #[tokio::test]
     async fn close_flow_handles_gone_moved_reassigned_and_refused_tasks() {
-        let t = |task, pkg, front| FlexTask {
+        let t = |task, pkg: &str, front| FlexTask {
             task,
             package: pkg.to_string(),
             front,

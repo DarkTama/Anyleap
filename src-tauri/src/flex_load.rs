@@ -302,10 +302,9 @@ pub(crate) fn parse_fast_probe(raw: &str) -> FastProbe {
     }
 }
 
-/// Parses the combined 15 s slow probe (`/proc/meminfo`, battery, current, thermal).
-pub(crate) fn parse_slow_probe(
-    raw: &str,
-) -> (
+/// Memory total and free (MB), battery level and state, current (mA), temperature
+/// (°C) and heat state.
+type SlowProbe = (
     Option<f64>,
     Option<f64>,
     Option<u8>,
@@ -313,7 +312,10 @@ pub(crate) fn parse_slow_probe(
     Option<i32>,
     Option<f64>,
     Option<String>,
-) {
+);
+
+/// Parses the combined 15 s slow probe (`/proc/meminfo`, battery, current, thermal).
+pub(crate) fn parse_slow_probe(raw: &str) -> SlowProbe {
     let mem_text = split_section(raw, "__AL_MEM__", Some("__AL_BAT__"));
     let bat_text = split_section(raw, "__AL_BAT__", Some("__AL_CUR__"));
     let cur_text = split_section(raw, "__AL_CUR__", Some("__AL_THM__"));
