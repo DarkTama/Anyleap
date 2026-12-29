@@ -45,8 +45,6 @@ import kotlin.system.exitProcess
 const val IDLE_LIMIT_MS = 3_600_000L
 private const val LOOK_EVERY_MS = 30_000L
 private const val MAX_WAITING = 8
-/** Of one `pm` or `settings`; the app waits 10 s for its answer. */
-private const val COMMAND_MS = 8_000L
 /** Of what one command prints and is kept; `dumpsys` of the activities is the longest. */
 private const val MAX_OUTPUT = 4 shl 20
 
@@ -256,7 +254,7 @@ object Helper {
         val log: (String) -> Unit = { Log.i(TAG, it) }
         val mirror = MirrorHost(
             File("/data/local/tmp"), BuildConfig.MIRROR_SERVER_SHA256, BuildConfig.MIRROR_SERVER_VERSION,
-            DeviceMirror(apk), log = log,
+            DeviceMirror(apk), log = log, selfPid = Process.myPid(),
         )
         mirror.sweep()
         val helper = HelperServer(
@@ -336,14 +334,18 @@ private class DeviceMirror(private val apk: File) : MirrorPlatform {
             }
             .start()
 
-    override fun run(command: List<String>): CommandResult = runCatching {
+    override fun read(path: String): String? = runCatching { File(path).readText() }.getOrNull()
+
+    override fun run(command: List<String>, ms: Long): CommandResult = runCatching {
+        val until = System.nanoTime() + ms * 1_000_000
         val process = ProcessBuilder(command).redirectErrorStream(true).start()
         var output = ""
         val reader = thread(isDaemon = true) {
             output = runCatching { process.inputStream.readCapped(MAX_OUTPUT) }.getOrDefault("")
         }
-        val exit = exitCode(process, COMMAND_MS)
-        reader.join(COMMAND_MS)
+        val exit = exitCode(process, ms)
+        // Never 0, which would wait for ever.
+        reader.join(((until - System.nanoTime()) / 1_000_000).coerceAtLeast(100))
         CommandResult(exit, output)
     }.getOrDefault(CommandResult(-1, ""))
 

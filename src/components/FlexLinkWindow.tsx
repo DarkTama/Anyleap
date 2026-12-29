@@ -1,9 +1,13 @@
 /** Flex through the phone helper (SPEC-45 §8), for a phone `adb` does not reach: the frame of
- * the Flex window with the picture, the buttons that work this way, full screen and the resize
- * of the display with the window. */
+ * the Flex window with the picture, the buttons that work this way, the taskbar and the Phone
+ * load panel (SPEC-47), full screen and the resize of the display with the window. */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
+import { FlexLoadMeterButton, FlexLoadPanel } from "@/components/FlexLoadPanel";
+import { FlexTaskbar, FLEX_TASKBAR_HEIGHT } from "@/components/FlexTaskbar";
+import { useFlexTaskbar } from "@/components/useFlexTaskbar";
 import { BAR_KEYS, ScreenBar } from "@/components/screen/ScreenBar";
 import { useScreenInput, type Shortcut } from "@/components/screen/useScreenInput";
 import type { ControlItemId } from "@/lib/controlBarModel";
@@ -52,6 +56,10 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
   const [control, setControl] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  /** **Show taskbar**, as read when the Flex was started: the display is made for it. */
+  const [taskbarOn, setTaskbarOn] = useState(true);
+  const root = useRef<HTMLDivElement>(null);
+  const minimized = useRef(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   /** The picture's place, without the bars around it: its size is the display's. */
   const area = useRef<HTMLDivElement>(null);
@@ -80,6 +88,45 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
     home,
   });
   lift.current = input.lift;
+
+  // The taskbar works while the Flex takes input; the window's label is its session.
+  const sessionId = control ? `flexlink-${deviceId}` : undefined;
+  const sessionNow = useRef(sessionId);
+  sessionNow.current = sessionId;
+  const field = input.field.ref;
+  // After a click on the taskbar the keys are the phone's again.
+  const focusPicture = useCallback(
+    (fromMouse: boolean) => {
+      if (fromMouse) field.current?.focus({ preventScroll: true });
+    },
+    [field],
+  );
+  const taskbar = useFlexTaskbar({
+    sessionId,
+    currentId: () => sessionNow.current,
+    serial: `companion-${deviceId}`,
+    isFlex: true,
+    shown: taskbarOn,
+    label: `flexlink-${deviceId}`,
+    rootRef: root,
+    minimizedRef: minimized,
+    focusPicture,
+  });
+  // Said over the picture: a strip of its own would resize the display.
+  const { error: taskbarError, dismissError } = taskbar;
+  useEffect(() => {
+    if (!taskbarError) return;
+    setNote(taskbarError);
+    dismissError();
+  }, [taskbarError, dismissError]);
+
+  // A minimized window reads nothing on the phone.
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      minimized.current = await getCurrentWindow().isMinimized();
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   /** The display the picture's place asks for, or null while it has no place. */
   const wanted = useCallback((): Size | null => {
@@ -173,6 +220,8 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
       .catch(() => DEFAULT_MODE_DEFAULTS);
     if (mine !== session.current) return;
     settings.current = resolveLaunchSettings("flex", defaults);
+    // Laid out at once: the picture's place is measured below.
+    flushSync(() => setTaskbarOn(defaults.flex.showTaskbar ?? true));
     if (first.current) {
       first.current = false;
       const fixed = fixedSize(settings.current.flexDisplaySize);
@@ -308,11 +357,18 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
   // Only a Flex that takes input has the window to itself, as Right Ctrl + F needs that:
   // at every other state the bar is back, and its Maximize leaves full screen.
   const bare = fullscreen && control;
+  // The taskbar and its panel stay in full screen, as in the window over `adb`.
+  const panel = taskbarOn && taskbar.panelOpen;
+  // A narrow window has the load panel under the picture, as over `adb`.
+  const below = panel && taskbar.narrow;
   const maximize = () =>
     (fullscreen ? toggleFullscreen() : getCurrentWindow().toggleMaximize()).catch(console.error);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none">
+    <div
+      ref={root}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none"
+    >
       {!bare && (
         <div
           onPointerDown={(e) => {
@@ -368,8 +424,11 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
-        <div ref={area} className="relative min-w-0 flex-1">
+      <div className="flex min-h-0 flex-1 flex-wrap overflow-hidden">
+        <div
+          ref={area}
+          className={`relative min-w-0 flex-1 ${below ? "h-[45%] basis-[calc(100%-52px)]" : "h-full"}`}
+        >
           <canvas
             ref={canvas}
             aria-label={`Flex on ${name}`}
@@ -408,9 +467,22 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
             </p>
           )}
         </div>
+        {panel && (
+          <FlexLoadPanel
+            sample={taskbar.sample}
+            tasks={taskbar.tasks}
+            labels={taskbar.labels}
+            icons={taskbar.icons}
+            narrow={taskbar.narrow}
+            onClosePanel={taskbar.closePanel}
+            onCloseApp={(task) => void taskbar.close(task)}
+          />
+        )}
         {!bare && (
           // Kept while there are no buttons, so that the display's size does not change with them.
-          <div className="w-[52px] shrink-0 overflow-y-auto border-l border-ink-700 bg-ink-900">
+          <div
+            className={`w-[52px] shrink-0 overflow-y-auto border-l border-ink-700 bg-ink-900 ${below ? "h-[45%]" : "h-full"}`}
+          >
             {control && (
               <ScreenBar
                 vertical
@@ -423,8 +495,33 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
           </div>
         )}
       </div>
-      {/* The place of the taskbar (SPEC-45 §8). Empty until it comes. */}
-      <div data-slot="flex-taskbar" className="shrink-0" />
+      {taskbarOn &&
+        (control ? (
+          <FlexTaskbar
+            tasks={taskbar.tasks}
+            labels={taskbar.labels}
+            icons={taskbar.icons}
+            narrow={taskbar.narrow}
+            onHome={(fromMouse) => void taskbar.home(fromMouse)}
+            onAllApps={(fromMouse) => void taskbar.allApps(fromMouse)}
+            onSwitch={(task, fromMouse) => void taskbar.switchTo(task, fromMouse)}
+            onClose={(task) => void taskbar.close(task)}
+            rightSlot={
+              <FlexLoadMeterButton
+                sample={taskbar.sample}
+                open={taskbar.panelOpen}
+                narrow={taskbar.narrow}
+                onToggle={() => void taskbar.togglePanel()}
+              />
+            }
+          />
+        ) : (
+          // Its place is kept, so that the display's size does not change with it.
+          <div
+            className="shrink-0 border-t border-ink-700 bg-ink-900"
+            style={{ height: FLEX_TASKBAR_HEIGHT }}
+          />
+        ))}
     </div>
   );
 }

@@ -679,9 +679,18 @@ pub fn retain_sessions(active_session_ids: &[String]) {
     crate::flex_load::retain_sessions(active_session_ids);
 }
 
+/// The way this window's Flex is reached: the phone helper for its own window, else `adb`.
+fn control(app: AppHandle, session_id: &str) -> Box<dyn FlexControl> {
+    if crate::phone_link::flex_apps::handles(session_id) {
+        Box::new(crate::phone_link::flex_apps::LinkFlexControl::new(app))
+    } else {
+        Box::new(AdbFlexControl::new(app))
+    }
+}
+
 #[tauri::command]
 pub async fn flex_list_tasks(app: AppHandle, session_id: String) -> Result<Vec<FlexTask>, String> {
-    AdbFlexControl::new(app)
+    control(app, &session_id)
         .list_tasks(&session_id)
         .await
         .map_err(|e| e.to_string())
@@ -689,7 +698,7 @@ pub async fn flex_list_tasks(app: AppHandle, session_id: String) -> Result<Vec<F
 
 #[tauri::command]
 pub async fn flex_switch_task(app: AppHandle, session_id: String, task: u32) -> Result<(), String> {
-    AdbFlexControl::new(app)
+    control(app, &session_id)
         .switch_task(&session_id, task)
         .await
         .map_err(|e| e.to_string())
@@ -701,7 +710,7 @@ pub async fn flex_close_task(
     session_id: String,
     task: u32,
 ) -> Result<Vec<FlexTask>, String> {
-    AdbFlexControl::new(app)
+    control(app, &session_id)
         .close_task(&session_id, task)
         .await
         .map_err(|e| e.to_string())
@@ -709,7 +718,7 @@ pub async fn flex_close_task(
 
 #[tauri::command]
 pub async fn flex_go_home(app: AppHandle, session_id: String) -> Result<(), String> {
-    AdbFlexControl::new(app)
+    control(app, &session_id)
         .home(&session_id)
         .await
         .map_err(|e| e.to_string())
@@ -717,7 +726,7 @@ pub async fn flex_go_home(app: AppHandle, session_id: String) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn flex_all_apps(app: AppHandle, session_id: String) -> Result<AllAppsOutcome, String> {
-    AdbFlexControl::new(app)
+    control(app, &session_id)
         .all_apps(&session_id)
         .await
         .map_err(|e| e.to_string())
@@ -729,7 +738,7 @@ pub async fn flex_load_sample(
     session_id: String,
     include_memory: bool,
 ) -> Result<Option<FlexLoadSample>, String> {
-    match AdbFlexControl::new(app)
+    match control(app, &session_id)
         .load(&session_id, include_memory)
         .await
     {

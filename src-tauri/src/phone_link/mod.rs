@@ -8,6 +8,7 @@ mod dev_server;
 pub mod dnd;
 pub mod end_dnd;
 pub mod flex;
+pub(crate) mod flex_apps;
 pub mod install;
 pub mod linking;
 pub mod media;

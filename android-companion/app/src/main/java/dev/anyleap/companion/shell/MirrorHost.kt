@@ -46,6 +46,8 @@ const val SERVER_ASSET = "mirror-server.bin"
 private const val FILE_PREFIX = "anyleap-mirror-"
 private const val FILE_SUFFIX = ".jar"
 private const val LOOK_MS = 50L
+/** Of one command of the phone; the app waits 10 s for the helper's answer. */
+const val COMMAND_MS = 8_000L
 private const val KEY_EVERY_NS = 1_000_000_000L
 /** How often what is held is looked at. */
 private const val TICK_MS = 100L
@@ -80,8 +82,10 @@ interface MirrorPlatform {
     fun start(command: List<String>, classpath: File, talks: Boolean): java.lang.Process
     /** A connection to the server's socket [name], held by `shell`; null: nothing listens yet. */
     fun connect(name: String): MirrorLink?
-    /** Runs [command] as an argument list, no shell, for a bounded time. */
-    fun run(command: List<String>): CommandResult
+    /** Runs [command] as an argument list, no shell, for at most [ms]. */
+    fun run(command: List<String>, ms: Long = COMMAND_MS): CommandResult
+    /** A file of the kernel's, read without a process; null: gone or not readable. */
+    fun read(path: String): String?
 }
 
 /**
@@ -101,6 +105,8 @@ class MirrorHost(
     /** For the watch over a Flex, in milliseconds, and how often it looks. */
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val lookMs: Long = FLEX_LOOK_MS,
+    /** The helper's own process, which is AnyLeap's cost too; 0: not known. */
+    private val selfPid: Int = 0,
 ) {
     private var mirrorRun: Run? = null
     private var flexRun: Run? = null
@@ -165,13 +171,21 @@ class MirrorHost(
             .forEach { it.delete() }
     }
 
-    /** A command of the Companion for its Flex: `OK`, `GONE` or `NO`. */
+    /**
+     * A command of the Companion for its Flex. Home and Open app: `OK`, `GONE` or `NO`. The
+     * taskbar's and the load panel's ([FlexApps]): a line of JSON, `GONE` or `BUSY`.
+     */
     fun command(command: FlexCommand): String {
-        val run = synchronized(this) { flexRun }
-        val ask = run?.flex
-        val display = run?.display ?: 0
+        val run = synchronized(this) { flexRun } ?: return "GONE"
+        val ask = run.flex
+        val display = run.display
         if (ask == null || ask.session != command.session || display == 0) return "GONE"
         val result = when (command) {
+            is FlexCommand.Tasks -> return run.apps.tasks(display)
+            is FlexCommand.Switch -> return run.apps.switch(display, command.task)
+            is FlexCommand.Close -> return run.apps.close(display, command.task)
+            is FlexCommand.AllApps -> return run.apps.allApps(display, ask.want.home == FlexHomeWant.ANYFLEX)
+            is FlexCommand.Load -> return run.apps.load(display, command.memory)
             is FlexCommand.Home -> {
                 val action = if (ask.want.home == FlexHomeWant.ANYFLEX) {
                     planHome(platform.run(listOf("dumpsys", "activity", "activities")).output, display)
@@ -259,6 +273,8 @@ class MirrorHost(
             private set
         /** Another Flex takes its place. */
         var replaced = false
+        /** The last list and the CPU baseline of this Flex, and of no other. */
+        val apps = FlexApps(platform, now, selfPid) { !ended }
         /** The display of the running server; 0: none. */
         @Volatile
         var display = 0

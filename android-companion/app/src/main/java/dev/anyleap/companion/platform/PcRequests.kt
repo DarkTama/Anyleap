@@ -134,7 +134,7 @@ class PcRequests(
             sound().on(dev.anyleap.companion.data.SoundEvent.Ended(pcId))
             Reply.Not(TransferAnswer.Saved)
         }
-        is FromPc.FlexDo -> Reply.Not(flex().act(pcId, what.session, what.act))
+        is FromPc.FlexDo -> Reply.Serve(flex().act(pcId, what.session, what.act))
         is FromPc.FlexEnd -> {
             flex().end(pcId, what.session)
             Reply.Not(TransferAnswer.Saved)

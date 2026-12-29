@@ -26,6 +26,9 @@ import javax.crypto.spec.SecretKeySpec
 /** Of the whole sign-in, not of one read. */
 const val SIGN_IN_MS = 3_000L
 const val MAX_LINE = 200
+/** Of the answer to a Flex command, read only after both sides have proved themselves: 64 tasks
+ * with names of 255 are less than 24 KiB. */
+const val MAX_FLEX_REPLY = 32 * 1024
 
 /** Of the answer to a word: the helper runs `pm` before it answers. */
 private const val ANSWER_MS = 10_000L
@@ -69,7 +72,7 @@ fun deadlineIn(ms: Long): Long = System.nanoTime() + ms * 1_000_000
  * One line of at most [MAX_LINE] characters, read by [deadline]: a byte at a time, so that a
  * sender that drips cannot stretch the time.
  */
-fun Socket.readLineBy(deadline: Long, input: InputStream = getInputStream()): String {
+fun Socket.readLineBy(deadline: Long, input: InputStream = getInputStream(), max: Int = MAX_LINE): String {
     val line = StringBuilder()
     while (true) {
         val left = (deadline - System.nanoTime()) / 1_000_000
@@ -78,7 +81,7 @@ fun Socket.readLineBy(deadline: Long, input: InputStream = getInputStream()): St
         val c = input.read()
         if (c < 0) throw IOException("closed")
         if (c == '\n'.code) return line.toString()
-        if (line.length >= MAX_LINE) throw IOException("line too long")
+        if (line.length >= max) throw IOException("line too long")
         line.append(c.toChar())
     }
 }
@@ -114,11 +117,11 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
     /** The same for the Flex of [ask]. */
     fun flex(ask: FlexAsk, answerMs: Long = ANSWER_MS): Socket? = stream(ask.words(), answerMs)
 
-    /** What the helper says to a command for its Flex: `OK`, `GONE`, `NO`, or null. */
+    /** What the helper says to a command for its Flex: a word, a line of JSON, or null. */
     fun flexDo(command: FlexCommand, answerMs: Long = ANSWER_MS): String? = signedIn()?.use { socket ->
         try {
             socket.writeLine(command.words())
-            socket.readLineBy(deadlineIn(answerMs))
+            socket.readLineBy(deadlineIn(answerMs), max = MAX_FLEX_REPLY)
         } catch (e: IOException) {
             null
         }

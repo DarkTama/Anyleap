@@ -253,7 +253,7 @@ Settled while building:
 
 ### Step 6: Flex through the helper
 
-Built behind the same flag: Start, Resize, Open app and Home of §4.6, a second server beside the mirror's, a Flex window of its own on the PC, and the choice of way behind **Flex**. List, Switch, Close and Load come with the taskbar; State is not sent to the PC, the phone watches itself. The plan is `docs/superpowers/plans/2026-12-29-spec45-step6-flex.md`.
+Built behind the same flag: Start, Resize, Open app and Home of §4.6, a second server beside the mirror's, a Flex window of its own on the PC, and the choice of way behind **Flex**. List, Switch, Close and Load came with step 7; State is not sent to the PC, the phone watches itself. The plan is `docs/superpowers/plans/2026-12-29-spec45-step6-flex.md`.
 
 Settled while building:
 - One connection carries one server. A phone has one Flex, beside its mirror: another PC is told it is in use, the same PC starting again replaces its own.
@@ -268,10 +268,27 @@ Settled while building:
 **Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: that the helper's server makes the display and takes input on it as it does over `adb`, the line the server names the display with, a resize on the running server, AnyFlex and apps started on the display, the display after an unlock, mirror and Flex at once, and what an app that locks its own orientation does with a resized display.
 
 **Known limits:**
-- Which app is on top of the display is not read, so after a followed turn the window keeps the new shape until the next turn.
 - After a new server for a dark display, the apps that were open are closed and not opened again, as over `adb`.
 - The clean-up of the phone's launcher waits for the phone to be awake and unlocked. A helper that ends before that does not run it.
 - Mirror and Flex share the phone's clipboard: a paste in both within half a second can leave the pasted text on it.
+
+### Step 7: taskbar and Phone load through the helper
+
+Built behind the same flag: List, Switch, Close, All apps and Load of §4.6, a second `FlexControl` on the PC, and the taskbar, meter and Phone load panel of SPEC-47 in the Flex window of this way. The plan is `docs/superpowers/plans/2026-12-29-spec45-step7-taskbar.md`.
+
+Settled while building:
+- The helper reads and parses everything itself and answers in one line of JSON, at most 32 KiB. No text of a dump, no app outside this Flex and no process argument leaves the phone.
+- Switch and Close take only a task of the last list of this Flex; the helper reads it again and compares display and package first, and after a close the list alone counts.
+- At most 64 tasks are listed. Per Flex one list, one load and one action run at a time, each with a deadline; another is answered as busy.
+- Nothing is read while the phone is locked or asleep, or while the window is minimized or hidden. A figure that could not be read, or has no earlier reading, is unknown, never 0.
+- With the list on the phone, the window now goes back when the app that turned it leaves the top, as over `adb`. The follow adds at most one list in 3 s.
+- While keys are typed to the phone, Escape is the phone's and does not close the load panel.
+
+**Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: the forms of the phone's dumps on this way, `am task focus` and `am stack remove` from the helper, the menu key in AnyFlex, reading `/proc` of other apps from the helper, how long a load with memory takes, and the window growing for the panel.
+
+**Known limits:**
+- Show taskbar is read when the Flex is asked for; changed later, it counts at the next one.
+- A load with memory asks for one app after the other; with many processes the last figures are unknown.
 
 ### Not yet
 
@@ -299,7 +316,6 @@ What Flex over `adb` does and this way does not yet:
 | Screenshot, Power, Recents, notifications, End call | commands of the helper that act for this display, not the phone's own screen |
 | Turning the phone's screen off, by button and at start | the server's display power message on the Flex connection, put back at every end |
 | Scroll speed and paged scrolling | the PC's wheel mapping |
-| Taskbar, list, switch and close of apps, load | the second `FlexControl` (SPEC-47 §2 and §3) |
 | H.265 and AV1, above 20 Mbit/s or 60 fps | a decoder in the window for them, wider limits |
 | The window inside the main window, and the floating bar | PC only |
 | Show touches, stay awake while plugged in, physical keyboard mode | settings sent with the request; a keyboard device from the server |

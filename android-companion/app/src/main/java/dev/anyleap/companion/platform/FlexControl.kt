@@ -113,8 +113,8 @@ class FlexControl(
         if (state.owner == pcId) live = number
     }
 
-    /** A command of the PC. Blocks. */
-    fun act(pcId: String, number: UInt, act: FlexAct): TransferAnswer {
+    /** A command of the PC: a word, or the JSON of the helper's answer. Blocks. */
+    fun act(pcId: String, number: UInt, act: FlexAct): Served {
         val command = when (act) {
             is FlexAct.Home -> FlexCommand.Home(number)
             is FlexAct.Open -> flexAppCommand(
@@ -122,11 +122,22 @@ class FlexControl(
                 act.`package`,
                 launcherEntries(context).map { it.packageName to it.component },
                 { portraitOnly(it) },
-            ) ?: return TransferAnswer.NotAllowed
+            ) ?: return Served.Not(TransferAnswer.NotAllowed)
+            is FlexAct.Tasks -> FlexCommand.Tasks(number)
+            is FlexAct.Switch -> FlexCommand.Switch(number, act.task.toInt())
+            is FlexAct.Close -> FlexCommand.Close(number, act.task.toInt())
+            is FlexAct.AllApps -> FlexCommand.AllApps(number)
+            is FlexAct.Load -> FlexCommand.Load(number, act.memory)
         }
         // Asked last, right before it goes: the permission may have been switched off.
-        synchronized(this) { flexActRefusal(mayControl(pcId), state, pcId, live, number) }?.let { return it }
-        return flexDoAnswer(helper()?.flexDo(command))
+        synchronized(this) { flexActRefusal(mayControl(pcId), state, pcId, live, number) }
+            ?.let { return Served.Not(it) }
+        val said = helper()?.flexDo(command)
+        return if (said?.startsWith("{") == true) {
+            Served.Bytes(said.toByteArray(), "application/json")
+        } else {
+            Served.Not(flexDoAnswer(said))
+        }
     }
 
     private fun portraitOnly(component: String): Boolean = runCatching {

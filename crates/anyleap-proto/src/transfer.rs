@@ -1520,6 +1520,25 @@ pub(crate) mod tests {
         );
         let other = r#"{"kind":"flex_do","session":7,"act":{"act":"shell","line":"id"}}"#;
         assert!(serde_json::from_str::<FromPc>(other).is_err());
+        for (act, said) in [
+            (FlexAct::Tasks {}, r#"{"act":"tasks"}"#),
+            (
+                FlexAct::Switch { task: 12 },
+                r#"{"act":"switch","task":12}"#,
+            ),
+            (FlexAct::Close { task: 12 }, r#"{"act":"close","task":12}"#),
+            (FlexAct::AllApps {}, r#"{"act":"all_apps"}"#),
+            (
+                FlexAct::Load { memory: true },
+                r#"{"act":"load","memory":true}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&act).unwrap(), said);
+            assert_eq!(serde_json::from_str::<FlexAct>(said).unwrap(), act);
+        }
+        // A task is a number, never a text that goes on to a command.
+        let text = r#"{"act":"close","task":"12; id"}"#;
+        assert!(serde_json::from_str::<FlexAct>(text).is_err());
     }
 
     #[tokio::test]
