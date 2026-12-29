@@ -294,7 +294,9 @@ async fn run(
             }
         };
         let play_stream = |stream: VideoStream| async {
-            let VideoStream { send, recv, permit } = stream;
+            let VideoStream {
+                send, recv, permit, ..
+            } = stream;
             let _permit = permit;
             *receipts.lock().unwrap() = Some(Receipts::new(send));
             let given = |pts| behind.lock().unwrap().given(pts);

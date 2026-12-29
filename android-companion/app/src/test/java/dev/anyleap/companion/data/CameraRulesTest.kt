@@ -423,6 +423,52 @@ class CameraChoiceTest {
         sensorWidth = sensorWidth,
     )
 
+    private val hd = 1280 to 720
+    private val fullHd = 1920 to 1080
+
+    private fun fast(
+        highSpeed: Map<Pair<Int, Int>, List<IntRange>>,
+        normal: List<IntRange> = listOf(15..30, 30..30),
+        minZoom: Float? = null,
+    ) = expandLenses(listOf(listed("0", minZoom = minZoom).copy(fps = normal, highSpeed = highSpeed)), sdkInt = 34)
+
+    @Test fun highSpeedOnlyForTheSizesThatReachSixtyAndTheFixedRange() {
+        val lens = fast(mapOf(hd to listOf(30..60, 60..60, 120..120), fullHd to listOf(120..120)))[0]
+        assertEquals(mapOf(hd to 60..60), lens.highSpeed)
+        assertEquals(Recording(hd, 60..60, highSpeed = true), recording(lens, lens.sizes, 1280, 720, 60))
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 30))
+        assertEquals(Recording(fullHd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1920, 1080, 60))
+        // The encoder's sizes decide the size; nothing is left without one.
+        assertNull(recording(lens, emptyList(), 1280, 720, 60))
+    }
+
+    @Test fun highSpeedOnlyAtOneHundredTwentyIsNoSixty() {
+        val lens = fast(mapOf(hd to listOf(30..120, 120..120)))[0]
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), lens.highSpeed)
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 60))
+    }
+
+    @Test fun noHighSpeedWhereTheNormalRangesReachSixty() {
+        val lens = fast(mapOf(hd to listOf(60..60)), normal = listOf(30..30, 60..60))[0]
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), lens.highSpeed)
+        assertEquals(Recording(hd, 60..60, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 60))
+    }
+
+    @Test fun noHighSpeedTogetherWithTheUltrawideEntry() {
+        val (main, wide) = fast(mapOf(hd to listOf(60..60)), minZoom = 0.6f)
+        assertEquals(mapOf(hd to 60..60), main.highSpeed)
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), wide.highSpeed)
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(wide, wide.sizes, 1280, 720, 60))
+    }
+
+    @Test fun aRefusedSessionFallsBackToThirtyOnceAndNotInALoop() {
+        val lens = fast(mapOf(hd to listOf(60..60)))[0]
+        val first = recording(lens, lens.sizes, 1280, 720, 60)!!
+        val second = afterRefusal(first, lens)!!
+        assertEquals(Recording(hd, 30..30, highSpeed = false), second)
+        assertNull(afterRefusal(second, lens))
+    }
+
     @Test fun ultrawideEntriesForHalfPointSixOneAndNone() {
         val half = expandLenses(listOf(listed("0", minZoom = 0.5f)), sdkInt = 30)
         assertEquals(listOf("0", "0@0.5"), half.map { it.id })

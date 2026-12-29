@@ -10,7 +10,7 @@ Camera Studio needs `adb`. A phone that is only paired through the Companion, or
 
 The phone's camera becomes "AnyLeap Camera" on the PC over the phone link. The user presses Start on the PC and taps one notification on the phone. Everything Camera Studio does with the picture stays: lens, size, frame rate, torch, rotation, zoom, framing, pause, photo.
 
-**Not in this spec:** the microphone, high-speed capture above the phone's normal range, Windows 10 (no native virtual camera there), the mirror. A phone that `adb` reaches keeps today's path, with all of these.
+**Not in this spec:** the microphone, more than 60 frames a second, Windows 10 (no native virtual camera there), the mirror. A phone that `adb` reaches keeps today's path, with all of these.
 
 ## 3. What Android allows
 
@@ -91,6 +91,19 @@ Seen on one phone: the ultrawide has an id of its own that Android leaves out of
 - Torch: the switch is offered only for an entry whose camera has one.
 
 **A real phone still has to show:** that the ratio switches to the ultrawide (a wider picture, not the main lens shrunk), and that the torch works at 0.6x.
+
+## 60 frames a second (QUEUE 19g)
+
+Seen on one phone: the normal frame rate ranges end at 30, and 60 appears only among the high-speed sizes.
+
+- Only where no normal range reaches 60: the sizes (within the limits of §4.4) that have a high-speed range ending at exactly 60 are offered. A range that stays at 60 is preferred. A size that only does 120 is not offered.
+- The phone opens a constrained high-speed session when 60 is the rate nearest to the wish and the chosen size is one of these. The zoom entry never does.
+- A refused high-speed session is opened once more as a normal one at 30, at the same size. A refusal of that one ends as before. A camera in use is not a refusal.
+- Wire: `CameraWire.highSpeed` (optional) names the sizes; `fps` stays as it was, so an older PC offers what it did. The PC offers 60 only for the named sizes.
+- The phone says that it fell back in the answer of the stream, as `video/h264;fps=30`. The PC shows that the picture runs at 30, without an error. A PC that does not know the parameter ignores it.
+- Torch stays: Android allows the torch mode in a high-speed session.
+
+**A real phone still has to show:** that the high-speed session feeds the encoder 60 pictures a second, at both offered sizes, with the torch on, and in poor light; and whether a phone that refuses does so when the session is made (then the fallback works) or only as a camera error afterwards (then the session ends as failed).
 
 ## 5. Privacy and security
 

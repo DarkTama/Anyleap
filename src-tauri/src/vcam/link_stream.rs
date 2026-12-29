@@ -27,6 +27,8 @@ pub struct LinkCameraSession {
     receipts: Receipts,
     reader: AbortHandle,
     pub quiet: Duration,
+    /// Set when the phone records slower than it was asked to.
+    pub lowered_fps: Option<u32>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -87,6 +89,7 @@ impl LinkCameraSession {
             receipts,
             reader,
             quiet: QUIET,
+            lowered_fps: stream.lowered_fps,
             _permit: stream.permit,
         }))
     }

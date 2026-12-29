@@ -155,6 +155,8 @@ export function CameraStudioPanel({
             ? { badge: "ERROR", dot: "bg-status-danger" }
             : null;
   const running = isStreaming && !trouble;
+  // The phone's camera refused 60 frames a second and opened slower.
+  const loweredFps = running ? (vcamStatus?.loweredFps ?? null) : null;
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -386,6 +388,8 @@ export function CameraStudioPanel({
 
   const fpsOptions = (() => {
     const rawFps = (selectedCamera?.fps ?? []).filter((f) => f >= 15);
+    // 60 that only a high-speed session gives is offered for those sizes alone.
+    if (selectedCamera?.highSpeed?.includes(camera.size)) rawFps.push(60);
     if (rawFps.length === 0) return [30, 60];
     return Array.from(new Set(rawFps)).sort((a, b) => a - b);
   })();
@@ -595,7 +599,7 @@ export function CameraStudioPanel({
                   : vcamStatus?.paused
                   ? "PAUSED"
                   : isStreaming
-                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${camera.fps}`
+                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${loweredFps ?? camera.fps}`
                     : isTesting
                       ? "TEST CARD"
                       : "STANDBY"}
@@ -621,6 +625,15 @@ export function CameraStudioPanel({
             )}
           </div>
         </div>
+
+        {loweredFps !== null && (
+          <div
+            role="status"
+            className="rounded-lg border border-status-warning/50 bg-ink-900 px-3 py-2 text-xs text-status-warning"
+          >
+            The phone could not record at 60 frames a second, so the picture runs at {loweredFps}.
+          </div>
+        )}
 
         {displayError && (
           <div

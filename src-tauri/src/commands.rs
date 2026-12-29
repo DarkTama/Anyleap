@@ -103,6 +103,9 @@ pub struct CameraDeviceOption {
     /// Over the link only; `None` over `adb`, which does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torch: Option<bool>,
+    /// Over the link only: the sizes that reach 60 frames a second although `fps` ends below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_speed: Vec<String>,
 }
 
 /// An id `adb` knows: one with `@` is an entry of the Companion's list (SPEC-42), kept in the
@@ -760,6 +763,7 @@ pub fn parse_list_cameras_output(stdout: &str) -> Vec<CameraDeviceOption> {
             sizes: Vec::new(),
             zoom: None,
             torch: None,
+            high_speed: Vec::new(),
         });
     }
     results
@@ -1781,6 +1785,7 @@ fn camera_option(camera: CameraWire) -> CameraDeviceOption {
         sizes: camera.sizes,
         zoom: camera.zoom,
         torch: Some(camera.torch),
+        high_speed: camera.high_speed,
     }
 }
 
@@ -4343,6 +4348,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             fps: vec![15, 30],
             torch: true,
             zoom: Some(0.6),
+            high_speed: Vec::new(),
         });
         assert_eq!(wide.id, "0@0.6");
         assert_eq!(wide.resolution, "1920x1080");
@@ -4356,8 +4362,11 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
             fps: vec![30],
             torch: false,
             zoom: None,
+            high_speed: vec!["1280x720".into()],
         });
         assert_eq!(front.zoom, None);
+        assert_eq!(front.high_speed, ["1280x720"]);
+        assert_eq!(front.fps, [30]);
         assert_eq!(front.torch, Some(false));
     }
 

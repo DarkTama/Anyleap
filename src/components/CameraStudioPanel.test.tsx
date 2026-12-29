@@ -576,6 +576,45 @@ describe("CameraStudioPanel over the Companion", () => {
     expect(useAppStore.getState().modeDefaults.camera.torch).toBe(false);
   });
 
+  it("offers 60 only for the sizes the phone names for it", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ active: false, state: "stopped" }));
+    vi.mocked(listDeviceCameras).mockResolvedValue([
+      {
+        id: "0",
+        facing: "back",
+        resolution: "1920x1080",
+        fps: [30],
+        sizes: ["1920x1080", "1280x720"],
+        highSpeed: ["1280x720"],
+      },
+    ]);
+    await render();
+    const rates = () =>
+      Array.from(el.querySelector<HTMLSelectElement>("#vcam-fps")!.options).map((o) => o.value);
+    expect(rates()).toEqual(["30", "60"]);
+    await act(async () => {
+      useAppStore.getState().updateMode("camera", { fps: 60 });
+    });
+    expect(useAppStore.getState().modeDefaults.camera.fps).toBe(60);
+    // A size without it: 60 is not offered and the choice goes back to 30.
+    await act(async () => {
+      useAppStore.getState().updateMode("camera", { size: "1920x1080" });
+    });
+    expect(rates()).toEqual(["30"]);
+    expect(useAppStore.getState().modeDefaults.camera.fps).toBe(30);
+  });
+
+  it("says so when the phone records at 30 although 60 was asked", async () => {
+    vi.mocked(getVcamStatus).mockResolvedValue(status({ loweredFps: 30 }));
+    useAppStore.setState({ sessions: [session] });
+    await render();
+    await act(async () => {
+      useAppStore.getState().updateMode("camera", { fps: 60 });
+    });
+    expect(el.textContent).toContain("could not record at 60 frames a second");
+    expect(el.textContent).toContain("p30");
+  });
+
   it("works with an older Companion that sends neither zoom nor torch", async () => {
     vi.mocked(getVcamStatus).mockResolvedValue(status({ active: false, state: "stopped" }));
     vi.mocked(listDeviceCameras).mockResolvedValue([

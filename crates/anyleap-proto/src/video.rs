@@ -69,6 +69,10 @@ pub struct CameraWire {
     /// as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom: Option<f32>,
+    /// Sizes this camera records at 60 frames a second in a high-speed session, which `fps`
+    /// does not name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_speed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +137,8 @@ pub fn cap_cameras(mut list: Vec<CameraWire>) -> Vec<CameraWire> {
         cut(&mut c.facing, MAX_WORD);
         c.sizes.retain(|s| s.len() <= MAX_WORD);
         c.sizes.truncate(MAX_SIZES);
+        c.high_speed.retain(|s| s.len() <= MAX_WORD);
+        c.high_speed.truncate(MAX_SIZES);
         c.fps.truncate(MAX_RATES);
         c.zoom = c.zoom.filter(|&z| z > 0.0 && z < 1.0);
     }
@@ -250,6 +256,16 @@ pub enum VideoEnd {
 /// How long the end of a stream may take to reach the PC.
 const END_WAIT: Duration = Duration::from_secs(5);
 
+/// The mime of the answer: what the app said when it names a lowered frame rate (SPEC-42),
+/// otherwise the plain one.
+fn answer_mime(said: &str) -> String {
+    let lowered = said
+        .strip_prefix("video/h264;fps=")
+        .and_then(|rate| rate.parse::<u32>().ok())
+        .is_some_and(|rate| (1..60).contains(&rate));
+    if lowered { said } else { "video/h264" }.into()
+}
+
 /// Phone side: answers `FromPc::Camera` or `FromPc::Screen` with the packets of `body` until it ends or the PC
 /// gives up. `body` is dropped on return, which is how its writer learns of it.
 ///
@@ -261,6 +277,7 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
     mut send: SendStream,
     mut recv: RecvStream,
     mut body: R,
+    mime: &str,
 ) -> VideoEnd {
     // Above files and lists (-1), level with the control stream.
     let _ = send.set_priority(0);
@@ -294,7 +311,7 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
         let writer = async {
             let answer = TransferAnswer::Bytes {
                 size: None,
-                mime: "video/h264".into(),
+                mime: answer_mime(mime),
             };
             write_frame(&mut send, &answer).await?;
             while let Some(p) = queued.recv().await {
@@ -422,7 +439,7 @@ pub(crate) mod tests {
         let (s, mut r) = p.server.accept_bi().await.unwrap();
         read_head::<String>(&mut r).await.unwrap();
         let (pipe, body) = tokio::io::duplex(64 * 1024);
-        let phone = tokio::spawn(serve_video(s, r, body));
+        let phone = tokio::spawn(serve_video(s, r, body, "video/h264"));
         assert_eq!(
             read_answer(&mut recv).await,
             Some(TransferAnswer::Bytes {
@@ -691,7 +708,28 @@ pub(crate) mod tests {
             fps: vec![30],
             torch: true,
             zoom: None,
+            high_speed: Vec::new(),
         }
+    }
+
+    #[test]
+    fn high_speed_sizes_are_optional_both_ways_and_capped() {
+        let plain = serde_json::to_string(&camera("0")).unwrap();
+        assert!(!plain.contains("highSpeed"));
+        assert_eq!(
+            serde_json::from_str::<CameraWire>(&plain).unwrap(),
+            camera("0")
+        );
+
+        let mut fast = camera("0");
+        fast.high_speed = vec!["1280x720".into()];
+        let json = serde_json::to_string(&fast).unwrap();
+        assert!(json.contains(r#""highSpeed":["1280x720"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<CameraWire>(&json).unwrap(), fast);
+
+        fast.high_speed = vec!["1280x720".into(); 65];
+        fast.high_speed.insert(0, "s".repeat(17));
+        assert_eq!(cap_cameras(vec![fast])[0].high_speed, vec!["1280x720"; 64]);
     }
 
     #[test]
@@ -716,6 +754,9 @@ pub(crate) mod tests {
             fps: Vec<u32>,
             torch: bool,
         }
+        // The high-speed sizes are unknown to it too.
+        let fast = json.replace(r#""zoom":0.6"#, r#""zoom":0.6,"highSpeed":["1280x720"]"#);
+        assert!(serde_json::from_str::<OldCameraWire>(&fast).is_ok());
         let seen_by_old: OldCameraWire = serde_json::from_str(&json).unwrap();
         assert_eq!(seen_by_old.id, "0@0.6");
         assert_eq!(seen_by_old.facing, "back");
@@ -730,6 +771,20 @@ pub(crate) mod tests {
             assert_eq!(cap_cameras(vec![c])[0].zoom, None, "{bad}");
         }
         assert_eq!(cap_cameras(vec![wide])[0].zoom, Some(0.6));
+    }
+
+    #[test]
+    fn only_a_lowered_frame_rate_changes_the_answer() {
+        assert_eq!(answer_mime("video/h264;fps=30"), "video/h264;fps=30");
+        for said in [
+            "video/h264",
+            "video/h264;fps=60",
+            "video/h264;fps=0",
+            "video/h264;fps=x",
+            "text/plain",
+        ] {
+            assert_eq!(answer_mime(said), "video/h264", "{said}");
+        }
     }
 
     #[test]

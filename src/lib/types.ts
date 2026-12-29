@@ -244,6 +244,8 @@ export interface CameraDeviceOption {
   zoom?: number;
   /** Over the link: whether this camera has a torch. */
   torch?: boolean;
+  /** Over the link: sizes that reach 60 frames a second although `fps` ends below. */
+  highSpeed?: string[];
 }
 
 export interface CameraSettings {
@@ -275,6 +277,8 @@ export interface VcamStatus {
   paused: boolean;
   consumerCount: number;
   state: string;
+  /** Set when the phone records slower than it was asked to. */
+  loweredFps?: number | null;
   lastError: string | null;
   dllPath: string | null;
 }

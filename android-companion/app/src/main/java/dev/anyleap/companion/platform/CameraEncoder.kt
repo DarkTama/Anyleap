@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -24,10 +25,11 @@ import dev.anyleap.companion.data.Lens
 import dev.anyleap.companion.data.ListedCamera
 import dev.anyleap.companion.data.expandLenses
 import dev.anyleap.companion.data.PacketWriter
+import dev.anyleap.companion.data.Recording
+import dev.anyleap.companion.data.afterRefusal
+import dev.anyleap.companion.data.recording
 import dev.anyleap.companion.data.UnlistedLens
-import dev.anyleap.companion.data.chooseFps
 import dev.anyleap.companion.data.chooseLens
-import dev.anyleap.companion.data.chooseSize
 import dev.anyleap.companion.data.unlistedIds
 import dev.anyleap.companion.data.unlistedLine
 import dev.anyleap.companion.data.usableSizes
@@ -35,6 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.anyleap_proto.CameraWant
 
 private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+/** What the stream is called on the link. */
+private const val WIRE_MIME = "video/h264"
 internal const val CAMERA_TAG = "AnyLeapCamera"
 
 private fun facing(c: CameraCharacteristics) = when (c.get(CameraCharacteristics.LENS_FACING)) {
@@ -77,8 +81,10 @@ fun lenses(context: Context): List<Lens> {
     val listed = manager.cameraIdList.mapNotNull { id ->
         runCatching {
             val c = manager.getCameraCharacteristics(id)
-            val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputSizes(MediaCodec::class.java).orEmpty()
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(MediaCodec::class.java).orEmpty()
+            val highSpeed = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO) == true
             ListedCamera(
                 id = id,
                 facing = facing(c),
@@ -93,6 +99,14 @@ fun lenses(context: Context): List<Lens> {
                 },
                 focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull(),
                 sensorWidth = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width,
+                highSpeed = if (highSpeed && map != null) {
+                    map.highSpeedVideoSizes.associate { size ->
+                        (size.width to size.height) to
+                            map.getHighSpeedVideoFpsRangesFor(size).map { it.lower..it.upper }
+                    }
+                } else {
+                    emptyMap()
+                },
             )
         }.getOrNull()
     }
@@ -118,6 +132,10 @@ class CameraEncoder(
     private var closed = false
     private var packets = 0
 
+    /** What Rust is told of the stream; it names the rate when high speed was refused. */
+    var mime = WIRE_MIME
+        private set
+
     /** The pipe's read end for Rust, which closes it in every case; null once taken or closed. */
     fun takeReadEnd(): Int? = readEnd?.detachFd().also { readEnd = null }
 
@@ -135,10 +153,15 @@ class CameraEncoder(
         val lens = checkNotNull(chooseLens(lenses(context), want.cameraId, want.facing)) { "no camera" }
         val encoder = MediaCodec.createEncoderByType(MIME).also { codec = it }
         val video = encoder.codecInfo.getCapabilitiesForType(MIME).videoCapabilities!!
-        val (width, height) = checkNotNull(
-            chooseSize(lens.sizes.filter { video.isSizeSupported(it.first, it.second) }, want.width.toInt(), want.height.toInt()),
+        val plan = checkNotNull(
+            recording(
+                lens,
+                lens.sizes.filter { video.isSizeSupported(it.first, it.second) },
+                want.width.toInt(), want.height.toInt(), want.fps.toInt(),
+            ),
         ) { "no size" }
-        val fps = chooseFps(lens.fps, want.fps.toInt())
+        val (width, height) = plan.size
+        val fps = plan.fps
         val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, checkNotNull(want.bitRate).toInt())
@@ -152,44 +175,16 @@ class CameraEncoder(
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val input = encoder.createInputSurface().also { surface = it }
         encoder.start()
-        Log.i(CAMERA_TAG, "open ${width}x$height fps=${fps?.last} torch=${want.torch && lens.torch} zoom=${lens.zoom ?: "-"}")
+        Log.i(CAMERA_TAG, "open ${width}x$height fps=${fps?.last} highSpeed=${plan.highSpeed} torch=${want.torch && lens.torch} zoom=${lens.zoom ?: "-"}")
         // Without the permission this throws SecurityException.
-        context.getSystemService(CameraManager::class.java).openCamera(lens.cameraId, device(input, fps, want.torch && lens.torch, lens.zoom), handler)
+        context.getSystemService(CameraManager::class.java).openCamera(lens.cameraId, device(input, plan, lens), handler)
     }
 
-    private fun device(input: Surface, fps: IntRange?, torch: Boolean, zoom: Float?) = object : CameraDevice.StateCallback() {
+    private fun device(input: Surface, plan: Recording, lens: Lens) = object : CameraDevice.StateCallback() {
         override fun onOpened(d: CameraDevice) {
             if (closed) return d.close()
             camera = d
-            attempt {
-                val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                    addTarget(input)
-                    fps?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.last)) }
-                    if (torch) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
-                    if (zoom != null && Build.VERSION.SDK_INT >= 30) set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
-                }.build()
-                val configured = object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (closed) return
-                        attempt {
-                            session.setRepeatingRequest(request, null, handler)
-                            on(SessionEvent.Opened(gen))
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (!closed) on(SessionEvent.OpenFailed(gen, false))
-                    }
-                }
-                d.createCaptureSession(
-                    SessionConfiguration(
-                        SessionConfiguration.SESSION_REGULAR,
-                        listOf(OutputConfiguration(input)),
-                        { handler.post(it) },
-                        configured,
-                    ),
-                )
-            }
+            record(d, input, plan, lens)
         }
 
         /** Another app, or the phone's own rules, took the camera. */
@@ -203,6 +198,70 @@ class CameraEncoder(
             d.close()
             Log.i(CAMERA_TAG, "camera error $error")
             if (!closed) on(SessionEvent.OpenFailed(gen, error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE))
+        }
+    }
+
+    /**
+     * The capture session on the open camera. A refused high-speed session is opened once more
+     * as a normal one; it never ends the camera session by itself.
+     */
+    private fun record(d: CameraDevice, input: Surface, plan: Recording, lens: Lens) {
+        // One refusal can arrive twice: as an exception and as onConfigureFailed.
+        var refused = false
+        fun refuse() {
+            if (refused || closed) return
+            refused = true
+            val next = afterRefusal(plan, lens) ?: return on(SessionEvent.OpenFailed(gen, false))
+            Log.i(CAMERA_TAG, "high speed refused")
+            mime = "$WIRE_MIME;fps=${next.fps?.last ?: 30}"
+            record(d, input, next, lens)
+        }
+
+        fun failed(e: Exception) {
+            Log.i(CAMERA_TAG, "setup failed ${e.javaClass.simpleName}")
+            // The camera can be taken while it is being set up.
+            if (inUse(e)) {
+                if (!closed) on(SessionEvent.OpenFailed(gen, true))
+            } else {
+                refuse()
+            }
+        }
+
+        try {
+            val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(input)
+                plan.fps?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(it.first, it.last)) }
+                if (want.torch && lens.torch) set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                if (lens.zoom != null && Build.VERSION.SDK_INT >= 30) set(CaptureRequest.CONTROL_ZOOM_RATIO, lens.zoom)
+            }.build()
+            val configured = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (closed || refused) return
+                    try {
+                        if (plan.highSpeed) {
+                            val fast = session as CameraConstrainedHighSpeedCaptureSession
+                            fast.setRepeatingBurst(fast.createHighSpeedRequestList(request), null, handler)
+                        } else {
+                            session.setRepeatingRequest(request, null, handler)
+                        }
+                        on(SessionEvent.Opened(gen))
+                    } catch (e: Exception) {
+                        failed(e)
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) = refuse()
+            }
+            d.createCaptureSession(
+                SessionConfiguration(
+                    if (plan.highSpeed) SessionConfiguration.SESSION_HIGH_SPEED else SessionConfiguration.SESSION_REGULAR,
+                    listOf(OutputConfiguration(input)),
+                    { handler.post(it) },
+                    configured,
+                ),
+            )
+        } catch (e: Exception) {
+            failed(e)
         }
     }
 

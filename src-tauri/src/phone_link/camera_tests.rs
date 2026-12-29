@@ -89,6 +89,28 @@ async fn a_tap_opens_the_stream_and_the_pcs_half_stays_open() {
 }
 
 #[tokio::test]
+async fn a_lowered_frame_rate_is_read_from_the_answer() {
+    for (mime, rate) in [
+        ("video/h264", None),
+        ("video/h264;fps=30", Some(30)),
+        ("video/h264;fps=60", None),
+        ("video/h264;fps=x", None),
+    ] {
+        let rig = rig().await;
+        let phone = phone(&rig, CAMERA_PROTO).await;
+        let opening = open(&rig, &phone.device_id);
+        let (_, mut send, _recv) = asked(&phone).await;
+        let answer = TransferAnswer::Bytes {
+            size: None,
+            mime: mime.into(),
+        };
+        write_frame(&mut send, &answer).await.unwrap();
+        let camera = timeout(WAIT, opening).await.unwrap().unwrap().ok().unwrap();
+        assert_eq!(camera.lowered_fps, rate, "{mime}");
+    }
+}
+
+#[tokio::test]
 async fn a_declined_camera_is_declined() {
     assert_eq!(
         refused_with(TransferAnswer::NotAllowed).await,
