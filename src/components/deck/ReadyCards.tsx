@@ -227,6 +227,7 @@ export function ReadyCards(props: ReadyCardsProps) {
                     />
                     Also play on this PC
                   </label>
+                  <p className={NOTE}>PC speakers play slightly ahead of the phone over Wi-Fi.</p>
                   {pcSound.state === "asking" && (
                     <p className={NOTE}>Waiting for Allow on the phone.</p>
                   )}

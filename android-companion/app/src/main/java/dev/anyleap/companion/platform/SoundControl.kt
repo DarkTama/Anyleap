@@ -28,6 +28,8 @@ import dev.anyleap.companion.data.SoundEffect
 import dev.anyleap.companion.data.SoundEvent
 import dev.anyleap.companion.data.SoundSession
 import dev.anyleap.companion.data.SoundState
+import dev.anyleap.companion.data.soundTrackBufferBytes
+import dev.anyleap.companion.data.soundTrackStartThresholdFrames
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -50,7 +52,6 @@ private const val ACTION_SOUND_STOP = "dev.anyleap.companion.SOUND_STOP"
 
 private const val SAMPLE_RATE = 48_000
 private const val CHUNK_FRAMES = 4u // 4 * 5 ms = 20 ms
-private const val CHUNK_BYTES = 4 * 960
 
 /** Notifications for PC sound permission requests and active playback (SPEC-48). */
 class SoundNotices(private val context: Context) {
@@ -275,6 +276,7 @@ class SoundControl(
             audioManager.abandonAudioFocusRequest(focusRequest)
             return null
         }
+        val bufferBytes = soundTrackBufferBytes(minBuf)
         val track = try {
             AudioTrack.Builder()
                 .setAudioAttributes(attrs)
@@ -286,12 +288,17 @@ class SoundControl(
                         .build(),
                 )
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(maxOf(minBuf * 2, CHUNK_BYTES * 4))
+                .setBufferSizeInBytes(bufferBytes)
                 .build()
         } catch (e: Exception) {
             Log.w(SOUND_TAG, "track init failed ${e.javaClass.simpleName}")
             audioManager.abandonAudioFocusRequest(focusRequest)
             return null
+        }
+        // Hold the start until a small cushion is queued, so start-up writes do not underrun.
+        val thresholdFrames = soundTrackStartThresholdFrames(bufferBytes)
+        if (track.setStartThresholdInFrames(thresholdFrames) != AudioTrack.SUCCESS) {
+            Log.i(SOUND_TAG, "track threshold refused")
         }
 
         val player = PcSoundPlayer(object : SoundListener {
@@ -328,8 +335,6 @@ class SoundControl(
         init {
             if (initiallyPaused) {
                 runCatching { player.setPaused(true) }
-            } else {
-                track.play()
             }
             thread = Thread(::loop, "pc-sound-track").apply { start() }
         }
@@ -343,7 +348,6 @@ class SoundControl(
                     track.flush()
                 }
             } else {
-                runCatching { track.play() }
                 synchronized(pauseLock) { pauseLock.notifyAll() }
             }
         }
@@ -368,9 +372,12 @@ class SoundControl(
                 var appliedHz = SAMPLE_RATE
                 var lastRateAt = SystemClock.elapsedRealtime()
                 var stepFallback = false
+                var trackStarted = false
+                var lastUnderruns = runCatching { track.underrunCount }.getOrDefault(0)
 
                 while (running.get()) {
                     if (paused.get()) {
+                        trackStarted = false
                         synchronized(pauseLock) {
                             if (running.get() && paused.get()) {
                                 runCatching { pauseLock.wait(100) }
@@ -378,12 +385,32 @@ class SoundControl(
                         }
                         continue
                     }
+                    if (!trackStarted) {
+                        val ready = runCatching { player.ready() }.getOrNull() ?: break
+                        if (!ready) {
+                            synchronized(pauseLock) {
+                                if (running.get() && !paused.get()) {
+                                    runCatching { pauseLock.wait(5) }
+                                }
+                            }
+                            continue
+                        }
+                        if (runCatching { track.play() }.isFailure) break
+                        trackStarted = true
+                    }
                     val chunk = runCatching { player.popChunk(CHUNK_FRAMES) }.getOrNull() ?: break
                     if (!running.get() || paused.get()) continue
                     val written = runCatching {
                         track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
                     }.getOrDefault(-1)
                     if (written < 0) break
+
+                    val underruns = runCatching { track.underrunCount }.getOrNull()
+                    if (underruns != null && underruns > lastUnderruns) {
+                        lastUnderruns = underruns
+                        Log.i(SOUND_TAG, "track underrun total=$underruns")
+                        runCatching { player.noteUnderrun() }
+                    }
 
                     val now = SystemClock.elapsedRealtime()
                     if (!stepFallback && now - lastRateAt >= 1000) {

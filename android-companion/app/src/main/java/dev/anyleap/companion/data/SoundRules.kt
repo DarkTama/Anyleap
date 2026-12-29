@@ -5,6 +5,27 @@ import uniffi.anyleap_proto.TransferAnswer
 /** How long the phone waits for a PC after a broken PC-sound stream. */
 const val SOUND_WAIT_MS = 60_000L
 
+const val SOUND_SAMPLE_RATE = 48_000
+const val SOUND_BYTES_PER_FRAME = 4 // stereo 16-bit
+const val SOUND_TRACK_BUFFER_MS = 40
+const val SOUND_TRACK_START_THRESHOLD_MS = 20
+
+/**
+ * AudioTrack buffer size: the device minimum, but only a short ring so the
+ * shared `JitterBuffer` keeps its cushion instead of draining into the track.
+ */
+fun soundTrackBufferBytes(minBufBytes: Int): Int = maxOf(
+    minBufBytes,
+    SOUND_SAMPLE_RATE * SOUND_BYTES_PER_FRAME * SOUND_TRACK_BUFFER_MS / 1000,
+)
+
+/** Frames to buffer after `play()` before audio starts, capped to the buffer size. */
+fun soundTrackStartThresholdFrames(bufferBytes: Int): Int {
+    val bufferFrames = bufferBytes / SOUND_BYTES_PER_FRAME
+    val wanted = SOUND_SAMPLE_RATE * SOUND_TRACK_START_THRESHOLD_MS / 1000
+    return wanted.coerceAtMost(bufferFrames).coerceAtLeast(1)
+}
+
 enum class FocusState {
     GAIN,
     LOSS_TRANSIENT,

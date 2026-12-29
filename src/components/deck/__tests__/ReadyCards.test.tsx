@@ -148,7 +148,7 @@ describe("ReadyCards PC sound notices", () => {
     box.remove();
   });
 
-  const showPcSound = async (why: string) => {
+  const showPcSound = async (why: string | null) => {
     mockPcSound.state = "ended";
     mockPcSound.why = why;
     await act(async () => {
@@ -174,6 +174,11 @@ describe("ReadyCards PC sound notices", () => {
     );
     expect(note).not.toBeUndefined();
     expect(note!.className).not.toContain("text-status-warning");
+  });
+
+  it("notes that PC speakers play slightly ahead of the phone", async () => {
+    await showPcSound(null);
+    expect(box.textContent).toContain("PC speakers play slightly ahead of the phone over Wi-Fi.");
   });
 
   it("keeps text-status-warning for error reasons", async () => {

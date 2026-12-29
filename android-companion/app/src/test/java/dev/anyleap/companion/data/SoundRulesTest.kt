@@ -160,6 +160,19 @@ class SoundRulesTest {
     }
 
     @Test
+    fun trackBufferStaysAShortRingAndStartThresholdFits() {
+        // 40 ms ring: 48 kHz * 4 bytes/frame * 0.04 s = 7680 bytes.
+        assertEquals(7680, soundTrackBufferBytes(1920))
+        assertEquals(7680, soundTrackBufferBytes(3840))
+        // A device whose minimum is larger keeps its minimum.
+        assertEquals(15360, soundTrackBufferBytes(15360))
+        // 20 ms threshold = 960 frames, capped to the buffer.
+        assertEquals(960, soundTrackStartThresholdFrames(7680))
+        assertEquals(960, soundTrackStartThresholdFrames(3840))
+        assertEquals(480, soundTrackStartThresholdFrames(1920))
+    }
+
+    @Test
     fun waitExpiryReleasesLocksAndReturnsToIdle() {
         session.on(SoundEvent.Asked("pc1", 1u, token = 1, allowed = true, canAsk = true))
         session.on(SoundEvent.Broke(1))

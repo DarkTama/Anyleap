@@ -26,6 +26,8 @@ struct Scenario {
     seq_counts_pauses: bool,
     /// The sound card cannot change its speed.
     step_mode: bool,
+    /// Phone playback uses a higher minimum target than the SPEC-39 bridge default.
+    min_target_ms: Option<u32>,
 }
 
 impl Default for Scenario {
@@ -40,6 +42,7 @@ impl Default for Scenario {
             seq_start: 0,
             seq_counts_pauses: true,
             step_mode: false,
+            min_target_ms: None,
         }
     }
 }
@@ -136,7 +139,10 @@ struct Outcome {
 
 fn simulate(scenario: &Scenario) -> Outcome {
     let frames = scenario.frames();
-    let mut buffer = JitterBuffer::new();
+    let mut buffer = match scenario.min_target_ms {
+        Some(min) => JitterBuffer::with_min_target_ms(min),
+        None => JitterBuffer::new(),
+    };
     buffer.set_step_mode(scenario.step_mode);
     // As the shipped loop: a new rate at most once a second.
     let mut rate_hz = 48_000.0f32;
@@ -337,6 +343,41 @@ fn lost_frames_cost_only_themselves() {
 }
 
 #[test]
+fn phone_target_absorbs_a_90_ms_burst_and_keeps_its_floor_after_a_calm_window() {
+    let out = run(
+        "phone target, 90 ms bursts over 6 min",
+        Scenario {
+            seconds: 380.0,
+            stalls: vec![(10_000.0, 90.0), (40_000.0, 90.0), (300_000.0, 90.0)],
+            min_target_ms: Some(PHONE_TARGET_MIN_MS),
+            ..Default::default()
+        },
+    );
+    assert_eq!(out.unplayed_ms, 0, "{out:?}");
+    assert!(out.gaps <= 3, "{out:?}");
+    assert!(out.target_max_ms >= PHONE_TARGET_MIN_MS, "{out:?}");
+    assert!(
+        out.target_end_ms >= PHONE_TARGET_MIN_MS,
+        "must not shrink back to the 40 ms bridge floor: {out:?}"
+    );
+}
+
+#[test]
+fn phone_target_with_one_percent_loss_costs_only_lost_frames() {
+    let out = run(
+        "phone target, 1 % loss",
+        Scenario {
+            loss_percent: 1,
+            min_target_ms: Some(PHONE_TARGET_MIN_MS),
+            ..Default::default()
+        },
+    );
+    assert!(out.lost_on_the_way_ms > 0);
+    assert_eq!(out.unplayed_ms, out.lost_on_the_way_ms, "{out:?}");
+    assert!(out.target_max_ms >= PHONE_TARGET_MIN_MS, "{out:?}");
+}
+
+#[test]
 fn swapped_frames_are_put_back_in_order() {
     let out = run(
         "swapped frames",
@@ -376,6 +417,96 @@ fn frame(tag: u8) -> Vec<u8> {
 
 fn ms(start: Instant, ms: u64) -> Instant {
     start + Duration::from_millis(ms)
+}
+
+#[test]
+fn phone_buffer_waits_for_its_start_cushion_before_ready() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS);
+    let need = PHONE_TARGET_MIN_MS / FRAME_MS;
+    for seq in 0..(need - 1) {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    assert!(!jb.can_start(t));
+    assert_eq!(jb.pop(t)[0], 0, "still filling");
+
+    jb.push(need - 1, frame(need as u8), t);
+    assert!(jb.can_start(t));
+    assert_eq!(jb.pop(t)[0], 1);
+}
+
+#[test]
+fn phone_start_keeps_its_cushion_after_a_40_ms_startup_pull() {
+    let t0 = Instant::now();
+    let mut jb = JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS);
+    let held = PHONE_TARGET_MIN_MS / FRAME_MS;
+    for seq in 0..held {
+        jb.push(seq, frame(seq as u8 + 1), t0);
+    }
+    assert!(jb.can_start(t0));
+
+    // AudioTrack pulls 40 ms at once at startup.
+    for expected in 1..=8u8 {
+        assert_eq!(jb.pop(t0)[0], expected);
+    }
+
+    // Normal 20 ms chunks then arrive and are pulled at real-time pace.
+    let mut expected = 9u8;
+    for step in 1..=20u32 {
+        let now = t0 + Duration::from_millis(u64::from(step) * 20);
+        for k in 0..4u32 {
+            let seq = held + (step - 1) * 4 + k;
+            jb.push(seq, frame((seq + 1) as u8), now);
+        }
+        for _ in 0..4 {
+            assert_eq!(jb.pop(now)[0], expected);
+            expected += 1;
+        }
+    }
+}
+
+#[test]
+fn phone_target_skips_a_205_ms_backlog_to_its_cushion() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS);
+    for seq in 0..41u32 {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    assert_eq!(jb.pop(t)[0], 22);
+    assert_eq!(jb.take_stats().skipped, 21);
+}
+
+#[test]
+fn phone_target_shrinks_to_its_floor_and_device_underrun_grows_it_again() {
+    let t = Instant::now();
+    let mut jb = JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS);
+    for seq in 0..24u32 {
+        jb.push(seq, frame(seq as u8 + 1), t);
+    }
+    for _ in 0..4 {
+        jb.pop(t);
+    }
+    jb.push(1, frame(99), t);
+    assert!(jb.take_stats().target_ms > PHONE_TARGET_MIN_MS);
+
+    let mut now = t + CALM_BEFORE_SHRINK;
+    for _ in 0..20 {
+        jb.pop(now);
+        now += SHRINK_EVERY;
+    }
+    assert_eq!(jb.take_stats().target_ms, PHONE_TARGET_MIN_MS);
+
+    jb.note_underrun(now);
+    assert_eq!(
+        jb.take_stats().target_ms,
+        PHONE_TARGET_MIN_MS + UNDERRUN_GROW_MS
+    );
+    let mut shrink_at = now + CALM_BEFORE_SHRINK;
+    for _ in 0..4 {
+        jb.pop(shrink_at);
+        shrink_at += SHRINK_EVERY;
+    }
+    assert_eq!(jb.take_stats().target_ms, PHONE_TARGET_MIN_MS);
 }
 
 #[test]
@@ -574,10 +705,10 @@ async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
     assert_eq!(listener.ended.load(Ordering::Acquire), 1);
     assert!(listener.clean.load(Ordering::Acquire));
 
-    // Only the newest 40 frames arrived, 21 to 60. The 29th of them is more than the
-    // player keeps, so it skips 21 to stay close (with all 60 it would start at 43).
+    // The 40 frames that arrived are 200 ms, within the phone player's 100 ms
+    // target plus its burst allowance, so it keeps the first one (tag 21).
     let chunk = player.pop_chunk(1);
-    assert_eq!(chunk[0], 42);
+    assert_eq!(chunk[0], 21);
 }
 
 #[tokio::test]

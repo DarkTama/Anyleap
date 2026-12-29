@@ -29,9 +29,14 @@ pub const SOUND_BACKLOG_MAX_FRAMES: usize = 40;
 
 const FRAME_MS: u32 = AUDIO_FRAME_MS as u32;
 const TARGET_MIN_MS: u32 = 40;
+/// A phone playing PC sound needs room for Wi-Fi bursts and startup pulls from
+/// `AudioTrack`, so its buffer floor is higher than the PC-to-PC bridge's.
+pub const PHONE_TARGET_MIN_MS: u32 = 100;
 const TARGET_MAX_MS: u32 = 150;
 /// Added to a delay that was seen when the target grows.
 const MARGIN_MS: u32 = 10;
+/// Added when the audio device itself reports an underrun.
+const UNDERRUN_GROW_MS: u32 = 20;
 const CALM_BEFORE_SHRINK: Duration = Duration::from_secs(60);
 const SHRINK_EVERY: Duration = Duration::from_secs(10);
 const SHRINK_MS: u32 = 5;
@@ -118,6 +123,8 @@ pub struct JitterBuffer {
     last_frame: Option<Vec<u8>>,
     repeated: bool,
     target_ms: u32,
+    /// The lowest target this buffer may shrink back to.
+    min_target_ms: u32,
     average_ms: f32,
     shrink_at: Option<Instant>,
     step_mode: bool,
@@ -133,6 +140,13 @@ impl Default for JitterBuffer {
 
 impl JitterBuffer {
     pub fn new() -> Self {
+        Self::with_min_target_ms(TARGET_MIN_MS)
+    }
+
+    /// A buffer that starts at and never shrinks below `min_target_ms`.
+    /// Values are clamped to the supported target range.
+    pub fn with_min_target_ms(min_target_ms: u32) -> Self {
+        let min_target_ms = min_target_ms.clamp(TARGET_MIN_MS, TARGET_MAX_MS);
         Self {
             frames: BTreeMap::new(),
             next: None,
@@ -143,7 +157,8 @@ impl JitterBuffer {
             empty_since: None,
             last_frame: None,
             repeated: false,
-            target_ms: TARGET_MIN_MS,
+            target_ms: min_target_ms,
+            min_target_ms,
             average_ms: 0.0,
             shrink_at: None,
             step_mode: false,
@@ -212,10 +227,34 @@ impl JitterBuffer {
         self.skip_overflow();
     }
 
+    /// Whether playback is running or enough is buffered to start now.
+    /// The Android loop waits for this before priming `AudioTrack`.
+    pub fn can_start(&self, now: Instant) -> bool {
+        if self.playing {
+            return true;
+        }
+        let Some(&first) = self.frames.keys().next() else {
+            return false;
+        };
+        let held = (self.newest - first + 1) as u32 * FRAME_MS;
+        held >= self.target_ms || self.waited_for_start(now)
+    }
+
+    fn waited_for_start(&self, now: Instant) -> bool {
+        self.waiting_since.is_some_and(|since| {
+            now.saturating_duration_since(since) >= Duration::from_millis(u64::from(self.target_ms))
+        })
+    }
+
+    /// An audio device underrun: grow the cushion and delay shrinking.
+    pub fn note_underrun(&mut self, now: Instant) {
+        self.grow(UNDERRUN_GROW_MS, now);
+    }
+
     /// Always one frame.
     pub fn pop(&mut self, now: Instant) -> Vec<u8> {
-        if self.target_ms > TARGET_MIN_MS && self.shrink_at.is_some_and(|at| now >= at) {
-            self.target_ms = (self.target_ms - SHRINK_MS).max(TARGET_MIN_MS);
+        if self.target_ms > self.min_target_ms && self.shrink_at.is_some_and(|at| now >= at) {
+            self.target_ms = (self.target_ms - SHRINK_MS).max(self.min_target_ms);
             self.shrink_at = Some(now + SHRINK_EVERY);
         }
 
@@ -223,12 +262,8 @@ impl JitterBuffer {
             let Some(&first) = self.frames.keys().next() else {
                 return silence();
             };
-            let waited = self.waiting_since.is_some_and(|since| {
-                now.saturating_duration_since(since)
-                    >= Duration::from_millis(u64::from(self.target_ms))
-            });
             let held = (self.newest - first + 1) as u32 * FRAME_MS;
-            if held < self.target_ms && !waited {
+            if held < self.target_ms && !self.waited_for_start(now) {
                 return silence();
             }
             self.playing = true;
@@ -555,13 +590,29 @@ impl PcSoundPlayer {
     #[cfg_attr(feature = "ffi", uniffi::constructor)]
     pub fn new(listener: Box<dyn SoundListener>) -> Arc<Self> {
         Arc::new(Self {
-            buffer: Mutex::new(JitterBuffer::new()),
+            buffer: Mutex::new(JitterBuffer::with_min_target_ms(PHONE_TARGET_MIN_MS)),
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             stop_notify: Notify::new(),
             listener: Mutex::new(Some(listener)),
         })
+    }
+
+    /// True once enough frames are buffered to start or resume `AudioTrack`.
+    pub fn ready(&self) -> bool {
+        if self.paused.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.buffer.lock().unwrap().can_start(Instant::now())
+    }
+
+    /// The device reported an underrun: play with a larger cushion.
+    pub fn note_underrun(&self) {
+        if self.paused.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.buffer.lock().unwrap().note_underrun(Instant::now());
     }
 
     /// Pops `frames` consecutive 5 ms frames (at most 64 per call) for `AudioTrack.write`.
