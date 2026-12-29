@@ -1479,6 +1479,7 @@ pub(crate) mod tests {
             FromPc::Screen { retry: false, .. }
         ));
         // A phone from before the mark reads past it.
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
         enum Before {
@@ -1540,6 +1541,7 @@ pub(crate) mod tests {
         assert!(json.contains(r#""sound":true"#), "{json}");
         assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), with);
         // A phone before sound reads the mirror head and takes no sound.
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
         enum Before {

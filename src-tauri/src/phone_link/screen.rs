@@ -354,6 +354,7 @@ impl Screens {
     /// Starts a session, in place of a running one for this phone. The phone keeps that one
     /// open for a moment, so the new request puts no question on it. Sound comes with it
     /// (SPEC-50) unless `sound` is false.
+    #[cfg(test)]
     pub(crate) fn start(&self, device_id: &str, lookup: Lookup, sink: Sink) {
         self.start_with_sound(device_id, lookup, sink, false);
     }
@@ -519,6 +520,7 @@ async fn hung(behind: &Mutex<Behind>, patience: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     device_id: String,
     flex: Option<Arc<FlexState>>,

@@ -1,11 +1,11 @@
 package dev.anyleap.companion.data
 
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 class PhoneSoundTest {
     @Test
@@ -48,10 +48,10 @@ class PhoneSoundTest {
     @Test
     fun sound_attaches_only_to_the_owning_pc_of_a_sound_mirror() {
         assertTrue(soundAttachAllowed("a", "a", sound = true, active = true))
-        assertFalse(soundAttachAllowed("b", "a", sound = true, active = true), "other PC")
-        assertFalse(soundAttachAllowed("a", "a", sound = false, active = true), "mirror without sound")
-        assertFalse(soundAttachAllowed("a", "a", sound = true, active = false), "no session")
-        assertFalse(soundAttachAllowed(null, "a", sound = true, active = true), "no owner")
+        assertFalse("other PC", soundAttachAllowed("b", "a", sound = true, active = true))
+        assertFalse("mirror without sound", soundAttachAllowed("a", "a", sound = false, active = true))
+        assertFalse("no session", soundAttachAllowed("a", "a", sound = true, active = false))
+        assertFalse("no owner", soundAttachAllowed(null, "a", sound = true, active = true))
     }
 
     @Test
