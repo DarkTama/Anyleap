@@ -89,6 +89,10 @@ class InputWriter(
     private val flex: Boolean = false,
     /** Every text this writer sets on the phone's clipboard (a paste or the put back). */
     private val wroteClipboard: (String) -> Unit = {},
+    /** Whether this writer has the phone's physical display dark. */
+    private val onDark: (Boolean) -> Unit = {},
+    /** Turns the phone's display on when its server can no longer be told to. */
+    private val wake: () -> Unit = {},
 ) {
     private val fingers = LinkedHashMap<Int, InputPoint>()
     private var buttons = 0
@@ -154,8 +158,12 @@ class InputWriter(
             is ScreenInput.Panel ->
                 send(if (input.what == InputPanel.NOTIFICATIONS) EXPAND_NOTIFICATIONS else ROTATE)
             is ScreenInput.Screen -> {
-                dark = !input.on
                 display(input.on)
+                val off = !input.on
+                if (dark != off) {
+                    dark = off
+                    onDark(off)
+                }
             }
             is ScreenInput.Resize -> send(RESIZE_DISPLAY) {
                 writeShort(input.width.toInt())
@@ -171,6 +179,7 @@ class InputWriter(
     fun begin(screenOff: Boolean) {
         if (ended || !screenOff || dark) return
         dark = true
+        onDark(true)
         display(false)
     }
 
@@ -193,13 +202,24 @@ class InputWriter(
         if (ended) return
         ended = true
         readingClipboard = false
+        val wasDark = dark
         try {
             lift()
             if (saved != null) pause()
             restore()
-            if (dark) display(true)
+            if (dark) {
+                display(true)
+                dark = false
+                onDark(false)
+            }
         } catch (e: IOException) {
-            // The server is gone, and what it held with it.
+            // The server is gone, and what it held with it. A display it left dark is woken
+            // by the helper itself, without the server.
+            if (wasDark) {
+                dark = false
+                onDark(false)
+                wake()
+            }
         }
     }
 

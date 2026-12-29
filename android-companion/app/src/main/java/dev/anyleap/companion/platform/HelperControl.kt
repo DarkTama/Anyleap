@@ -29,6 +29,7 @@ import dev.anyleap.companion.data.networkId
 import dev.anyleap.companion.data.newAdbKey
 import dev.anyleap.companion.data.portInUse
 import dev.anyleap.companion.data.searchLoopback
+import dev.anyleap.companion.data.wakeForLookAgain
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
@@ -117,7 +118,12 @@ class HelperControl(private val context: Context) : HelperPhone {
 
     /** After a stream that failed or ended by itself: the state follows. Returns at once. */
     fun lookAgain() {
-        thread { setup.check() }
+        thread {
+            val before = setup.state.value
+            setup.check()
+            val wake = wakeForLookAgain(before, setup.state.value)
+            if (wake != null) wakes.trySend(wake)
+        }
     }
 
     /** **Start now** on the page: the user is looking, so Android may ask. Blocks. */

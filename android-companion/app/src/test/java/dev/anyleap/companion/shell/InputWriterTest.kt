@@ -320,6 +320,31 @@ class InputWriterTest {
         assertEquals(listOf("é", "before"), wroteTexts)
     }
 
+    @Test fun aDeadServerWhileTheScreenIsDarkWakesItAndClearsTheMark() {
+        var broken = false
+        val server = object : java.io.OutputStream() {
+            override fun write(b: Int) {
+                if (broken) throw java.io.IOException("dead")
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (broken) throw java.io.IOException("dead")
+            }
+        }
+        val dark = mutableListOf<Boolean>()
+        var woke = 0
+        val off = InputWriter(
+            server, replies, { now }, { slept.add(it); now += it },
+            onDark = { dark.add(it) },
+            wake = { woke++ },
+        )
+        off.begin(true)
+        assertEquals(listOf(true), dark)
+        broken = true
+        off.end()
+        assertEquals(1, woke)
+        assertEquals(listOf(true, false), dark)
+    }
+
     @Test fun whatTheServerAnswersIsRead() {
         val bytes = ByteArrayOutputStream().also {
             DataOutputStream(it).apply {

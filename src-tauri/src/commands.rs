@@ -4074,6 +4074,14 @@ async fn capture_screenshot_bytes(app: &AppHandle, serial: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
+/// The largest payloads the frame capture commands accept.
+const FRAME_PNG_MAX_BYTES: usize = 32 * 1024 * 1024;
+const FRAME_WEBM_MAX_BYTES: usize = 512 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const EBML_MAGIC: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+/// The longest label taken for a file name.
+const MAX_LABEL_CHARS: usize = 64;
+
 fn sanitize_screenshot_serial(serial: &str) -> String {
     let s: String = serial
         .chars()
@@ -4086,10 +4094,11 @@ fn sanitize_screenshot_serial(serial: &str) -> String {
         })
         .collect();
     let trimmed = s.trim_matches('_');
-    if trimmed.is_empty() {
+    let capped: String = trimmed.chars().take(MAX_LABEL_CHARS).collect();
+    if capped.is_empty() {
         "device".to_string()
     } else {
-        trimmed.to_string()
+        capped
     }
 }
 
@@ -4116,7 +4125,7 @@ pub(crate) fn save_screenshot_to_dir(
                 .filter(|n| !n.is_empty())
                 .unwrap_or("Screenshot.png");
             (
-                crate::transfer_paths::unique_dest_path(&resolved.path, fname),
+                resolved.path.join(fname),
                 resolved
                     .fallback_from
                     .map(|p| p.to_string_lossy().into_owned()),
@@ -4130,19 +4139,55 @@ pub(crate) fn save_screenshot_to_dir(
             sanitize_screenshot_serial(serial),
             ts
         );
-        let target = crate::transfer_paths::unique_dest_path(&resolved.path, &filename);
         (
-            target,
+            resolved.path.join(filename),
             resolved
                 .fallback_from
                 .map(|p| p.to_string_lossy().into_owned()),
         )
     };
 
-    std::fs::write(&target_path, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))?;
+    let dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let filename = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Screenshot.png")
+        .to_string();
+    let name_path = std::path::Path::new(&filename);
+    let stem = name_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&filename)
+        .to_string();
+    let ext = name_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut saved_path = target_path;
+    let mut n = 0u32;
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&saved_path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                saved_path = dir.join(format!("{stem} ({n}){ext}"));
+            }
+            Err(e) => return Err(format!("Failed to save screenshot: {e}")),
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("Failed to save screenshot: {e}"))?;
 
     Ok(crate::phone_files::PullResult {
-        saved_path: target_path.to_string_lossy().into_owned(),
+        saved_path: saved_path.to_string_lossy().into_owned(),
         fallback_from,
     })
 }
@@ -4169,69 +4214,123 @@ pub async fn save_screenshot(
 }
 
 /// The raw body and `x-screen-label` header of a frame saved from a mirror or Flex window
-/// that uses the phone helper. No path, no serial and no adb takes part.
+/// that uses the phone helper, held to [max_bytes] and [magic]. No path, no serial and no adb
+/// takes part.
 fn frame_payload<'a>(
-    request: &'a tauri::ipc::Request<'_>,
+    bytes: &'a [u8],
+    label: Option<&'a str>,
     what: &str,
+    max_bytes: usize,
+    magic: &[u8],
 ) -> Result<(&'a [u8], &'a str), String> {
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
-        _ => return Err(format!("Expected raw {what} bytes")),
-    };
     if bytes.is_empty() {
         return Err(format!("{what} captured 0 bytes"));
     }
-    let label = request
-        .headers()
-        .get("x-screen-label")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("device");
+    if bytes.len() > max_bytes {
+        return Err(format!("{what} is too large"));
+    }
+    if !bytes.starts_with(magic) {
+        return Err(format!("{what} is not the expected file type"));
+    }
+    let label = label.filter(|value| !value.is_empty()).unwrap_or("device");
     Ok((bytes, label))
 }
 
 /// Saves a PNG frame captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
 #[tauri::command]
-pub fn save_frame_screenshot(
+pub async fn save_frame_screenshot(
     request: tauri::ipc::Request<'_>,
 ) -> Result<crate::phone_files::PullResult, String> {
-    let (bytes, label) = frame_payload(&request, "Screenshot")?;
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Screenshot bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    save_screenshot_to_dir(bytes, label, None, now_secs)
+    tokio::task::spawn_blocking(move || save_screenshot_to_dir(&bytes, &label, None, now_secs))
+        .await
+        .map_err(|e| format!("Screenshot save task failed: {e}"))?
 }
 
 /// Saves a WebM recording captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
 #[tauri::command]
-pub fn save_frame_recording(
+pub async fn save_frame_recording(
     request: tauri::ipc::Request<'_>,
 ) -> Result<crate::phone_files::PullResult, String> {
-    let (bytes, label) = frame_payload(&request, "Recording")?;
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Recording bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut path = build_recording_path(label, now_secs)?;
-    path.set_extension("webm");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let dir = path
-        .parent()
-        .ok_or_else(|| "Could not determine the recording folder".to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("recording.webm")
-        .to_string();
-    let target = crate::transfer_paths::unique_dest_path(dir, &name);
-    std::fs::write(&target, bytes).map_err(|e| format!("Failed to save recording: {e}"))?;
-    Ok(crate::phone_files::PullResult {
-        saved_path: target.to_string_lossy().into_owned(),
-        fallback_from: None,
+    tokio::task::spawn_blocking(move || -> Result<crate::phone_files::PullResult, String> {
+        let mut path = build_recording_path(&label, now_secs)?;
+        path.set_extension("webm");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let dir = path
+            .parent()
+            .ok_or_else(|| "Could not determine the recording folder".to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recording.webm")
+            .to_string();
+        let name_path = std::path::Path::new(&name);
+        let stem = name_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name)
+            .to_string();
+        let ext = name_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut target = dir.join(&name);
+        let mut n = 0u32;
+        let mut file = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => break file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    target = dir.join(format!("{stem} ({n}){ext}"));
+                }
+                Err(e) => return Err(format!("Failed to save recording: {e}")),
+            }
+        };
+        std::io::Write::write_all(&mut file, &bytes)
+            .map_err(|e| format!("Failed to save recording: {e}"))?;
+        Ok(crate::phone_files::PullResult {
+            saved_path: target.to_string_lossy().into_owned(),
+            fallback_from: None,
+        })
     })
+    .await
+    .map_err(|e| format!("Recording save task failed: {e}"))?
 }
 /// Get primary monitor resolution (width, height)
 #[tauri::command]
@@ -5059,6 +5158,23 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
         assert!(r2.saved_path.contains(" (1).png"));
         assert_eq!(std::fs::read(&r2.saved_path).unwrap(), b"png2");
 
+        // An existing explicit file is never overwritten: the write creates a new name.
+        let explicit = custom.join("fixed.png");
+        std::fs::write(&explicit, b"old").unwrap();
+        let r4 = save_screenshot_to_dir(
+            b"new",
+            "SER1",
+            Some(explicit.to_str().unwrap()),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            r4.saved_path,
+            custom.join("fixed (1).png").to_string_lossy().into_owned()
+        );
+        assert_eq!(std::fs::read(&explicit).unwrap(), b"old");
+        assert_eq!(std::fs::read(&r4.saved_path).unwrap(), b"new");
+
         // Regular file as configured dir triggers fallback notice data
         let bad_file = base.join("not_a_dir");
         std::fs::write(&bad_file, b"x").unwrap();
@@ -5079,6 +5195,53 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
             crate::transfer_paths::DEFAULT_PHONE_UPLOAD_DIR,
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn frame_payload_holds_its_size_and_magic() {
+        assert_eq!(FRAME_PNG_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(FRAME_WEBM_MAX_BYTES, 512 * 1024 * 1024);
+        let png = [&b"\x89PNG\r\n\x1a\n"[..], &[1u8, 2, 3, 4][..]].concat();
+        assert!(
+            frame_payload(&[], Some("x"), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err()
+        );
+        let (bytes, label) = frame_payload(
+            &png,
+            Some("phone"),
+            "Screenshot",
+            FRAME_PNG_MAX_BYTES,
+            PNG_MAGIC,
+        )
+        .unwrap();
+        assert_eq!(bytes, png.as_slice());
+        assert_eq!(label, "phone");
+        assert_eq!(
+            frame_payload(&png, Some(""), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)
+                .unwrap()
+                .1,
+            "device"
+        );
+        assert!(frame_payload(&png, None, "Screenshot", png.len() - 1, PNG_MAGIC).is_err());
+        assert!(frame_payload(&png, None, "Screenshot", png.len(), PNG_MAGIC).is_ok());
+        let webm = [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0u8, 1, 2][..]].concat();
+        assert!(frame_payload(&webm, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_ok());
+        assert!(frame_payload(&png, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_err());
+        assert!(frame_payload(&webm, None, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err());
+    }
+
+    #[test]
+    fn labels_used_as_file_names_are_capped_and_sanitized() {
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_screenshot_serial(&long).len(), 64);
+        assert_eq!(sanitize_screenshot_serial("SER:5555"), "SER_5555");
+        assert_eq!(sanitize_screenshot_serial("___"), "device");
+        if let Ok(path) = build_recording_path(&long, 1_700_000_000) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let kept = "a".repeat(64);
+            let too_long = "a".repeat(65);
+            assert!(name.starts_with(kept.as_str()));
+            assert!(!name.starts_with(too_long.as_str()));
+        }
     }
 }
 
@@ -6250,7 +6413,12 @@ fn build_recording_path(
         })
         .collect();
     let model = sanitized.trim_matches('_');
-    let prefix = if model.is_empty() { "device" } else { model };
+    let capped: String = model.chars().take(MAX_LABEL_CHARS).collect();
+    let prefix = if capped.is_empty() {
+        "device"
+    } else {
+        capped.as_str()
+    };
     let ts = format_timestamp_yyyymmdd_hhmmss(now_secs);
     Ok(dir.join(format!("{}-{}.mp4", prefix, ts)))
 }

@@ -775,6 +775,15 @@ class HelperRestartTest {
     // Small ones
 
     @Test
+    fun a_helper_found_dead_after_ready_asks_for_an_immediate_return() {
+        assertEquals(Wake.Start, wakeForLookAgain(HelperState.Ready, HelperState.Stopped))
+        assertNull(wakeForLookAgain(HelperState.Ready, HelperState.Ready))
+        assertNull(wakeForLookAgain(HelperState.Stopped, HelperState.Ready))
+        assertNull(wakeForLookAgain(HelperState.Ready, HelperState.Held(Hold.NoWifi)))
+        assertNull(wakeForLookAgain(HelperState.Off, HelperState.Stopped))
+    }
+
+    @Test
     fun an_older_tap_stored_late_changes_nothing() {
         setUpBefore()
         val first = helper.tapped()

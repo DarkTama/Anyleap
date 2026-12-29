@@ -157,7 +157,17 @@ class InputTest {
     }
 
     @Test fun aLineThatIsNoneIsNoInput() {
-        for (line in listOf("", "T", "T 0 d 1 2 720", "T 0 x 1 2 720 1600 0", "T a d 1 2 720 1600 0", "X ***", "K 1 223 0 0", "Z", "KEY")) {
+        for (line in listOf(
+            "", "T", "T 0 d 1 2 720", "T 0 x 1 2 720 1600 0", "T a d 1 2 720 1600 0", "X ***", "K 1 223 0 0",
+            "Z", "KEY",
+            // Trailing tokens are not ignored.
+            "T 0 d 1 2 720 1600 0 extra", "B 1 1", "K 1 6 0 0 extra", "P n extra", "H extra", "S 1 1",
+            // Booleans are exactly 0 or 1; panels are exactly n or r.
+            "B true", "B 2", "S 2", "K yes 6 0 0", "P x", "P r extra",
+            // Numbers are ASCII digits only, with no sign.
+            "T +0 d 1 2 720 1600 0", "R +720 1600", "K 1 +6 0 0", "T 0 d -1 2 720 1600 0",
+            "K 1 6 0 +0",
+        )) {
             assertNull(line, parseInput(line))
         }
     }

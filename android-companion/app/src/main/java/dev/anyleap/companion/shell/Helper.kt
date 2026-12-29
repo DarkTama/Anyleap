@@ -253,6 +253,7 @@ fun olderHelpers(proc: File, myPid: Int, myUid: Int, uidOf: (Int) -> Int?): List
 object Helper {
     @JvmStatic
     fun main(args: Array<String>) {
+        if (!BuildConfig.HELPER) exitProcess(1)
         val token = System.`in`.bufferedReader().readLine()?.let { unhex(it) } ?: exitProcess(1)
         val apk = File(System.getenv("CLASSPATH") ?: exitProcess(1))
         olderHelpers(File("/proc"), Process.myPid(), Process.myUid()) { pid ->
@@ -263,11 +264,14 @@ object Helper {
         }
         val server = ServerSocket(0, MAX_WAITING, InetAddress.getByName("127.0.0.1"))
         val log: (String) -> Unit = { Log.i(TAG, it) }
+        val dir = File("/data/local/tmp")
+        val device = DeviceMirror(apk)
         val mirror = MirrorHost(
-            File("/data/local/tmp"), BuildConfig.MIRROR_SERVER_SHA256, BuildConfig.MIRROR_SERVER_VERSION,
-            DeviceMirror(apk), log = log, selfPid = Process.myPid(),
+            dir, BuildConfig.MIRROR_SERVER_SHA256, BuildConfig.MIRROR_SERVER_VERSION,
+            device, log = log, selfPid = Process.myPid(),
         )
         mirror.sweep()
+        sweepRestore(dir, device, log)
         val helper = HelperServer(
             server, token, DeviceActions, SystemClock::elapsedRealtime, apk::exists, log = log, mirror = mirror,
         )
@@ -334,6 +338,26 @@ private class DeviceMirror(private val apk: File) : MirrorPlatform {
         } finally {
             // The stream does not own the descriptor.
             runCatching { Os.close(fd) }
+        }
+    }
+
+    override fun write(file: File, bytes: ByteArray) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        runCatching { tmp.delete() }
+        val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_TRUNC
+        val fd = Os.open(tmp.path, flags, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+        try {
+            FileOutputStream(fd).use { it.write(bytes) }
+        } finally {
+            runCatching { Os.close(fd) }
+        }
+        if (!tmp.renameTo(file)) {
+            // A rename that cannot replace an older file on some filesystems.
+            runCatching { file.delete() }
+            if (!tmp.renameTo(file)) {
+                runCatching { tmp.delete() }
+                throw IOException("rename")
+            }
         }
     }
 

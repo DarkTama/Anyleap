@@ -103,6 +103,24 @@ class ReturnDriverTest : Returns {
     }
 
     @Test
+    fun a_ready_helper_found_dead_is_tried_again_at_once_and_then_backs_off() {
+        driver.wake(Wake.Start)
+        run(now + 1_100)
+        assertEquals(1, tries())
+        // A Ready outcome waits 15 minutes before the next look.
+        assertTrue(driver.nextAtMs()!! > now + 14 * 60_000)
+        // A stream ending looks again: the dead helper is found and a try is due at once.
+        driver.wake(Wake.Start)
+        assertTrue(driver.nextAtMs()!! <= now + 1_000)
+        works = false
+        failing = true
+        run(now + 1_100)
+        assertEquals(2, tries())
+        // The failure pause holds off a crash loop.
+        assertTrue(driver.nextAtMs()!! > now + 1_000)
+    }
+
+    @Test
     fun after_a_failure_the_key_is_not_used() {
         works = false
         failing = true

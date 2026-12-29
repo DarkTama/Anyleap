@@ -61,6 +61,71 @@ private const val EXIT_WAIT_MS = 500L
 private const val REPLIES = 16
 /** How long a settings read or put back may take. */
 private const val SETTINGS_MS = 2_000L
+/** The file that keeps what must be put back when the helper dies before its session ends. */
+const val RESTORE_FILE = "anyleap-restore.txt"
+private const val RESTORE_SHOW_TOUCHES = "show_touches"
+private const val RESTORE_STAY_ON = "stay_on="
+private const val RESTORE_DARK = "dark"
+/** KEYCODE_WAKEUP, for a physical display that is still dark. */
+private const val WAKE_KEYCODE = "224"
+
+/** What a session changed on the phone and could not put back before it ended. */
+data class PendingRestore(
+    val showTouches: Boolean = false,
+    val stayOn: Int? = null,
+    val dark: Boolean = false,
+) {
+    val isEmpty: Boolean get() = !showTouches && stayOn == null && !dark
+
+    fun text(): String = buildString {
+        if (showTouches) append(RESTORE_SHOW_TOUCHES).append('\n')
+        stayOn?.let { append(RESTORE_STAY_ON).append(it).append('\n') }
+        if (dark) append(RESTORE_DARK).append('\n')
+    }
+
+    companion object {
+        fun parse(text: String): PendingRestore {
+            var show = false
+            var stay: Int? = null
+            var dark = false
+            for (line in text.lineSequence()) {
+                when (line.trim()) {
+                    RESTORE_SHOW_TOUCHES -> show = true
+                    RESTORE_DARK -> dark = true
+                    else -> if (line.trim().startsWith(RESTORE_STAY_ON)) {
+                        stay = line.trim().removePrefix(RESTORE_STAY_ON).toIntOrNull()?.takeIf { it >= 0 }
+                    }
+                }
+            }
+            return PendingRestore(show, stay, dark)
+        }
+    }
+}
+
+/**
+ * Puts back what [RESTORE_FILE] in [dir] says a helper that died before its session ended
+ * changed, and deletes the file.
+ */
+fun sweepRestore(dir: File, platform: MirrorPlatform, log: (String) -> Unit = {}) {
+    val file = File(dir, RESTORE_FILE)
+    val text = runCatching { if (file.exists()) file.readText() else null }.getOrNull() ?: return
+    val pending = PendingRestore.parse(text)
+    if (pending.showTouches) {
+        val exit = platform.run(listOf("settings", "put", "system", "show_touches", "0"), SETTINGS_MS).exit
+        log("show touches restore exit=$exit")
+    }
+    pending.stayOn?.let { value ->
+        val exit = platform.run(
+            listOf("settings", "put", "global", "stay_on_while_plugged_in", "$value"), SETTINGS_MS,
+        ).exit
+        log("stay awake restore exit=$exit")
+    }
+    if (pending.dark) {
+        val exit = platform.run(listOf("input", "keyevent", WAKE_KEYCODE), SETTINGS_MS).exit
+        log("display restore exit=$exit")
+    }
+    runCatching { file.delete() }
+}
 
 /** One connection to the server. */
 class MirrorLink(
@@ -83,6 +148,8 @@ interface MirrorPlatform {
     fun serverBytes(): ByteArray
     /** A new file that only its owner, `shell`, reads. Fails when it exists. */
     fun create(file: File, bytes: ByteArray)
+    /** Writes [bytes] to [file] for its owner only, atomically through a temporary file. */
+    fun write(file: File, bytes: ByteArray)
     /** [talks]: what it prints is read, to the end. */
     fun start(command: List<String>, classpath: File, talks: Boolean): java.lang.Process
     /** A connection to the server's socket [name], held by `shell`; null: nothing listens yet. */
@@ -115,7 +182,75 @@ class MirrorHost(
 ) {
     private var mirrorRun: Run? = null
     private var flexRun: Run? = null
+    private var soundRun: SoundRun? = null
     private var closed = false
+
+    /** What the sessions changed and still have to put back; also in [RESTORE_FILE]. */
+    private val restoreLock = Any()
+    private var pendingShowTouches = false
+    private var pendingStayOn: Int? = null
+    private val pendingDark = mutableSetOf<Any>()
+
+    private fun persistRestore(change: () -> Unit) {
+        synchronized(restoreLock) {
+            change()
+            val state = PendingRestore(pendingShowTouches, pendingStayOn, pendingDark.isNotEmpty())
+            val file = File(dir, RESTORE_FILE)
+            runCatching {
+                if (state.isEmpty) {
+                    if (file.exists()) file.delete()
+                } else {
+                    platform.write(file, state.text().toByteArray())
+                }
+            }.onFailure { log("restore note failed ${it.javaClass.simpleName}") }
+        }
+    }
+
+    private fun markShowTouches(on: Boolean) {
+        persistRestore { pendingShowTouches = on }
+    }
+
+    private fun markStayOn(value: Int?) {
+        persistRestore { pendingStayOn = value }
+    }
+
+    private fun markDark(owner: Any, on: Boolean) {
+        persistRestore {
+            if (on) pendingDark.add(owner) else pendingDark.remove(owner)
+        }
+    }
+
+    /** A physical display that a dead server left dark is woken without it. */
+    private fun wakeDisplay() {
+        thread(isDaemon = true, name = "mirror-wake") {
+            val exit = platform.run(listOf("input", "keyevent", WAKE_KEYCODE), SETTINGS_MS).exit
+            log("display restore exit=$exit")
+        }
+    }
+
+    /** One audio-only server, tracked so that another or [close] ends it. */
+    private class SoundRun {
+        @Volatile var file: File? = null
+        @Volatile var process: java.lang.Process? = null
+        @Volatile var audio: MirrorLink? = null
+        @Volatile var ended = false
+
+        fun end() {
+            ended = true
+            runCatching { audio?.close() }
+            runCatching { process?.destroyForcibly() }
+            runCatching { file?.delete() }
+        }
+    }
+
+    private fun keepSound(run: SoundRun, take: () -> Unit): Boolean = synchronized(this) {
+        if (closed || run.ended) {
+            false
+        } else {
+            take()
+            true
+        }
+    }
 
     /** The phone's launcher is still to be put back after a Flex. */
     @Volatile
@@ -135,31 +270,46 @@ class MirrorHost(
     /** An audio-only server for one PC (SPEC-50). Blocks until either side ends. */
     fun serveSound(app: Socket) {
         var said = false
-        var file: File? = null
-        var process: java.lang.Process? = null
-        var audio: MirrorLink? = null
+        val run = SoundRun()
+        synchronized(this) {
+            if (closed) {
+                runCatching { app.writeLine("NO") }
+                return
+            }
+            soundRun?.end()
+            soundRun = run
+        }
         try {
             val deadline = System.nanoTime() + startMs * 1_000_000
             fun left() = ((deadline - System.nanoTime()) / 1_000_000).coerceAtLeast(1)
             val jar = writeServer()
-            file = jar
+            if (!keepSound(run) { run.file = jar }) {
+                runCatching { jar.delete() }
+                throw IOException("ended")
+            }
             val scid = newScid()
             val started = platform.start(soundCommand(version, scid), jar, false)
-            process = started
+            if (!keepSound(run) { run.process = started }) {
+                runCatching { started.destroyForcibly() }
+                throw IOException("ended")
+            }
             val name = "scrcpy_%08x".format(scid)
-            val sound = connectWhile(name, started, deadline)
-            audio = sound
+            val sound = connectWhile(name, started, deadline) { run.ended }
+            if (!keepSound(run) { run.audio = sound }) {
+                runCatching { sound.close() }
+                throw IOException("ended")
+            }
             // The first byte says that the server is at work.
             sound.timeout(left().toInt())
             if (sound.input.read() < 0) throw IOException("server gone")
             app.soTimeout = 0
             jar.delete()
-            file = null
+            run.file = null
             app.writeLine("OK")
             said = true
             val out = app.getOutputStream()
             val buffer = ByteArray(16 * 1024)
-            while (true) {
+            while (!run.ended) {
                 val n = sound.input.read(buffer)
                 if (n < 0) break
                 out.write(buffer, 0, n)
@@ -170,9 +320,8 @@ class MirrorHost(
             log("sound ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
             if (!said) runCatching { app.writeLine("NO") }
         } finally {
-            runCatching { audio?.close() }
-            runCatching { process?.destroyForcibly() }
-            runCatching { file?.delete() }
+            synchronized(this) { if (soundRun === run) soundRun = null }
+            run.end()
         }
     }
 
@@ -189,8 +338,14 @@ class MirrorHost(
 
     private fun newScid(): Int = ByteBuffer.wrap(randomBytes(4)).int and Int.MAX_VALUE
 
-    private fun connectWhile(name: String, process: java.lang.Process, deadline: Long): MirrorLink {
+    private fun connectWhile(
+        name: String,
+        process: java.lang.Process,
+        deadline: Long,
+        ended: () -> Boolean = { false },
+    ): MirrorLink {
         while (true) {
+            if (ended()) throw IOException("ended")
             platform.connect(name)?.let { return it }
             if (!process.isAlive || System.nanoTime() >= deadline) throw IOException("no server")
             Thread.sleep(LOOK_MS)
@@ -262,6 +417,8 @@ class MirrorHost(
             closed = true
             mirrorRun?.end()
             flexRun?.end()
+            soundRun?.end()
+            soundRun = null
         }
         // Now, or not at all: the helper goes. A locked phone keeps its launcher as it is.
         restore()
@@ -465,12 +622,23 @@ class MirrorHost(
         private fun applySettings() {
             if (wantsShowTouches) {
                 val before = settingsGet(listOf("settings", "get", "system", "show_touches"))
-                if (before != "1") restoreShowTouches = true
+                // A failed read says nothing about the user's setting: leave it alone.
+                if (before != null && before != "1") {
+                    restoreShowTouches = true
+                    markShowTouches(true)
+                }
             }
             if (wantsStayAwake) {
-                val before = settingsGet(listOf("settings", "get", "global", "stay_on_while_plugged_in"))?.toIntOrNull()
-                // The server sets AC|USB|WIRELESS while it runs.
-                if (before != null && before != 7) restoreStayOn = before
+                val before = settingsGet(listOf("settings", "get", "global", "stay_on_while_plugged_in"))
+                if (before != null) {
+                    // Stock Android answers "null" when Stay awake was never enabled: that is 0.
+                    val value = if (before == "null") 0 else before.toIntOrNull()
+                    // The server sets AC|USB|WIRELESS while it runs.
+                    if (value != null && value != 7) {
+                        restoreStayOn = value
+                        markStayOn(value)
+                    }
+                }
             }
         }
 
@@ -480,6 +648,7 @@ class MirrorHost(
                 restoreShowTouches = false
                 val exit = platform.run(listOf("settings", "put", "system", "show_touches", "0"), SETTINGS_MS).exit
                 log("show touches restore exit=$exit")
+                if (exit == 0) markShowTouches(false)
             }
             restoreStayOn?.let { before ->
                 restoreStayOn = null
@@ -487,6 +656,7 @@ class MirrorHost(
                     listOf("settings", "put", "global", "stay_on_while_plugged_in", "$before"), SETTINGS_MS,
                 ).exit
                 log("stay awake restore exit=$exit")
+                if (exit == 0) markStayOn(null)
             }
         }
 
@@ -545,12 +715,15 @@ class MirrorHost(
             jar.delete()
             picture.timeout(0)
             val replies = LinkedBlockingQueue<DeviceReply>(REPLIES)
+            val dark = Any()
             val input = InputWriter(
                 keys.output,
                 replies,
                 { System.nanoTime() / 1_000_000 },
                 flex = flex != null,
                 wroteClipboard = { text -> clipboardPolicy.written(text) },
+                onDark = { on -> markDark(dark, on) },
+                wake = { wakeDisplay() },
             )
             keep(input::end) { writer = input }
             thread(isDaemon = true, name = "mirror-replies") { fromServer(keys.input, replies) }
@@ -681,7 +854,8 @@ class MirrorHost(
                     val server = writer ?: continue
                     try {
                         if (said != KEY_LINE) {
-                            server.apply(said)
+                            // Only a PC that may control the phone has its input passed on.
+                            if (canControl) server.apply(said)
                         } else if (System.nanoTime() - asked >= KEY_EVERY_NS) {
                             asked = System.nanoTime()
                             server.keyFrame()

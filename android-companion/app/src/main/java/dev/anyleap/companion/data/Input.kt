@@ -110,31 +110,72 @@ fun inputLine(input: ScreenInput): String? = when (input) {
 /** The input of a line, within the limits; null for anything else. */
 fun parseInput(line: String): ScreenInput? {
     val words = line.split(' ')
-    fun number(i: Int) = words[i].toUInt()
-    fun action(i: Int) = ACTIONS.entries.first { it.value == words[i] }.key
-    fun point(i: Int) = InputPoint(number(i), number(i + 1), number(i + 2), number(i + 3))
-    fun flag(i: Int) = words[i] == "1"
-    val input = try {
-        when (words[0]) {
-            "T" -> ScreenInput.Touch(number(1), action(2), point(3), number(7))
-            "M" -> ScreenInput.Mouse(action(1), number(2), number(3), point(4))
-            "W" -> ScreenInput.Wheel(point(1), words[5].toFloat(), words[6].toFloat(), number(7))
-            "B" -> ScreenInput.Back(flag(1))
-            "K" -> ScreenInput.Key(flag(1), number(2), number(3), number(4))
-            "X" -> ScreenInput.Text(String(Base64.getDecoder().decode(words[1])))
-            "P" -> ScreenInput.Panel(if (words[1] == "n") InputPanel.NOTIFICATIONS else InputPanel.ROTATE)
-            "S" -> ScreenInput.Screen(flag(1))
-            "R" -> ScreenInput.Resize(number(1), number(2))
-            LIFT_LINE -> ScreenInput.Lift
-            "H" -> ScreenInput.Held
-            else -> null
+    fun word(i: Int): String? = words.getOrNull(i)
+    fun number(i: Int): UInt? = word(i)
+        ?.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }
+        ?.toUIntOrNull()
+    fun flag(i: Int): Boolean? = when (word(i)) {
+        "1" -> true
+        "0" -> false
+        else -> null
+    }
+    fun action(i: Int): InputAction? = ACTIONS.entries.firstOrNull { it.value == word(i) }?.key
+    fun point(i: Int): InputPoint? {
+        val x = number(i) ?: return null
+        val y = number(i + 1) ?: return null
+        val w = number(i + 2) ?: return null
+        val h = number(i + 3) ?: return null
+        return InputPoint(x, y, w, h)
+    }
+    val input = when {
+        words.size == 8 && words[0] == "T" -> ScreenInput.Touch(
+            number(1) ?: return null,
+            action(2) ?: return null,
+            point(3) ?: return null,
+            number(7) ?: return null,
+        )
+        words.size == 8 && words[0] == "M" -> ScreenInput.Mouse(
+            action(1) ?: return null,
+            number(2) ?: return null,
+            number(3) ?: return null,
+            point(4) ?: return null,
+        )
+        words.size == 8 && words[0] == "W" -> ScreenInput.Wheel(
+            point(1) ?: return null,
+            word(5)?.toFloatOrNull() ?: return null,
+            word(6)?.toFloatOrNull() ?: return null,
+            number(7) ?: return null,
+        )
+        words.size == 2 && words[0] == "B" -> ScreenInput.Back(flag(1) ?: return null)
+        words.size == 5 && words[0] == "K" -> ScreenInput.Key(
+            flag(1) ?: return null,
+            number(2) ?: return null,
+            number(3) ?: return null,
+            number(4) ?: return null,
+        )
+        words.size == 2 && words[0] == "X" -> {
+            val text = try {
+                String(Base64.getDecoder().decode(words[1]))
+            } catch (e: IllegalArgumentException) {
+                return null
+            }
+            ScreenInput.Text(text)
         }
-    } catch (e: IllegalArgumentException) {
-        null
-    } catch (e: IndexOutOfBoundsException) {
-        null
-    } catch (e: NoSuchElementException) {
-        null
+        words.size == 2 && words[0] == "P" -> ScreenInput.Panel(
+            when (words[1]) {
+                "n" -> InputPanel.NOTIFICATIONS
+                "r" -> InputPanel.ROTATE
+                else -> return null
+            },
+        )
+        words.size == 2 && words[0] == "S" -> ScreenInput.Screen(flag(1) ?: return null)
+        words.size == 3 && words[0] == "R" -> ScreenInput.Resize(
+            number(1) ?: return null,
+            number(2) ?: return null,
+        )
+        words.size == 1 && words[0] == LIFT_LINE -> ScreenInput.Lift
+        words.size == 1 && words[0] == "H" -> ScreenInput.Held
+        else -> null
     }
     return input?.takeIf(::validInput)
 }

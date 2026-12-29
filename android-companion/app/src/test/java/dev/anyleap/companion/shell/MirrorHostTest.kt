@@ -81,6 +81,10 @@ internal class FakePhone : MirrorPlatform {
         file.writeBytes(bytes)
     }
 
+    override fun write(file: File, bytes: ByteArray) {
+        file.writeBytes(bytes)
+    }
+
     override fun read(path: String): String? {
         read.add(path)
         return files[path]
@@ -301,6 +305,73 @@ class MirrorHostTest {
     }
 
     @Test
+    fun stock_android_null_settings_are_put_back_on_exit() {
+        phone.answer = { line ->
+            when (line) {
+                "settings get system show_touches" -> CommandResult(0, "null\n")
+                "settings get global stay_on_while_plugged_in" -> CommandResult(0, "null\n")
+                else -> CommandResult(0, "")
+            }
+        }
+        val host = host()
+        val want = MirrorWant(1600, 60, 8_000_000, stayAwake = true, showTouches = true)
+        started(host, want)
+        host.close()
+        assertTrue("settings put system show_touches 0" in phone.ran)
+        assertTrue("settings put global stay_on_while_plugged_in 0" in phone.ran)
+    }
+
+    @Test
+    fun a_failed_settings_read_does_not_clobber_the_users_setting() {
+        phone.answer = { line ->
+            if (line.startsWith("settings get ")) CommandResult(1, "") else CommandResult(0, "")
+        }
+        val host = host()
+        val want = MirrorWant(1600, 60, 8_000_000, stayAwake = true, showTouches = true)
+        started(host, want)
+        host.close()
+        assertTrue(phone.ran.none { it.startsWith("settings put ") })
+        assertFalse(File(folder.root, RESTORE_FILE).exists())
+    }
+
+    @Test
+    fun pending_restore_is_kept_in_a_note_until_the_session_puts_it_back() {
+        phone.answer = { line ->
+            when (line) {
+                "settings get system show_touches" -> CommandResult(0, "0\n")
+                "settings get global stay_on_while_plugged_in" -> CommandResult(0, "null\n")
+                else -> CommandResult(0, "")
+            }
+        }
+        val host = host()
+        val want = MirrorWant(
+            1600, 60, 8_000_000,
+            stayAwake = true, showTouches = true, screenOff = true, control = true,
+        )
+        started(host, want)
+        val marker = File(folder.root, RESTORE_FILE)
+        assertTrue(marker.exists())
+        assertEquals(setOf("show_touches", "stay_on=0", "dark"), marker.readLines().toSet())
+        host.close()
+        assertFalse(marker.exists())
+        assertTrue("settings put system show_touches 0" in phone.ran)
+        assertTrue("settings put global stay_on_while_plugged_in 0" in phone.ran)
+    }
+
+    @Test
+    fun a_note_left_by_a_dead_helper_is_swept_on_start() {
+        sweepRestore(folder.root, phone)
+        assertTrue(phone.ran.isEmpty())
+        val marker = File(folder.root, RESTORE_FILE)
+        marker.writeText("show_touches\nstay_on=0\ndark\n")
+        sweepRestore(folder.root, phone)
+        assertTrue("settings put system show_touches 0" in phone.ran)
+        assertTrue("settings put global stay_on_while_plugged_in 0" in phone.ran)
+        assertTrue("input keyevent 224" in phone.ran)
+        assertFalse(marker.exists())
+    }
+
+    @Test
     fun a_key_frame_is_passed_on_at_most_once_a_second() {
         val (app, _, control) = started(host())
         repeat(3) { app.writeLine(KEY_LINE) }
@@ -435,6 +506,32 @@ class MirrorHostTest {
     }
 
     @Test
+    fun a_view_only_mirror_takes_no_input() {
+        val host = host()
+        val (app, video, control) = started(
+            host,
+            MirrorWant(1600, 60, 8_000_000, control = false),
+        )
+        video.getOutputStream().write(stream)
+        DataInputStream(app.getInputStream()).readFully(ByteArray(15))
+        app.writeLine("T 0 d 10 20 720 1600 1000")
+        control.soTimeout = 300
+        assertThrows(SocketTimeoutException::class.java) { control.getInputStream().read() }
+        host.close()
+        // A PC with control has its input passed on.
+        val allowed = host()
+        val (withInput, video2, control2) = started(
+            allowed,
+            MirrorWant(1600, 60, 8_000_000, control = true),
+        )
+        video2.getOutputStream().write(stream)
+        DataInputStream(withInput.getInputStream()).readFully(ByteArray(15))
+        withInput.writeLine("T 0 d 10 20 720 1600 1000")
+        assertEquals(2, control2.getInputStream().read())
+        allowed.close()
+    }
+
+    @Test
     fun an_oversize_clipboard_update_is_dropped_and_never_reaches_the_app() {
         val host = host()
         val (app, _, control) = started(host, MirrorWant(1600, 60, 8_000_000, control = true))
@@ -447,6 +544,66 @@ class MirrorHostTest {
         app.soTimeout = 400
         assertThrows(SocketTimeoutException::class.java) { app.getInputStream().read() }
         host.close()
+    }
+
+    private fun sound(host: MirrorHost): Pair<Socket, Thread> {
+        val app = Socket("127.0.0.1", listener.localPort).apply { soTimeout = 3000 }
+        val helper = listener.accept()
+        return app to thread(isDaemon = true) { helper.use { host.serveSound(it) } }
+    }
+
+    @Test
+    fun a_sound_server_is_stopped_when_the_helper_is_turned_off() {
+        val host = host()
+        val (app, serving) = sound(host)
+        val audio = phone.accept()
+        audio.getOutputStream().write(0)
+        assertEquals("OK", app.getInputStream().line())
+        val started = phone.process!!
+        audio.getOutputStream().write(byteArrayOf(1, 2, 3))
+        audio.getOutputStream().flush()
+        val got = ByteArray(3).also { DataInputStream(app.getInputStream()).readFully(it) }
+        assertArrayEquals(byteArrayOf(1, 2, 3), got)
+        host.close()
+        assertTrue(started.ended())
+        serving.join(3000)
+        assertFalse(serving.isAlive)
+        app.close()
+    }
+
+    @Test
+    fun a_new_sound_request_ends_the_sound_server_before() {
+        val host = host()
+        val (first, firstServing) = sound(host)
+        val firstAudio = phone.accept()
+        firstAudio.getOutputStream().write(0)
+        assertEquals("OK", first.getInputStream().line())
+        val firstProcess = phone.process!!
+        val (second, secondServing) = sound(host)
+        val secondAudio = phone.accept()
+        secondAudio.getOutputStream().write(0)
+        assertEquals("OK", second.getInputStream().line())
+        assertTrue(firstProcess.ended())
+        firstServing.join(3000)
+        assertFalse(firstServing.isAlive)
+        host.close()
+        assertTrue(phone.process!!.ended())
+        secondServing.join(3000)
+        assertFalse(secondServing.isAlive)
+        first.close()
+        second.close()
+    }
+
+    @Test
+    fun a_closed_helper_takes_no_sound_request() {
+        val host = host()
+        host.close()
+        val (app, serving) = sound(host)
+        assertEquals("NO", app.getInputStream().line())
+        serving.join(3000)
+        assertFalse(serving.isAlive)
+        assertTrue(phone.commands.isEmpty())
+        app.close()
     }
 
     @Test

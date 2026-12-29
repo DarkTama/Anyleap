@@ -33,6 +33,9 @@ import uniffi.anyleap_proto.FlexWant
 import uniffi.anyleap_proto.ScreenInput
 import uniffi.anyleap_proto.TransferAnswer
 
+/** The helper's task number, or null when it does not fit the `Int` the helper takes. */
+internal fun flexTaskId(task: UInt): Int? = if (task > Int.MAX_VALUE.toUInt()) null else task.toInt()
+
 /**
  * The one Flex through the phone helper (SPEC-45 §8 step 6), beside the screen's session. It
  * follows the same rules as a session, but never asks: only a PC that may control the phone gets
@@ -118,6 +121,9 @@ class FlexControl(
 
     /** A command of the PC: a word, or the JSON of the helper's answer. Blocks. */
     fun act(pcId: String, number: UInt, act: FlexAct): Served {
+        // Asked before anything is read or looked up: a PC without the permission learns nothing.
+        synchronized(this) { flexActRefusal(mayControl(pcId), state, pcId, live, number) }
+            ?.let { return Served.Not(it) }
         val command = when (act) {
             is FlexAct.Home -> FlexCommand.Home(number)
             is FlexAct.Open -> flexAppCommand(
@@ -127,8 +133,14 @@ class FlexControl(
                 { portraitOnly(it) },
             ) ?: return Served.Not(TransferAnswer.NotAllowed)
             is FlexAct.Tasks -> FlexCommand.Tasks(number)
-            is FlexAct.Switch -> FlexCommand.Switch(number, act.task.toInt())
-            is FlexAct.Close -> FlexCommand.Close(number, act.task.toInt())
+            is FlexAct.Switch -> FlexCommand.Switch(
+                number,
+                flexTaskId(act.task) ?: return Served.Not(TransferAnswer.Gone),
+            )
+            is FlexAct.Close -> FlexCommand.Close(
+                number,
+                flexTaskId(act.task) ?: return Served.Not(TransferAnswer.Gone),
+            )
             is FlexAct.AllApps -> FlexCommand.AllApps(number)
             is FlexAct.Load -> FlexCommand.Load(number, act.memory)
         }

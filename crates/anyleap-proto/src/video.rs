@@ -292,6 +292,8 @@ pub struct Packet {
     pub key: bool,
     pub pts_us: u64,
     pub payload: Vec<u8>,
+    /// Which round of timestamps this packet belongs to; a new round starts at a PTS reset.
+    pub epoch: u64,
 }
 
 impl Packet {
@@ -386,6 +388,7 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<P
         key: flags & FLAG_KEY != 0,
         pts_us: flags & !(FLAG_CONFIG | FLAG_KEY),
         payload,
+        epoch: 0,
     }))
 }
 
@@ -397,6 +400,8 @@ const GO_ON_UNDER_US: u64 = 200_000;
 /// Which packets still go out, told by the timestamps alone.
 #[derive(Default)]
 struct Pace {
+    /// Which round of timestamps this is: bumped when a PTS reset starts a new one.
+    epoch: u64,
     /// The first and the newest picture let through.
     first: Option<u64>,
     passed: u64,
@@ -411,7 +416,11 @@ struct Pace {
 }
 
 impl Pace {
-    fn sent(&mut self, pts_us: u64) {
+    fn sent(&mut self, epoch: u64, pts_us: u64) {
+        // A packet of an older clock cannot vouch for one of the new clock.
+        if epoch != self.epoch {
+            return;
+        }
         self.sent = self.sent.max(pts_us);
     }
 
@@ -428,7 +437,11 @@ impl Pace {
         }
         let pts = packet.pts_us;
         if pts < self.newest {
-            *self = Pace::default();
+            let epoch = self.epoch.wrapping_add(1);
+            *self = Pace {
+                epoch,
+                ..Default::default()
+            };
         }
         self.newest = pts;
         if let Some(first) = self.first {
@@ -540,8 +553,11 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
         let queue = queue;
         loop {
             match read_packet(&mut body).await {
-                Ok(Some(packet)) => {
-                    if pace.lock().unwrap().passes(&packet) {
+                Ok(Some(mut packet)) => {
+                    let mut pace = pace.lock().unwrap();
+                    if pace.passes(&packet) {
+                        packet.epoch = pace.epoch;
+                        drop(pace);
                         let _ = queue.send(packet);
                     }
                 }
@@ -600,13 +616,18 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
             };
             write_frame(&mut send, &answer).await?;
             while let Some(p) = queued.recv().await {
+                // Pictures of a clock that was reset while they waited are stale. A config packet
+                // is kept: the encoder restart sends one before the PTS reset is seen.
+                if !p.config && p.epoch != pace.lock().unwrap().epoch {
+                    continue;
+                }
                 let mut head = [0u8; 12];
                 head[..8].copy_from_slice(&p.pts_flags().to_be_bytes());
                 head[8..].copy_from_slice(&(p.payload.len() as u32).to_be_bytes());
                 send.write_all(&head).await?;
                 send.write_all(&p.payload).await?;
                 if !p.config {
-                    pace.lock().unwrap().sent(p.pts_us);
+                    pace.lock().unwrap().sent(p.epoch, p.pts_us);
                 }
             }
             send.finish().map_err(io::Error::other)?;
@@ -1320,15 +1341,17 @@ pub(crate) mod tests {
             key,
             pts_us: ms * 1000,
             payload: Vec::new(),
+            epoch: 0,
         }
     }
 
-    /// `passes`, and the packet counts as written when it does.
+    /// `passes`, and the packet counts as written in the current epoch when it does.
     fn feed(pace: &mut Pace, ms: u64, key: bool) -> bool {
-        let p = pic(ms, key);
+        let mut p = pic(ms, key);
         let passed = pace.passes(&p);
         if passed {
-            pace.sent(p.pts_us);
+            p.epoch = pace.epoch;
+            pace.sent(p.epoch, p.pts_us);
         }
         passed
     }
@@ -1584,6 +1607,7 @@ pub(crate) mod tests {
             key,
             pts_us,
             payload: vec![],
+            epoch: 0,
         }
     }
 
@@ -1592,7 +1616,7 @@ pub(crate) mod tests {
     fn a_silence_after_a_picture_the_pc_has_read_drops_nothing() {
         let mut pace = Pace::default();
         assert!(pace.passes(&picture(true, 1_000)));
-        pace.sent(1_000);
+        pace.sent(pace.epoch, 1_000);
         pace.read(1_000);
         assert!(pace.passes(&picture(false, 60_001_000)));
     }
@@ -1601,11 +1625,45 @@ pub(crate) mod tests {
     fn a_picture_dropped_before_a_silence_is_made_up_by_the_next_key_frame() {
         let mut pace = Pace::default();
         assert!(pace.passes(&picture(true, 0)));
-        pace.sent(0);
+        pace.sent(pace.epoch, 0);
         // Not read yet, and more than 300 ms on: dropped.
         assert!(!pace.passes(&picture(false, 900_000)));
         // The receipt comes, then nothing for a minute, then the key frame the phone asks for.
         pace.read(0);
         assert!(pace.passes(&picture(true, 60_000_000)));
+    }
+
+    #[test]
+    fn a_stale_queued_packet_after_a_reset_cannot_disable_the_300_ms_cap() {
+        let mut pace = Pace::default();
+        // Old clock: this packet passed and waits in the queue.
+        let old = pic(60_000, true);
+        assert!(pace.passes(&old));
+        let old_epoch = pace.epoch;
+        // The encoder restarts with its clock at zero.
+        assert!(feed(&mut pace, 0, true));
+        assert!(feed(&mut pace, 300, false));
+        assert!(!feed(&mut pace, 301, false));
+        // The writer sends the stale queued packet and its receipt comes back.
+        pace.sent(old_epoch, old.pts_us);
+        pace.read(old.pts_us);
+        // Neither may satisfy the new epoch: the 300 ms cap still holds.
+        assert!(!feed(&mut pace, 301, false));
+    }
+
+    #[test]
+    fn a_receipt_for_the_old_clock_cannot_disable_the_cap_after_a_reset() {
+        let mut pace = Pace::default();
+        // Old clock: sent and read normally.
+        let old = pic(60_000, true);
+        assert!(pace.passes(&old));
+        pace.sent(pace.epoch, old.pts_us);
+        pace.read(old.pts_us);
+        // A reset starts a new round; the old receipt value is larger than anything sent now.
+        assert!(feed(&mut pace, 0, true));
+        assert!(feed(&mut pace, 300, false));
+        assert!(!feed(&mut pace, 301, false));
+        pace.read(old.pts_us);
+        assert!(!feed(&mut pace, 301, false));
     }
 }

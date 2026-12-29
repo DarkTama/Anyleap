@@ -74,3 +74,7 @@ class ReturnSchedule(private val paired: () -> Boolean) {
 
 /** What is sent to the PCs now; null while the Companion's own visit must not show, or nothing changed. */
 fun <T> stateForPcs(state: T, sent: T?, veiled: Boolean): T? = state.takeIf { !veiled && it != sent }
+
+/** The wake a look after an ended stream is worth: a helper that died is started again at once. */
+fun wakeForLookAgain(before: HelperState, after: HelperState): Wake? =
+    if (before == HelperState.Ready && after == HelperState.Stopped) Wake.Start else null
