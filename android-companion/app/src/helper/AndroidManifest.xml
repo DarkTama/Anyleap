@@ -14,6 +14,17 @@
         tools:ignore="ProtectedPermissions" />
 
     <application>
+        <!--
+            The check that the other side of the Companion's connection to `adbd` runs as `shell`.
+            Exported for that `shell` only: it holds DUMP, and the provider counts a call by the
+            caller's user id, not by the permission.
+        -->
+        <provider
+            android:name=".platform.ShellProofProvider"
+            android:authorities="dev.anyleap.companion.shellcheck"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <!-- Takes the pairing code typed into the helper's notification. Not exported. -->
         <service
             android:name=".platform.HelperSetupService"
