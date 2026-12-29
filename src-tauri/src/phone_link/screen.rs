@@ -423,13 +423,15 @@ struct Entry {
 
 /// Callback fired when open helper Mirror or Flex windows change.
 pub type WindowsChanged = Arc<dyn Fn(ActiveWindows) + Send + Sync>;
+type Entries = Arc<Mutex<HashMap<String, Entry>>>;
+type ChangeSlot = Arc<Mutex<Option<WindowsChanged>>>;
 
 /// The sessions: one screen per phone, keyed by its id, and one Flex, keyed by its window.
 pub struct Screens {
-    all: Arc<Mutex<HashMap<String, Entry>>>,
+    all: Entries,
     patience: Duration,
     /// Set once the app exists, to tell it when the open windows change.
-    on_change: Arc<Mutex<Option<WindowsChanged>>>,
+    on_change: ChangeSlot,
 }
 
 impl Default for Screens {
@@ -706,10 +708,7 @@ async fn run(
     before: Option<JoinHandle<()>>,
     request: MirrorRequest,
     active: Arc<AtomicBool>,
-    (all, on_change): (
-        Arc<Mutex<HashMap<String, Entry>>>,
-        Arc<Mutex<Option<WindowsChanged>>>,
-    ),
+    (all, on_change): (Entries, ChangeSlot),
 ) {
     // A `ScreenEnd` still on its way must not end what is asked for now.
     if let Some(before) = before {
