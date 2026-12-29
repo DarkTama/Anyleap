@@ -12,8 +12,10 @@ import uniffi.anyleap_proto.TransferAnswer
  * <restore_launcher>`. The helper answers `OK` once the display is there, or `NO`, and the
  * connection then goes on as a mirror's (`Mirror.kt`). A command has a connection of its own,
  * `FLEXDO <session> HOME` or `FLEXDO <session> APP <component> <fill>`, answered `OK`, `GONE`
- * (no Flex of that session) or `NO`. No line names a display, a task, a path or a shell line: the
- * helper finds the display itself.
+ * (no Flex of that session) or `NO`. The taskbar's and the load panel's are `LIST`,
+ * `SWITCH <task>`, `CLOSE <task>`, `ALLAPPS` and `LOAD <memory>`, answered with one line of JSON
+ * (`FlexTasks.kt`, `FlexLoad.kt`), `GONE` or `BUSY`. No line names a display, a path or a shell
+ * line: the helper finds the display itself, and takes a task only from its own last list.
  */
 
 const val FLEX_WORD = "FLEX"
@@ -33,6 +35,8 @@ private fun number(text: String, range: IntRange): UInt? =
     digits(text)?.takeIf { it >= range.first && it <= range.last }?.toUInt()
 
 private fun session(text: String): UInt? = digits(text)?.takeIf { it in 1..UInt.MAX_VALUE.toLong() }?.toUInt()
+
+private fun task(text: String): Int? = digits(text)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
 
 private fun bit(on: Boolean) = if (on) "1" else "0"
 
@@ -100,6 +104,7 @@ fun flexActRefusal(
 fun flexDoAnswer(said: String?): TransferAnswer = when (said) {
     "OK" -> TransferAnswer.Saved
     "GONE" -> TransferAnswer.Gone
+    "BUSY" -> TransferAnswer.Busy
     else -> TransferAnswer.Failed
 }
 
@@ -123,10 +128,20 @@ sealed interface FlexCommand {
     data class Home(override val session: UInt) : FlexCommand
     /** [component]: of an app in the phone's launcher list. [fill]: it shows in portrait only. */
     data class App(override val session: UInt, val component: String, val fill: Boolean) : FlexCommand
+    data class Tasks(override val session: UInt) : FlexCommand
+    data class Switch(override val session: UInt, val task: Int) : FlexCommand
+    data class Close(override val session: UInt, val task: Int) : FlexCommand
+    data class AllApps(override val session: UInt) : FlexCommand
+    data class Load(override val session: UInt, val memory: Boolean) : FlexCommand
 
     fun words(): String = when (this) {
         is Home -> "$FLEXDO_WORD $session HOME"
         is App -> "$FLEXDO_WORD $session APP $component ${bit(fill)}"
+        is Tasks -> "$FLEXDO_WORD $session LIST"
+        is Switch -> "$FLEXDO_WORD $session SWITCH $task"
+        is Close -> "$FLEXDO_WORD $session CLOSE $task"
+        is AllApps -> "$FLEXDO_WORD $session ALLAPPS"
+        is Load -> "$FLEXDO_WORD $session LOAD ${bit(memory)}"
     }
 
     companion object {
@@ -138,6 +153,11 @@ sealed interface FlexCommand {
                 words.size == 3 && words[2] == "HOME" -> Home(session)
                 words.size == 5 && words[2] == "APP" && COMPONENT.matches(words[3]) ->
                     App(session, words[3], flag(words[4]) ?: return null)
+                words.size == 3 && words[2] == "LIST" -> Tasks(session)
+                words.size == 4 && words[2] == "SWITCH" -> Switch(session, task(words[3]) ?: return null)
+                words.size == 4 && words[2] == "CLOSE" -> Close(session, task(words[3]) ?: return null)
+                words.size == 3 && words[2] == "ALLAPPS" -> AllApps(session)
+                words.size == 4 && words[2] == "LOAD" -> Load(session, flag(words[3]) ?: return null)
                 else -> null
             }
         }
@@ -198,23 +218,7 @@ sealed interface HomeAction {
  * from `flex_home.rs` (`display_lines`, `plan_home`).
  */
 fun planHome(dump: String, display: Int): HomeAction {
-    var inside = false
-    var listed = false
-    val lines = mutableListOf<String>()
-    for (line in dump.lineSequence()) {
-        val rest = line.trimStart()
-        if (rest.startsWith("Display #")) {
-            inside = rest.removePrefix("Display #").takeWhile { it in '0'..'9' }.toIntOrNull() == display
-            listed = listed || inside
-        } else if (line.isNotEmpty() && line[0] != ' ' && line[0] != '\t') {
-            // The next part of the dump starts in column 0.
-            inside = false
-        } else if (inside) {
-            lines.add(line)
-        }
-    }
-    if (!listed) return HomeAction.Key
-    for (line in lines) {
+    for (line in displayLines(dump, display) ?: return HomeAction.Key) {
         val after = line.substringAfter("ActivityRecord{", "").substringAfter(FLEX_HOME_ACTIVITY, "")
         // `f}` marks an instance that is finishing.
         if (after.isEmpty() || " f}" in after) continue

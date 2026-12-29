@@ -68,6 +68,9 @@ internal class FakePhone : MirrorPlatform {
     /** The commands of the phone that were run, and what they answer. */
     val ran: MutableList<String> = Collections.synchronizedList(mutableListOf())
     @Volatile var answer: (String) -> CommandResult = { CommandResult(0, "") }
+    /** The kernel's files, and those that were read. */
+    val files: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
+    val read: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
     override fun serverBytes() = bytes
 
@@ -76,7 +79,12 @@ internal class FakePhone : MirrorPlatform {
         file.writeBytes(bytes)
     }
 
-    override fun run(command: List<String>): CommandResult {
+    override fun read(path: String): String? {
+        read.add(path)
+        return files[path]
+    }
+
+    override fun run(command: List<String>, ms: Long): CommandResult {
         val line = command.joinToString(" ")
         ran.add(line)
         return answer(line)

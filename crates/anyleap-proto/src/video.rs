@@ -205,13 +205,29 @@ pub struct FlexWant {
     pub restore_launcher: bool,
 }
 
-/// What a PC does in its running Flex, besides input. It names no display, task or process.
+/// What a PC does in its running Flex, besides input. It names no display or process, and a task
+/// only by the number the phone listed it with. Those from `Tasks` on are answered with JSON.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "act", rename_all = "snake_case")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum FlexAct {
     Home {},
-    Open { package: String },
+    Open {
+        package: String,
+    },
+    /// The open apps on the display, and the one on top.
+    Tasks {},
+    Switch {
+        task: u32,
+    },
+    Close {
+        task: u32,
+    },
+    AllApps {},
+    /// What the Flex costs the phone; `memory`: the slow figures too.
+    Load {
+        memory: bool,
+    },
 }
 
 /// The sides of a Flex display.

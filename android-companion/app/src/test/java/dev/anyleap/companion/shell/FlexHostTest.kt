@@ -331,6 +331,26 @@ class FlexHostTest {
     }
 
     @Test
+    fun a_list_that_hangs_holds_up_neither_input_nor_another_session() {
+        val (app, _, control) = flex()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val before = phone.answer
+        phone.answer = {
+            if (it == "dumpsys activity activities") release.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            before(it)
+        }
+        var said = ""
+        val listing = thread { said = host.command(FlexCommand.Tasks(7u)) }
+        assertTrue(until { ran("dumpsys activity activities") >= 1 })
+        app.writeLine(dev.anyleap.companion.data.KEY_LINE)
+        assertEquals(17, control.getInputStream().read())
+        assertEquals("GONE", host.command(FlexCommand.Tasks(8u)))
+        release.countDown()
+        listing.join(3_000)
+        assertEquals("""{"error":"unavailable"}""", said)
+    }
+
+    @Test
     fun a_locked_phone_gets_no_new_server() {
         flex()
         clock.set(FLEX_SERVER_APART_MS)
