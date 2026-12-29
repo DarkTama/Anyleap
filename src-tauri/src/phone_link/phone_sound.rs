@@ -289,7 +289,7 @@ async fn play_stream(
                 let cut = framer.push(pts, &payload);
                 if !cut.is_empty() {
                     frames = true;
-                    let now = Instant::now();
+                    let now = std::time::Instant::now();
                     if let Ok(mut jb) = jitter.lock() {
                         for (seq, pcm) in cut {
                             jb.push(seq, pcm, now);
