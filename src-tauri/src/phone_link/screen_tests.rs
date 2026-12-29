@@ -651,6 +651,7 @@ async fn allow(rig: &Rig, phone: &mut Phone) {
         helper: true,
         flex: true,
         sound: true,
+        mic: true,
     };
     write_frame(&mut phone.control.0, &said).await.unwrap();
     timeout(WAIT, async {
@@ -805,6 +806,7 @@ async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
         helper: true,
         flex: false,
         sound: false,
+        mic: false,
     };
     write_frame(&mut phone.control.0, &said).await.unwrap();
     timeout(WAIT, async {

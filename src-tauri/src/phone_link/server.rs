@@ -4,7 +4,9 @@ use super::install;
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use super::streams::{accept_streams, StreamHook};
-use anyleap_proto::audio::{AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PC_SOUND_PROTO};
+use anyleap_proto::audio::{
+    AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PC_SOUND_PROTO, PHONE_MIC_PROTO,
+};
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
@@ -139,6 +141,8 @@ pub struct PhoneControl {
     pub flex: bool,
     /// This phone can send its sound through the helper (SPEC-50).
     pub sound: bool,
+    /// This phone can send its microphone over the Companion (SPEC-51).
+    pub mic: bool,
 }
 
 /// How long a request waits for a free transfer slot, for the stream to open, for the answer.
@@ -196,6 +200,24 @@ pub enum PhoneSoundRefusal {
     NobodyAnswered,
     Busy,
     NoHelper,
+    Failed,
+}
+
+/// The phone's microphone stream after the phone accepted (SPEC-51). Raw PCM comes on `recv`;
+/// the PC's half is finished after the head.
+pub struct PhoneMicStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneMicRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
     Failed,
 }
 
@@ -509,6 +531,56 @@ impl LinkServer {
             && self.speaks(device_id, MIRROR_PROTO).is_ok()
         {
             let end = self.request(device_id, FromPc::PhoneSoundEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    /// The phone's microphone on the PC (SPEC-51). Nothing is sent to a phone below protocol 15
+    /// or whose `Control` does not name `mic`.
+    pub(crate) async fn open_phone_mic(
+        &self,
+        device_id: &str,
+        retry: bool,
+    ) -> Result<PhoneMicStream, PhoneMicRefusal> {
+        match self.peer_proto(device_id) {
+            None => return Err(PhoneMicRefusal::Offline),
+            Some(proto) if proto < PHONE_MIC_PROTO => return Err(PhoneMicRefusal::TooOld),
+            Some(_) => {}
+        }
+        if !self.control(device_id).is_some_and(|c| c.mic) {
+            return Err(PhoneMicRefusal::TooOld);
+        }
+        if !self.is_live(device_id) {
+            return Err(PhoneMicRefusal::Offline);
+        }
+        let head = FromPc::PhoneMic { retry };
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| PhoneMicRefusal::Offline)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| PhoneMicRefusal::Offline)?;
+        let _ = send.finish();
+        let wait = if retry { REQUEST_WAIT } else { SCREEN_TAP_WAIT };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(PhoneMicRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(PhoneMicStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(PhoneMicRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(PhoneMicRefusal::Busy),
+            None if !self.is_live(device_id) => Err(PhoneMicRefusal::Offline),
+            _ => Err(PhoneMicRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone the microphone stopped.
+    pub(crate) async fn end_phone_mic(&self, device_id: &str) {
+        if self.control(device_id).is_some_and(|c| c.mic)
+            && self.speaks(device_id, PHONE_MIC_PROTO).is_ok()
+        {
+            let end = self.request(device_id, FromPc::PhoneMicEnd {});
             let _ = timeout(VIDEO_END_WAIT, end).await;
         }
     }
@@ -1087,6 +1159,7 @@ impl LinkServer {
                         helper,
                         flex,
                         sound,
+                        mic,
                     } => {
                         let mut connected = self.connected.lock().unwrap();
                         if let Some(peer) = connected
@@ -1098,6 +1171,7 @@ impl LinkServer {
                                 helper,
                                 flex,
                                 sound,
+                                mic,
                             });
                         }
                         ServerEvent::Control {

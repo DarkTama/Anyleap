@@ -9,9 +9,30 @@ import {
 import type { MirrorMode } from "./modeSettings";
 import type { DeviceInfo, SavedDevice, SessionInfo } from "./types";
 
-export type CardId = "mirror" | "flex" | "hifi" | "screen" | "camera" | "audio" | "pcSound";
-/** What can be running. The view-only screen and PC sound have their own controls. */
-export type Running = Exclude<CardId, "screen" | "pcSound">;
+export type CardId = "mirror" | "flex" | "hifi" | "screen" | "camera" | "audio" | "pcSound" | "mic";
+/** What can be running. The view-only screen, PC sound and the microphone have their own controls. */
+export type Running = Exclude<CardId, "screen" | "pcSound" | "mic">;
+
+/** SPEC-50 §3.6: what the Audio only card says about the phone's Android version. */
+export const NOTE_SOUND_ANDROID_OLD = "Sound needs Android 11 or newer. The picture still comes.";
+export const NOTE_SOUND_ANDROID_11 = "Android 11 needs the phone unlocked when sound starts.";
+
+function androidMajor(version: string | null | undefined): number | null {
+  if (!version) return null;
+  const digits = /\d+/.exec(version);
+  if (!digits) return null;
+  const major = Number.parseInt(digits[0], 10);
+  return Number.isFinite(major) ? major : null;
+}
+
+/** The note about the phone's Android version on Audio only (Companion only); `null` when 12+. */
+export function soundAndroidNote(version: string | null | undefined): string | null {
+  const major = androidMajor(version);
+  if (major === null) return null;
+  if (major <= 10) return NOTE_SOUND_ANDROID_OLD;
+  if (major === 11) return NOTE_SOUND_ANDROID_11;
+  return null;
+}
 
 export interface PhoneEntry {
   device: DeviceInfo | null;
@@ -90,7 +111,7 @@ export interface PhoneOffers {
   neverPaired: boolean;
 }
 
-const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio", "pcSound"];
+const ORDER: CardId[] = ["mirror", "flex", "hifi", "screen", "camera", "audio", "mic", "pcSound"];
 const later = (state: CardState) => (state === "connect" ? 1 : state === "missing" ? 2 : 0);
 
 export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffers {
@@ -102,7 +123,9 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
 
   const cards = new Map<CardId, Omit<Offer, "id">>();
   if (adb) {
-    for (const id of ORDER) if (id !== "screen" && id !== "pcSound") cards.set(id, { state: "start" });
+    for (const id of ORDER) {
+      if (id !== "screen" && id !== "pcSound" && id !== "mic") cards.set(id, { state: "start" });
+    }
   } else if (link) {
     const way = mirrorWay(adb, companion);
     if (way.via === "helper") cards.set("mirror", { state: "start", link: true });
@@ -114,6 +137,8 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
     cards.set("camera", { state: companion!.camera ? "start" : "update" });
     // Audio only through the phone helper (SPEC-50), by the phone's own word.
     if (companion!.control?.sound) cards.set("audio", { state: "start" });
+    // The phone's microphone over the Companion (SPEC-51), by the phone's own word.
+    if (companion!.control?.mic) cards.set("mic", { state: "start" });
   }
   if (link) {
     cards.set("pcSound", { state: companion!.pcSound ? "start" : "update" });

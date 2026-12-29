@@ -34,6 +34,11 @@ vi.mock("@/lib/tauri", () => ({
   phoneSoundStart: vi.fn(async () => {}),
   phoneSoundStop: vi.fn(async () => {}),
   onPhoneSoundState: vi.fn(async () => () => {}),
+  phoneMicState: vi.fn(async () => ({ deviceId: "", state: "idle", why: null, output: null })),
+  phoneMicOutputs: vi.fn(async () => []),
+  phoneMicStart: vi.fn(async () => {}),
+  phoneMicStop: vi.fn(async () => {}),
+  onPhoneMicState: vi.fn(async () => () => {}),
   onFlexHomeState: vi.fn(async () => () => {}),
   getVcamStatus: vi.fn(async () => ({
     supported: true,

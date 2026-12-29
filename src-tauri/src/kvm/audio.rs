@@ -1100,6 +1100,45 @@ pub fn run_phone_sound_playback(
     }
 }
 
+/// One Windows render output offered for the phone microphone (SPEC-51).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderOutput {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// The active Windows render outputs, default first (SPEC-51).
+pub fn list_render_outputs() -> Vec<RenderOutput> {
+    #[cfg(windows)]
+    {
+        wasapi::list_render_outputs_win()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Plays the 5 ms frames of `jitter` on one Windows render output (SPEC-51): `None` follows
+/// the default output as `run_phone_sound_playback` does; `Some(id)` uses that endpoint and
+/// waits for it while it is away. Blocks until `stop`.
+pub fn run_mic_playback(
+    stop: Arc<AtomicBool>,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    target: Option<String>,
+    on_open: Arc<dyn Fn(bool) + Send + Sync>,
+) {
+    #[cfg(windows)]
+    wasapi::run_jitter_playback_on(stop, jitter, target, on_open);
+    #[cfg(not(windows))]
+    {
+        let _ = (stop, jitter, target);
+        on_open(false);
+    }
+}
+
 fn ensure_main_playback_started() {
     let c = controller();
     if let Ok(g) = c.playback_stop.lock() {
@@ -1218,6 +1257,7 @@ mod wasapi {
     use super::*;
     use std::mem::ManuallyDrop;
     use windows::core::{implement, Interface, Ref, HRESULT, PCWSTR, PWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
     use windows::Win32::Media::Audio::*;
@@ -2592,11 +2632,68 @@ mod wasapi {
         }
     }
 
+    /// A render endpoint by its Windows id (SPEC-51).
+    unsafe fn render_device_by_id(enumerator: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
+        let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+        enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()
+    }
+
+    /// The active render outputs with their friendly names, default first (SPEC-51).
+    pub fn list_render_outputs_win() -> Vec<super::RenderOutput> {
+        unsafe {
+            let _com = ComGuard::init();
+            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return Vec::new();
+            };
+            let default_id = default_render_id(&enumerator);
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+                return Vec::new();
+            };
+            let count = collection.GetCount().unwrap_or(0);
+            let mut out = Vec::new();
+            for i in 0..count {
+                let Ok(dev) = collection.Item(i) else {
+                    continue;
+                };
+                let Some(id) = dev.GetId().ok().map(|p| pwstr_to_string_and_free(p)) else {
+                    continue;
+                };
+                let name = dev
+                    .OpenPropertyStore(STGM_READ)
+                    .ok()
+                    .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                    .map(|v| v.to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "Audio output".to_string());
+                out.push(super::RenderOutput {
+                    is_default: default_id.as_deref() == Some(id.as_str()),
+                    id,
+                    name,
+                });
+            }
+            out.sort_by_key(|o| !o.is_default);
+            out
+        }
+    }
+
     /// Plays a separate `JitterBuffer` on the default render output, following a change of
     /// default device (SPEC-50). No speaker mute, no shared volume: the system volume applies.
     pub fn run_jitter_playback(
         stop: Arc<AtomicBool>,
         jitter_buf: Arc<Mutex<JitterBuffer>>,
+        on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    ) {
+        run_jitter_playback_on(stop, jitter_buf, None, on_open);
+    }
+
+    /// As `run_jitter_playback`, on the default output when `target` is `None`, else on the
+    /// named render endpoint (SPEC-51).
+    pub fn run_jitter_playback_on(
+        stop: Arc<AtomicBool>,
+        jitter_buf: Arc<Mutex<JitterBuffer>>,
+        target: Option<String>,
         on_open: Arc<dyn Fn(bool) + Send + Sync>,
     ) {
         unsafe {
@@ -2619,7 +2716,12 @@ mod wasapi {
             };
             let mut told_open = false;
             while !stop.load(Ordering::Acquire) {
-                let Ok((device, device_id)) = default_render_device(&enumerator) else {
+                let picked = match &target {
+                    None => default_render_device(&enumerator).ok(),
+                    Some(wanted) => render_device_by_id(&enumerator, wanted)
+                        .map(|device| (device, wanted.clone())),
+                };
+                let Some((device, device_id)) = picked else {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 };
@@ -2691,10 +2793,15 @@ mod wasapi {
                     }
                     if last_device_check.elapsed() >= DEVICE_POLL_INTERVAL {
                         last_device_check = Instant::now();
-                        if let Some(cur_id) = default_render_id(&enumerator) {
-                            if cur_id != device_id {
-                                break;
+                        if target.is_none() {
+                            if let Some(cur_id) = default_render_id(&enumerator) {
+                                if cur_id != device_id {
+                                    break;
+                                }
                             }
+                        } else if render_device_by_id(&enumerator, &device_id).is_none() {
+                            // The chosen output was unplugged: wait for it or stop.
+                            break;
                         }
                     }
                     if wait != WAIT_OBJECT_0 {

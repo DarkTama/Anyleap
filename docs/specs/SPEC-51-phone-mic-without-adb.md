@@ -1,6 +1,6 @@
 # SPEC-51: The phone's microphone on the PC without `adb`
 
-Status: Draft for approval (2026-12-29). Not built yet. Wave 2 of v2 (QUEUE item 19g). Builds on SPEC-42 (camera over the Companion), SPEC-48 and SPEC-50. `PHONE_PROTO_VERSION` becomes 15.
+Status: Approved (2026-12-29), implemented, not in a release. Wave 2 of v2 (QUEUE item 19g). Builds on SPEC-42 (camera over the Companion), SPEC-48 and SPEC-50. `PHONE_PROTO_VERSION` becomes 15.
 
 ## 1. Problem and goal
 

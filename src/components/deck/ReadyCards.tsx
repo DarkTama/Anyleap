@@ -1,10 +1,11 @@
 /** One card for each thing that can start now (SPEC-44 §4). */
 import { useState, type ReactNode } from "react";
-import { Headphones, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
+import { Headphones, Mic, Monitor, MonitorSmartphone, ScanEye, Settings2, Video, Volume2, Zap } from "lucide-react";
 import { useAudioOnly, usePhoneSound } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
-import type { CardId, Offer, PhoneOffers, RunningSession } from "@/lib/deviceOffers";
+import { usePhoneMic } from "@/components/phone/usePhoneMic";
+import { soundAndroidNote, type CardId, type Offer, type PhoneOffers, type RunningSession } from "@/lib/deviceOffers";
 import { flexLinkOpen, screenOpen } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { RUNNING_LABEL } from "./PhoneHeader";
@@ -17,8 +18,13 @@ const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor 
   screen: { title: "Show screen", text: "See the phone's screen. View only, you allow it on the phone.", icon: ScanEye },
   camera: { title: "Camera", text: "Use the phone as this PC's webcam.", icon: Video },
   audio: { title: "Audio only", text: "Play the phone's sound on this PC.", icon: Headphones },
+  mic: { title: "Phone microphone", text: "Use the phone's microphone on this PC.", icon: Mic },
   pcSound: { title: "PC sound on this phone", text: "Play this PC's sound on the phone.", icon: Volume2 },
 };
+
+/** Where the phone's microphone plays (SPEC-51). */
+const MIC_OUTPUT_NOTE =
+  "The default output plays on this PC. Pick a virtual audio cable to use the phone as a microphone in other apps.";
 
 /** Mirror without `adb` (SPEC-45): what it does, and what a user of Mirror would miss. */
 const LINK_MIRROR =
@@ -32,6 +38,8 @@ interface ReadyCardsProps {
   running: RunningSession[];
   adbSerial: string | null;
   companionId?: string;
+  /** The phone's Android version from the Overview, for the sound notes of SPEC-50. */
+  androidVersion?: string | null;
   openPanel: "mirror" | "flex" | "camera" | null;
   /** A launch is on its way: no second one. */
   busy: boolean;
@@ -47,6 +55,8 @@ export function ReadyCards(props: ReadyCardsProps) {
   const linkedAudio = usePhoneSound(companionId ?? "", setError);
   const flex = useFlexSupport(props.adbSerial);
   const pcSound = usePcSound(companionId, setError);
+  const mic = usePhoneMic(companionId ?? "", setError);
+  const audioNote = !offers.adb ? soundAndroidNote(props.androidVersion) : null;
 
   const openWindow = (open: (deviceId: string) => Promise<void>) => {
     setError(null);
@@ -167,6 +177,28 @@ export function ReadyCards(props: ReadyCardsProps) {
           </button>
         );
       }
+      case "mic":
+        return mic.active ? (
+          <button
+            type="button"
+            className={STOP}
+            aria-label="Stop phone microphone"
+            disabled={mic.busy}
+            onClick={() => void mic.toggle()}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={look}
+            aria-label="Start phone microphone"
+            disabled={mic.busy}
+            onClick={() => void mic.toggle()}
+          >
+            Start
+          </button>
+        );
       case "pcSound":
         return pcSound.active ? (
           <button
@@ -223,8 +255,45 @@ export function ReadyCards(props: ReadyCardsProps) {
                     : text}
               </p>
               {note && <p className="text-[11px] font-medium text-status-warning">{note}</p>}
+              {id === "audio" && !offers.adb && audioNote && <p className={NOTE}>{audioNote}</p>}
               {id === "audio" && !offers.adb && linkedAudio.why && linkedAudio.state === "ended" && (
                 <p className="text-[11px] font-medium text-status-warning">{linkedAudio.why}</p>
+              )}
+              {id === "mic" && state !== "update" && (
+                <>
+                  <label className="flex items-center gap-2 text-[11px] text-text-muted">
+                    <span>Output</span>
+                    <select
+                      aria-label="Phone microphone output"
+                      className="min-w-0 flex-1 rounded border border-ink-700 bg-ink-900 px-1 py-0.5 text-[11px] text-text"
+                      value={mic.selectedOutput}
+                      disabled={mic.active}
+                      onChange={(e) => mic.setSelectedOutput(e.target.value)}
+                    >
+                      <option value="">Default output</option>
+                      {mic.outputs.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {o.name}
+                          {o.isDefault ? " (default)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className={NOTE}>{mic.active ? "Stop to change the output." : MIC_OUTPUT_NOTE}</p>
+                  {mic.state === "asking" && <p className={NOTE}>Waiting for Allow on the phone.</p>}
+                  {mic.state === "lost" && <p className={NOTE}>Connection lost. Reconnecting...</p>}
+                  {mic.state === "ended" && mic.why && (
+                    <p
+                      className={
+                        mic.why === "Stopped on the phone."
+                          ? NOTE
+                          : "text-[11px] font-medium text-status-warning"
+                      }
+                    >
+                      {mic.why}
+                    </p>
+                  )}
+                </>
               )}
               {id === "flex" && flex === "supported" && (
                 <p className={NOTE}>Should work on this phone. Not tried yet.</p>

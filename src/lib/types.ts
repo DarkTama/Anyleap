@@ -53,7 +53,14 @@ export interface CompanionInfo {
   pcSound?: boolean;
   /** Control through the phone helper (SPEC-45). `null`: offline, or a Companion that cannot
    * be controlled that way. */
-  control?: { allowed: boolean; helper: boolean; flex?: boolean; sound?: boolean } | null;
+  control?: {
+    allowed: boolean;
+    helper: boolean;
+    flex?: boolean;
+    sound?: boolean;
+    /** This phone can send its microphone over the Companion (SPEC-51). */
+    mic?: boolean;
+  } | null;
   /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
   /** What the phone lets this PC have; absent while offline or not yet said. */
