@@ -18,6 +18,7 @@ pub mod money;
 pub mod money_sources;
 pub mod notifs;
 pub mod pairing;
+pub mod phone_sound;
 pub mod screen;
 #[cfg(test)]
 mod screen_tests;

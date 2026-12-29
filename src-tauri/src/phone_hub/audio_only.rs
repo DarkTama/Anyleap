@@ -138,6 +138,8 @@ pub async fn phone_audio_start(
         &app, &serial,
     ))
     .map_err(|e| e.to_string())?;
+    crate::phone_link::phone_sound::check_not_active_for_serial(&app, &serial)
+        .map_err(str::to_string)?;
     if already_playing {
         let _ = app.emit(
             "phone-audio-state",

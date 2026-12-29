@@ -178,7 +178,7 @@ describe("the four states", () => {
     expect(main().textContent).toContain("Mirror with control, Flex, High fidelity, Audio only");
     expect(main().textContent).not.toContain("companion-abc");
     await press("Show screen");
-    expect(calls).toContainEqual(["screen_open", { deviceId: "abc" }]);
+    expect(calls).toContainEqual(["screen_open", { deviceId: "abc", sound: true }]);
     await press("Start PC sound on this phone");
     expect(calls).toContainEqual([
       "pc_sound_start",

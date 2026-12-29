@@ -21,7 +21,7 @@ import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { launchDisplay, reconnectPhone, stopSession } from "./launch";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { resolveBatteryChipData } from "./phoneOverviewStore";
-import { flexLinkOpen, screenOpen } from "@/lib/tauri";
+import { flexLinkOpen, phoneSoundStart, screenOpen } from "@/lib/tauri";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -151,7 +151,14 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
                     run: () => {
                       onSelectDevice(serial);
                       const open = mode === "flex" ? flexLinkOpen : screenOpen;
-                      void run(key, () => open(device!.companion!.deviceId));
+                      void run(key, () =>
+                        mode === "flex"
+                          ? open(device!.companion!.deviceId)
+                          : screenOpen(
+                              device!.companion!.deviceId,
+                              !useAppStore.getState().modeDefaults.mirror.noAudio,
+                            ),
+                      );
                     },
                   }
                 : display
@@ -169,7 +176,15 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
                       );
                     },
                   }
-                : // Nothing to start: an offline saved phone can still be connected.
+                : offers.ready.some((c) => c.id === "audio" && c.state === "start") && device?.companion
+                  ? {
+                      label: "Start Audio",
+                      run: () => {
+                        onSelectDevice(serial);
+                        void run(key, () => phoneSoundStart(device.companion!.deviceId));
+                      },
+                    }
+                  : // Nothing to start: an offline saved phone can still be connected.
                   !offers.adb && saved?.host && saved.port
                   ? {
                       label: "Connect",

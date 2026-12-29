@@ -86,6 +86,27 @@ describe("what is offered (SPEC-44 §4)", () => {
     expect([o.debugging, o.openPhone]).toEqual(["Not connected", true]);
   });
 
+  it("Companion only with helper sound: Audio only joins the same rule (SPEC-50)", () => {
+    const withSound = link({ control: { allowed: false, helper: true, sound: true } });
+    expect(ids(offers({ device: withSound }))).toEqual([
+      "screen:start",
+      "camera:start",
+      "audio:start",
+      "pcSound:start",
+    ]);
+    // A phone that does not say it can send sound offers none.
+    expect(ids(offers({ device: link({ control: { allowed: true, helper: true } }) }))).toEqual([
+      "mirror:start",
+      "camera:start",
+      "pcSound:start",
+    ]);
+    // Never over adb alone, where Audio only is already among the adb rows.
+    expect(ids(offers({ device: { ...onAdb, companion: { ...companion, control: { allowed: true, helper: true, sound: true } } } }))).toEqual([
+      ...ADB_ALL,
+      "pcSound:start",
+    ]);
+  });
+
   it("no path: nothing to start, Try now", () => {
     const o = offers({ device: link({ connected: false, camera: false, screen: false, pcSound: false }) });
     expect(o.ready).toEqual([]);

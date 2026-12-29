@@ -33,6 +33,7 @@ import {
   hideMainWindow,
   flexLinkOpen,
   screenOpen,
+  phoneSoundStart,
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
@@ -550,8 +551,9 @@ function App() {
         const linked = paletteModes(selectedSerial, devices, savedDevices).some((c) => c.id === mode && c.link);
         const companionId = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
         if (linked && companionId) {
-          const open = mode === "flex" ? flexLinkOpen : screenOpen;
-          return void open(companionId).catch((e) => setError(String(e)));
+          if (mode === "flex") return void flexLinkOpen(companionId).catch((e) => setError(String(e)));
+          const sound = !useAppStore.getState().modeDefaults.mirror.noAudio;
+          return void screenOpen(companionId, sound).catch((e) => setError(String(e)));
         }
         // As the Devices page starts it: a saved phone that is offline is connected first.
         if (mode !== "camera") void launchSelected(mode);
@@ -559,6 +561,16 @@ function App() {
       stopMirroring: () => {
         if (!activeSession) return;
         void stopMirror(activeSession.id).catch((err) => setError(String(err)));
+      },
+      startAudioOnly: () => {
+        if (!selectedSerial) return;
+        const id = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
+        if (!id) {
+          setError("Audio only needs the Companion on this phone.");
+          return;
+        }
+        setActiveTab("devices");
+        void phoneSoundStart(id).catch((e) => setError(String(e)));
       },
       toggleRecording: () => {
         if (!selectedSerial) return;

@@ -20,6 +20,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 vi.mock("@/components/phone/useAudioOnly", () => ({
   useAudioOnly: () => ({ playing: false, busy: false, toggle: vi.fn() }),
+  usePhoneSound: () => ({ active: false, state: "idle", why: null, busy: false, toggle: vi.fn() }),
 }));
 const mockPcSound = {
   active: false,
@@ -125,10 +126,11 @@ describe("ReadyCards Flex support", () => {
         />,
       );
     });
-    expect(box.textContent).toContain("No sound and no recording this way.");
+    expect(box.textContent).toContain("No recording this way.");
+    expect(box.textContent).not.toContain("No sound and no recording this way.");
     expect(button("Mirror settings")).toBeNull();
     act(() => button("Start Mirror")!.click());
-    expect(screenOpen).toHaveBeenCalledWith("abc");
+    expect(screenOpen).toHaveBeenCalledWith("abc", true);
     expect(onStart).not.toHaveBeenCalled();
   });
 });

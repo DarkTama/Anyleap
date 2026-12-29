@@ -490,6 +490,7 @@ fn mirror(retry: bool) -> FromPc {
         want: WANT,
         codec: MirrorCodec::H264,
         retry,
+        sound: false,
     }
 }
 
@@ -649,6 +650,7 @@ async fn allow(rig: &Rig, phone: &mut Phone) {
         allowed: true,
         helper: true,
         flex: true,
+        sound: true,
     };
     write_frame(&mut phone.control.0, &said).await.unwrap();
     timeout(WAIT, async {
@@ -722,6 +724,31 @@ async fn an_allowed_phone_is_asked_without_a_question_and_takes_input() {
 }
 
 #[tokio::test]
+async fn a_mirror_asked_with_sound_asks_the_phone_for_it_and_marks_it() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    allow(&rig, &mut phone).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    screens.start_with_sound(&phone.device_id, lookup(&rig), sink, true);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, _send, _recv) = asked(&phone).await;
+    assert_eq!(
+        head,
+        FromPc::Mirror {
+            want: WANT,
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: true,
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_stream_that_takes_no_input_is_sent_none() {
     let rig = rig().await;
     let phone = phone(&rig, MIRROR_PROTO).await;
@@ -777,6 +804,7 @@ async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
         allowed: true,
         helper: true,
         flex: false,
+        sound: false,
     };
     write_frame(&mut phone.control.0, &said).await.unwrap();
     timeout(WAIT, async {

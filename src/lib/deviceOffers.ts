@@ -112,6 +112,8 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
     if (flex.via === "helper") cards.set("flex", { state: "start", link: true });
     else if (flex.via === "missing") cards.set("flex", { state: "missing", note: flex.note });
     cards.set("camera", { state: companion!.camera ? "start" : "update" });
+    // Audio only through the phone helper (SPEC-50), by the phone's own word.
+    if (companion!.control?.sound) cards.set("audio", { state: "start" });
   }
   if (link) {
     cards.set("pcSound", { state: companion!.pcSound ? "start" : "update" });

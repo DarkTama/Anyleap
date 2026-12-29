@@ -121,6 +121,7 @@ pub fn run() {
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
         .manage(phone_link::sound::PcSounds::default())
+        .manage(phone_link::phone_sound::PhoneSounds::default())
         .invoke_handler(guard_companion_serials(tauri::generate_handler![
             activity::activity_add,
             activity::activity_clear,
@@ -293,6 +294,9 @@ pub fn run() {
             phone_link::sound::pc_sound_stop,
             phone_link::sound::pc_sound_set_also_play_on_pc,
             phone_link::sound::pc_sound_state,
+            phone_link::phone_sound::phone_sound_start,
+            phone_link::phone_sound::phone_sound_stop,
+            phone_link::phone_sound::phone_sound_state,
             phone_link::transfers::phone_link_send_files,
             phone_link::transfers::phone_link_cancel_transfer,
             phone_link::transfers::phone_link_can_send_files,
@@ -562,6 +566,7 @@ pub fn run() {
                 phone_link::screen::on_app_exit(app_handle);
                 // Before the link closes, so a phone playing PC sound hears of it and speakers restore.
                 phone_link::sound::on_app_exit(app_handle);
+                phone_link::phone_sound::on_app_exit(app_handle);
                 // Before the rest of the cleanup, so the phones hear it first.
                 phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---

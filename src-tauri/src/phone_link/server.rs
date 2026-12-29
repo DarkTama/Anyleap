@@ -137,6 +137,8 @@ pub struct PhoneControl {
     pub helper: bool,
     /// This phone can do Flex through the helper; an older one says nothing of it.
     pub flex: bool,
+    /// This phone can send its sound through the helper (SPEC-50).
+    pub sound: bool,
 }
 
 /// How long a request waits for a free transfer slot, for the stream to open, for the answer.
@@ -175,6 +177,25 @@ pub enum SoundRefusal {
     Declined,
     NobodyAnswered,
     Busy,
+    Failed,
+}
+
+/// The phone's sound stream after the phone accepted (SPEC-50). The phone's server audio bytes
+/// come on `recv`; the PC's half is finished after the head.
+pub struct PhoneSoundStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneSoundRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
+    NoHelper,
     Failed,
 }
 
@@ -406,20 +427,90 @@ impl LinkServer {
     }
 
     /// The screen through the phone helper (SPEC-45): no question of Android's. `NoHelper`
-    /// means the phone has none for this and takes `open_screen`.
+    /// means the phone has none for this and takes `open_screen`. `sound` asks for the phone's
+    /// sound with it (SPEC-50); a phone that does not say it can sends none.
     pub async fn open_mirror(
         &self,
         device_id: &str,
         want: ScreenWant,
         retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
+        self.open_mirror_with(device_id, want, retry, false).await
+    }
+
+    /// `open_mirror` with sound (SPEC-50). Sound is sent only to a phone whose `Control`
+    /// names it; otherwise the mirror goes on without.
+    pub(crate) async fn open_mirror_with(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+        retry: bool,
+        want_sound: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let sound = want_sound && self.control(device_id).is_some_and(|c| c.sound);
         let head = FromPc::Mirror {
             want,
             codec: MirrorCodec::H264,
             retry,
+            sound,
         };
         self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
             .await
+    }
+
+    /// The phone's sound alone or attached to a running helper mirror (SPEC-50). Nothing is
+    /// sent to a phone whose `Control` does not name `sound`.
+    pub(crate) async fn open_phone_sound(
+        &self,
+        device_id: &str,
+        mirror: bool,
+        retry: bool,
+    ) -> Result<PhoneSoundStream, PhoneSoundRefusal> {
+        match self.peer_proto(device_id) {
+            None => return Err(PhoneSoundRefusal::Offline),
+            Some(proto) if proto < MIRROR_PROTO => return Err(PhoneSoundRefusal::TooOld),
+            Some(_) => {}
+        }
+        if !self.control(device_id).is_some_and(|c| c.sound) {
+            return Err(PhoneSoundRefusal::TooOld);
+        }
+        let head = FromPc::PhoneSound { mirror, retry };
+        self.speaks(device_id, MIRROR_PROTO)
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let _ = send.finish();
+        let wait = if retry || mirror {
+            REQUEST_WAIT
+        } else {
+            SCREEN_TAP_WAIT
+        };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(PhoneSoundRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(PhoneSoundStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(PhoneSoundRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(PhoneSoundRefusal::Busy),
+            Some(TransferAnswer::Gone) => Err(PhoneSoundRefusal::NoHelper),
+            None if !self.is_live(device_id) => Err(PhoneSoundRefusal::Offline),
+            _ => Err(PhoneSoundRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone the phone's sound stopped.
+    pub(crate) async fn end_phone_sound(&self, device_id: &str) {
+        if self.control(device_id).is_some_and(|c| c.sound)
+            && self.speaks(device_id, MIRROR_PROTO).is_ok()
+        {
+            let end = self.request(device_id, FromPc::PhoneSoundEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
     }
 
     /// Flex through the phone helper (SPEC-45 §8). A phone that does not say it can do it is
@@ -995,6 +1086,7 @@ impl LinkServer {
                         allowed,
                         helper,
                         flex,
+                        sound,
                     } => {
                         let mut connected = self.connected.lock().unwrap();
                         if let Some(peer) = connected
@@ -1005,6 +1097,7 @@ impl LinkServer {
                                 allowed,
                                 helper,
                                 flex,
+                                sound,
                             });
                         }
                         ServerEvent::Control {

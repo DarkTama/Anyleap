@@ -107,7 +107,12 @@ fn all_serials_for_phone(app: &AppHandle, device_id: &str) -> HashSet<String> {
     serials
 }
 
-fn check_phone_audio_conflict(app: &AppHandle, device_id: &str) -> Result<(), String> {
+pub(crate) fn adb_audio_active(app: &AppHandle, device_id: &str) -> bool {
+    adb_audio_state(app, device_id).0
+}
+
+/// Whether an adb audio-only or mirror-with-sound session of this phone is active.
+pub(crate) fn adb_audio_state(app: &AppHandle, device_id: &str) -> (bool, bool) {
     let serials = all_serials_for_phone(app, device_id);
     let audio_only = app
         .try_state::<crate::phone_hub::PhoneHubState>()
@@ -133,6 +138,22 @@ fn check_phone_audio_conflict(app: &AppHandle, device_id: &str) -> Result<(), St
             })
         })
         .unwrap_or(false);
+    (audio_only, mirror_audio)
+}
+
+pub(crate) fn check_phone_audio_conflict(app: &AppHandle, device_id: &str) -> Result<(), String> {
+    let (audio_only, mirror_audio) = adb_audio_state(app, device_id);
+    let helper_audio = app
+        .try_state::<super::phone_sound::PhoneSounds>()
+        .is_some_and(|s| s.is_active(device_id));
+    let helper_mirror = app
+        .try_state::<super::screen::Screens>()
+        .is_some_and(|s| s.has_sound(device_id));
+    if helper_audio || helper_mirror {
+        return Err(
+            "Stop the phone's sound on this PC first before playing PC sound on it.".to_string(),
+        );
+    }
     check_pc_sound_vs_phone_audio(audio_only, mirror_audio).map_err(str::to_string)
 }
 
