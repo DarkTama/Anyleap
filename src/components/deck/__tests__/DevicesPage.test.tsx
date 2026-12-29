@@ -83,6 +83,7 @@ beforeEach(() => {
     devices: [],
     savedDevices: [],
     sessions: [],
+    helperWindows: { mirror: [], flex: [] },
     sessionModes: {},
     nicknames: {},
     selectedSerial: null,
@@ -425,6 +426,45 @@ describe("starting and stopping", () => {
     expect(buttons(list())).toContain("Stop");
     await press("Stop Flex", main().querySelector("header")!);
     expect(calls).toContainEqual(["stop_mirror", { sessionId: "s1" }]);
+  });
+
+  it("shows an open helper Mirror window as running and closes it from Stop", async () => {
+    answers.screen_close_window = null;
+    await page({
+      devices: [overLink({ control: { allowed: true, helper: true } })],
+      helperWindows: { mirror: ["abc"], flex: [] },
+    });
+    expect(main().querySelector("header")!.textContent).toContain("Mirror running");
+    expect(cards()).toEqual(["Mirror", "Camera", "PC sound on this phone"]);
+    expect(buttons(region("Ready to use")!)).toContain("Stop Mirror");
+    expect(buttons(list())).toContain("Stop");
+    await press("Stop Mirror", region("Ready to use")!);
+    expect(calls).toContainEqual([
+      "screen_close_window",
+      { deviceId: "abc", flex: false },
+    ]);
+  });
+
+  it("shows an open helper Flex window as running in the card and list, and stops it", async () => {
+    answers.screen_close_window = null;
+    await page({
+      devices: [overLink({ control: { allowed: true, helper: true, flex: true } })],
+      helperWindows: { mirror: [], flex: ["abc"] },
+    });
+    expect(main().querySelector("header")!.textContent).toContain("Flex running");
+    expect(cards()).toEqual([
+      "Mirror",
+      "Flex",
+      "Camera",
+      "PC sound on this phone",
+    ]);
+    expect(buttons(region("Ready to use")!)).toContain("Stop Flex");
+    expect(buttons(list())).toContain("Stop");
+    await press("Stop", list());
+    expect(calls).toContainEqual([
+      "screen_close_window",
+      { deviceId: "abc", flex: true },
+    ]);
   });
 
   it("keeps the card and its Stop when the path drops", async () => {

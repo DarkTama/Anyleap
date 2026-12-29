@@ -200,6 +200,19 @@ describe("what runs on this phone", () => {
     ]);
   });
 
+  it("marks an open helper Mirror or Flex window as running for that phone", () => {
+    const device = link({ control: { allowed: true, helper: true, flex: true } });
+    expect(
+      runningOn({ device, saved: null }, [], {}, false, { mirror: ["abc"], flex: ["abc"] }),
+    ).toEqual([
+      { kind: "mirror", sessionId: null, via: "helper" },
+      { kind: "flex", sessionId: null, via: "helper" },
+    ]);
+    expect(
+      runningOn({ device, saved: null }, [], {}, false, { mirror: ["other"], flex: [] }),
+    ).toEqual([]);
+  });
+
   it("finds a camera session under the stand-in serial after adb came back, and audio", () => {
     const running = runningOn(
       { device: { ...onAdb, companion }, saved: savedPhone },

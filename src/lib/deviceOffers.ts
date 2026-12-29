@@ -179,8 +179,16 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
 
 export interface RunningSession {
   kind: Running;
-  /** `null` for Audio only, which is not a mirror session. */
+  /** `null` for Audio only and for helper windows, which are not adb sessions. */
   sessionId: string | null;
+  /** An open helper Mirror or Flex window, stopped by closing that window. */
+  via?: "helper";
+}
+
+/** Phones with an open helper Mirror or Flex window (SPEC-45), by Companion device id. */
+export interface HelperWindows {
+  mirror: string[];
+  flex: string[];
 }
 
 export function runningOn(
@@ -188,6 +196,7 @@ export function runningOn(
   sessions: SessionInfo[],
   sessionModes: Record<string, MirrorMode>,
   audioPlaying: boolean,
+  helperWindows: HelperWindows = { mirror: [], flex: [] },
 ): RunningSession[] {
   // A camera started over the link keeps the stand-in serial after adb comes back.
   const standIn = device?.companion && `companion-${device.companion.deviceId}`;
@@ -203,6 +212,14 @@ export function runningOn(
     };
   });
   if (audioPlaying) running.push({ kind: "audio", sessionId: null });
+  const companionId = device?.companion?.deviceId;
+  if (companionId) {
+    for (const kind of ["mirror", "flex"] as const) {
+      if (helperWindows[kind].includes(companionId) && !running.some((r) => r.kind === kind)) {
+        running.push({ kind, sessionId: null, via: "helper" });
+      }
+    }
+  }
   return running;
 }
 

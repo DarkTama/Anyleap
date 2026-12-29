@@ -27,12 +27,14 @@ import {
   DEFAULT_NOTIFICATION_STORAGE,
   type NotificationStorageSettings,
 } from "@/lib/notificationStorage";
-import type { DefaultTransferFolders } from "@/lib/tauri";
+import type { ActiveHelperWindows, DefaultTransferFolders } from "@/lib/tauri";
 
 interface AppStore {
   devices: DeviceInfo[];
   sessions: SessionInfo[];
   savedDevices: SavedDevice[];
+  /** Phones with an open helper Mirror or Flex window, by Companion device id. */
+  helperWindows: ActiveHelperWindows;
   /** Per-mode mirroring defaults (SPEC-28). Launch settings are resolved from these. */
   modeDefaults: ModeDefaultsV2;
   /** One-time "audio is now on" notice from the migration is pending. */
@@ -77,6 +79,7 @@ interface AppStore {
 
   setDevices: (d: DeviceInfo[]) => void;
   setSessions: (s: SessionInfo[]) => void;
+  setHelperWindows: (w: ActiveHelperWindows) => void;
   upsertSession: (s: SessionInfo, modeOverride?: MirrorMode) => void;
   removeSession: (id: string) => void;
   setSavedDevices: (d: SavedDevice[]) => void;
@@ -102,6 +105,7 @@ export const useAppStore = create<AppStore>((set) => ({
   devices: [],
   sessions: [],
   savedDevices: [],
+  helperWindows: { mirror: [], flex: [] },
   modeDefaults: defaultModeDefaults(),
   modeDefaultsNotice: false,
   sessionModes: {},
@@ -185,6 +189,7 @@ export const useAppStore = create<AppStore>((set) => ({
       repairNeeded: repairAfterCompanionConnect(st.devices, devices, st.savedDevices, st.repairNeeded),
     })),
   setSessions: (sessions) => set({ sessions }),
+  setHelperWindows: (helperWindows) => set({ helperWindows }),
   upsertSession: (s, modeOverride) =>
     set((st) => {
       const known = st.sessions.some((x) => x.id === s.id);

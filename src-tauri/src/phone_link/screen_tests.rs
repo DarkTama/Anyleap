@@ -2,8 +2,8 @@
 //! clock, then over the real server on loopback with a stand-in phone.
 use super::camera_tests::{asked, video, WAIT};
 use super::screen::{
-    flex_label, mirror_request, play, session, FlexShown, FlexState, Lookup, MirrorRequest,
-    MirrorWire, Played, Screens, Sink, WANT,
+    flex_label, mirror_request, play, session, ActiveWindows, FlexShown, FlexState, Lookup,
+    MirrorRequest, MirrorWire, Played, Screens, Sink, WANT,
 };
 use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
@@ -932,6 +932,56 @@ async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
         .is_err());
     rig.server.end_flex(&phone.device_id, 7).await;
     nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn active_windows_track_open_helper_mirror_and_flex_until_stopped() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    assert_eq!(screens.active_windows(), ActiveWindows::default());
+
+    let (sink, _rx) = sink();
+    screens.start_mirror(
+        &phone.device_id,
+        lookup(&rig),
+        sink,
+        false,
+        MirrorRequest::default(),
+    );
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: vec![phone.device_id.clone()],
+            flex: Vec::new(),
+        }
+    );
+
+    let (sink, _rx) = sink();
+    screens.start_flex(
+        &phone.device_id,
+        lookup(&rig),
+        sink,
+        FlexState::new(9, flex_want()),
+    );
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: vec![phone.device_id.clone()],
+            flex: vec![phone.device_id.clone()],
+        }
+    );
+
+    screens.stop(&phone.device_id);
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: Vec::new(),
+            flex: vec![phone.device_id.clone()],
+        }
+    );
+    screens.stop(&flex_label(&phone.device_id));
+    assert_eq!(screens.active_windows(), ActiveWindows::default());
 }
 
 #[tokio::test]
