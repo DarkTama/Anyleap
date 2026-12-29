@@ -20,6 +20,7 @@ import kotlin.concurrent.thread
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -54,6 +55,25 @@ class MirrorWordsTest {
         assertEquals(want, MirrorWant.parse(want.words()))
         assertNotNull(MirrorWant.parse("MIRROR 640 1 500000 h264 main"))
         assertNotNull(MirrorWant.parse("MIRROR 1920 60 20000000 h264 main"))
+        val full = MirrorWant(
+            1600, 60, 8_000_000,
+            sound = true, stayAwake = true, showTouches = true, screenOff = true, control = true,
+        )
+        assertEquals("MIRROR 1600 60 8000000 h264 main sound awake touches screen_off control", full.words())
+        assertEquals(full, MirrorWant.parse(full.words()))
+        // Every flag stands alone, and older lines without any still parse as off.
+        val sound = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main sound")!!
+        assertEquals(true, sound.sound)
+        val awake = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main awake")!!
+        assertEquals(true, awake.stayAwake)
+        val touches = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main touches")!!
+        assertEquals(true, touches.showTouches)
+        val screenOff = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main screen_off")!!
+        assertEquals(true, screenOff.screenOff)
+        val control = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main control")!!
+        assertEquals(true, control.control)
+        val old = MirrorWant.parse("MIRROR 1600 60 8000000 h264 main")!!
+        assertEquals(MirrorWant(1600, 60, 8_000_000), old)
     }
 
     @Test fun nothingElseIsTaken() {
@@ -70,6 +90,10 @@ class MirrorWordsTest {
             "MIRROR 1600 60 8000000 h265 main",
             "MIRROR 1600 60 8000000 h264 new_display=1920x1080",
             "MIRROR 1600 60 8000000 h264 main max_size=9",
+            "MIRROR 1600 60 8000000 h264 main sound sound",
+            "MIRROR 1600 60 8000000 h264 main awake awake",
+            "MIRROR 1600 60 8000000 h264 main control 1",
+            "MIRROR 1600 60 8000000 h264 main touch",
             "MIRROR 1600 60 8000000;reboot h264 main",
             "MIRROR 1600  8000000 h264 main",
             "MIRROR",
@@ -85,6 +109,22 @@ class MirrorWordsTest {
         for (word in listOf("max_size=1600", "max_fps=60", "video_bit_rate=8000000", "audio=false", "power_on=false", "clipboard_autosync=false", "cleanup=false", "send_stream_meta=true")) {
             assertTrue(word, word in command)
         }
+        assertTrue(command.none { it.startsWith("stay_awake") || it.startsWith("show_touches") })
+    }
+
+    @Test fun theSettingsPassSafeFixedServerFlagsOnlyWhenAsked() {
+        val command = serverCommand(
+            MirrorWant(1600, 60, 8_000_000, stayAwake = true, showTouches = true, control = true),
+            "5.0.1", 1,
+        )
+        for (word in listOf("stay_awake=true", "show_touches=true", "clipboard_autosync=true")) {
+            assertTrue(word, word in command)
+        }
+        // Nothing beyond the fixed list: no turn_screen_off server flag and no made-up words.
+        assertTrue(command.none { it.startsWith("turn_screen_off") })
+        val viewOnly = serverCommand(MirrorWant(1600, 60, 8_000_000), "5.0.1", 1)
+        assertTrue("clipboard_autosync=false" in viewOnly)
+        assertTrue(viewOnly.none { it.startsWith("stay_awake") || it.startsWith("show_touches") })
     }
 
     /** The PC runs the version that `scripts/fetch-binaries.ps1` fetches: the phone gets the same. */
@@ -120,6 +160,52 @@ class ServerPacketTest {
         )) {
             assertThrows(IOException::class.java) { inPieces(bad).readServerPacket() }
         }
+    }
+}
+
+class MirrorNotesTest {
+    @Test fun aClipboardNoteBetweenPicturesIsReadAndThePicturesContinue() {
+        val bytes = clipboardNote("made up é") + packet(KEY or 7_000L, byteArrayOf(1, 2))
+        val notes = mutableListOf<String>()
+        val input = inPieces(bytes)
+        input.readMirrorFrame { notes.add(it) }
+        val packet = input.readMirrorFrame { notes.add(it) }!!
+        assertTrue(packet.key)
+        assertEquals(7_000L, packet.ptsUs)
+        assertArrayEquals(byteArrayOf(1, 2), packet.payload)
+        assertNull(input.readMirrorFrame { notes.add(it) })
+        assertEquals(listOf("made up é"), notes)
+    }
+
+    @Test fun anOversizeOrUnknownNoteEndsTheStream() {
+        fun note(kind: Long, size: Int) = ByteArrayOutputStream().also {
+            DataOutputStream(it).apply {
+                writeLong(Long.MIN_VALUE or kind)
+                writeInt(size)
+                write(ByteArray(MAX_CLIPBOARD_NOTE + 1))
+            }
+        }.toByteArray()
+        for (bad in listOf(
+            note(2L, 1), // unknown kind
+            note(NOTE_CLIPBOARD, MAX_CLIPBOARD_NOTE + 1), // over the cap
+            byteArrayOf(0x80.toByte(), 0, 0, 0, 0), // cut off in the header
+        )) {
+            assertThrows(IOException::class.java) {
+                DataInputStream(ByteArrayInputStream(bad)).readMirrorFrame { }
+            }
+        }
+    }
+}
+
+class MirrorClipboardRuleTest {
+    @Test fun onlyTheOwningPcOfAControlledRunningSessionGetsClipboardUpdates() {
+        assertTrue(clipboardForwardAllowed(true, true, "a", "a", true))
+        assertFalse(clipboardForwardAllowed(false, true, "a", "a", true))
+        assertFalse(clipboardForwardAllowed(true, false, "a", "a", true))
+        assertFalse(clipboardForwardAllowed(true, true, null, "a", true))
+        assertFalse(clipboardForwardAllowed(true, true, "a", "b", true))
+        assertFalse(clipboardForwardAllowed(true, true, "a", "a", false))
+        assertFalse(clipboardForwardAllowed(true, true, "a", null, true))
     }
 }
 
@@ -256,6 +342,27 @@ class MirrorFeedTest {
         assertEquals(-1, helper.getInputStream().read())
         // Its own close is no end of the other side.
         assertNull(ends.poll(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun clipboardNotesReachTheCallbackBetweenPictures() {
+        val (app, helper) = connection()
+        val notes = Collections.synchronizedList(mutableListOf<String>())
+        val feed = MirrorFeed(
+            { app }, PacketWriter(pipe, { }), { awake.add(it) }, { opened.countDown() }, { ends.add(it) },
+        ) { notes.add(it) }
+        feed.start()
+        assertTrue(opened.await(3, TimeUnit.SECONDS))
+        val picture = packet(KEY or 2_000L, byteArrayOf(5, 6))
+        helper.getOutputStream().write(clipboardNote("first é") + picture + clipboardNote("second"))
+        helper.getOutputStream().flush()
+        val deadline = System.nanoTime() + 3_000_000_000
+        while (pipe.bytes().size < picture.size && System.nanoTime() < deadline) Thread.sleep(10)
+        assertArrayEquals(picture, pipe.bytes())
+        val until = System.nanoTime() + 3_000_000_000
+        while (notes.size < 2 && System.nanoTime() < until) Thread.sleep(10)
+        assertEquals(listOf("first é", "second"), notes.toList())
+        helper.close()
+        assertEquals(true, ended())
     }
 
     @Test fun linesReachTheHelperInTheOrderTheyWereSent() {

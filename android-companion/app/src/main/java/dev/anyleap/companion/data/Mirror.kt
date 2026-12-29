@@ -15,9 +15,12 @@ import uniffi.anyleap_proto.TransferAnswer
 /*
  * The screen through the phone helper (SPEC-45 §8). After the sign-in of `HelperProof.kt` the
  * Companion sends one line, `MIRROR <max_side> <fps> <bit_rate> h264 main`; `main` names the
- * display. The helper answers `OK` and then passes the mirror server's pictures on, or answers
- * `NO`. While they come the Companion may send the line `KEY` for a key frame and the input lines
- * of `Input.kt`. Closing the connection ends the server.
+ * display. Fixed words after it ask for more: `sound`, `awake` (stay awake), `touches` (show
+ * touches), `screen_off` (start with the phone's screen dark) and `control` (this PC may
+ * control the phone; clipboard updates and input are allowed). The helper answers `OK` and then
+ * passes the mirror server's pictures on, or answers `NO`. Between pictures the helper may send
+ * a clipboard note (SPEC-45). While they come the Companion may send the line `KEY` for a key
+ * frame and the input lines of `Input.kt`. Closing the connection ends the server.
  */
 
 const val MIRROR_WORD = "MIRROR"
@@ -42,24 +45,51 @@ private const val CONFIG_FLAG = 1L shl 62
 private const val KEY_FLAG = 1L shl 61
 private const val PTS_MASK = KEY_FLAG - 1
 
-/** What the mirror server is started with: checked numbers, nothing else. `sound` asks for it. */
-data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int, val sound: Boolean = false) {
-    fun words() = "$MIRROR_WORD $maxSide $fps $bitRate h264 main" + if (sound) " sound" else ""
+/** What the mirror server is started with: checked numbers and fixed words, nothing else. */
+data class MirrorWant(
+    val maxSide: Int,
+    val fps: Int,
+    val bitRate: Int,
+    val sound: Boolean = false,
+    val stayAwake: Boolean = false,
+    val showTouches: Boolean = false,
+    val screenOff: Boolean = false,
+    val control: Boolean = false,
+) {
+    fun words() = buildString {
+        append("$MIRROR_WORD $maxSide $fps $bitRate h264 main")
+        if (sound) append(" sound")
+        if (stayAwake) append(" awake")
+        if (showTouches) append(" touches")
+        if (screenOff) append(" screen_off")
+        if (control) append(" control")
+    }
 
     companion object {
-        /** Null for anything but exactly the line of [words] with numbers within the limits. */
+        private val FLAGS = mapOf("sound" to 0, "awake" to 1, "touches" to 2, "screen_off" to 3, "control" to 4)
+
+        /** Null for anything but the line of [words] with numbers within the limits and known flags. */
         fun parse(line: String): MirrorWant? {
             val words = line.split(' ')
-            val sound = words.size == 7 && words[6] == "sound"
-            if (words.size != 6 && !sound) return null
+            if (words.size < 6) return null
             if (words[0] != MIRROR_WORD || words[4] != "h264" || words[5] != "main") return null
+            val flags = BooleanArray(5)
+            for (i in 6 until words.size) {
+                val bit = FLAGS[words[i]] ?: return null
+                if (flags[bit]) return null
+                flags[bit] = true
+            }
             fun number(text: String, range: IntRange) =
                 text.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()?.takeIf { it in range }
             return MirrorWant(
                 number(words[1], 640..1920) ?: return null,
                 number(words[2], 1..60) ?: return null,
                 number(words[3], 500_000..20_000_000) ?: return null,
-                sound,
+                flags[0],
+                flags[1],
+                flags[2],
+                flags[3],
+                flags[4],
             )
         }
     }
@@ -68,11 +98,20 @@ data class MirrorWant(val maxSide: Int, val fps: Int, val bitRate: Int, val soun
 /**
  * The command that starts the mirror server of [version] on the main display: an argument list, no
  * shell line. It listens on a socket named after [scid]; its `CLASSPATH` is the server's file.
+ * Only fixed flags are passed: showing touches and staying awake from the settings, and the
+ * clipboard listener when this PC may control the phone (SPEC-45).
  */
 fun serverCommand(want: MirrorWant, version: String, scid: Int): List<String> = serverList(
     version, scid, "error",
-    listOf("max_size=${want.maxSide}", "max_fps=${want.fps}", "video_bit_rate=${want.bitRate}"),
+    listOfNotNull(
+        "max_size=${want.maxSide}",
+        "max_fps=${want.fps}",
+        "video_bit_rate=${want.bitRate}",
+        "show_touches=true".takeIf { want.showTouches },
+        "stay_awake=true".takeIf { want.stayAwake },
+    ),
     audio = want.sound,
+    clipboard = want.control,
 )
 
 /** The audio-only mirror server (SPEC-50): raw PCM, 48 kHz stereo, output capture, no video. */
@@ -86,7 +125,12 @@ fun soundCommand(version: String, scid: Int): List<String> = listOf(
 
 /** The server's arguments, with [own] as what the two kinds of server do not share. */
 fun serverList(
-    version: String, scid: Int, logLevel: String, own: List<String>, audio: Boolean = false,
+    version: String,
+    scid: Int,
+    logLevel: String,
+    own: List<String>,
+    audio: Boolean = false,
+    clipboard: Boolean = false,
 ): List<String> = listOf(
     "app_process", "/", "--nice-name=$SERVER_PROCESS", SERVER_CLASS, version,
     "scid=%08x".format(scid), "log_level=$logLevel", "tunnel_forward=true",
@@ -94,8 +138,9 @@ fun serverList(
     "video_codec=h264", "video_codec_options=i-frame-interval=1",
 ) + (if (audio) listOf("audio_codec=raw", "audio_source=output") else emptyList()) + own + listOf(
     "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=true", "send_frame_meta=true",
-    // No second process to clean up after it, no waking of the screen, nothing of the clipboard.
-    "cleanup=false", "power_on=false", "clipboard_autosync=false",
+    // No second process to clean up after it and no waking of the screen.
+    "cleanup=false", "power_on=false",
+    "clipboard_autosync=${if (clipboard) "true" else "false"}",
 )
 
 class ServerPacket(val config: Boolean, val key: Boolean, val ptsUs: Long, val payload: ByteArray)
@@ -113,6 +158,51 @@ fun DataInputStream.readServerPacket(): ServerPacket? {
     val payload = ByteArray(size)
     readFully(payload)
     return ServerPacket(flags and CONFIG_FLAG != 0L, flags and KEY_FLAG != 0L, flags and PTS_MASK, payload)
+}
+
+/** A note on the helper's stream that is no picture: the phone's clipboard text (SPEC-45). */
+const val NOTE_CLIPBOARD = 1L
+/** The longest clipboard note; one above it is dropped and never sent. */
+const val MAX_CLIPBOARD_NOTE = 64 * 1024
+
+/** One clipboard note of the helper's stream: `[u64 BE: top bit | kind][u32 len][UTF-8]`. */
+fun clipboardNote(text: String): ByteArray {
+    val bytes = text.toByteArray()
+    val out = java.io.ByteArrayOutputStream()
+    java.io.DataOutputStream(out).apply {
+        writeLong(Long.MIN_VALUE or NOTE_CLIPBOARD)
+        writeInt(bytes.size)
+        write(bytes)
+    }
+    return out.toByteArray()
+}
+
+/**
+ * One frame of the helper's stream: a picture packet, or a clipboard note given to [clipboard].
+ * Null at the end between two frames. A broken or unknown frame throws.
+ */
+fun DataInputStream.readMirrorFrame(clipboard: (String) -> Unit): ServerPacket? {
+    while (true) {
+        val first = read()
+        if (first < 0) return null
+        var flags = first.toLong()
+        repeat(7) { flags = flags shl 8 or readUnsignedByte().toLong() }
+        if (flags < 0) {
+            val kind = flags and Long.MAX_VALUE
+            if (kind != NOTE_CLIPBOARD) throw IOException("note kind")
+            val size = readInt()
+            if (size < 0 || size > MAX_CLIPBOARD_NOTE) throw IOException("note size")
+            val bytes = ByteArray(size)
+            readFully(bytes)
+            clipboard(String(bytes, Charsets.UTF_8))
+            continue
+        }
+        val size = readInt()
+        if (size < 0 || size > MAX_PACKET) throw IOException("packet size")
+        val payload = ByteArray(size)
+        readFully(payload)
+        return ServerPacket(flags and CONFIG_FLAG != 0L, flags and KEY_FLAG != 0L, flags and PTS_MASK, payload)
+    }
 }
 
 /**
@@ -150,7 +240,27 @@ fun passVideo(input: InputStream, out: OutputStream, size: (width: Int, height: 
 }
 
 /** What a PC asked the screen for, and by which way it is shown. `sound`: sound asked too. */
-data class ScreenAsk(val want: ScreenWant, val helper: Boolean, val control: Boolean = false, val sound: Boolean = false)
+data class ScreenAsk(
+    val want: ScreenWant,
+    val helper: Boolean,
+    val control: Boolean = false,
+    val sound: Boolean = false,
+    val stayAwake: Boolean = false,
+    val showTouches: Boolean = false,
+    val screenOff: Boolean = false,
+)
+
+/**
+ * Whether a clipboard update seen on a running mirror or Flex may go to [pcId] (SPEC-45): only
+ * the owning PC of a session that may control the phone (and still may right now).
+ */
+fun clipboardForwardAllowed(
+    control: Boolean,
+    running: Boolean,
+    owner: String?,
+    pcId: String?,
+    mayControl: Boolean,
+): Boolean = control && running && owner != null && owner == pcId && mayControl
 
 /**
  * Whether [pcId] may attach sound to a running helper mirror (SPEC-50): only the exact owning
@@ -202,6 +312,8 @@ class MirrorFeed(
     private val onOpened: () -> Unit,
     /** The other side ended it, not [close]. [opened]: after the helper had said yes. */
     private val onEnd: (opened: Boolean) -> Unit,
+    /** The phone's clipboard text, forwarded only with the permission in the mirror's session. */
+    private val clipboard: (String) -> Unit = {},
 ) {
     private var socket: Socket? = null
     private var closed = false
@@ -226,7 +338,7 @@ class MirrorFeed(
             onOpened()
             val input = DataInputStream(BufferedInputStream(connected.getInputStream()))
             while (true) {
-                val packet = input.readServerPacket() ?: break
+                val packet = input.readMirrorFrame(clipboard) ?: break
                 if (!writer.offer(packet.config, packet.key, packet.ptsUs, packet.payload)) keyFrame()
             }
         } catch (e: IOException) {

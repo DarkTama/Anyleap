@@ -9,7 +9,8 @@ import uniffi.anyleap_proto.TransferAnswer
  * Flex through the phone helper (SPEC-45 §4.6, §8 step 6): a display of the server's own, on the
  * phone. The Companion signs in as for a mirror and sends one line,
  * `FLEX <session> <w> <h> <density> <fps> <bit_rate> h264 <anyflex|phone> <taskbar> <keep_on>
- * <restore_launcher>`. The helper answers `OK` once the display is there, or `NO`, and the
+ * <restore_launcher>` and, when the phone's own screen starts dark, ` screen_off`. The helper
+ * answers `OK` once the display is there, or `NO`, and the
  * connection then goes on as a mirror's (`Mirror.kt`). A command has a connection of its own,
  * `FLEXDO <session> HOME` or `FLEXDO <session> APP <component> <fill>`, answered `OK`, `GONE`
  * (no Flex of that session) or `NO`. The taskbar's and the load panel's are `LIST`,
@@ -51,14 +52,16 @@ data class FlexAsk(val session: UInt, val want: FlexWant) {
     fun words(): String = with(want) {
         val home = if (home == FlexHomeWant.ANYFLEX) "anyflex" else "phone"
         "$FLEX_WORD $session $width $height $density $fps $bitRate h264 $home " +
-            "${bit(taskbar)} ${bit(keepOn)} ${bit(restoreLauncher)}"
+            "${bit(taskbar)} ${bit(keepOn)} ${bit(restoreLauncher)}" +
+            if (screenOff) " screen_off" else ""
     }
 
     companion object {
         /** Null for anything but exactly the line of [words] with numbers within the limits. */
         fun parse(line: String): FlexAsk? {
             val words = line.split(' ')
-            if (words.size != 12 || words[0] != FLEX_WORD || words[7] != "h264") return null
+            if ((words.size != 12 && words.size != 13) || words[0] != FLEX_WORD || words[7] != "h264") return null
+            if (words.size == 13 && words[12] != "screen_off") return null
             val home = when (words[8]) {
                 "anyflex" -> FlexHomeWant.ANYFLEX
                 "phone" -> FlexHomeWant.PHONE
@@ -78,6 +81,7 @@ data class FlexAsk(val session: UInt, val want: FlexWant) {
                     taskbar = flag(words[9]) ?: return null,
                     keepOn = flag(words[10]) ?: return null,
                     restoreLauncher = flag(words[11]) ?: return null,
+                    screenOff = words.size == 13,
                 ),
             )
         }
@@ -182,6 +186,8 @@ fun flexServerCommand(want: FlexWant, version: String, scid: Int): List<String> 
         "max_fps=${want.fps}",
         "video_bit_rate=${want.bitRate}",
     ),
+    // A Flex always requires control permission: clipboard updates may be synced to the PC.
+    clipboard = true,
 )
 
 private val NEW_DISPLAY = Regex("""New display: \d+x\d+/\d+ \(id=(\d{1,9})\)""")

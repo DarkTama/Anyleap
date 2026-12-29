@@ -3858,6 +3858,9 @@ mod tests {
             codec: video::MirrorCodec::H264,
             retry: false,
             sound: false,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
         }
     }
 

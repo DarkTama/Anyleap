@@ -42,6 +42,7 @@ const ONLY: ControlItemId[] = [
   "volDown",
   "dnd",
   "orientToggle",
+  "screenOff",
   "screenshot",
   "record",
   "scroll",
@@ -70,6 +71,8 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
   const [shown, setShown] = useState(false);
   /** The phone takes input on the stream shown. */
   const [control, setControl] = useState(false);
+  /** The phone's own screen is dark, the Flex display still runs. */
+  const [screenOff, setScreenOff] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   /** **Show taskbar**, as read when the Flex was started: the display is made for it. */
@@ -208,6 +211,10 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
     else if (what === "orientToggle") void turn();
     else if (what === "back") input.tap(KEYCODE.BACK);
     else if (what === "volUp" || what === "volDown") input.tap(BAR_KEYS[what]!);
+    else if (what === "screenOff") {
+      input.send({ kind: "screen", on: screenOff });
+      setScreenOff(!screenOff);
+    }
     // Nothing else reaches a Flex display this way.
   };
 
@@ -240,12 +247,14 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
     setWhy(null);
     setShown(false);
     setControl(false);
+    setScreenOff(false);
     setNote(null);
     const defaults = await loadModeDefaults()
       .then((loaded) => loaded.modeDefaults)
       .catch(() => DEFAULT_MODE_DEFAULTS);
     if (mine !== session.current) return;
     settings.current = resolveLaunchSettings("flex", defaults);
+    setScreenOff(settings.current.turnScreenOff ?? false);
     // Laid out at once: the picture's place is measured below.
     flushSync(() => setTaskbarOn(defaults.flex.showTaskbar ?? true));
     if (first.current) {
@@ -283,8 +292,10 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
       if (message.state !== "live") {
         forget();
         setControl(false);
+        setScreenOff(false);
       } else if (message.why === "control") {
         setControl(true);
+        setScreenOff(settings.current?.turnScreenOff ?? false);
       }
       setState(message.state);
       setWhy(message.why);
@@ -514,7 +525,7 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
                 vertical
                 only={ONLY}
                 deviceId={deviceId}
-                screenOff={false}
+                screenOff={screenOff}
                 onPress={(id) => pressed.current(id)}
                 recording={actions.recording}
                 onScreenshot={() => void actions.captureScreenshot()}

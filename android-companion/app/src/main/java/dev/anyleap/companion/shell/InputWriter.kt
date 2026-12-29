@@ -87,6 +87,8 @@ class InputWriter(
     private val now: () -> Long,
     private val sleep: (Long) -> Unit = Thread::sleep,
     private val flex: Boolean = false,
+    /** Every text this writer sets on the phone's clipboard (a paste or the put back). */
+    private val wroteClipboard: (String) -> Unit = {},
 ) {
     private val fingers = LinkedHashMap<Int, InputPoint>()
     private var buttons = 0
@@ -101,6 +103,10 @@ class InputWriter(
     private var pastedAt: Long? = null
     private var seq = 0L
     private var ended = false
+    /** True while the old clipboard is read back for a paste; that reply is not a phone copy. */
+    @Volatile
+    var readingClipboard = false
+        private set
 
     /** The size of the pictures, told before the first one of that size. */
     @Synchronized
@@ -160,6 +166,14 @@ class InputWriter(
         }
     }
 
+    /** Starts with the phone's screen dark when asked (SPEC-45); put back by [end]. */
+    @Synchronized
+    fun begin(screenOff: Boolean) {
+        if (ended || !screenOff || dark) return
+        dark = true
+        display(false)
+    }
+
     /** To be called several times a second. */
     @Synchronized
     fun tick() {
@@ -178,6 +192,7 @@ class InputWriter(
     fun end() {
         if (ended) return
         ended = true
+        readingClipboard = false
         try {
             lift()
             if (saved != null) pause()
@@ -279,11 +294,15 @@ class InputWriter(
         val first = saved == null
         if (first) {
             replies.clear()
+            readingClipboard = true
             send(GET_CLIPBOARD) { writeByte(0) }
         }
         val id = ++seq
         clipboard(id, true, text)
-        if (first) saved = before(id)
+        if (first) {
+            saved = before(id)
+            readingClipboard = false
+        }
         pastedAt = now()
     }
 
@@ -309,10 +328,13 @@ class InputWriter(
         pastedAt = null
     }
 
-    private fun clipboard(id: Long, paste: Boolean, text: String) = send(SET_CLIPBOARD) {
-        writeLong(id)
-        writeBoolean(paste)
-        bytes(text)
+    private fun clipboard(id: Long, paste: Boolean, text: String) {
+        wroteClipboard(text)
+        send(SET_CLIPBOARD) {
+            writeLong(id)
+            writeBoolean(paste)
+            bytes(text)
+        }
     }
 
     private fun display(on: Boolean) = send(DISPLAY_POWER) { writeBoolean(on) }

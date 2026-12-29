@@ -14,6 +14,7 @@ export interface FlexWant {
   taskbar: boolean;
   keep_on: boolean;
   restore_launcher: boolean;
+  screen_off: boolean;
 }
 
 export type FlexFollow =
@@ -54,6 +55,7 @@ export function flexWant(settings: CoreSettings, [width, height]: [number, numbe
     taskbar: !settings.hideVirtualTaskbar,
     keep_on: settings.keepFlexOn ?? true,
     restore_launcher: settings.restoreLauncherAfterFlex ?? true,
+    screen_off: settings.turnScreenOff ?? false,
   };
 }
 

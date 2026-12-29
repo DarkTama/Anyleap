@@ -137,6 +137,15 @@ pub enum FromPc {
         /// Sound comes with this mirror (SPEC-50). Absent: none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sound: bool,
+        /// Keep the phone awake while plugged in (SPEC-45). Absent: off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stay_awake: bool,
+        /// Draw touches on the phone (SPEC-45). Absent: off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        show_touches: bool,
+        /// Turn the phone's screen off from the start (SPEC-45). Absent: off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_off: bool,
     },
     /// Flex through the phone helper (SPEC-45 §4.6): answered like `Mirror`, with `NotAllowed`
     /// for a PC that may not control. Only for a phone whose `Control` names `flex`. `session`
@@ -1500,6 +1509,9 @@ pub(crate) mod tests {
             codec: MirrorCodec::H264,
             retry: false,
             sound: false,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
         };
         let text = serde_json::to_string(&head).unwrap();
         assert_eq!(
@@ -1509,6 +1521,65 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_str::<FromPc>(&text).unwrap(), head);
         let other = text.replace("h264", "h264 --x");
         assert!(serde_json::from_str::<FromPc>(&other).is_err());
+    }
+
+    /// The mirror settings are optional for phones and PCs from before them (SPEC-45).
+    #[test]
+    fn the_mirror_settings_are_optional_for_older_peers() {
+        let plain = FromPc::Mirror {
+            want: crate::video::ScreenWant {
+                max_side: 1600,
+                fps: 60,
+                bit_rate: 8_000_000,
+            },
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: false,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        for absent in ["stay_awake", "show_touches", "screen_off"] {
+            assert!(!json.contains(absent), "{json}");
+        }
+        let with = FromPc::Mirror {
+            stay_awake: true,
+            show_touches: true,
+            screen_off: true,
+            ..plain.clone()
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        for present in [
+            r#""stay_awake":true"#,
+            r#""show_touches":true"#,
+            r#""screen_off":true"#,
+        ] {
+            assert!(json.contains(present), "{json}");
+        }
+        assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), with);
+        // A phone from before these settings reads the head and ignores them.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Mirror {
+                want: crate::video::ScreenWant,
+                codec: MirrorCodec,
+                #[serde(default)]
+                retry: bool,
+                #[serde(default)]
+                sound: bool,
+            },
+        }
+        let Before::Mirror { want, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("not a mirror");
+        };
+        assert_eq!(want.max_side, 1600);
+        // A PC from before them sends a head without, and it reads as off.
+        let old = json.replace(r#","stay_awake":true"#, "");
+        let old = old.replace(r#","show_touches":true"#, "");
+        let old = old.replace(r#","screen_off":true"#, "");
+        assert_eq!(serde_json::from_str::<FromPc>(&old).unwrap(), plain);
     }
 
     /// The phone sound head is omitted when no sound is asked, and an older phone that
@@ -1524,6 +1595,9 @@ pub(crate) mod tests {
             codec: MirrorCodec::H264,
             retry: false,
             sound: false,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
         };
         assert!(!serde_json::to_string(&plain).unwrap().contains("sound"));
         let with = FromPc::Mirror {
@@ -1578,7 +1652,33 @@ pub(crate) mod tests {
             retry: false,
         };
         let text = serde_json::to_string(&head).unwrap();
+        assert!(!text.contains("screen_off"), "{text}");
         assert_eq!(serde_json::from_str::<FromPc>(&text).unwrap(), head);
+        // The screen-off wish is optional; a phone from before it ignores it.
+        let mut off = crate::video::tests::flex_want();
+        off.screen_off = true;
+        let off = FromPc::Flex {
+            session: 7,
+            want: off,
+            retry: false,
+        };
+        let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains(r#""screen_off":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), off);
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Flex {
+                session: u32,
+                want: crate::video::FlexWant,
+                #[serde(default)]
+                retry: bool,
+            },
+        }
+        assert!(matches!(
+            serde_json::from_str::<Before>(&json).unwrap(),
+            Before::Flex { session: 7, .. }
+        ));
         for (word, other) in [("h264", "h265"), ("anyflex", "/system/bin/sh")] {
             let changed = text.replace(word, other);
             assert!(serde_json::from_str::<FromPc>(&changed).is_err(), "{other}");
@@ -1652,6 +1752,9 @@ pub(crate) mod tests {
                 codec: MirrorCodec::H264,
                 retry: false,
                 sound: true,
+                stay_awake: false,
+                show_touches: false,
+                screen_off: false,
             },
             FromPc::Flex {
                 session: 1,

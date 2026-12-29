@@ -1,5 +1,6 @@
 import type { ScreenInput } from "./screenInput";
 import type { FlexFollow, FlexWant } from "./flexLink";
+import type { MirrorWantWire } from "./mirrorWant";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
@@ -650,10 +651,11 @@ export function screenStart(
   deviceId: string,
   onMessage: (message: ScreenMessage) => void,
   sound = true,
+  want?: MirrorWantWire,
 ) {
   const channel = new Channel<ScreenMessage>();
   channel.onmessage = onMessage;
-  return invoke<void>("screen_start", { deviceId, channel, sound });
+  return invoke<void>("screen_start", { deviceId, channel, sound, want });
 }
 
 export const screenTaken = (deviceId: string, pts: number) =>

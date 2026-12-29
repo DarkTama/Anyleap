@@ -61,12 +61,15 @@ class InputTest {
         dropped(wheel(buttons = 8))
 
         passes(key(code = 3))
+        passes(key(code = 6)) // End call (SPEC-45)
         passes(key(code = 187, repeat = 999, meta = 0x1 or 0x1000 or 0x200000))
         dropped(key(code = 223)) // sleep
         dropped(key(code = 224)) // wake up
         dropped(key(code = 0))
         dropped(key(repeat = 1000))
         dropped(key(meta = 0x400000))
+        // End call is a Mirror key: a Flex session drops it (checked in FlexTest).
+        assertNotNull(parseInput("K 1 6 0 0"))
 
         passes(text("a"))
         passes(text("é".repeat(2000)))
@@ -80,6 +83,7 @@ class InputTest {
         passes(ScreenInput.Held)
         dropped(ScreenInput.Other)
         assertEquals(24, gate.dropped)
+        assertEquals(6, parseInput("K 1 6 0 0")?.let { (it as ScreenInput.Key).code.toInt() })
     }
 
     @Test fun aReleaseThatIsOutOfRangeLetsGoOfEverything() {
@@ -115,6 +119,7 @@ class InputTest {
     @Test fun withoutThePermissionNothingPassesBeforeDuringAndBetween() {
         allowed = false
         dropped(touch())
+        dropped(key(code = 6))
         allowed = true
         passes(touch())
         allowed = false

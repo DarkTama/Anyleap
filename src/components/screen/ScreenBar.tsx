@@ -1,6 +1,6 @@
 /** The buttons of a screen window that controls the phone (SPEC-45 §8): those of the user's
  * control bar that work through the phone helper. Screenshot and recording are made on this
- * PC from the window's picture; End call does not work this way. */
+ * PC from the window's picture. */
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -12,6 +12,7 @@ import {
   Disc,
   Monitor,
   MonitorOff,
+  PhoneOff,
   Power,
   RotateCw,
   Square,
@@ -40,6 +41,7 @@ const ICONS: Partial<Record<ControlItemId, typeof Bell>> = {
   record: Disc,
   notifications: Bell,
   dnd: BellOff,
+  endCall: PhoneOff,
 };
 
 /** The buttons that are one key of the phone. */
@@ -50,6 +52,7 @@ export const BAR_KEYS: Partial<Record<ControlItemId, number>> = {
   volUp: KEYCODE.VOLUME_UP,
   volDown: KEYCODE.VOLUME_DOWN,
   power: KEYCODE.POWER,
+  endCall: KEYCODE.ENDCALL,
 };
 
 export function ScreenBar({
@@ -93,6 +96,7 @@ export function ScreenBar({
   const model = controlBarGroups(config, "display", {
     ...DEFAULT_CONTROL_BAR_STATE,
     screenOff,
+    inCall: true,
     dnd: dnd?.canSet ? dnd.on : null,
     isRecording: recording,
     showScroll: true,

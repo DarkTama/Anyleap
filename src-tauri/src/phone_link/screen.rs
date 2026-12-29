@@ -13,8 +13,10 @@
 use super::server::{LinkServer, VideoRefusal, VideoStream, RETRY_SECS};
 use crate::flex_orientation::OrientationTracker;
 use anyleap_proto::video::{
-    read_packet, FlexWant, Receipts, ScreenInput, ScreenWant, FLEX_SIDE, MIRROR_PROTO,
+    read_packet, FlexWant, MirrorSettings, Receipts, ScreenInput, ScreenWant, FLEX_SIDE,
+    MIRROR_PROTO,
 };
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +38,73 @@ pub(crate) const WANT: ScreenWant = ScreenWant {
     fps: 60,
     bit_rate: 8_000_000,
 };
+
+/// What a Mirror window's own settings ask for (SPEC-45): the picture and what the phone
+/// does beside it. Every number is clamped to the bounds of `check_screen`, so a stored
+/// setting never blocks a window.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct MirrorWire {
+    #[serde(default)]
+    pub max_side: u32,
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default)]
+    pub bit_rate: u32,
+    #[serde(default)]
+    pub stay_awake: bool,
+    #[serde(default)]
+    pub show_touches: bool,
+    #[serde(default)]
+    pub screen_off: bool,
+}
+
+/// One Mirror window asks the phone with this: its size and rate, and the phone-side flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MirrorRequest {
+    pub want: ScreenWant,
+    pub settings: MirrorSettings,
+}
+
+impl Default for MirrorRequest {
+    fn default() -> Self {
+        Self {
+            want: WANT,
+            settings: MirrorSettings::default(),
+        }
+    }
+}
+
+/// The request for a window's settings. A missing or 0 number takes the safe default (native
+/// size at most 1920, 60 fps, 8 Mbit/s); anything out of range is clamped.
+pub(crate) fn mirror_request(wire: MirrorWire) -> MirrorRequest {
+    let max_side = if wire.max_side == 0 {
+        1920
+    } else {
+        wire.max_side.clamp(640, 1920)
+    };
+    let fps = if wire.fps == 0 {
+        60
+    } else {
+        wire.fps.clamp(1, 60)
+    };
+    let bit_rate = if wire.bit_rate == 0 {
+        8_000_000
+    } else {
+        wire.bit_rate.clamp(500_000, 20_000_000)
+    };
+    MirrorRequest {
+        want: ScreenWant {
+            max_side,
+            fps,
+            bit_rate,
+        },
+        settings: MirrorSettings {
+            stay_awake: wire.stay_awake,
+            show_touches: wire.show_touches,
+            screen_off: wire.screen_off,
+        },
+    }
+}
 /// No retry starts, or keeps waiting, later than this after the loss: the phone still has
 /// the session then, so a retry never puts a new question on it.
 const GIVE_UP: Duration = Duration::from_secs(55);
@@ -205,6 +274,7 @@ async fn open_way(
     helper: &AtomicBool,
     sink: &Sink,
     sound: bool,
+    request: &MirrorRequest,
 ) -> Result<VideoStream, VideoRefusal> {
     // With the permission the phone asks nothing.
     let allowed = || {
@@ -218,7 +288,10 @@ async fn open_way(
         tell(sink, "asking", Some(how));
     }
     if helper.load(Ordering::Acquire) {
-        match server.open_mirror_with(device_id, WANT, retry, sound).await {
+        match server
+            .open_mirror_with(device_id, request.want, retry, sound, request.settings)
+            .await
+        {
             Err(VideoRefusal::NoHelper) if !retry => {
                 helper.store(false, Ordering::Release);
                 tell(sink, "asking", None);
@@ -227,7 +300,7 @@ async fn open_way(
             other => return other,
         }
     }
-    server.open_screen(device_id, WANT, retry).await
+    server.open_screen(device_id, request.want, retry).await
 }
 
 /// The PC's half of the running stream, for the window's `screen_taken` and `screen_input`,
@@ -365,7 +438,28 @@ impl Screens {
         sink: Sink,
         sound: bool,
     ) {
-        self.replace(device_id.to_string(), device_id, lookup, sink, None, sound);
+        self.start_mirror(device_id, lookup, sink, sound, MirrorRequest::default());
+    }
+
+    /// Starts a session with the settings of the Mirror window (SPEC-45): the picture size and
+    /// rate, and the phone-side flags sent to a helper.
+    pub(crate) fn start_mirror(
+        &self,
+        device_id: &str,
+        lookup: Lookup,
+        sink: Sink,
+        sound: bool,
+        request: MirrorRequest,
+    ) {
+        self.replace(
+            device_id.to_string(),
+            device_id,
+            lookup,
+            sink,
+            None,
+            sound,
+            request,
+        );
     }
 
     /// Whether a live mirror of this phone asked for its sound (SPEC-50).
@@ -396,6 +490,7 @@ impl Screens {
             sink,
             Some(flex),
             false,
+            MirrorRequest::default(),
         );
     }
 
@@ -417,6 +512,7 @@ impl Screens {
         sink: Sink,
         flex: Option<Arc<FlexState>>,
         sound: bool,
+        request: MirrorRequest,
     ) {
         let mut all = self.all.lock().unwrap();
         let before = all.remove(&key).and_then(|mut old| {
@@ -444,6 +540,7 @@ impl Screens {
                 (receipts, behind, self.patience),
                 stopped,
                 before,
+                request,
             ))),
         };
         all.insert(key, entry);
@@ -528,6 +625,7 @@ async fn run(
     (receipts, behind, patience): (Slot, Arc<Mutex<Behind>>, Duration),
     stopped: oneshot::Receiver<bool>,
     before: Option<JoinHandle<()>>,
+    request: MirrorRequest,
 ) {
     // A `ScreenEnd` still on its way must not end what is asked for now.
     if let Some(before) = before {
@@ -538,7 +636,7 @@ async fn run(
     let helper = AtomicBool::new(false);
     let tell_phone = {
         let open = |retry: bool| {
-            let (lookup, device_id, held) = (&lookup, &device_id, &held);
+            let (lookup, device_id, held, request) = (&lookup, &device_id, &held, &request);
             let (helper, sink, flex) = (&helper, &sink, &flex);
             async move {
                 let server = lookup().ok_or(VideoRefusal::Offline)?;
@@ -552,7 +650,9 @@ async fn run(
                             .open_flex(device_id, flex.number, want, retry)
                             .await?
                     }
-                    None => open_way(&server, device_id, retry, helper, sink, sound).await?,
+                    None => {
+                        open_way(&server, device_id, retry, helper, sink, sound, request).await?
+                    }
                 };
                 held.store(true, Ordering::Release);
                 Ok(stream)
@@ -661,6 +761,7 @@ pub fn screen_start(
     device_id: String,
     channel: Channel<InvokeResponseBody>,
     sound: Option<bool>,
+    want: Option<MirrorWire>,
 ) {
     let lookup: Lookup = {
         let app = app.clone();
@@ -670,8 +771,9 @@ pub fn screen_start(
         // Fails only when the window is gone, which ends the session by itself.
         let _ = channel.send(body);
     });
+    let request = mirror_request(want.unwrap_or_default());
     app.state::<Screens>()
-        .start_with_sound(&device_id, lookup, sink, sound.unwrap_or(true));
+        .start_mirror(&device_id, lookup, sink, sound.unwrap_or(true), request);
 }
 
 /// Which session a window means: its Flex, or the screen of the phone it names.

@@ -19,8 +19,8 @@ private const val MAX_TEXT_BYTES = 4000
 private const val MAX_SCROLL = 16f
 /** Of a side of a Flex display (`FLEX_SIDE` in `video.rs`). */
 private val RESIZE_SIDE = 320u..4096u
-/** Home, Screenshot, Power and Recents act on the whole phone: a Flex display has none. */
-private val PHONE_KEYS = setOf(3u, 26u, 120u, 187u)
+/** Home, Screenshot, Power, Recents and End call act on the whole phone: a Flex display has none. */
+private val PHONE_KEYS = setOf(3u, 6u, 26u, 120u, 187u)
 private const val BACK_KEY = 4u
 
 /** Lift everything that is held. */
@@ -28,7 +28,8 @@ private const val LIFT_LINE = "L"
 
 /** The keys a PC may press: what is on a keyboard, and the phone's own buttons. */
 private val KEYS: Set<Int> = buildSet {
-    addAll(listOf(3, 4, 24, 25, 26, 55, 56, 61, 62, 66, 67, 81, 92, 93, 111, 112, 113, 114, 117, 118, 120, 122, 123, 124, 164, 187))
+    // 6: End call (SPEC-45, Mirror only).
+    addAll(listOf(3, 4, 6, 24, 25, 26, 55, 56, 61, 62, 66, 67, 81, 92, 93, 111, 112, 113, 114, 117, 118, 120, 122, 123, 124, 164, 187))
     addAll(7..16) // digits
     addAll(19..22) // arrows
     addAll(29..54) // letters
@@ -73,12 +74,13 @@ private fun ScreenInput.releases() = when (this) {
 
 /**
  * [input] as it goes to the server, null when it does not. Only a Flex display is resized. It gets
- * nothing that acts on the phone itself: no panel, no screen off, none of the phone's own buttons;
- * Back is the key, because the server's own Back may press Power on a dark screen.
+ * nothing that acts on the phone's display content itself: no panel, none of the phone's own
+ * buttons; Back is the key, because the server's own Back may press Power on a dark screen.
+ * Turning the phone's physical screen off or on is allowed on a Flex (SPEC-45).
  */
 fun inputFor(flex: Boolean, input: ScreenInput): ScreenInput? = when {
     !flex -> input.takeIf { it !is ScreenInput.Resize }
-    input is ScreenInput.Panel || input is ScreenInput.Screen -> null
+    input is ScreenInput.Panel -> null
     input is ScreenInput.Key && input.code in PHONE_KEYS -> null
     input is ScreenInput.Back -> ScreenInput.Key(input.down, BACK_KEY, 0u, 0u)
     else -> input

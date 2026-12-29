@@ -1,5 +1,6 @@
 package dev.anyleap.companion.shell
 
+import dev.anyleap.companion.data.ClipboardPolicy
 import dev.anyleap.companion.data.FLEX_LOOK_MS
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
@@ -10,6 +11,7 @@ import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.PhonePower
 import dev.anyleap.companion.data.amFailed
+import dev.anyleap.companion.data.clipboardNote
 import dev.anyleap.companion.data.flexServerCommand
 import dev.anyleap.companion.data.homeCommand
 import dev.anyleap.companion.data.homePackage
@@ -57,6 +59,8 @@ private const val LIFT_WAIT_MS = 200L
 private const val EXIT_WAIT_MS = 500L
 /** Answers of the server that nobody waits for any more are dropped. */
 private const val REPLIES = 16
+/** How long a settings read or put back may take. */
+private const val SETTINGS_MS = 2_000L
 
 /** One connection to the server. */
 class MirrorLink(
@@ -122,11 +126,11 @@ class MirrorHost(
 
     /** Serves [app] until either side ends. Blocks. A new one ends the one before. */
     fun serve(app: Socket, want: MirrorWant) =
-        hold(Run(app, null, want.sound) { serverCommand(want, version, it) })
+        hold(Run(app, null, want.sound, want) { serverCommand(want, version, it) })
 
     /** The same for a Flex. A mirror that runs beside it goes on. */
     fun serveFlex(app: Socket, ask: FlexAsk) =
-        hold(Run(app, ask, false) { flexServerCommand(ask.want, version, it) })
+        hold(Run(app, ask, false, null) { flexServerCommand(ask.want, version, it) })
 
     /** An audio-only server for one PC (SPEC-50). Blocks until either side ends. */
     fun serveSound(app: Socket) {
@@ -366,8 +370,22 @@ class MirrorHost(
         val app: Socket,
         val flex: FlexAsk?,
         val wantsSound: Boolean,
+        /** Null for a Flex. */
+        private val mirror: MirrorWant?,
         private val arguments: (scid: Int) -> List<String>,
     ) {
+        /** Only a PC that may control this phone gets clipboard updates and input. */
+        private val canControl = mirror?.control ?: true
+        private val startDark = (mirror != null && mirror.control && mirror.screenOff) || (flex?.want?.screenOff == true)
+        private val wantsStayAwake = mirror?.stayAwake == true
+        private val wantsShowTouches = mirror?.showTouches == true
+        private val clipboardPolicy = ClipboardPolicy(now)
+        private val outLock = Any()
+        @Volatile
+        private var appReady = false
+        private var restoreShowTouches = false
+        private var restoreStayOn: Int? = null
+
         @Volatile
         var ended = false
             private set
@@ -394,6 +412,7 @@ class MirrorHost(
 
         fun serve() {
             var said = false
+            val out = guarded(app.getOutputStream())
             try {
                 val watch = flex?.let { FlexWatch(now) }
                 while (true) {
@@ -403,13 +422,14 @@ class MirrorHost(
                         app.writeLine("OK")
                         said = true
                         app.soTimeout = 0
+                        appReady = true
                         thread(isDaemon = true, name = "mirror-app") { fromApp() }
                         watch?.let { thread(isDaemon = true, name = "flex-watch") { look(it) } }
                     }
                     watch?.served()
                     startHome()
                     try {
-                        passVideo(picture.input, app.getOutputStream()) { w, h -> input.size(w.toUInt(), h.toUInt()) }
+                        passVideo(picture.input, out) { w, h -> input.size(w.toUInt(), h.toUInt()) }
                     } catch (e: IOException) {
                         if (!synchronized(this) { again }) throw e
                     }
@@ -428,10 +448,72 @@ class MirrorHost(
             }
         }
 
+        /** Writes of pictures and clipboard notes to one stream, never between each other. */
+        private fun guarded(out: OutputStream) = object : OutputStream() {
+            override fun write(b: Int) = synchronized(outLock) { out.write(b) }
+            override fun write(b: ByteArray, off: Int, len: Int) = synchronized(outLock) { out.write(b, off, len) }
+            override fun flush() = synchronized(outLock) { out.flush() }
+            override fun close() = synchronized(outLock) { out.close() }
+        }
+
+        private fun settingsGet(command: List<String>): String? {
+            val result = platform.run(command, SETTINGS_MS)
+            return if (result.exit == 0) result.output.trim() else null
+        }
+
+        /** Remembers what to put back when this session changed the phone's settings. */
+        private fun applySettings() {
+            if (wantsShowTouches) {
+                val before = settingsGet(listOf("settings", "get", "system", "show_touches"))
+                if (before != "1") restoreShowTouches = true
+            }
+            if (wantsStayAwake) {
+                val before = settingsGet(listOf("settings", "get", "global", "stay_on_while_plugged_in"))?.toIntOrNull()
+                // The server sets AC|USB|WIRELESS while it runs.
+                if (before != null && before != 7) restoreStayOn = before
+            }
+        }
+
+        /** Puts back show touches and stay awake when this session changed them. */
+        private fun restoreSettings() {
+            if (restoreShowTouches) {
+                restoreShowTouches = false
+                val exit = platform.run(listOf("settings", "put", "system", "show_touches", "0"), SETTINGS_MS).exit
+                log("show touches restore exit=$exit")
+            }
+            restoreStayOn?.let { before ->
+                restoreStayOn = null
+                val exit = platform.run(
+                    listOf("settings", "put", "global", "stay_on_while_plugged_in", "$before"), SETTINGS_MS,
+                ).exit
+                log("stay awake restore exit=$exit")
+            }
+        }
+
+        /** Passes a phone clipboard update on to the PC as a note between pictures (SPEC-45). */
+        private fun forwardClipboard(text: String) {
+            if (!canControl || !appReady) return
+            if (!clipboardPolicy.accept(text)) {
+                log("clipboard skipped")
+                return
+            }
+            try {
+                synchronized(outLock) {
+                    val out = app.getOutputStream()
+                    out.write(clipboardNote(text))
+                    out.flush()
+                }
+                log("clipboard forwarded")
+            } catch (e: IOException) {
+                log("clipboard failed")
+            }
+        }
+
         /** Starts a server and both connections to it; the one for the pictures is returned. */
         private fun startServer(): MirrorLink {
             val jar = writeServer()
             keep({ jar.delete() }) { file = jar }
+            applySettings()
             val scid = newScid()
             val started = platform.start(arguments(scid), jar, flex != null)
             keep({ started.destroyForcibly() }) { process = started }
@@ -463,10 +545,17 @@ class MirrorHost(
             jar.delete()
             picture.timeout(0)
             val replies = LinkedBlockingQueue<DeviceReply>(REPLIES)
-            val input = InputWriter(keys.output, replies, { System.nanoTime() / 1_000_000 }, flex = flex != null)
+            val input = InputWriter(
+                keys.output,
+                replies,
+                { System.nanoTime() / 1_000_000 },
+                flex = flex != null,
+                wroteClipboard = { text -> clipboardPolicy.written(text) },
+            )
             keep(input::end) { writer = input }
             thread(isDaemon = true, name = "mirror-replies") { fromServer(keys.input, replies) }
             thread(isDaemon = true, name = "mirror-tick") { tick(input) }
+            if (startDark) input.begin(true)
             return picture
         }
 
@@ -541,6 +630,9 @@ class MirrorHost(
                 val input = DataInputStream(BufferedInputStream(from))
                 while (true) {
                     val reply = input.readDeviceReply() ?: break
+                    if (reply is DeviceReply.Clipboard && writer?.readingClipboard != true) {
+                        forwardClipboard(reply.text)
+                    }
                     if (!replies.offer(reply)) {
                         replies.poll()
                         replies.offer(reply)
@@ -637,6 +729,7 @@ class MirrorHost(
             control = null
             video = null
             file = null
+            restoreSettings()
         }
 
         fun end() {

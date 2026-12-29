@@ -21,6 +21,7 @@ import dev.anyleap.companion.data.Session
 import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
+import dev.anyleap.companion.data.clipboardForwardAllowed
 import dev.anyleap.companion.data.mirrorRefusal
 import dev.anyleap.companion.data.owner
 import dev.anyleap.companion.data.pauses
@@ -43,6 +44,8 @@ class ScreenControl(
     private val pcName: (pcId: String) -> String?,
     /** Whether the user lets this PC control the phone, as stored right now. */
     private val mayControl: (pcId: String) -> Boolean,
+    /** Text copied on the phone during a mirror it may control, for its owning PC. */
+    private val sendClipboard: (pcId: String, text: String) -> Unit = { _, _ -> },
     /** Null in a build without the phone helper. */
     private val helper: () -> HelperControl?,
 ) {
@@ -121,13 +124,36 @@ class ScreenControl(
 
     /** A PC asks for the screen through the helper. `Gone` sends it Android's way. */
     @Synchronized
-    fun askedMirror(pcId: String, request: ULong, want: ScreenWant, retry: Boolean, sound: Boolean) {
+    fun askedMirror(
+        pcId: String,
+        request: ULong,
+        want: ScreenWant,
+        retry: Boolean,
+        sound: Boolean,
+        stayAwake: Boolean = false,
+        showTouches: Boolean = false,
+        screenOff: Boolean = false,
+    ) {
         val ready = helper()?.ready == true
         val refusal = mirrorRefusal(ready, retry, state.value, pcId, projected, session.refuses(pcId))
         if (refusal == null) {
             // Sound only comes with a helper that carries it; a build without one asks none.
             val audio = sound && BuildConfig.HELPER
-            return ask(pcId, request, ScreenAsk(want, helper = true, control = mayControl(pcId), sound = audio), retry)
+            val control = mayControl(pcId)
+            return ask(
+                pcId,
+                request,
+                ScreenAsk(
+                    want,
+                    helper = true,
+                    control = control,
+                    sound = audio,
+                    stayAwake = stayAwake,
+                    showTouches = showTouches,
+                    screenOff = screenOff && control,
+                ),
+                retry,
+            )
         }
         Log.i(SCREEN_TAG, "answer ${refusal.javaClass.simpleName}")
         // Not from the link's thread.
@@ -275,17 +301,39 @@ class ScreenControl(
         opening = MirrorFeed(
             open = {
                 source.openScreen(
-                    MirrorWant(want.maxSide.toInt(), want.fps.toInt(), want.bitRate.toInt(), ask.sound),
+                    MirrorWant(
+                        want.maxSide.toInt(),
+                        want.fps.toInt(),
+                        want.bitRate.toInt(),
+                        ask.sound,
+                        stayAwake = ask.stayAwake,
+                        showTouches = ask.showTouches,
+                        screenOff = ask.screenOff && ask.control,
+                        control = ask.control,
+                    ),
                 )
             },
             writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(write), { on(SessionEvent.Broke(gen)) }),
             awake = ::keepOn,
             onOpened = { on(SessionEvent.Opened(gen)) },
             onEnd = { opened -> handler.post { mirrorEnded(opening, gen, opened) } },
+            clipboard = { text -> clipboardFromPhone(opening, gen, text) },
         )
         feed = opening
         opening.start()
         mirrorPc?.let { notices.mirror(name(it), waiting = false, control = mirrorControl, sound = mirrorSound) }
+    }
+
+    /** A clipboard change seen by the helper, passed on only to the owning PC with control. */
+    private fun clipboardFromPhone(which: MirrorFeed, gen: Int, text: String) {
+        handler.post {
+            if (which !== feed || gen != mirrorGen) return@post
+            val running = state.value as? SessionState.Running ?: return@post
+            if (running.gen != gen) return@post
+            val pc = running.pcId
+            if (!clipboardForwardAllowed(mirrorControl, true, mirrorPc, pc, mayControl(pc))) return@post
+            sendClipboard(pc, text)
+        }
     }
 
     /** The helper or its server ended the stream, or never began it. */
