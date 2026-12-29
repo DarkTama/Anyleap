@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27). Build steps 2 and 3 are built behind a flag. Step 2 passed on an emulator; step 3 was not tried on an emulator or a phone, and neither on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build steps 2 to 5 are built behind a flag. Step 2 passed on an emulator; step 3 was not tried on an emulator or a phone, and neither on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -231,3 +231,41 @@ Settled while building:
 - The server takes the first connections to its socket without asking who connects. The name is random and an app cannot list the sockets on the Android versions the helper needs; if another app got there first, the helper's own connection fails and nothing is shown.
 - The helper is taken as ready from its last look (at the start, on the page, every 15 minutes). One that died since fails that request; the next one takes Android's way.
 - A second user or a work profile of the phone is not covered.
+
+### Step 5: control through the helper
+
+Built behind the same flag: **May control this phone** per PC, mouse, wheel, touch, keys and text in the window, the phone's buttons, and the choice of way behind **Mirror**. The plan is `docs/superpowers/plans/2026-12-29-spec45-step5-control.md`.
+
+Settled while building:
+- Input goes on the PC's half of the video stream, between the receipts, and only on a stream the phone answered as taking it (`video/h264;control`). No picture travels that way, so input never waits behind one.
+- The helper keeps what is held down, and lifts it: on the window losing focus or being hidden, after 2 s without a word from a window that holds something, on a turn of the phone, and at every end of the connection (window closed, **Stop**, permission off, unpaired, link lost, **Turn off**). Before the server ends, it also puts the clipboard back and switches a darkened display on.
+- A release that does not fit what is held, a second down for a finger that is down, and a mouse whose held buttons differ from the helper's all end in a clean state.
+- The phone tells a PC of protocol 14 whether it may control it and whether the helper runs; nothing else about the permission.
+- **Turn phone screen off** is offered, and the display is on again at every end the helper survives.
+
+**Not tried:** any emulator or phone, and no Kotlin or Rust of this step has been compiled or run where it was written. In particular not: that a cancel followed by an up lifts a finger the way Android expects, that the pasted text arrives before the old clipboard is put back, that a paste reads the old clipboard at all, the display coming back after a session, the size the server names after a turn, and typing a PIN on the lock screen.
+
+**Known limits:**
+- A helper that is killed cannot lift anything, restore the clipboard or switch the display on. The power button brings the display back.
+- A clipboard that cannot be read keeps the pasted text.
+- A letter is sent as the key of that letter, so the phone's keyboard layout decides what appears if it is not the Latin one.
+- Tab moves on in the phone, not in the window; the buttons of the window are reached with Right Ctrl and a letter.
+
+### Not yet
+
+What Mirror over `adb` does and this way does not yet, each an open follow-up:
+
+| Not yet | What it needs |
+|---|---|
+| Phone sound on the PC | the server's audio stream through the helper (QUEUE 19a) |
+| Recording on the PC | the picture and sound of this way written by the PC's recorder |
+| Phone clipboard to the PC by itself | the server's clipboard messages passed back; the Companion's own text transfer (today: the Clipboard tile) could carry them |
+| Pasting a picture | a new step on the phone that puts a received picture on the clipboard; the file transfer could carry the picture, not paste it |
+| Dropping a file on the window | the existing PC to phone file transfer could carry it (to Downloads) |
+| Dropping an app (APK) to install it | an install command of the helper; the file transfer could carry the file |
+| Mirror settings (size, bit rate, codec, stay awake, show touches, full screen, screen off at start) | the settings sent with the request, within fixed limits |
+| Scroll speed and paged scrolling | the PC's wheel mapping; no phone change |
+| Physical keyboard mode, a modifier held alone, the tilt gesture | PC input mapping; a physical keyboard needs a device from the server |
+| End call | a key or command for the call, with the call's state told to the PC |
+| The window inside the main window, and the floating bar | PC only: the screen window's surface in the embedded view |
+
