@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.anyleap_proto.PcSoundPlayer
 import uniffi.anyleap_proto.SoundListener
+import uniffi.anyleap_proto.TransferAnswer
 
 private const val SOUND_TAG = "AnyLeapSound"
 private const val SOUND_ASK_CHANNEL = "sound-requests"
