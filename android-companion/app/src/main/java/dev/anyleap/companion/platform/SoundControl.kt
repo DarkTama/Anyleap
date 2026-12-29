@@ -13,6 +13,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
@@ -296,9 +297,11 @@ class SoundControl(
             return null
         }
         // Hold the start until a small cushion is queued, so start-up writes do not underrun.
-        val thresholdFrames = soundTrackStartThresholdFrames(bufferBytes)
-        if (track.setStartThresholdInFrames(thresholdFrames) != AudioTrack.SUCCESS) {
-            Log.i(SOUND_TAG, "track threshold refused")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val thresholdFrames = soundTrackStartThresholdFrames(bufferBytes)
+            if (track.setStartThresholdInFrames(thresholdFrames) != AudioTrack.SUCCESS) {
+                Log.i(SOUND_TAG, "track threshold refused")
+            }
         }
 
         val player = PcSoundPlayer(object : SoundListener {
