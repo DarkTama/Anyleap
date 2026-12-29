@@ -4862,6 +4862,10 @@ mod tests {
 
     #[test]
     fn unlink_leaves_the_disk_work_for_after_the_lock() {
+        // Ending a link forgets the pointers of every test.
+        let _one = super::super::cursor_scheme::CACHE_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = crate::test_dir::TempDir::new("anyleap-cmd-leftovers");
         let staged = tmp.path().join("drag-old");
         std::fs::create_dir_all(&staged).unwrap();
