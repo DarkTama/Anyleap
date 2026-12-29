@@ -353,22 +353,40 @@ describe("starting and stopping", () => {
     expect(useAppStore.getState().modeDefaults).toBe(before);
   });
 
-  it("opens the settings of Mirror and Flex in place", async () => {
+  it("opens read-only summaries of Mirror and Flex in place with a link to Settings", async () => {
     await page({ devices: [USB] });
     expect(main().textContent).not.toContain("Show touches");
     await press("Mirror settings");
     expect(main().textContent).toContain("Show touches");
+    expect(main().querySelectorAll('[role="switch"], [role="radio"], input, select')).toHaveLength(0);
     await press("Flex settings");
     expect(main().textContent).toContain("Flex home");
+    expect(main().textContent).toContain("AnyFlex");
     expect(main().textContent).toContain("Hide Android taskbar");
-    expect(main().textContent).toContain("Used when Flex opens on the phone's own home.");
-    expect(buttons()).toContain("Match PC Resolution");
+    expect(main().querySelectorAll('[role="switch"], [role="radio"], input, select')).toHaveLength(0);
+    expect(buttons()).not.toContain("Match PC Resolution");
     expect(buttons()).toContain("Reset Density");
-    await press("Phone's own home");
-    expect(useAppStore.getState().modeDefaults.flex.flexHome).toBe("phone");
+    expect(buttons()).toContain("More settings");
+    await act(async () => {
+      useAppStore.setState({
+        modeDefaults: {
+          ...useAppStore.getState().modeDefaults,
+          flex: { ...useAppStore.getState().modeDefaults.flex, flexHome: "phone" },
+        },
+      });
+    });
     expect(useAppStore.getState().modeDefaults.mirror.flexHome).toBe("anyflex");
-    expect(main().textContent).toContain("Hide Android taskbar");
-    expect(main().textContent).not.toContain("Used when Flex opens on the phone's own home.");
+    expect(main().textContent).toContain("Phone's own home");
+    const heard: Array<{ section: string; mode: string }> = [];
+    const listener = (e: Event) =>
+      heard.push((e as CustomEvent<{ section: string; mode: string }>).detail);
+    window.addEventListener("anyleap:open-settings", listener);
+    try {
+      await press("More settings");
+      expect(heard).toEqual([{ section: "phone", mode: "flex" }]);
+    } finally {
+      window.removeEventListener("anyleap:open-settings", listener);
+    }
     await press("Flex settings");
     expect(main().textContent).not.toContain("Hide Android taskbar");
   });

@@ -472,6 +472,52 @@ describe("PhoneMirroringSection", () => {
     expect(el.textContent).toContain("Currently 50 ms on USB.");
   });
 
+  it("keeps the full per-mode settings once here, including the Flex DPI slider and size", async () => {
+    useAppStore.setState({
+      modeDefaults: {
+        ...defaultModeDefaults(),
+        flex: { ...defaultModeDefaults().flex, flexDisplaySize: "1920x1080/200" },
+      },
+    });
+    await mount();
+    // Mirror tab owns Show touches and Turn phone screen off.
+    expect(el.querySelectorAll("input[type=range]")).toHaveLength(0);
+    const mirrorLabels = Array.from(el.querySelectorAll('[role="switch"]')).map(
+      (b) => document.getElementById(b.getAttribute("aria-labelledby")!)?.textContent,
+    );
+    expect(mirrorLabels.filter((l) => l === "Show touches on the phone")).toHaveLength(1);
+    expect(mirrorLabels.filter((l) => l === "Turn phone screen off")).toHaveLength(1);
+
+    await act(async () => tab("Flex").click());
+    expect(el.textContent).toContain("Virtual display size");
+    expect(el.textContent).toContain("Use this PC's resolution");
+    expect(el.querySelectorAll("input[type=range]")).toHaveLength(1);
+    const flexLabels = Array.from(el.querySelectorAll('[role="switch"]')).map(
+      (b) => document.getElementById(b.getAttribute("aria-labelledby")!)?.textContent,
+    );
+    for (const label of [
+      "Hide Android taskbar",
+      "Keep Flex on when the phone is locked",
+      "Show taskbar",
+      "Restore phone home screen after Flex",
+      "Turn phone screen off",
+      "Show touches on the phone",
+    ]) {
+      expect(flexLabels.filter((l) => l === label), label).toHaveLength(1);
+    }
+
+    const size = el.querySelector<HTMLInputElement>('input[type="text"]')!;
+    expect(size.value).toBe("1920x1080/200");
+    const slider = el.querySelector<HTMLInputElement>('input[type="range"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(slider, "320");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(useAppStore.getState().modeDefaults.flex.flexDisplaySize).toBe("1920x1080/320");
+    expect(useAppStore.getState().modeDefaults.mirror.flexDisplaySize).toBe("");
+  });
+
   it("renders 'Keep mirror on when the phone's power button is pressed' on Mirror tab (default ON) and persists changes", async () => {
     await mount();
     const toggle = sw("Keep mirror on when the phone's power button is pressed");
