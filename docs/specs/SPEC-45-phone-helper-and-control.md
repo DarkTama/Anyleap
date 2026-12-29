@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27). Build steps 2 to 5 are built behind a flag. Step 2 passed on an emulator; steps 3 to 5 were not tried on an emulator or a phone, and none of them on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build steps 2 to 6 are built behind a flag. Step 2 passed on an emulator; steps 3 to 6 were not tried on an emulator or a phone, and none of them on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -251,6 +251,28 @@ Settled while building:
 - A letter is sent as the key of that letter, so the phone's keyboard layout decides what appears if it is not the Latin one.
 - Tab moves on in the phone, not in the window; the buttons of the window are reached with Right Ctrl and a letter.
 
+### Step 6: Flex through the helper
+
+Built behind the same flag: Start, Resize, Open app and Home of §4.6, a second server beside the mirror's, a Flex window of its own on the PC, and the choice of way behind **Flex**. List, Switch, Close and Load come with the taskbar; State is not sent to the PC, the phone watches itself. The plan is `docs/superpowers/plans/2026-12-29-spec45-step6-flex.md`.
+
+Settled while building:
+- One connection carries one server. A phone has one Flex, beside its mirror: another PC is told it is in use, the same PC starting again replaces its own.
+- The helper reads the display's number from the server's output, keeps it under the session and takes it from no command. Nothing of the output is logged or kept beyond that line.
+- The phone says next to what it says of control that it can do Flex this way. Without that the PC offers and sends nothing of it.
+- **May control this phone** is checked at the start, at every command and at every input line. Off, **Stop** on the Flex notification, unpairing and **Turn off** end the Flex at once.
+- Keys for Home, Power, Recents and screenshot, the phone's panels and turning its screen off are dropped for a Flex, on the phone as well. **Back** is the Back key, which does not wake the phone.
+- A display that is dark while the phone is awake and unlocked gets a new server on the same stream: once per wake, never twice in 10 s, held input lifted first.
+- The window resizes the display without a restart, and follows a turn with the rules of `flex_orientation.rs`. A size that changes while the link is down is asked for by the next try.
+- **Open app** without `adb` starts Flex first when none runs. A start that is refused is the error, and the app is not opened later.
+
+**Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: that the helper's server makes the display and takes input on it as it does over `adb`, the line the server names the display with, a resize on the running server, AnyFlex and apps started on the display, the display after an unlock, mirror and Flex at once, and what an app that locks its own orientation does with a resized display.
+
+**Known limits:**
+- Which app is on top of the display is not read, so after a followed turn the window keeps the new shape until the next turn.
+- After a new server for a dark display, the apps that were open are closed and not opened again, as over `adb`.
+- The clean-up of the phone's launcher waits for the phone to be awake and unlocked. A helper that ends before that does not run it.
+- Mirror and Flex share the phone's clipboard: a paste in both within half a second can leave the pasted text on it.
+
 ### Not yet
 
 What Mirror over `adb` does and this way does not yet, each an open follow-up:
@@ -268,4 +290,20 @@ What Mirror over `adb` does and this way does not yet, each an open follow-up:
 | Physical keyboard mode, a modifier held alone, the tilt gesture | PC input mapping; a physical keyboard needs a device from the server |
 | End call | a key or command for the call, with the call's state told to the PC |
 | The window inside the main window, and the floating bar | PC only: the screen window's surface in the embedded view |
+
+What Flex over `adb` does and this way does not yet:
+
+| Not yet | What it needs |
+|---|---|
+| Phone sound on the PC, recording on the PC | as for Mirror |
+| Screenshot, Power, Recents, notifications, End call | commands of the helper that act for this display, not the phone's own screen |
+| Turning the phone's screen off, by button and at start | the server's display power message on the Flex connection, put back at every end |
+| Scroll speed and paged scrolling | the PC's wheel mapping |
+| Taskbar, list, switch and close of apps, load | the second `FlexControl` (SPEC-47 §2 and §3) |
+| H.265 and AV1, above 20 Mbit/s or 60 fps | a decoder in the window for them, wider limits |
+| The window inside the main window, and the floating bar | PC only |
+| Show touches, stay awake while plugged in, physical keyboard mode | settings sent with the request; a keyboard device from the server |
+| Phone clipboard to the PC, pasting a picture, dropping a file or an APK | as for Mirror |
+| The strip that says why AnyFlex is not there | the start's outcome sent to the PC |
+| Apps reopened after a dark display | the list of open apps, kept by the helper |
 
