@@ -225,7 +225,7 @@ class MirrorHostTest {
     // permission going off and unpairing.
     @Test
     fun what_is_held_is_lifted_when_the_app_goes() {
-        val parts = started(host())
+        val parts = started(host(), want.copy(control = true))
         val server = press(parts)
         parts.first.close()
         assertLifted(server)
@@ -235,7 +235,7 @@ class MirrorHostTest {
     @Test
     fun what_is_held_is_lifted_when_the_helper_is_turned_off() {
         val host = host()
-        val server = press(started(host))
+        val server = press(started(host, want.copy(control = true)))
         host.close()
         assertLifted(server)
     }
@@ -243,7 +243,7 @@ class MirrorHostTest {
     @Test
     fun what_is_held_is_lifted_when_a_new_request_takes_over() {
         val host = host()
-        val server = press(started(host))
+        val server = press(started(host, want.copy(control = true)))
         val (second, _, _) = started(host)
         assertLifted(server)
         second.close()
@@ -251,7 +251,7 @@ class MirrorHostTest {
 
     @Test
     fun a_line_that_is_too_long_is_left_out_whole() {
-        val (app, _, control) = started(host())
+        val (app, _, control) = started(host(), want.copy(control = true))
         app.writeLine("P r" + " ".repeat(MAX_INPUT_LINE))
         app.writeLine("P n")
         assertEquals(5, control.getInputStream().read())

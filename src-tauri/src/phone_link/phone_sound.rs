@@ -679,14 +679,10 @@ async fn wait_next(
         return false;
     }
     sleep(at - Instant::now()).await;
-    if SystemTime::now()
+    SystemTime::now()
         .duration_since(*wall_start)
         .unwrap_or_default()
-        >= GIVE_UP
-    {
-        return false;
-    }
-    true
+        < GIVE_UP
 }
 
 /// Runs the sound attached to a helper mirror (Mirror or Show screen). Stops when `stop` is
