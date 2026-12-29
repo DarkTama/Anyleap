@@ -677,12 +677,12 @@ async fn read_pid_jiffies(app: &AppHandle, serial: &str, pids: &[u32]) -> HashMa
     if pids.is_empty() {
         return HashMap::new();
     }
-    let mut script = String::new();
+    // One `cat` for all: one per process took the phone about 17 ms each.
+    let mut script = String::from("cat");
     for pid in pids.iter().take(MAX_STAT_PIDS) {
-        script.push_str(&format!(
-            "echo __P_{pid}__; cat /proc/{pid}/stat 2>/dev/null; "
-        ));
+        script.push_str(&format!(" /proc/{pid}/stat"));
     }
+    script.push_str(" 2>/dev/null");
     let Some(raw) = adb_shell(
         app,
         ["-s", serial, "shell", &script]
@@ -695,20 +695,18 @@ async fn read_pid_jiffies(app: &AppHandle, serial: &str, pids: &[u32]) -> HashMa
     else {
         return HashMap::new();
     };
-    let mut out = HashMap::new();
-    let mut current_pid: Option<u32> = None;
-    for line in raw.lines() {
-        if let Some(rest) = line.trim().strip_prefix("__P_") {
-            current_pid = rest.strip_suffix("__").and_then(|s| s.parse::<u32>().ok());
-            continue;
-        }
-        if let Some(pid) = current_pid.take() {
-            if let Some(jiffies) = parse_proc_pid_stat_jiffies(line) {
-                out.insert(pid, jiffies);
-            }
-        }
-    }
-    out
+    parse_pid_stats(&raw)
+}
+
+/// The `/proc/<pid>/stat` lines of several processes. Each starts with its pid; a process
+/// that has ended has none.
+fn parse_pid_stats(raw: &str) -> HashMap<u32, u64> {
+    raw.lines()
+        .filter_map(|line| {
+            let pid = line.split_whitespace().next()?.parse().ok()?;
+            Some((pid, parse_proc_pid_stat_jiffies(line)?))
+        })
+        .collect()
 }
 
 async fn read_group_pss_mb(
@@ -1115,6 +1113,19 @@ shell     2000  6200 app_process
         // After an in-place restart, new session id starts fresh with None.
         let restarted = sampler.sample_cpu("s2", p2, HashMap::from([(10, 150)]));
         assert_eq!(restarted.0, None);
+    }
+
+    #[test]
+    fn stats_of_several_processes_keep_their_pids_when_one_has_ended() {
+        // 4101 ended between `ps` and `cat`: its line is missing. The shell plugin's `output()`
+        // puts an empty line after every line; a reader that took the line after a marker got
+        // that one, and every figure per app stayed unknown.
+        let raw = "4100 (My (Weird) App) S 1 1 1 0 -1 4194304 100 0 0 0 120 30 0 0\n\n\
+                   4102 (b) S 1 1 1 0 -1 4194304 100 0 0 0 7 1 0 0\n\n\n";
+        assert_eq!(
+            parse_pid_stats(raw),
+            HashMap::from([(4100, 150), (4102, 8)])
+        );
     }
 
     #[test]
