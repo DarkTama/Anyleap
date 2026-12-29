@@ -271,7 +271,8 @@ class SizedWallpaperCache<T : Any>(private val maxBytes: Long = MAX_WALLPAPER_CA
         entries.remove(key)?.let { totalBytes -= it.bytes }
         entries[key] = Entry(value, safeBytes)
         totalBytes += safeBytes
-        evictOverBudget()
+        // Its holder binds it next: until then it is not in use, but about to be.
+        evictOverBudget(keep = key)
     }
 
     @Synchronized
@@ -324,12 +325,12 @@ class SizedWallpaperCache<T : Any>(private val maxBytes: Long = MAX_WALLPAPER_CA
         if (next <= 0) refCounts.remove(key) else refCounts[key] = next
     }
 
-    private fun evictOverBudget() {
+    private fun evictOverBudget(keep: WallpaperCacheKey? = null) {
         if (totalBytes <= budget) return
         val it = entries.entries.iterator()
         while (totalBytes > budget && it.hasNext()) {
             val next = it.next()
-            if ((refCounts[next.key] ?: 0) == 0) {
+            if (next.key != keep && (refCounts[next.key] ?: 0) == 0) {
                 totalBytes -= next.value.bytes
                 it.remove()
             }

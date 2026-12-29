@@ -211,6 +211,7 @@ async fn serve_one(conn: quinn::Connection, stand: Arc<Stand>, (send, mut recv):
         | FromPc::Camera { .. }
         | FromPc::CameraEnd {}
         | FromPc::Screen { .. }
+        | FromPc::Mirror { .. }
         | FromPc::ScreenEnd {}
         | FromPc::PcSound { .. }
         | FromPc::PcSoundEnd {} => {}
