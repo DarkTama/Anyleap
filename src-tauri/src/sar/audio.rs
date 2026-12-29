@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -43,6 +43,10 @@ const ROLES: [(&str, ERole); 3] = [
 
 /// `IPolicyConfig` client class (undocumented, Windows 7+).
 const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+/// `IID_IPolicyConfig`: vtable slot 13 is `SetDefaultEndpoint`.
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xF8679F50_850A_41CF_9C72_430F290290C8);
+/// `IID_IPolicyConfigVista`: vtable slot 12 is `SetDefaultEndpoint`.
+const IID_IPOLICY_CONFIG_VISTA: GUID = GUID::from_u128(0x568B9108_44BF_40B4_9006_86AFE5B5A620);
 
 #[allow(dead_code)]
 #[repr(C)]
@@ -68,6 +72,44 @@ struct PolicyConfigVtbl {
         unsafe extern "system" fn(*mut c_void, PCWSTR, *const c_void, *const c_void) -> HRESULT,
     set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
     set_endpoint_visibility: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+}
+
+/// `IPolicyConfigVista`: same layout without `ResetDeviceFormat`, so
+/// `SetDefaultEndpoint` sits at slot 12.
+#[allow(dead_code)]
+#[repr(C)]
+struct PolicyConfigVistaVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_mix_format: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut *mut c_void) -> HRESULT,
+    get_device_format:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut *mut c_void) -> HRESULT,
+    set_device_format:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void, *mut c_void) -> HRESULT,
+    get_processing_period:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut i64, *mut i64) -> HRESULT,
+    set_processing_period: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut i64) -> HRESULT,
+    get_share_mode: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void) -> HRESULT,
+    set_share_mode: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void) -> HRESULT,
+    get_property_value:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, *const c_void, *mut c_void) -> HRESULT,
+    set_property_value:
+        unsafe extern "system" fn(*mut c_void, PCWSTR, *const c_void, *const c_void) -> HRESULT,
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+    set_endpoint_visibility: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+}
+
+/// Queries `iid` from `unknown`. The returned `IUnknown` owns the queried
+/// reference (it calls `Release` on drop); `None` when the object lacks it.
+unsafe fn query_policy_config(unknown: &IUnknown, iid: GUID) -> Option<IUnknown> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unknown.query(&iid, &mut raw);
+    if hr.is_err() || raw.is_null() {
+        return None;
+    }
+    Some(IUnknown::from_raw(raw))
 }
 
 struct ComGuard(bool);
@@ -184,6 +226,18 @@ pub fn probe() -> SarStatus {
     }
 }
 
+/// Reads `PKEY_SAR_ID` from a device: empty for a physical endpoint, the
+/// host-assigned id for a SAR virtual one.
+unsafe fn sar_id_of(device: &IMMDevice) -> String {
+    let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+        return String::new();
+    };
+    match store.GetValue(&PKEY_SAR_ID) {
+        Ok(value) => value.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
 unsafe fn active_endpoints() -> Vec<AudioEndpoint> {
     let Ok(enumerator) =
         CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -202,10 +256,6 @@ unsafe fn active_endpoints() -> Vec<AudioEndpoint> {
         let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
             continue;
         };
-        let sar_id = store
-            .GetValue(&PKEY_SAR_ID)
-            .map(|v| v.to_string())
-            .unwrap_or_default();
         let description = store
             .GetValue(&PKEY_Device_DeviceDesc)
             .or_else(|_| store.GetValue(&PKEY_Device_FriendlyName))
@@ -214,7 +264,7 @@ unsafe fn active_endpoints() -> Vec<AudioEndpoint> {
         out.push(AudioEndpoint {
             id: id_of(&device).unwrap_or_default(),
             description,
-            sar_id,
+            sar_id: sar_id_of(&device),
         });
     }
     out
@@ -239,23 +289,26 @@ fn defaults() -> [Option<String>; 3] {
     }
 }
 
-fn set_default_endpoint(device_id: &str, role: i32) -> bool {
+fn set_default_endpoint(device_id: &str, role: ERole) -> bool {
     unsafe {
-        let Ok(unknown) = CoCreateInstance::<_, IUnknown>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+        let Ok(unknown) =
+            CoCreateInstance::<_, IUnknown>(&CLSID_POLICY_CONFIG, None, CLSCTX_INPROC_SERVER)
         else {
             return false;
         };
-        let raw = unknown.as_raw();
-        if raw.is_null() {
-            return false;
-        }
-        let vtbl = *(raw as *const *const PolicyConfigVtbl);
-        if vtbl.is_null() {
-            return false;
-        }
         let wide: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
-        let hr = ((*vtbl).set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role);
-        hr.is_ok()
+        let device = PCWSTR(wide.as_ptr());
+        if let Some(policy) = query_policy_config(&unknown, IID_IPOLICY_CONFIG) {
+            let raw = policy.as_raw();
+            let vtbl = *(raw as *const *const PolicyConfigVtbl);
+            return !vtbl.is_null() && ((*vtbl).set_default_endpoint)(raw, device, role.0).is_ok();
+        }
+        if let Some(policy) = query_policy_config(&unknown, IID_IPOLICY_CONFIG_VISTA) {
+            let raw = policy.as_raw();
+            let vtbl = *(raw as *const *const PolicyConfigVistaVtbl);
+            return !vtbl.is_null() && ((*vtbl).set_default_endpoint)(raw, device, role.0).is_ok();
+        }
+        false
     }
 }
 
@@ -270,7 +323,7 @@ fn restore_defaults(snapshot: &[Option<String>; 3]) {
     }
     let mut failed = false;
     for (role, id) in actions {
-        if !set_default_endpoint(&id, role as i32) {
+        if !set_default_endpoint(&id, ROLES[role].1) {
             failed = true;
         }
     }
@@ -307,6 +360,100 @@ fn spawn_local_player(
     (tx, handle)
 }
 
+/// Stops and joins the local replay thread on every exit path of
+/// [`run_endpoint`], even if the endpoint host fails early.
+struct LocalReplayGuard {
+    local: Option<(Sender<Vec<u8>>, std::thread::JoinHandle<()>)>,
+    local_stop: Arc<AtomicBool>,
+}
+
+impl LocalReplayGuard {
+    fn send(&self, frame: Vec<u8>) {
+        if let Some((tx, _)) = &self.local {
+            let _ = tx.send(frame);
+        }
+    }
+}
+
+impl Drop for LocalReplayGuard {
+    fn drop(&mut self) {
+        self.local_stop.store(true, Ordering::Release);
+        if let Some((tx, handle)) = self.local.take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Restores the snapshotted defaults when `run_endpoint` leaves, whatever the
+/// reason. Declared before `Host` so reverse drop order closes the SAR
+/// endpoint first and restores the defaults second.
+struct DefaultRestoreGuard {
+    snapshot: [Option<String>; 3],
+    keep_default: bool,
+}
+
+impl Drop for DefaultRestoreGuard {
+    fn drop(&mut self) {
+        if !self.keep_default {
+            restore_defaults(&self.snapshot);
+        }
+    }
+}
+
+const ARRIVAL_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+const ARRIVAL_RECHECK_WINDOW: Duration = Duration::from_millis(800);
+
+/// Windows' audio service switches defaults asynchronously, so a single check
+/// right after the endpoint appears can race it. Re-checks for a short window
+/// and restores once if a role moved onto the new SAR endpoint.
+struct ArrivalRecheck {
+    snapshot: [Option<String>; 3],
+    sar_device_id: Option<String>,
+    keep_default: bool,
+    next_check: Instant,
+    deadline: Instant,
+    done: bool,
+}
+
+impl ArrivalRecheck {
+    fn new(
+        snapshot: [Option<String>; 3],
+        sar_device_id: Option<String>,
+        keep_default: bool,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            snapshot,
+            sar_device_id: sar_device_id.filter(|id| !id.is_empty()),
+            keep_default,
+            next_check: now + ARRIVAL_RECHECK_INTERVAL,
+            deadline: now + ARRIVAL_RECHECK_WINDOW,
+            done: false,
+        }
+    }
+
+    fn poll(&mut self) {
+        if self.keep_default || self.done {
+            return;
+        }
+        let Some(sar_id) = self.sar_device_id.as_deref() else {
+            return;
+        };
+        let now = Instant::now();
+        if now < self.next_check {
+            return;
+        }
+        self.next_check = now + ARRIVAL_RECHECK_INTERVAL;
+        if defaults_switched_to(&defaults(), sar_id) {
+            restore_defaults(&self.snapshot);
+            self.done = true;
+        } else if now >= self.deadline {
+            self.done = true;
+        }
+    }
+}
+
 unsafe fn run_local_playback(
     device_id: &str,
     stop: &AtomicBool,
@@ -324,6 +471,11 @@ unsafe fn run_local_playback(
     let Ok(device) = enumerator.GetDevice(PCWSTR(wide.as_ptr())) else {
         return;
     };
+    // Never echo captured audio back into a SAR virtual endpoint: that would
+    // close a 110 ms feedback loop.
+    if !sar_id_of(&device).is_empty() {
+        return;
+    }
     let Ok(client): windows::core::Result<IAudioClient> = device.Activate(CLSCTX_ALL, None) else {
         return;
     };
@@ -379,26 +531,29 @@ unsafe fn run_local_playback(
                 }
             }
         }
-        if disconnected && pending.is_empty() {
+        if disconnected {
             break;
         }
-        if let Ok(padding) = client.GetCurrentPadding() {
-            let available = buffer_frames.saturating_sub(padding);
-            if available > 0 {
-                match render.GetBuffer(available) {
-                    Ok(dst_ptr) if !dst_ptr.is_null() => {
-                        let dst = std::slice::from_raw_parts_mut(dst_ptr, available as usize * 4);
-                        for (i, byte) in dst.iter_mut().enumerate() {
-                            *byte = if i < pending.len() { pending[i] } else { 0 };
-                        }
-                        let written = pending.len().min(dst.len());
-                        for _ in 0..written {
-                            pending.pop_front();
-                        }
-                        let _ = render.ReleaseBuffer(available, 0);
+        let Ok(padding) = client.GetCurrentPadding() else {
+            // AUDCLNT_E_DEVICE_INVALIDATED or a fatal WASAPI error: stop
+            // instead of spinning forever with a non-empty queue.
+            break;
+        };
+        let available = buffer_frames.saturating_sub(padding);
+        if available > 0 {
+            match render.GetBuffer(available) {
+                Ok(dst_ptr) if !dst_ptr.is_null() => {
+                    let dst = std::slice::from_raw_parts_mut(dst_ptr, available as usize * 4);
+                    for (i, byte) in dst.iter_mut().enumerate() {
+                        *byte = if i < pending.len() { pending[i] } else { 0 };
                     }
-                    _ => {}
+                    let written = pending.len().min(dst.len());
+                    for _ in 0..written {
+                        pending.pop_front();
+                    }
+                    let _ = render.ReleaseBuffer(available, 0);
                 }
+                _ => {}
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -414,6 +569,12 @@ pub fn run_endpoint(request: EndpointRequest, stop: Arc<AtomicBool>) -> Result<(
         // Snapshot BEFORE creating anything: Windows switches the defaults to
         // every new SAR endpoint.
         let snapshot = defaults();
+        // Declared before `host`: reverse drop order closes the SAR endpoint
+        // (and joins the local player) before the defaults are restored.
+        let _default_guard = DefaultRestoreGuard {
+            snapshot: snapshot.clone(),
+            keep_default: request.keep_default,
+        };
         let before = active_endpoints();
         let path = interface_path()?;
         let handle = driver::open(&path)?;
@@ -422,33 +583,48 @@ pub fn run_endpoint(request: EndpointRequest, stop: Arc<AtomicBool>) -> Result<(
 
         // Wait for Windows to publish it (~770 ms measured), up to 5 s.
         let started = Instant::now();
-        let mut shown = false;
+        let mut shown_id: Option<String> = None;
         while started.elapsed() < Duration::from_secs(5) && !stop.load(Ordering::Acquire) {
             let now = active_endpoints();
-            shown = now.iter().any(|e| {
-                e.sar_id == request.id
-                    || (e.description == request.name && !before.iter().any(|b| b.id == e.id))
-            });
-            if shown {
+            shown_id = now
+                .iter()
+                .find(|e| {
+                    e.sar_id == request.id
+                        || (e.description == request.name && !before.iter().any(|b| b.id == e.id))
+                })
+                .map(|e| e.id.clone());
+            if shown_id.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if !shown && !stop.load(Ordering::Acquire) {
+        if shown_id.is_none() && !stop.load(Ordering::Acquire) {
             return Err("Windows did not show the output device within 5 s.".to_string());
         }
         if !request.keep_default {
             restore_defaults(&snapshot);
         }
+        let mut recheck = ArrivalRecheck::new(snapshot.clone(), shown_id, request.keep_default);
 
-        let local = if request.replay_local.is_some() {
-            snapshot[0]
-                .clone()
-                .or_else(|| snapshot[1].clone())
-                .or_else(|| snapshot[2].clone())
-                .map(|device_id| spawn_local_player(device_id, Arc::clone(&stop)))
-        } else {
-            None
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let local = {
+            let spawned = if request.replay_local.is_some() {
+                let active: Vec<RenderEndpoint> = before
+                    .iter()
+                    .map(|e| RenderEndpoint {
+                        id: e.id.clone(),
+                        sar_id: e.sar_id.clone(),
+                    })
+                    .collect();
+                select_local_replay_endpoint(&snapshot, &active)
+                    .map(|device_id| spawn_local_player(device_id, Arc::clone(&local_stop)))
+            } else {
+                None
+            };
+            LocalReplayGuard {
+                local: spawned,
+                local_stop,
+            }
         };
         let mut delay = SyncDelay::new(SYNC_DELAY_MS);
 
@@ -467,6 +643,7 @@ pub fn run_endpoint(request: EndpointRequest, stop: Arc<AtomicBool>) -> Result<(
         let mut period_bytes = [0u8; PERIOD_BYTES];
         let mut result: Result<(), String> = Ok(());
         while !stop.load(Ordering::Acquire) {
+            recheck.poll();
             if let Some(e) = host.error.take() {
                 result = Err(format!("output device events: {e}"));
                 break;
@@ -509,21 +686,14 @@ pub fn run_endpoint(request: EndpointRequest, stop: Arc<AtomicBool>) -> Result<(
                     let Some(frame) = delay.push(chunk) else {
                         continue;
                     };
-                    if let Some((tx, _)) = &local {
-                        let _ = tx.send(frame);
-                    }
+                    local.send(frame);
                 }
             }
         }
-        if let Some((tx, handle)) = local {
-            drop(tx);
-            let _ = handle.join();
-        }
-        // Closing the control handle withdraws the endpoint.
+        // Stop and join the local player, then close the control handle:
+        // withdrawing the endpoint precedes the default restore guard.
+        drop(local);
         drop(host);
-        if !request.keep_default {
-            restore_defaults(&snapshot);
-        }
         result
     }
 }

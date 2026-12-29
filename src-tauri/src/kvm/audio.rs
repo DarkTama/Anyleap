@@ -719,6 +719,7 @@ struct AudioController {
 
     playback_stop: Mutex<Option<Arc<AtomicBool>>>,
     capture_stop: Mutex<Option<Arc<AtomicBool>>>,
+    capture_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     capture_gen: Arc<AtomicU64>,
     local_monitor_stop: Mutex<Option<Arc<AtomicBool>>>,
     linked_monitor_stop: Mutex<Option<Arc<AtomicBool>>>,
@@ -744,6 +745,7 @@ impl AudioController {
             jitter_buffer: Arc::new(Mutex::new(JitterBuffer::new())),
             playback_stop: Mutex::new(None),
             capture_stop: Mutex::new(None),
+            capture_thread: Mutex::new(None),
             capture_gen: Arc::new(AtomicU64::new(0)),
             local_monitor_stop: Mutex::new(None),
             linked_monitor_stop: Mutex::new(None),
@@ -1022,7 +1024,8 @@ pub fn on_linked_audio_start(
         let level_bits = Arc::clone(&c.level_bits);
         let session_unsupported = Arc::clone(&c.session_mute_unsupported);
         let capture_gen = Arc::clone(&c.capture_gen);
-        std::thread::spawn(move || {
+        let mut slot = c.capture_thread.lock().ok();
+        let handle = std::thread::spawn(move || {
             if use_sar {
                 wasapi::run_linked_sar_capture(
                     main_name,
@@ -1048,6 +1051,9 @@ pub fn on_linked_audio_start(
                 );
             }
         });
+        if let Some(g) = slot.as_mut() {
+            **g = Some(handle);
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1278,6 +1284,12 @@ fn stop_linked_capture(reason: &str) {
         if let Some(stop) = g.take() {
             stop.store(true, Ordering::Release);
         }
+    }
+    // Join outside every lock the capture thread could touch: the thread may
+    // emit audio state or mute state while exiting.
+    let thread = c.capture_thread.lock().ok().and_then(|mut g| g.take());
+    if let Some(handle) = thread {
+        let _ = handle.join();
     }
     #[cfg(windows)]
     wasapi::release_holder_mute(MuteHolder::KvmBridge, reason);
@@ -2507,6 +2519,9 @@ mod wasapi {
         capture_gen: Arc<AtomicU64>,
         my_gen: u64,
     ) {
+        // Path B SAR never mutes the Linked PC's speakers: clear any stale
+        // muted indicator on the Main PC after a capture mode switch.
+        send_linked_mute_state(LINKED_MUTE_UNMUTED);
         let endpoint = crate::sar::EndpointNaming::pc(&main_name);
         let seq = AtomicU32::new(0u32);
         let peak_bits = Arc::new(AtomicU32::new(0u32));

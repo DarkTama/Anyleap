@@ -127,6 +127,32 @@ pub fn check_layout_reply(reply: &LayoutOut, buffer_size: u32) -> Result<(), Str
     Ok(())
 }
 
+/// End of the mapping starting at `address` with `size` bytes, or `None` when
+/// the range is empty or would wrap the address space.
+pub fn mapping_end(address: usize, size: usize) -> Option<usize> {
+    if size == 0 {
+        return None;
+    }
+    let end = address.checked_add(size)?;
+    (end > address).then_some(end)
+}
+
+/// Next mapping region start after `at`, requiring forward progress and no
+/// wrap in `base_address + region_size`.
+pub fn next_mapping_region(
+    base_address: usize,
+    region_size: usize,
+    at: usize,
+) -> Result<usize, &'static str> {
+    let next = base_address
+        .checked_add(region_size)
+        .ok_or("region end overflows the address space")?;
+    if next <= at {
+        return Err("region does not advance past the queried address");
+    }
+    Ok(next)
+}
+
 /// A running stream whose record passed every check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stream {
@@ -379,6 +405,44 @@ pub fn defaults_to_restore(
             (have.as_deref() != Some(id)).then(|| (i, id.to_string()))
         })
         .collect()
+}
+
+/// A render endpoint id together with its SAR id (`PKEY_SAR_ID`): empty for a
+/// physical endpoint, the host-assigned id for a SAR virtual one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderEndpoint {
+    pub id: String,
+    pub sar_id: String,
+}
+
+/// Picks the physical render endpoint for "Also play on this PC": the first
+/// snapshotted default that is known to be non-SAR, then the first active
+/// non-SAR endpoint, then `None`. SAR endpoints are never chosen, so the
+/// replay cannot feed a SAR endpoint's audio back into itself.
+pub fn select_local_replay_endpoint(
+    snapshot: &[Option<String>; 3],
+    active: &[RenderEndpoint],
+) -> Option<String> {
+    let is_physical = |id: &str| active.iter().any(|e| e.id == id && e.sar_id.is_empty());
+    snapshot
+        .iter()
+        .flatten()
+        .find(|id| !id.is_empty() && is_physical(id.as_str()))
+        .cloned()
+        .or_else(|| {
+            active
+                .iter()
+                .find(|e| !e.id.is_empty() && e.sar_id.is_empty())
+                .map(|e| e.id.clone())
+        })
+}
+
+/// Whether any default render role currently points at `sar_device_id`.
+pub fn defaults_switched_to(current: &[Option<String>; 3], sar_device_id: &str) -> bool {
+    !sar_device_id.is_empty()
+        && current
+            .iter()
+            .any(|id| id.as_deref() == Some(sar_device_id))
 }
 
 /// Endpoint kind; its prefix separates the phone entry from the Main PC entry.

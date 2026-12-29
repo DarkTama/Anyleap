@@ -260,8 +260,20 @@ impl Host {
             return Err(format!("set buffer layout returned {bytes} bytes, not 16"));
         }
         check_layout_reply(&reply, BUFFER_SIZE).map_err(|e| format!("layout reply: {e}"))?;
-        check_mapping(reply.virtual_address as usize, reply.actual_size as usize)?;
-        host.base = reply.virtual_address as usize as *mut u8;
+        let base_address = usize::try_from(reply.virtual_address).map_err(|_| {
+            format!(
+                "layout reply: virtualAddress {:#x} does not fit in memory",
+                reply.virtual_address
+            )
+        })?;
+        let actual_size = usize::try_from(reply.actual_size).map_err(|_| {
+            format!(
+                "layout reply: actualSize {} does not fit",
+                reply.actual_size
+            )
+        })?;
+        check_mapping(base_address, actual_size).map_err(|e| format!("layout reply: {e}"))?;
+        host.base = base_address as *mut u8;
         host.register_base = reply.register_base;
         host.wait = Some(new_io((), [EventRecord::default(); EVENT_BATCH])?);
         Ok(host)
@@ -398,7 +410,7 @@ impl Host {
                 bytes,
             );
         }
-        fence(Ordering::Acquire);
+        fence(Ordering::AcqRel);
         if self.generation() != record.generation {
             return;
         }
@@ -435,8 +447,11 @@ fn is_still_pending(code: HRESULT) -> bool {
 /// The driver says the section is mapped at `address`; ask Windows whether
 /// `size` bytes there really are readable and writable.
 fn check_mapping(address: usize, size: usize) -> Result<(), String> {
+    let end = mapping_end(address, size).ok_or_else(|| {
+        format!("the section at {address:#x} with {size} bytes wraps the address space")
+    })?;
     let mut at = address;
-    while at < address + size {
+    while at < end {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         let got = unsafe {
             VirtualQuery(
@@ -455,7 +470,9 @@ fn check_mapping(address: usize, size: usize) -> Result<(), String> {
                 info.State.0, info.Protect.0
             ));
         }
-        at = info.BaseAddress as usize + info.RegionSize;
+        at = next_mapping_region(info.BaseAddress as usize, info.RegionSize, at).map_err(|e| {
+            format!("the section at {address:#x} has an invalid mapping region at {at:#x}: {e}")
+        })?;
     }
     Ok(())
 }
@@ -470,16 +487,29 @@ impl Drop for Host {
                 unsafe {
                     let _ = CancelIoEx(self.handle, Some(&wait.overlapped));
                     let mut bytes = 0;
-                    ended = !matches!(
-                        GetOverlappedResultEx(
-                            self.handle,
-                            &wait.overlapped,
-                            &mut bytes,
-                            BOUND_MS,
-                            false
-                        ),
-                        Err(e) if is_still_pending(e.code())
-                    );
+                    ended = match GetOverlappedResultEx(
+                        self.handle,
+                        &wait.overlapped,
+                        &mut bytes,
+                        BOUND_MS,
+                        false,
+                    ) {
+                        Ok(()) => {
+                            // The wait completed just before the cancel took
+                            // effect: close the events it delivered.
+                            let count =
+                                (bytes as usize / size_of::<EventRecord>()).min(wait.output.len());
+                            for record in &wait.output[..count] {
+                                if record.handle != 0 {
+                                    let event = HANDLE(record.handle as usize as *mut c_void);
+                                    let _ = CloseHandle(event);
+                                }
+                            }
+                            true
+                        }
+                        Err(e) if is_still_pending(e.code()) => false,
+                        Err(_) => true,
+                    };
                 }
             }
             if ended {
