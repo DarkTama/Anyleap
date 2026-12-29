@@ -870,7 +870,9 @@ mod tests {
             Control {
                 allowed: bool,
                 helper: bool,
+                #[serde(default)]
                 flex: bool,
+                #[serde(default)]
                 sound: bool,
             },
         }

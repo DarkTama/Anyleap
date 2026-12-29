@@ -1588,9 +1588,7 @@ pub(crate) mod tests {
                 sound: bool,
             },
         }
-        let Before::Mirror { want, .. } = serde_json::from_str(&json).unwrap() else {
-            panic!("not a mirror");
-        };
+        let Before::Mirror { want, .. } = serde_json::from_str(&json).unwrap();
         assert_eq!(want.max_side, 1600);
         // A PC from before them sends a head without, and it reads as off.
         let old = json.replace(r#","stay_awake":true"#, "");
@@ -1724,6 +1722,7 @@ pub(crate) mod tests {
         let json = serde_json::to_string(&off).unwrap();
         assert!(json.contains(r#""screen_off":true"#), "{json}");
         assert_eq!(serde_json::from_str::<FromPc>(&json).unwrap(), off);
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
         enum Before {
