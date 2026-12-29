@@ -49,6 +49,16 @@ class PairedPcStoreTest {
     }
 
     @Test
+    fun the_control_right_is_off_in_an_older_file_and_survives_a_restart() {
+        val file = File(tmp.root, "pcs.json")
+        file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1,"mayManage":true}]""")
+        val store = PairedPcStore(file)
+        assertEquals(false, store.list().single().mayControl)
+        store.upsert(store.list().single().copy(mayControl = true))
+        assertEquals(true, PairedPcStore(file).list().single().mayControl)
+    }
+
+    @Test
     fun pairing_again_starts_without_the_manage_right() {
         val store = PairedPcStore(File(tmp.root, "pcs.json"))
         store.upsert(desk.copy(mayManage = true))

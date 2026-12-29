@@ -175,7 +175,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
   const hasCamera = offers.ready.some((c) => c.id === "camera" && c.state !== "update");
   const settingsMode =
-    (openPanel === "mirror" || openPanel === "flex") && offers.ready.some((c) => c.id === openPanel)
+    (openPanel === "mirror" || openPanel === "flex") && offers.ready.some((c) => c.id === openPanel && !c.link)
       ? openPanel
       : null;
 

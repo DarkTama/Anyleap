@@ -13,6 +13,7 @@ val NEW_PC_FORM = Choices(notifications = true, money = true, photos = false)
 fun freshPairing(paired: PairedPc, known: PairedPc?): PairedPc = paired.copy(
     mayManage = false,
     mayPlaySound = false,
+    mayControl = false,
     sendNotifications = false,
     sendMoney = false,
     sendPhotos = false,

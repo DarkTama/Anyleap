@@ -653,6 +653,7 @@ impl PhoneLink {
             | ServerEvent::MoneyConfig { .. }
             | ServerEvent::MoneyStored { .. }
             | ServerEvent::MediaAccess { .. }
+            | ServerEvent::Control { .. }
             | ServerEvent::Forgotten => {}
         }
         None
@@ -716,6 +717,7 @@ impl PhoneLink {
                         screen: connected && speaks(&phone.device_id, SCREEN_PROTO),
                         pc_sound: connected && speaks(&phone.device_id, PC_SOUND_PROTO),
                         rules: state.and_then(|s| s.rules),
+                        control: server.as_ref().and_then(|s| s.control(&phone.device_id)),
                     },
                     record: phone,
                 }
@@ -1139,6 +1141,10 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
         ServerEvent::DataRules { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
+        }
+        // The device list offers Mirror by what the phone says of it.
+        ServerEvent::Control { .. } => {
+            let _ = app.emit(CHANGED_EVENT, ());
         }
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());

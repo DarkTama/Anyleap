@@ -786,6 +786,7 @@ impl LinkListener for Recorder {
     fn on_request_gone(&self, _: u64) {}
     fn on_video_behind(&self, _: u64) {}
     fn on_video_lost(&self, _: u64) {}
+    fn on_screen_input(&self, _: u64, _: anyleap_proto::video::ScreenInput) {}
     fn on_add_money(
         &self,
         pc_id: String,

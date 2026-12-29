@@ -60,6 +60,68 @@ class CameraSessionTest {
         assertEquals(SessionState.Running("a", 1, null), s.state)
     }
 
+    // A PC the user lets control the phone is not asked about (SPEC-45 §8).
+
+    private fun allowed(pc: String = "a", request: ULong = 1u, canAsk: Boolean = true, retry: Boolean = false) =
+        s.on(Asked(pc, request, want, 11, canAsk, retry, allowed = true))
+
+    @Test fun anAllowedPcIsOpenedWithoutAQuestionAndASecondOneIsBusy() {
+        assertEquals(listOf(Open(1, want)), allowed())
+        assertEquals(listOf(Answer(2u, TransferAnswer.Busy)), allowed(pc = "b", request = 2u))
+    }
+
+    @Test fun anAllowedPcWhoseNoticeCannotBeShownIsRefused() {
+        assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed)), allowed(canAsk = false))
+        assertEquals(SessionState.Idle, s.state)
+    }
+
+    @Test fun afterStopItsOwnRetriesAreRefusedAndItsUsersNewRequestIsNot() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close), s.on(Stop))
+        assertEquals(listOf(Answer(2u, TransferAnswer.NotAllowed)), allowed(request = 2u, retry = true))
+        assertEquals(listOf(Open(2, want)), allowed(request = 3u))
+    }
+
+    @Test fun aSessionBegunWithoutAQuestionDoesNotGoOnOnceThatIsOff() {
+        allowed()
+        s.on(Opened(1))
+        s.on(Broke(1))
+        // The switch went off and its Stop is not here yet: the retry comes first.
+        assertEquals(listOf(Close, Answer(2u, TransferAnswer.NotAllowed)), retried())
+        assertEquals(SessionState.Idle, s.state)
+        assertEquals(refused(3u), allowed(request = 3u, retry = true))
+        assertEquals(listOf(Notify("a", 11)), asked(request = 4u))
+    }
+
+    @Test fun aNewRequestOfAPcNoLongerAllowedIsAsked() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close, Notify("a", 11)), asked(request = 2u))
+    }
+
+    // Each of these closes the source, on which the helper lifts all. Stop is also the permission
+    // going off; Ended is the PC's own end, unpairing, and with null the link service ending.
+    @Test fun everyEndOfAnAllowedSessionClosesItsSource() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close), s.on(Stop))
+        allowed()
+        s.on(Opened(2))
+        assertEquals(listOf(Close), s.on(Ended("a")))
+        allowed()
+        s.on(Opened(3))
+        assertEquals(listOf(Close), s.on(Ended(null)))
+        allowed()
+        s.on(Opened(4))
+        assertEquals(listOf(Close, Wait(4)), s.on(Broke(4)))
+    }
+
+    @Test fun aQuestionStillShownIsTakenDownWhenThePcIsAllowedMeanwhile() {
+        asked()
+        assertEquals(listOf(Answer(1u, TransferAnswer.Failed), CancelAsk, Open(1, want)), allowed(request = 2u))
+    }
+
     @Test fun blockedNotificationsDecline() {
         assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed)), asked(canAsk = false))
         assertEquals(SessionState.Idle, s.state)

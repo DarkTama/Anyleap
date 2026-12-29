@@ -8,6 +8,10 @@
 //!
 //! The screen (`FromPc::Screen`, SPEC-43) is the same stream from another source, and so is the
 //! screen through the phone helper (`FromPc::Mirror`, SPEC-45).
+//!
+//! A mirror the phone lets the PC control (answered with `CONTROL_MIME`) also carries input on
+//! the PC's half, between the receipts: `[u64 BE: top bit | length][JSON ScreenInput]`. No
+//! picture travels that way, so input never waits behind one.
 
 use crate::framing::write_frame;
 use crate::transfer::TransferAnswer;
@@ -28,6 +32,14 @@ pub const SCREEN_PROTO: u32 = 12;
 pub const MIRROR_PROTO: u32 = 14;
 /// The largest payload of one packet.
 pub const MAX_PACKET: usize = 4 * 1024 * 1024;
+/// The answer's type of a stream that only shows.
+const VIDEO_MIME: &str = "video/h264";
+/// The answer's type of a mirror that takes input, and what the app answers it with.
+pub const CONTROL_MIME: &str = "video/h264;control";
+/// Set in a word of the PC's half that is not a receipt: the length of an input follows.
+const INPUT_FLAG: u64 = 1 << 63;
+/// Of one input's JSON: room for the longest text with every character escaped.
+const MAX_INPUT: usize = 32 * 1024;
 const FLAG_SESSION: u64 = 1 << 63;
 const FLAG_CONFIG: u64 = 1 << 62;
 const FLAG_KEY: u64 = 1 << 61;
@@ -57,6 +69,96 @@ pub struct ScreenWant {
     pub max_side: u32,
     pub fps: u32,
     pub bit_rate: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum InputAction {
+    Down,
+    Up,
+    Move,
+    Hover,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum InputPanel {
+    Notifications,
+    Rotate,
+}
+
+/// A point on the picture it was made on: `w` x `h` is that picture's size.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct InputPoint {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What a PC does to a mirrored phone (SPEC-45 §4.4). The phone checks every field; what it
+/// does not know arrives as `Other`. It has no `Debug` of its own contents: text and keys never
+/// reach a log.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ScreenInput {
+    /// One of ten fingers; `pressure` is 0 to 1000.
+    Touch {
+        finger: u32,
+        action: InputAction,
+        at: InputPoint,
+        pressure: u32,
+    },
+    /// The mouse pointer. `button` is the one that changed (0 for a move or a hover), `buttons`
+    /// those held afterwards: 1 left, 2 right, 4 middle.
+    Mouse {
+        action: InputAction,
+        button: u32,
+        buttons: u32,
+        at: InputPoint,
+    },
+    Wheel {
+        at: InputPoint,
+        dx: f32,
+        dy: f32,
+        buttons: u32,
+    },
+    /// Back that also wakes a dark screen: the right click.
+    Back {
+        down: bool,
+    },
+    Key {
+        down: bool,
+        code: u32,
+        repeat: u32,
+        meta: u32,
+    },
+    Text {
+        text: String,
+    },
+    Panel {
+        what: InputPanel,
+    },
+    /// The phone's display, while the mirror goes on.
+    Screen {
+        on: bool,
+    },
+    /// Let go of everything.
+    Lift {},
+    /// Something is still held down.
+    Held {},
+    #[serde(other)]
+    Other,
+}
+
+impl std::fmt::Debug for ScreenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScreenInput(..)")
+    }
 }
 
 /// The codec of a mirror: a fixed word.
@@ -308,6 +410,9 @@ fn answer_mime(said: &str) -> String {
 /// `behind` is called when pictures are being dropped and the PC has caught up again, at most
 /// once a second until a key frame ends it: a source that stands still sends none by itself.
 ///
+/// With `control` the answer says that input is taken, and each one goes to `input`, which must
+/// not block. Without it every word of the PC's half is a receipt, as before protocol 14.
+///
 /// Reading the pipe, writing the stream and reading the receipts run side by side, so a write
 /// that waits for the network never stops the pipe being read. What waits in between is
 /// bounded by `Pace`: it lets nothing more through 800 ms after the newest picture the PC
@@ -318,6 +423,8 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
     mut body: R,
     mime: &str,
     behind: impl Fn(),
+    control: bool,
+    input: impl Fn(ScreenInput),
 ) -> VideoEnd {
     // Above files and lists (-1), level with the control stream.
     let _ = send.set_priority(0);
@@ -341,10 +448,24 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
     };
     let taken = Notify::new();
     let receipts = async {
-        let mut pts = [0u8; 8];
-        while recv.read_exact(&mut pts).await.is_ok() {
-            pace.lock().unwrap().read(u64::from_be_bytes(pts));
-            taken.notify_one();
+        let mut word = [0u8; 8];
+        while recv.read_exact(&mut word).await.is_ok() {
+            let value = u64::from_be_bytes(word);
+            if !control || value & INPUT_FLAG == 0 {
+                pace.lock().unwrap().read(value);
+                taken.notify_one();
+                continue;
+            }
+            let length = value & !INPUT_FLAG;
+            // No PC of this protocol sends such a thing: the stream ends.
+            if length > MAX_INPUT as u64 {
+                return;
+            }
+            let mut body = vec![0; length as usize];
+            if recv.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            input(serde_json::from_slice(&body).unwrap_or(ScreenInput::Other));
         }
         // The PC finished its half: it still takes the pictures.
         std::future::pending::<()>().await
@@ -367,7 +488,11 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
         let writer = async {
             let answer = TransferAnswer::Bytes {
                 size: None,
-                mime: answer_mime(mime),
+                mime: if control {
+                    CONTROL_MIME.into()
+                } else {
+                    answer_mime(mime)
+                },
             };
             write_frame(&mut send, &answer).await?;
             while let Some(p) = queued.recv().await {
@@ -415,25 +540,62 @@ pub async fn serve_video<R: AsyncRead + Unpin>(
 /// How often the PC reports at most.
 const RECEIPT_EVERY: Duration = Duration::from_millis(100);
 
-/// PC side: tells the phone how far this PC has read.
-pub struct Receipts(watch::Sender<u64>);
+/// PC side: the PC's half of a video stream. It tells the phone how far this PC has read, and
+/// carries the input of a mirror that takes it.
+pub struct Receipts {
+    read: watch::Sender<u64>,
+    input: mpsc::UnboundedSender<ScreenInput>,
+}
+
+/// One input as it goes on the wire.
+fn input_frame(input: &ScreenInput) -> Vec<u8> {
+    // Plain numbers and strings: it always serializes.
+    let body = serde_json::to_vec(input).unwrap_or_default();
+    let mut frame = (INPUT_FLAG | body.len() as u64).to_be_bytes().to_vec();
+    frame.extend(body);
+    frame
+}
 
 impl Receipts {
     /// `send` is the PC's half of the camera stream, after the head. Needs a tokio runtime.
     pub fn new(mut send: SendStream) -> Self {
+        // Above files and the control stream: it carries a few bytes at a time.
+        let _ = send.set_priority(1);
         let (newest, mut latest) = watch::channel(0u64);
+        let (input, mut inputs) = mpsc::unbounded_channel::<ScreenInput>();
         tokio::spawn(async move {
             // A task of its own, so the last value goes out even when no packet follows it:
-            // the phone waits for it before it sends again.
-            while latest.changed().await.is_ok() {
-                let pts = *latest.borrow_and_update();
-                if send.write_all(&pts.to_be_bytes()).await.is_err() {
+            // the phone waits for it before it sends again. Input does not wait for its turn.
+            let mut next = Instant::now();
+            let mut owed = false;
+            loop {
+                let out = tokio::select! {
+                    input = inputs.recv() => match input {
+                        Some(input) => input_frame(&input),
+                        None => return,
+                    },
+                    changed = latest.changed(), if !owed => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        owed = true;
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(next), if owed => {
+                        owed = false;
+                        next = Instant::now() + RECEIPT_EVERY;
+                        latest.borrow_and_update().to_be_bytes().to_vec()
+                    }
+                };
+                if send.write_all(&out).await.is_err() {
                     return;
                 }
-                tokio::time::sleep(RECEIPT_EVERY).await;
             }
         });
-        Receipts(newest)
+        Receipts {
+            read: newest,
+            input,
+        }
     }
 
     /// The `pts` of the newest packet read. Never waits.
@@ -443,7 +605,12 @@ impl Receipts {
 
     /// `read`, for a caller that is not async.
     pub fn note(&self, pts_us: u64) {
-        self.0.send_replace(pts_us);
+        self.read.send_replace(pts_us);
+    }
+
+    /// Sends one input, in order. Never waits. Only for a stream answered with `CONTROL_MIME`.
+    pub fn input(&self, input: ScreenInput) {
+        let _ = self.input.send(input);
     }
 }
 
@@ -495,6 +662,11 @@ pub(crate) mod tests {
 
     /// A phone that serves its camera to a PC which has read the answer frame.
     async fn camera_on() -> Cam {
+        served(false).await.0
+    }
+
+    /// The same, `control` saying whether it takes input, and what it takes.
+    async fn served(control: bool) -> (Cam, mpsc::UnboundedReceiver<ScreenInput>) {
         let p = pair().await;
         let (mut send, mut recv) = p.client.open_bi().await.unwrap();
         write_frame(&mut send, &"camera").await.unwrap();
@@ -503,24 +675,165 @@ pub(crate) mod tests {
         let (pipe, body) = tokio::io::duplex(64 * 1024);
         let asked = Arc::new(AtomicUsize::new(0));
         let count = asked.clone();
-        let phone = tokio::spawn(serve_video(s, r, body, "video/h264", move || {
-            count.fetch_add(1, Ordering::SeqCst);
-        }));
+        let (took, taken) = mpsc::unbounded_channel();
+        let phone = tokio::spawn(serve_video(
+            s,
+            r,
+            body,
+            "video/h264",
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+            control,
+            move |input| {
+                let _ = took.send(input);
+            },
+        ));
         assert_eq!(
             read_answer(&mut recv).await,
             Some(TransferAnswer::Bytes {
                 size: None,
-                mime: "video/h264".into()
+                mime: if control { CONTROL_MIME } else { VIDEO_MIME }.into()
             })
         );
-        Cam {
+        let cam = Cam {
             send,
             recv,
             pipe,
             phone,
             asked,
             _pair: p,
+        };
+        (cam, taken)
+    }
+
+    fn key(code: u32) -> ScreenInput {
+        ScreenInput::Key {
+            down: true,
+            code,
+            repeat: 0,
+            meta: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn input_arrives_in_order_between_the_receipts_which_still_count() {
+        let (mut cam, mut taken) = served(true).await;
+        let mut receipts = Receipts::new(cam.send);
+        let text = ScreenInput::Text {
+            text: "\u{1}".repeat(4000),
+        };
+        receipts.input(key(29));
+        receipts.note(1);
+        receipts.input(text.clone());
+        receipts.input(ScreenInput::Lift {});
+        for want in [key(29), text, ScreenInput::Lift {}] {
+            assert!(soon(taken.recv()).await == Some(want));
+        }
+        // Receipts keep the pictures coming while input travels with them.
+        let app = async {
+            record(&mut cam.pipe, 70, 20, 2_000).await;
+            drop(cam.pipe);
+        };
+        let pc = async {
+            let mut n = 0;
+            while let Some(p) = read_packet(&mut cam.recv).await.unwrap() {
+                receipts.read(p.pts_us).await;
+                receipts.input(ScreenInput::Held {});
+                n += 1;
+            }
+            n
+        };
+        let (_, n) = soon(async { tokio::join!(app, pc) }).await;
+        assert_eq!(n, 70);
+    }
+
+    #[tokio::test]
+    async fn input_goes_out_while_a_receipt_waits_for_its_turn() {
+        let (cam, mut taken) = served(true).await;
+        let receipts = Receipts::new(cam.send);
+        receipts.note(1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The next receipt is held back now; input is not.
+        receipts.note(2);
+        receipts.input(key(29));
+        let got = timeout(RECEIPT_EVERY / 2, taken.recv()).await;
+        assert!(got.expect("at once") == Some(key(29)));
+    }
+
+    #[tokio::test]
+    async fn what_is_no_input_arrives_as_other_and_the_stream_goes_on() {
+        let (mut cam, mut taken) = served(true).await;
+        for body in [
+            &br#"{"kind":"shell","line":"reboot"}"#[..],
+            br#"{"kind":"key","down":true,"code":-1,"repeat":0,"meta":0}"#,
+            b"not json",
+        ] {
+            let word = INPUT_FLAG | body.len() as u64;
+            cam.send.write_all(&word.to_be_bytes()).await.unwrap();
+            cam.send.write_all(body).await.unwrap();
+            assert!(soon(taken.recv()).await == Some(ScreenInput::Other));
+        }
+        assert!(!cam.phone.is_finished());
+    }
+
+    #[tokio::test]
+    async fn an_input_longer_than_any_ends_the_stream() {
+        let (mut cam, mut taken) = served(true).await;
+        let word = INPUT_FLAG | (MAX_INPUT as u64 + 1);
+        cam.send.write_all(&word.to_be_bytes()).await.unwrap();
+        assert_eq!(soon(cam.phone).await.unwrap(), VideoEnd::Stopped);
+        assert!(soon(taken.recv()).await.is_none());
+    }
+
+    /// The shapes the screen window sends (`src/lib/screenInput.ts`), as literal text.
+    #[test]
+    fn the_shapes_of_the_screen_window_are_read() {
+        let at = r#""at":{"x":1,"y":2,"w":720,"h":1600}"#;
+        let shapes = [
+            format!(r#"{{"kind":"touch","finger":0,"action":"down",{at},"pressure":1000}}"#),
+            format!(r#"{{"kind":"mouse","action":"hover","button":0,"buttons":0,{at}}}"#),
+            format!(r#"{{"kind":"wheel",{at},"dx":0.5,"dy":-1,"buttons":0}}"#),
+            r#"{"kind":"back","down":true}"#.into(),
+            r#"{"kind":"key","down":true,"code":29,"repeat":0,"meta":65}"#.into(),
+            r#"{"kind":"text","text":"a"}"#.into(),
+            r#"{"kind":"panel","what":"notifications"}"#.into(),
+            r#"{"kind":"panel","what":"rotate"}"#.into(),
+            r#"{"kind":"screen","on":false}"#.into(),
+            r#"{"kind":"lift"}"#.into(),
+            r#"{"kind":"held"}"#.into(),
+        ];
+        for json in shapes {
+            let input: ScreenInput = serde_json::from_str(&json).expect(&json);
+            assert_ne!(input, ScreenInput::Other, "{json}");
+        }
+    }
+
+    #[test]
+    fn debug_shows_nothing_of_what_was_typed() {
+        let text = ScreenInput::Text {
+            text: "typed".into(),
+        };
+        let key = ScreenInput::Key {
+            down: true,
+            code: 29,
+            repeat: 0,
+            meta: 0,
+        };
+        assert_eq!(
+            format!("{text:?} {key:?}"),
+            "ScreenInput(..) ScreenInput(..)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_only_stream_takes_no_input() {
+        let (mut cam, mut taken) = served(false).await;
+        let frame = input_frame(&key(29));
+        cam.send.write_all(&frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(taken.try_recv().is_err());
+        assert!(!cam.phone.is_finished());
     }
 
     /// Writes `n` pictures, one each `every` of real time, with a key frame every tenth.

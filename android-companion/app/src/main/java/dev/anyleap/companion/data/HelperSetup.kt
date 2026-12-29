@@ -63,7 +63,7 @@ fun helperText(state: HelperState): String = when (state) {
     }
     HelperState.WaitingForCode ->
         "Open Wireless debugging, then Pair device with pairing code. Keep it open and type the code into the notification."
-    HelperState.Ready -> "Ready. A paired PC can ask to see this screen. It cannot control this phone yet."
+    HelperState.Ready -> "Ready. A paired PC can ask to see this screen. To let one control this phone, turn on May control this phone on its page."
     is HelperState.Working -> when (state.step) {
         Step.Pairing -> "Pairing."
         Step.Finding -> "Looking for Wireless debugging."

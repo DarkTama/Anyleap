@@ -1,3 +1,4 @@
+import type { ScreenInput } from "./screenInput";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
@@ -639,6 +640,10 @@ export function screenStart(deviceId: string, onMessage: (message: ScreenMessage
 
 export const screenTaken = (deviceId: string, pts: number) =>
   invoke<void>("screen_taken", { deviceId, pts });
+
+/** One input for a screen the phone lets this PC control. Never logged. */
+export const screenInput = (deviceId: string, input: ScreenInput) =>
+  invoke<void>("screen_input", { deviceId, input });
 
 export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });
 

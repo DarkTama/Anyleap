@@ -282,6 +282,7 @@ pub fn run() {
             phone_link::screen::screen_open,
             phone_link::screen::screen_start,
             phone_link::screen::screen_taken,
+            phone_link::screen::screen_input,
             phone_link::screen::screen_stop,
             phone_link::sound::pc_sound_start,
             phone_link::sound::pc_sound_stop,

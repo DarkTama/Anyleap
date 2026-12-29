@@ -172,6 +172,8 @@ class PcRequests(
 
     fun videoLost(request: ULong) = screen().lost(request)
 
+    fun screenInput(request: ULong, input: ScreenInput) = screen().input(request, input)
+
     /** The PC gave up on a request that was not answered: stop the work and drop what it made. */
     fun gone(request: ULong) {
         camera().on(SessionEvent.Gone(request))

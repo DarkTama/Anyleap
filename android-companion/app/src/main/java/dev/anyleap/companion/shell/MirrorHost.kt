@@ -1,12 +1,15 @@
 package dev.anyleap.companion.shell
 
 import dev.anyleap.companion.data.KEY_LINE
-import dev.anyleap.companion.data.MAX_LINE
+import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
+import dev.anyleap.companion.data.passVideo
 import dev.anyleap.companion.data.randomBytes
 import dev.anyleap.companion.data.serverCommand
 import dev.anyleap.companion.data.toHex
 import dev.anyleap.companion.data.writeLine
+import java.io.BufferedInputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -14,6 +17,8 @@ import java.io.OutputStream
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** From the start of the server to its first byte. */
@@ -24,8 +29,13 @@ private const val FILE_PREFIX = "anyleap-mirror-"
 private const val FILE_SUFFIX = ".jar"
 private const val LOOK_MS = 50L
 private const val KEY_EVERY_NS = 1_000_000_000L
-/** The server's control message that makes its encoder start over, with a key frame. */
-private const val RESET_VIDEO = 17
+/** How often what is held is looked at. */
+private const val TICK_MS = 100L
+/** For the last releases, and then for the server to end by itself. */
+private const val LIFT_WAIT_MS = 200L
+private const val EXIT_WAIT_MS = 500L
+/** Answers of the server that nobody waits for any more are dropped. */
+private const val REPLIES = 16
 
 /** One connection to the server. */
 class MirrorLink(
@@ -33,6 +43,8 @@ class MirrorLink(
     val output: OutputStream,
     /** Of one read; 0: none. */
     val timeout: (ms: Int) -> Unit,
+    /** Ends this side's sending, so that the server reads the end. */
+    val closeOutput: () -> Unit,
     /** Also ends a read that waits. */
     val close: () -> Unit,
 )
@@ -101,6 +113,7 @@ class MirrorHost(
         private var process: java.lang.Process? = null
         private var video: MirrorLink? = null
         private var control: MirrorLink? = null
+        private var writer: InputWriter? = null
 
         fun serve(want: MirrorWant) {
             var said = false
@@ -130,8 +143,13 @@ class MirrorHost(
                 said = true
                 app.soTimeout = 0
                 picture.timeout(0)
-                thread(isDaemon = true, name = "mirror-app") { fromApp(keys.output) }
-                picture.input.copyTo(app.getOutputStream())
+                val replies = LinkedBlockingQueue<DeviceReply>(REPLIES)
+                val input = InputWriter(keys.output, replies, { System.nanoTime() / 1_000_000 })
+                keep(input::end) { writer = input }
+                thread(isDaemon = true, name = "mirror-replies") { fromServer(keys.input, replies) }
+                thread(isDaemon = true, name = "mirror-tick") { tick(input) }
+                thread(isDaemon = true, name = "mirror-app") { fromApp(input) }
+                passVideo(picture.input, app.getOutputStream()) { w, h -> input.size(w.toUInt(), h.toUInt()) }
                 log("mirror server ended")
             } catch (e: Exception) {
                 log("mirror ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
@@ -156,23 +174,57 @@ class MirrorHost(
             }
         }
 
-        /** The Companion's lines while pictures go: `KEY`, at most once a second. */
-        private fun fromApp(server: OutputStream) {
+        private fun fromServer(from: InputStream, replies: LinkedBlockingQueue<DeviceReply>) {
+            try {
+                val input = DataInputStream(BufferedInputStream(from))
+                while (true) {
+                    val reply = input.readDeviceReply() ?: break
+                    if (!replies.offer(reply)) {
+                        replies.poll()
+                        replies.offer(reply)
+                    }
+                }
+            } catch (e: IOException) {
+                // The connection is gone; the pictures end with it.
+            }
+        }
+
+        private fun tick(input: InputWriter) {
+            try {
+                while (!synchronized(this) { ended }) {
+                    input.tick()
+                    Thread.sleep(TICK_MS)
+                }
+            } catch (e: IOException) {
+                end()
+            }
+        }
+
+        /**
+         * The Companion's lines while pictures go: `KEY`, at most once a second, and input. A
+         * line that is too long is left out whole, not cut into another one.
+         */
+        private fun fromApp(server: InputWriter) {
             var asked = System.nanoTime() - KEY_EVERY_NS
             try {
-                val input = app.getInputStream()
+                val input = BufferedInputStream(app.getInputStream())
                 val line = StringBuilder()
+                var tooLong = false
                 while (true) {
                     val c = input.read()
                     if (c < 0) break
                     if (c != '\n'.code) {
-                        if (line.length < MAX_LINE) line.append(c.toChar())
+                        if (line.length < MAX_INPUT_LINE) line.append(c.toChar()) else tooLong = true
                         continue
                     }
-                    if (line.toString() == KEY_LINE && System.nanoTime() - asked >= KEY_EVERY_NS) {
+                    val said = line.toString()
+                    if (tooLong) {
+                        tooLong = false
+                    } else if (said != KEY_LINE) {
+                        server.apply(said)
+                    } else if (System.nanoTime() - asked >= KEY_EVERY_NS) {
                         asked = System.nanoTime()
-                        server.write(RESET_VIDEO)
-                        server.flush()
+                        server.keyFrame()
                     }
                     line.clear()
                 }
@@ -186,6 +238,13 @@ class MirrorHost(
             synchronized(this) {
                 if (ended) return
                 ended = true
+                // Before the server goes: what is held is let go and what was changed is put
+                // back. A server that takes nothing is not waited for.
+                writer?.let { input ->
+                    thread(isDaemon = true, name = "mirror-lift") { input.end() }.join(LIFT_WAIT_MS)
+                    control?.let { runCatching(it.closeOutput) }
+                    process?.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
+                }
                 process?.destroyForcibly()
                 control?.let { runCatching(it.close) }
                 video?.let { runCatching(it.close) }

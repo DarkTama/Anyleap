@@ -21,7 +21,9 @@ use crate::transfer::{
     self, may_open, Cancel, FromPc, FromPhone, MediaItemWire, MediaMode, Slots, Space,
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
-use crate::video::{self, cap_cameras, check_screen, check_want, CameraWire, VideoEnd};
+use crate::video::{
+    self, cap_cameras, check_screen, check_want, CameraWire, ScreenInput, VideoEnd, MIRROR_PROTO,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -182,6 +184,9 @@ pub trait LinkListener: Send + Sync {
     /// The video stream of this request ended without its source having ended it: the PC
     /// gave up, the link broke or the pipe held no whole packets.
     fn on_video_lost(&self, request: u64);
+    /// The PC does something to the mirror of this request, one whose answer said it takes
+    /// input. Nothing in it is checked yet. Must not block: the stream is served beside it.
+    fn on_screen_input(&self, request: u64, input: ScreenInput);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -240,6 +245,9 @@ struct Outbox {
     money_config: watch::Sender<Option<MoneyConfigWire>>,
     /// The PCs that may change settings; `None` until the app says.
     managers: watch::Sender<Option<HashSet<String>>>,
+    /// The PCs that may control the phone, and whether the helper runs; `None` until the app
+    /// says, which a Companion without the helper never does.
+    control: watch::Sender<Option<(HashSet<String>, bool)>>,
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
@@ -607,6 +615,9 @@ impl Dialer {
         let mut forwarding = self.outbox.forwarding.subscribe();
         let mut money_config = self.outbox.money_config.subscribe();
         let mut managers = self.outbox.managers.subscribe();
+        let mut control = self.outbox.control.subscribe();
+        // What this session was last told about control.
+        let mut told_control = None;
         let mut media = self.outbox.media.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
         let mut rules = self.outbox.rules.subscribe();
@@ -617,6 +628,7 @@ impl Dialer {
         forwarding.mark_changed();
         money_config.mark_changed();
         managers.mark_changed();
+        control.mark_changed();
         media.mark_changed();
         overview.mark_changed();
         debug.mark_changed();
@@ -694,6 +706,19 @@ impl Dialer {
                     if can_manage.is_some() && can_manage != told_access {
                         told_access = can_manage;
                         can_manage.map(|can_manage| PhoneMsg::Access { can_manage })
+                    } else {
+                        None
+                    }
+                }
+                Ok(()) = control.changed() => {
+                    let now = control
+                        .borrow_and_update()
+                        .as_ref()
+                        .map(|(allowed, helper)| (allowed.contains(&pc_id), *helper));
+                    // An older PC does not know the message.
+                    if now != told_control && session.proto >= MIRROR_PROTO {
+                        told_control = now;
+                        now.map(|(allowed, helper)| PhoneMsg::Control { allowed, helper })
                     } else {
                         None
                     }
@@ -1280,6 +1305,7 @@ impl Dialer {
             FromPc::Camera { .. } | FromPc::Screen { .. } | FromPc::Mirror { .. }
         );
         let sound = matches!(head, FromPc::PcSound { .. });
+        let mirror = matches!(head, FromPc::Mirror { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1326,7 +1352,11 @@ impl Dialer {
             // The app's pipe: framed pictures until the camera or the screen stops.
             Some(Reply::File { file, mime, .. }) if video => {
                 let behind = || self.listener.on_video_behind(request);
-                if video::serve_video(send, recv, file, &mime, behind).await != VideoEnd::Ended {
+                // Only a mirror can be controlled, and only when the app says so.
+                let control = mirror && mime == video::CONTROL_MIME;
+                let input = |input| self.listener.on_screen_input(request, input);
+                let served = video::serve_video(send, recv, file, &mime, behind, control, input);
+                if served.await != VideoEnd::Ended {
                     self.listener.on_video_lost(request);
                 }
             }
@@ -1779,6 +1809,19 @@ impl PhoneLink {
         });
     }
 
+    /// The PCs that may control the phone and whether the helper runs, for what those PCs
+    /// show. Only a Companion with the helper says it.
+    pub fn set_control(&self, pc_ids: Vec<String>, helper: bool) {
+        let control = Some((pc_ids.into_iter().collect::<HashSet<_>>(), helper));
+        self.dialer.outbox.control.send_if_modified(|current| {
+            let changed = *current != control;
+            if changed {
+                *current = control;
+            }
+            changed
+        });
+    }
+
     /// The PCs that may change settings. Each online PC is told its own right; before the
     /// first call nothing is sent.
     pub fn set_managers(&self, pc_ids: Vec<String>) {
@@ -2043,6 +2086,7 @@ mod tests {
         Gone(u64),
         Behind(u64),
         Lost(u64),
+        Input(u64, ScreenInput),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -2101,6 +2145,9 @@ mod tests {
         }
         fn on_video_lost(&self, request: u64) {
             let _ = self.0.send(Asked::Lost(request));
+        }
+        fn on_screen_input(&self, request: u64, input: ScreenInput) {
+            let _ = self.0.send(Asked::Input(request, input));
         }
         fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp) {
             let _ = self.0.send(Asked::CorrectMoney(pc_id, id, op));
@@ -2180,6 +2227,113 @@ mod tests {
             PhoneMsg::Access { can_manage: false }
         );
         link.shutdown();
+    }
+
+    /// The `Control` a PC is told among what it is sent first, if any.
+    fn told_control(
+        rt: &tokio::runtime::Runtime,
+        recv: &mut quinn::RecvStream,
+    ) -> Option<PhoneMsg> {
+        rt.block_on(async {
+            loop {
+                let next = read_frame_skip_unknown::<_, PhoneMsg>(recv);
+                match timeout(Duration::from_millis(600), next).await {
+                    Ok(Ok(Some(msg @ PhoneMsg::Control { .. }))) => return Some(msg),
+                    Ok(Ok(Some(_))) => {}
+                    _ => return None,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn control_is_told_per_pc_and_follows_each_change() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], false);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        let control = |allowed, helper| Some(PhoneMsg::Control { allowed, helper });
+        assert_eq!(told_control(&rt, &mut ra), control(true, false));
+        assert_eq!(told_control(&rt, &mut rb), control(false, false));
+        link.set_control(vec!["a".into()], true);
+        assert_eq!(told_control(&rt, &mut ra), control(true, true));
+        assert_eq!(told_control(&rt, &mut rb), control(false, true));
+        link.set_control(Vec::new(), true);
+        assert_eq!(told_control(&rt, &mut ra), control(false, true));
+        // Nothing changed for the other one.
+        assert_eq!(told_control(&rt, &mut rb), None);
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_pc_below_14_and_a_companion_without_the_helper_say_nothing_of_control() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert_eq!(told_control(&rt, &mut ra), None);
+        link.set_control(vec!["b".into()], true);
+        link.set_pcs(vec![target_of("b", &pb, &eb)]);
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO - 1));
+        assert_eq!(told_control(&rt, &mut rb), None);
+        link.shutdown();
+    }
+
+    /// Asks with `head`, answers with a pipe that stays open and `mime`, sends one input on the
+    /// PC's half. The answer the PC got, and whether the app was told that input.
+    fn input_through(head: FromPc, mime: &str) -> (TransferAnswer, bool) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (send, mut recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &head).await.unwrap();
+            (send, recv)
+        });
+        let (request, _) = pc_request(&asked);
+        let (read, write) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = std::fs::File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = std::fs::File::from(std::os::windows::io::OwnedHandle::from(read));
+        let read = tokio::fs::File::from_std(read);
+        link.answer_file_from(request, Some(read), None, mime.into());
+        let answer = rt.block_on(transfer::read_answer(&mut recv)).unwrap();
+        let _guard = rt.enter();
+        let receipts = video::Receipts::new(send);
+        receipts.input(ScreenInput::Back { down: true });
+        let told = std::iter::from_fn(|| asked.recv_timeout(Duration::from_secs(1)).ok())
+            .any(|a| a == Asked::Input(request, ScreenInput::Back { down: true }));
+        // Ends the source, so that no read is left waiting.
+        drop(write);
+        link.shutdown();
+        (answer, told)
+    }
+
+    #[test]
+    fn input_reaches_the_app_only_for_a_mirror_it_answered_with_control() {
+        let answer = |mime: &str| TransferAnswer::Bytes {
+            size: None,
+            mime: mime.into(),
+        };
+        let control = video::CONTROL_MIME;
+        assert_eq!(
+            input_through(mirror(screen_want()), control),
+            (answer(control), true)
+        );
+        let screen = FromPc::Screen {
+            want: screen_want(),
+            retry: false,
+        };
+        for (head, mime) in [(mirror(screen_want()), "video/h264"), (screen, control)] {
+            assert_eq!(input_through(head, mime), (answer("video/h264"), false));
+        }
     }
 
     #[test]
@@ -3893,6 +4047,7 @@ mod tests {
         fn on_request_gone(&self, _: u64) {}
         fn on_video_behind(&self, _: u64) {}
         fn on_video_lost(&self, _: u64) {}
+        fn on_screen_input(&self, _: u64, _: ScreenInput) {}
     }
 
     /// `can_transfer` the moment `Online` is reported, for a PC that speaks `proto`.

@@ -1,6 +1,7 @@
 //! One device entry per phone (SPEC-35 Phase 1c): which adb phone a Companion is, how the
 //! two are shown together, and what a phone without adb may be asked to do. Pure except
 //! for `run_linking`, whose adb call is passed in.
+use super::server::PhoneControl;
 use super::store::PairedPhone;
 use crate::device_identity::{
     wireless_endpoint, DeviceInfo, DeviceTransports, MdnsService, ReconnectTarget,
@@ -114,6 +115,9 @@ pub struct CompanionInfo {
     pub pc_sound: bool,
     /// What the phone lets this PC have. `None`: offline, or it has not said.
     pub rules: Option<DataRulesWire>,
+    /// Whether this PC may control the phone through its helper (SPEC-45). `None`: offline,
+    /// or a Companion that cannot be controlled that way.
+    pub control: Option<PhoneControl>,
 }
 
 /// A paired phone as the device list sees it.

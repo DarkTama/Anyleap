@@ -21,6 +21,7 @@ import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { launchDisplay, reconnectPhone, stopSession } from "./launch";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { resolveBatteryChipData } from "./phoneOverviewStore";
+import { screenOpen } from "@/lib/tauri";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -144,7 +145,15 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
             ? { label: "Stop", stop: true, run: () => void run(key, () => stopSession(session.sessionId!, session.kind)) }
             : camera && onLaunchCamera
               ? { label: "Start camera", run: () => onLaunchCamera(cameraSerial) }
-              : display
+              : display?.link
+                ? {
+                    label: `Start ${RUNNING_LABEL[mode]}`,
+                    run: () => {
+                      onSelectDevice(serial);
+                      void run(key, () => screenOpen(device!.companion!.deviceId));
+                    },
+                  }
+                : display
                 ? {
                     label: `Start ${RUNNING_LABEL[mode]}`,
                     run: () => {

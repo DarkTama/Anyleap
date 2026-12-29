@@ -3,7 +3,11 @@ package dev.anyleap.companion.data
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 import uniffi.anyleap_proto.ScreenWant
 import uniffi.anyleap_proto.TransferAnswer
@@ -11,15 +15,21 @@ import uniffi.anyleap_proto.TransferAnswer
 /*
  * The screen through the phone helper (SPEC-45 §8). After the sign-in of `HelperProof.kt` the
  * Companion sends one line, `MIRROR <max_side> <fps> <bit_rate> h264 main`; `main` names the
- * display. The helper answers `OK` and then passes the mirror server's packets on unchanged, or
- * answers `NO`. While they come the Companion may send the line `KEY` for a key frame. Closing the
- * connection ends the server.
+ * display. The helper answers `OK` and then passes the mirror server's pictures on, or answers
+ * `NO`. While they come the Companion may send the line `KEY` for a key frame and the input lines
+ * of `Input.kt`. Closing the connection ends the server.
  */
 
 const val MIRROR_WORD = "MIRROR"
+/** How the core is answered for a mirror that takes input (`CONTROL_MIME` in `video.rs`). */
+const val CONTROL_MIME = "video/h264;control"
 const val KEY_LINE = "KEY"
 /** Of one packet's payload, as on the PC (`video.rs`). */
 const val MAX_PACKET = 4 shl 20
+/** Lines that wait for the helper; more, and it takes none: the session ends. */
+private const val WAITING_LINES = 512
+/** Ends the thread that writes them. No line has a newline of its own. */
+private const val NO_MORE = "\n"
 const val SERVER_CLASS = "com.genymobile.scrcpy.Server"
 /** The process name of a running mirror server: what a later helper looks for. */
 const val SERVER_PROCESS = "anyleap_mirror"
@@ -57,7 +67,7 @@ fun serverCommand(want: MirrorWant, version: String, scid: Int): List<String> = 
     "scid=%08x".format(scid), "log_level=error", "tunnel_forward=true", "audio=false", "control=true",
     "video_codec=h264", "video_codec_options=i-frame-interval=1",
     "max_size=${want.maxSide}", "max_fps=${want.fps}", "video_bit_rate=${want.bitRate}",
-    "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=false", "send_frame_meta=true",
+    "send_dummy_byte=true", "send_device_meta=false", "send_stream_meta=true", "send_frame_meta=true",
     // No second process to clean up after it, no waking of the screen, nothing of the clipboard.
     "cleanup=false", "power_on=false", "clipboard_autosync=false",
 )
@@ -79,8 +89,42 @@ fun DataInputStream.readServerPacket(): ServerPacket? {
     return ServerPacket(flags and CONFIG_FLAG != 0L, flags and KEY_FLAG != 0L, flags and PTS_MASK, payload)
 }
 
+/**
+ * Passes the server's pictures on from [input] to [out], until [input] ends. The server also names
+ * the codec and, before the pictures of each size, that size: [size] hears it, the rest is taken
+ * out, so that [out] gets the packets of [readServerPacket] and nothing else.
+ */
+fun passVideo(input: InputStream, out: OutputStream, size: (width: Int, height: Int) -> Unit) {
+    val data = DataInputStream(BufferedInputStream(input))
+    // The codec: there is only one.
+    data.readInt()
+    while (true) {
+        val first = data.read()
+        if (first < 0) return
+        val start = ByteArray(4).also {
+            it[0] = first.toByte()
+            data.readFully(it, 1, 3)
+        }
+        // The highest bit marks the size of the pictures that follow.
+        if (first and 0x80 != 0) {
+            val width = data.readInt()
+            size(width, data.readInt())
+            continue
+        }
+        val rest = ByteArray(8).also { data.readFully(it) }
+        val length = ByteBuffer.wrap(rest, 4, 4).int
+        if (length < 0 || length > MAX_PACKET) throw IOException("packet size")
+        val packet = ByteArray(12 + length)
+        start.copyInto(packet)
+        rest.copyInto(packet, 4)
+        data.readFully(packet, 12, length)
+        out.write(packet)
+        out.flush()
+    }
+}
+
 /** What a PC asked the screen for, and by which way it is shown. */
-data class ScreenAsk(val want: ScreenWant, val helper: Boolean)
+data class ScreenAsk(val want: ScreenWant, val helper: Boolean, val control: Boolean = false)
 
 /**
  * The answer to `FromPc.Mirror` that needs no session, or null when the session takes it.
@@ -128,6 +172,8 @@ class MirrorFeed(
 ) {
     private var socket: Socket? = null
     private var closed = false
+    /** Written by a thread of their own: nobody waits for the helper to take one. */
+    private val lines = LinkedBlockingQueue<String>(WAITING_LINES)
 
     fun start() {
         thread(isDaemon = true, name = "mirror-feed") { run() }
@@ -142,6 +188,7 @@ class MirrorFeed(
                 socket = connected
                 awake(true)
             }
+            thread(isDaemon = true, name = "mirror-lines") { write(connected) }
             opened = true
             onOpened()
             val input = DataInputStream(BufferedInputStream(connected.getInputStream()))
@@ -158,8 +205,31 @@ class MirrorFeed(
         }
     }
 
+    private fun write(to: Socket) {
+        try {
+            while (true) {
+                val line = lines.take()
+                if (line == NO_MORE) return
+                to.writeLine(line)
+            }
+        } catch (e: IOException) {
+            // The reader ends with the connection.
+            runCatching { to.close() }
+        }
+    }
+
     fun keyFrame() {
-        synchronized(this) { runCatching { socket?.writeLine(KEY_LINE) } }
+        lines.offer(KEY_LINE)
+    }
+
+    /**
+     * One line of input to the helper, in the order of the calls. A helper that takes none for so
+     * long that they pile up ends the session, which lets go of everything.
+     */
+    fun send(line: String) {
+        synchronized(this) {
+            if (!lines.offer(line)) runCatching { socket?.close() }
+        }
     }
 
     /** Ends it and releases the screen. Returns at once; any thread, any number of times. */
@@ -168,6 +238,9 @@ class MirrorFeed(
             if (closed) return
             closed = true
             runCatching { socket?.close() }
+            // What was not written yet is for nobody: the helper lifts all when the connection ends.
+            lines.clear()
+            lines.offer(NO_MORE)
             awake(false)
         }
         writer.finish()

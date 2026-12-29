@@ -21,13 +21,51 @@ export interface PhoneEntry {
 
 export type CardState = "start" | "running" | "update" | "connect";
 
+/** One card that can start now. */
+export interface Offer {
+  id: CardId;
+  state: CardState;
+  /** Mirror without `adb`: it opens the screen window, which the phone lets control it. */
+  link?: true;
+  /** What this PC would need to do more than the card does. */
+  note?: string;
+}
+
+export const NOTE_ALLOW = "To control it from here, turn on May control this phone for this PC in the Companion.";
+export const NOTE_HELPER = "The phone helper is not running, so this PC can only show the screen.";
+
+/** Which way **Mirror** reaches the phone (SPEC-45 §8): `adb` when it does, else the phone
+ * helper when the phone allows it, else only Show screen. */
+export type MirrorWay =
+  | { via: "adb" }
+  | { via: "helper" }
+  | { via: "screen"; note?: string }
+  | { via: "update" }
+  | { via: "none" };
+
+export function mirrorWay(
+  adb: boolean,
+  companion: DeviceInfo["companion"],
+): MirrorWay {
+  if (adb) return { via: "adb" };
+  // While the question is open adb may well reach the phone: no second mirror then.
+  if (!companion?.connected || companion.linkQuestion) return { via: "none" };
+  if (!companion.screen) return { via: "update" };
+  const control = companion.control;
+  // A Companion before protocol 14, or one without the helper in it, says nothing.
+  if (!control) return { via: "screen" };
+  if (control.allowed && control.helper) return { via: "helper" };
+  const note = [!control.helper && NOTE_HELPER, !control.allowed && NOTE_ALLOW].filter(Boolean).join(" ");
+  return { via: "screen", note };
+}
+
 export interface PhoneOffers {
   companion: "connected" | "offline" | "none";
   debugging: "USB" | "Wireless" | "USB and wireless" | "Off" | "Not connected";
   adb: boolean;
   openPhone: boolean;
   /** `connect`: a saved phone adb does not reach now; its start connects first. */
-  ready: { id: CardId; state: CardState }[];
+  ready: Offer[];
   missing: "debugging" | "companion" | "try" | null;
   /** This PC has never been paired with the phone's debugging. */
   neverPaired: boolean;
@@ -42,22 +80,27 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
   const debugOff = Boolean(link && companion!.debug && !companion!.debug.wifi_enabled);
   const asked = Boolean(companion?.linkQuestion);
 
-  const cards = new Map<CardId, CardState>();
+  const cards = new Map<CardId, Omit<Offer, "id">>();
   if (adb) {
-    for (const id of ORDER) if (id !== "screen" && id !== "pcSound") cards.set(id, "start");
+    for (const id of ORDER) if (id !== "screen" && id !== "pcSound") cards.set(id, { state: "start" });
   } else if (link) {
-    // While the question is open adb may well reach the phone: no second mirror then.
-    if (!asked) cards.set("screen", companion!.screen ? "start" : "update");
-    cards.set("camera", companion!.camera ? "start" : "update");
+    const way = mirrorWay(adb, companion);
+    if (way.via === "helper") cards.set("mirror", { state: "start", link: true });
+    else if (way.via === "update") cards.set("screen", { state: "update" });
+    else if (way.via === "screen") cards.set("screen", { state: "start", note: way.note });
+    cards.set("camera", { state: companion!.camera ? "start" : "update" });
   }
   if (link) {
-    cards.set("pcSound", companion!.pcSound ? "start" : "update");
+    cards.set("pcSound", { state: companion!.pcSound ? "start" : "update" });
   }
   // A reconnect can only work with a known address, and with debugging not off.
   if (!adb && saved?.host && saved.port && !asked && !debugOff) {
-    for (const id of ["mirror", "flex", "hifi"] as const) cards.set(id, "connect");
+    for (const id of ["mirror", "flex", "hifi"] as const) {
+      // What works without connecting stays.
+      if (!cards.get(id)?.link) cards.set(id, { state: "connect" });
+    }
   }
-  for (const id of running) cards.set(id, "running");
+  for (const id of running) cards.set(id, { state: "running" });
 
   const usb = Boolean(device?.transports?.usb ?? (device && !isWifiSerial(device.serial)));
   const debugging = adb
@@ -77,7 +120,7 @@ export function deviceOffers({ device, saved, running }: PhoneEntry): PhoneOffer
     openPhone: adb || link,
     // What works now comes first.
     ready: ORDER.filter((id) => cards.has(id))
-      .map((id) => ({ id, state: cards.get(id)! }))
+      .map((id) => ({ id, ...cards.get(id)! }))
       .sort((a, b) => Number(a.state === "connect") - Number(b.state === "connect")),
     missing: adb ? (link ? null : "companion") : link ? (asked ? null : "debugging") : "try",
     neverPaired: !adb && !saved && !device?.hw_serial,

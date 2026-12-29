@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.Choices
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HistoryStore
@@ -39,6 +40,7 @@ import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.DebugStateWire
 import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
+import uniffi.anyleap_proto.ScreenInput
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.FromPhone
@@ -70,6 +72,8 @@ class Link(
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
     private val history: HistoryStore,
+    /** This PC may no longer control the phone: a session that could ends. */
+    private val controlOff: (pcId: String) -> Unit,
     /** A PC was unpaired here or removed this phone: its camera, screen, and sound sessions end. */
     private val pcGone: (pcId: String) -> Unit,
     private val pcSoundRevoked: (pcId: String) -> Unit = {},
@@ -248,6 +252,17 @@ class Link(
 
     override fun onVideoLost(request: ULong) = requests.value.videoLost(request)
 
+    override fun onScreenInput(request: ULong, input: ScreenInput) = requests.value.screenInput(request, input)
+
+    /** Whether the phone helper answers, for what the PCs that may control the phone show. */
+    @Volatile private var helperReady = false
+
+    fun setHelperReady(ready: Boolean) {
+        helperReady = ready
+        // Not a reason to build the link: without a PC nobody is told.
+        if (store.list().isNotEmpty()) scope.launch { pcSet.withLock { setPcs() } }
+    }
+
     override fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String) = phone.answerFile(request, fd, size, mime)
 
     override fun answerBytes(request: ULong, bytes: ByteArray, mime: String) = phone.answerBytes(request, bytes, mime)
@@ -367,6 +382,10 @@ class Link(
     private fun setPcs() {
         // Before the PCs, so a new session never starts without being told its right.
         phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
+        // Only a build with the helper says who may control: a PC offers nothing otherwise.
+        if (BuildConfig.HELPER) {
+            phone.setControl(store.list().filter { it.mayControl }.map { it.pcId }, helperReady)
+        }
         // Likewise what it is sent: until the core is told, a PC is sent nothing.
         phone.setSharing(store.list().map { PcSharing(it.pcId, it.sendNotifications, it.sendMoney, it.sendPhotos) })
         phone.setPcs(store.list().map { it.toTarget() })
@@ -407,6 +426,8 @@ class Link(
             )
             setPcs()
         }
+        // Paired again, so the permission is off.
+        controlOff(paired.pcId)
         paired
     }
 
@@ -424,6 +445,15 @@ class Link(
             store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayPlaySound = on)) }
         }
         if (!on) pcSoundRevoked(pcId)
+    }
+
+    /** Lets the PC control the phone, or not. Off ends a running session at once. */
+    suspend fun setMayControl(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayControl = on)) }
+            setPcs()
+        }
+        if (!on) controlOff(pcId)
     }
 
     /**

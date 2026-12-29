@@ -3,12 +3,15 @@ package dev.anyleap.companion.shell
 import dev.anyleap.companion.data.HelperSession
 import dev.anyleap.companion.data.HelperWord
 import dev.anyleap.companion.data.KEY_LINE
+import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.SERVER_PROCESS
 import dev.anyleap.companion.data.toHex
 import dev.anyleap.companion.data.writeLine
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -78,7 +81,10 @@ private class FakePhone : MirrorPlatform {
     override fun connect(name: String): MirrorLink? {
         if (!listening) return null
         val socket = Socket("127.0.0.1", listener.localPort)
-        return MirrorLink(socket.getInputStream(), socket.getOutputStream(), { socket.soTimeout = it }) { socket.close() }
+        val halfClose = { socket.shutdownOutput() }
+        return MirrorLink(socket.getInputStream(), socket.getOutputStream(), { socket.soTimeout = it }, halfClose) {
+            socket.close()
+        }
     }
 
     fun accept(): Socket = listener.accept().apply { soTimeout = 3000 }
@@ -131,19 +137,99 @@ class MirrorHostTest {
 
     private fun Thread.done() = assertFalse(apply { join(3000) }.isAlive)
 
+    /** The codec, the size of the pictures, and one picture, as the server sends them. */
+    private val stream = ByteArrayOutputStream().also {
+        DataOutputStream(it).apply {
+            writeBytes("h264")
+            writeInt(Int.MIN_VALUE)
+            writeInt(720)
+            writeInt(1600)
+            writeLong(5)
+            writeInt(3)
+            write(byteArrayOf(1, 2, 3))
+        }
+    }.toByteArray()
+
     @Test
-    fun what_the_server_sends_in_pieces_reaches_the_app_unchanged_and_its_file_is_gone() {
+    fun what_the_server_sends_in_pieces_reaches_the_app_without_codec_and_size_and_its_file_is_gone() {
         val host = host()
         val (app, video, _) = started(host)
         assertEquals(emptyList<String>(), files())
-        for (b in byteArrayOf(1, 2, 3)) {
+        for (b in stream) {
             video.getOutputStream().write(b.toInt())
             video.getOutputStream().flush()
         }
-        val got = ByteArray(3)
-        var n = 0
-        while (n < 3) n += app.getInputStream().read(got, n, 3 - n)
-        assertArrayEquals(byteArrayOf(1, 2, 3), got)
+        // The picture's header and bytes, and nothing of what came before them.
+        val got = ByteArray(15)
+        DataInputStream(app.getInputStream()).readFully(got)
+        assertArrayEquals(stream.copyOfRange(stream.size - 15, stream.size), got)
+        app.close()
+    }
+
+    /** One message of the server's side: its kind and its action. */
+    private fun DataInputStream.message(): Pair<Int, Int> {
+        val type = read()
+        val action = read()
+        readFully(ByteArray(if (type == 2) 30 else 12))
+        return type to action
+    }
+
+    /** Puts a finger and a key down at a server of [started]. */
+    private fun press(started: Triple<Socket, Socket, Socket>): DataInputStream {
+        val (app, video, control) = started
+        video.getOutputStream().write(stream)
+        // Its picture is here, so its size is known.
+        DataInputStream(app.getInputStream()).readFully(ByteArray(15))
+        app.writeLine("T 0 d 10 20 720 1600 1000")
+        app.writeLine("K 1 29 0 0")
+        val server = DataInputStream(control.getInputStream())
+        assertEquals(2 to 0, server.message())
+        assertEquals(0 to 0, server.message())
+        return server
+    }
+
+    /** Cancelled and lifted, the key let go, then the end of what the helper says. */
+    private fun assertLifted(server: DataInputStream) {
+        assertEquals(2 to 3, server.message())
+        assertEquals(2 to 1, server.message())
+        assertEquals(0 to 1, server.message())
+        assertEquals(-1, server.read())
+    }
+
+    // The Companion closes its connection on a broken link, a closed window, Stop, the
+    // permission going off and unpairing.
+    @Test
+    fun what_is_held_is_lifted_when_the_app_goes() {
+        val parts = started(host())
+        val server = press(parts)
+        parts.first.close()
+        assertLifted(server)
+        assertTrue(phone.process!!.ended())
+    }
+
+    @Test
+    fun what_is_held_is_lifted_when_the_helper_is_turned_off() {
+        val host = host()
+        val server = press(started(host))
+        host.close()
+        assertLifted(server)
+    }
+
+    @Test
+    fun what_is_held_is_lifted_when_a_new_request_takes_over() {
+        val host = host()
+        val server = press(started(host))
+        val (second, _, _) = started(host)
+        assertLifted(server)
+        second.close()
+    }
+
+    @Test
+    fun a_line_that_is_too_long_is_left_out_whole() {
+        val (app, _, control) = started(host())
+        app.writeLine("P r" + " ".repeat(MAX_INPUT_LINE))
+        app.writeLine("P n")
+        assertEquals(5, control.getInputStream().read())
         app.close()
     }
 

@@ -35,8 +35,11 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.Choice
+import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.choices
 import dev.anyleap.companion.data.debuggingOffHint
@@ -44,6 +47,7 @@ import dev.anyleap.companion.platform.AccessGrants
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MoneyHub
+import dev.anyleap.companion.ui.ControlSwitch
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
 import dev.anyleap.companion.ui.ManageSwitch
@@ -128,6 +132,17 @@ fun PcScreen(
             InkCard {
                 ManageSwitch(pc.name, pc.mayManage) { on -> scope.launch { link.setMayManage(pc.pcId, on) } }
                 PlaySoundSwitch(pc.name, pc.mayPlaySound) { on -> scope.launch { link.setMayPlaySound(pc.pcId, on) } }
+                if (BuildConfig.HELPER) {
+                    val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
+                    ControlSwitch(pc.name, pc.mayControl) { on -> scope.launch { link.setMayControl(pc.pcId, on) } }
+                    if (pc.mayControl && helper != HelperState.Ready) {
+                        Text(
+                            "The phone helper is not running, so this PC cannot control the phone now.",
+                            color = rgb(InkGold.WARNING),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
             OutlinedButton({ unpairing = true }, Modifier.fillMaxWidth().padding(bottom = 16.dp).heightIn(min = 48.dp)) {
                 Text("Unpair", color = rgb(InkGold.DANGER))

@@ -51,6 +51,9 @@ export interface CompanionInfo {
   screen?: boolean;
   /** Connected, and it can play PC sound (SPEC-48). */
   pcSound?: boolean;
+  /** Control through the phone helper (SPEC-45). `null`: offline, or a Companion that cannot
+   * be controlled that way. */
+  control?: { allowed: boolean; helper: boolean } | null;
   /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
   /** What the phone lets this PC have; absent while offline or not yet said. */
