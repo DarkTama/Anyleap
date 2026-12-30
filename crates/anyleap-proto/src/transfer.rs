@@ -117,8 +117,9 @@ pub enum FromPc {
     },
     PcSoundEnd {},
     /// The phone's sound on the PC (SPEC-50, protocol 14). `mirror` attaches it to this PC's
-    /// running mirror session through the helper; else it is Audio only. Answered `Bytes` with
-    /// the phone's server audio stream on the stream.
+    /// running mirror session through the helper; else it is Audio only. Answered `Ok` with
+    /// `[DGRAM_CODEC_ID][session_id]` on the stream and the frames as QUIC datagrams, or
+    /// `Bytes` with the phone's server audio stream on the stream (no datagrams).
     PhoneSound {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mirror: bool,
@@ -198,6 +199,9 @@ pub enum TransferAnswer {
     Failed,
     /// Another PC or another app has the camera. Only for a peer of `CAMERA_PROTO`.
     Busy,
+    /// The request was accepted and carries no stream body: the phone sound comes as QUIC
+    /// datagrams after the codec/session header on the stream.
+    Ok,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

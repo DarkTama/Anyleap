@@ -1,7 +1,10 @@
 //! The phone side of the link (runs inside the Companion through UniFFI).
 
 use crate::audio::{
-    serve_sound, PcSoundPlayer, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PHONE_MIC_PROTO,
+    decode_ping_datagram, encode_phone_sound_datagram, encode_pong_datagram, read_audio_packet,
+    read_audio_start, serve_sound, PcSoundPlayer, PcmFramer, PingWaiter, AUDIO_CHANNELS,
+    AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, DGRAM_CODEC_ID, PHONE_MIC_PROTO, PHONE_SOUND_DATAGRAM_BYTES,
+    PING_DATAGRAM_KIND, PONG_DATAGRAM_KIND, RAW_CODEC_ID, RTT_PING_TIMEOUT,
 };
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::dnd::DndWire;
@@ -29,9 +32,10 @@ use crate::video::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncRead;
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, mpsc, watch, Notify, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
@@ -453,6 +457,19 @@ async fn send_unpair(session: &Session) -> bool {
     matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))))
 }
 
+/// Echoes Ping datagrams and resolves Pong waiters of one live session.
+async fn datagram_reader(conn: quinn::Connection, pings: Arc<PingWaiter>) {
+    while let Ok(bytes) = conn.read_datagram().await {
+        match decode_ping_datagram(&bytes) {
+            Some((PING_DATAGRAM_KIND, seq)) => {
+                let _ = conn.send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+            }
+            Some((PONG_DATAGRAM_KIND, seq)) => pings.resolve_pong(seq),
+            _ => {}
+        }
+    }
+}
+
 /// A failed write means a dead link, which the read loop notices.
 async fn send_result(session: &Session, id: u32, result: ActionResult) {
     let msg = PhoneMsg::ActionResult { id, result };
@@ -612,7 +629,7 @@ impl Dialer {
     }
 
     /// Everything the phone sends on one live session, plus the RTT samples.
-    async fn feed(self: Arc<Self>, pc_id: String, session: Session) {
+    async fn feed(self: Arc<Self>, pc_id: String, session: Session, pings: Arc<PingWaiter>) {
         let mut overview = self.outbox.overview.subscribe();
         let mut debug = self.outbox.debug.subscribe();
         let mut dnd = self.outbox.dnd.subscribe();
@@ -759,7 +776,10 @@ impl Dialer {
                     None
                 }
                 _ = ticks.tick(), if *reporting.borrow() => {
-                    let ms = session.conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                    let ms = match pings.measure(&session.conn, RTT_PING_TIMEOUT).await {
+                        Some(ms) => ms,
+                        None => session.conn.rtt().as_millis().min(u32::MAX.into()) as u32,
+                    };
                     self.listener.on_rtt(pc_id.clone(), ms);
                     None
                 }
@@ -874,9 +894,16 @@ impl Dialer {
                         }
                     }
                     report(LinkState::Online);
-                    let feeder = AbortOnDrop(tokio::spawn(
-                        Arc::clone(&self).feed(pc_id.clone(), session.clone()),
-                    ));
+                    let pings = Arc::new(PingWaiter::new());
+                    let datagrams = AbortOnDrop(tokio::spawn(datagram_reader(
+                        session.conn.clone(),
+                        Arc::clone(&pings),
+                    )));
+                    let feeder = AbortOnDrop(tokio::spawn(Arc::clone(&self).feed(
+                        pc_id.clone(),
+                        session.clone(),
+                        pings,
+                    )));
                     // Only a PC that speaks the transfer version may open streams.
                     let acceptor = may_open(session.proto).then(|| {
                         AbortOnDrop(tokio::spawn(
@@ -977,6 +1004,7 @@ impl Dialer {
                     }
                     drop(feeder);
                     drop(acceptor);
+                    drop(datagrams);
                     slot.lock().unwrap().take();
                     set_offline(true);
                     lost = true;
@@ -1143,6 +1171,95 @@ fn stream_priority(head: &FromPc) -> i32 {
     }
 }
 
+/// Session ids of phone sound datagram streams; never 0.
+static NEXT_DGRAM_SESSION: AtomicU32 = AtomicU32::new(1);
+
+fn next_dgram_session() -> u32 {
+    loop {
+        let id = NEXT_DGRAM_SESSION.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Answers a `PhoneSound` request whose 5 ms PCM frames travel as QUIC datagrams (SPEC-50).
+/// Writes `Ok` on `send`. A phone that cannot capture audio sends its 4-byte codec id instead
+/// (so the PC still reports that there is no sound); otherwise `[DGRAM_CODEC_ID][session_id]`
+/// follows and the stream stays open until the sound ends, finished cleanly or reset.
+async fn serve_phone_sound_datagrams<F: AsyncRead + Unpin>(
+    mut send: quinn::SendStream,
+    mut body: F,
+    conn: &quinn::Connection,
+    cancel: &Cancel,
+) -> TransferState {
+    let failed = || TransferState::Failed {
+        why: TransferAnswer::Failed,
+    };
+    let _ = send.set_priority(0);
+    if write_frame(&mut send, &TransferAnswer::Ok).await.is_err() {
+        return failed();
+    }
+    let codec = match read_audio_start(&mut body).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            let _ = send.finish();
+            return TransferState::Saved;
+        }
+        Err(_) => {
+            let _ = send.reset(quinn::VarInt::from_u32(0));
+            return failed();
+        }
+    };
+    if codec != RAW_CODEC_ID {
+        if send.write_all(&codec.to_be_bytes()).await.is_err() {
+            return failed();
+        }
+        let _ = send.finish();
+        return TransferState::Saved;
+    }
+    let session_id = next_dgram_session();
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(&DGRAM_CODEC_ID.to_be_bytes());
+    head[4..].copy_from_slice(&session_id.to_be_bytes());
+    if send.write_all(&head).await.is_err() {
+        return failed();
+    }
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let mut framer = PcmFramer::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = send.reset(quinn::VarInt::from_u32(1));
+                return TransferState::Cancelled;
+            }
+            _ = &mut stopped => return TransferState::Cancelled,
+            packet = read_audio_packet(&mut body) => match packet {
+                Ok(Some((pts, config, payload))) => {
+                    if config {
+                        continue;
+                    }
+                    for (seq, pcm) in framer.push(pts, &payload) {
+                        if let Some(bytes) = encode_phone_sound_datagram(session_id, seq, &pcm) {
+                            // A full queue drops this frame instead of blocking the capture.
+                            let _ = conn.send_datagram(bytes.into());
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = send.reset(quinn::VarInt::from_u32(0));
+                    return failed();
+                }
+            }
+        }
+    }
+    let _ = send.finish();
+    TransferState::Saved
+}
+
 /// How long a PC may take to send the head of a stream it opened.
 const HEAD_WAIT: Duration = Duration::from_secs(10);
 /// How long a request of a PC waits for the app before it is let go.
@@ -1257,6 +1374,7 @@ impl Dialer {
         while let Ok((send, recv)) = session.conn.accept_bi().await {
             tokio::spawn(Arc::clone(&self).take_pc_stream(
                 pc_id.clone(),
+                session.conn.clone(),
                 session.slots.clone(),
                 send,
                 recv,
@@ -1267,6 +1385,7 @@ impl Dialer {
     async fn take_pc_stream(
         self: Arc<Self>,
         pc_id: String,
+        conn: quinn::Connection,
         slots: Slots,
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
@@ -1326,16 +1445,18 @@ impl Dialer {
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         self.transfers.requests.lock().unwrap().insert(request, tx);
-        self.serve_request(pc_id, request, head, (send, recv), permit, rx)
+        self.serve_request(pc_id, request, head, (send, recv), conn, permit, rx)
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn serve_request(
         &self,
         pc_id: String,
         request: u64,
         head: FromPc,
         (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
+        conn: quinn::Connection,
         _permit: OwnedSemaphorePermit,
         mut replies: mpsc::UnboundedReceiver<Reply>,
     ) {
@@ -1354,6 +1475,7 @@ impl Dialer {
                 | FromPc::Flex { .. }
         );
         let sound = matches!(head, FromPc::PcSound { .. });
+        let phone_sound = matches!(&head, FromPc::PhoneSound { .. });
         // The streams that may take input: the phone's screen through the helper, and a Flex.
         let mirror = matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
@@ -1420,14 +1542,25 @@ impl Dialer {
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
-                let serving = transfer::serve_with_priority(
-                    send,
-                    &answer,
-                    Some(file),
-                    |_| {},
-                    &cancel,
-                    priority,
-                );
+                let datagrams = phone_sound
+                    && conn
+                        .max_datagram_size()
+                        .is_some_and(|m| m >= PHONE_SOUND_DATAGRAM_BYTES);
+                let serving = async {
+                    if datagrams {
+                        serve_phone_sound_datagrams(send, file, &conn, &cancel).await
+                    } else {
+                        transfer::serve_with_priority(
+                            send,
+                            &answer,
+                            Some(file),
+                            |_| {},
+                            &cancel,
+                            priority,
+                        )
+                        .await
+                    }
+                };
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::List { version, items }) => {
@@ -2238,6 +2371,39 @@ mod tests {
         (pc, endpoint)
     }
 
+    /// A PC endpoint whose transport parameters advertise no QUIC datagrams.
+    fn pc_endpoint_without_datagrams(rt: &tokio::runtime::Runtime) -> (Identity, quinn::Endpoint) {
+        let pc = Identity::generate().unwrap();
+        let _guard = rt.enter();
+        let mut cfg = crate::tls::server_config(&pc).unwrap();
+        let mut t = quinn::TransportConfig::default();
+        t.datagram_receive_buffer_size(None);
+        cfg.transport_config(Arc::new(t));
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let endpoint = quinn::Endpoint::server(cfg, any).unwrap();
+        (pc, endpoint)
+    }
+
+    /// A read end for the phone's pipe and its write end; the body becomes a `tokio::fs::File`.
+    fn pipe_file() -> (tokio::fs::File, impl std::io::Write) {
+        let (read, write) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = std::fs::File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = std::fs::File::from(std::os::windows::io::OwnedHandle::from(read));
+        (tokio::fs::File::from_std(read), write)
+    }
+
+    /// One server audio packet: flags (pts_us = 0) + size + PCM.
+    fn raw_audio_body(pcm: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&crate::audio::RAW_CODEC_ID.to_be_bytes());
+        raw.extend_from_slice(&0u64.to_be_bytes());
+        raw.extend_from_slice(&(pcm.len() as u32).to_be_bytes());
+        raw.extend_from_slice(pcm);
+        raw
+    }
+
     fn target_of(id: &str, pc: &Identity, endpoint: &quinn::Endpoint) -> PcTarget {
         PcTarget {
             pc_id: id.into(),
@@ -2463,6 +2629,130 @@ mod tests {
         );
         assert_eq!(stream_priority(&FromPc::PhoneMic { retry: false }), 0);
         assert_eq!(stream_priority(&FromPc::PhoneSoundEnd {}), -1);
+    }
+
+    #[test]
+    fn phone_sound_uses_datagrams_when_the_pc_negotiates_them() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_pc_send, mut pc_recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                },
+            )
+            .await
+            .unwrap();
+            (send, recv)
+        });
+        let (request, head) = pc_request(&asked);
+        assert_eq!(
+            head,
+            FromPc::PhoneSound {
+                mirror: false,
+                retry: false
+            }
+        );
+        let pcm: Vec<u8> = (0..crate::audio::AUDIO_PACKET_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let raw = raw_audio_body(&pcm);
+        let (body, mut writer) = pipe_file();
+        writer.write_all(&raw).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        link.answer_file_from(request, Some(body), None, "audio/pcm".into());
+
+        let answer = rt.block_on(transfer::read_answer(&mut pc_recv));
+        assert_eq!(answer, Some(TransferAnswer::Ok));
+        let (codec, session_id) = rt.block_on(async {
+            let mut head = [0u8; 8];
+            timeout(Duration::from_secs(3), pc_recv.read_exact(&mut head))
+                .await
+                .expect("header in time")
+                .unwrap();
+            (
+                u32::from_be_bytes(head[..4].try_into().unwrap()),
+                u32::from_be_bytes(head[4..].try_into().unwrap()),
+            )
+        });
+        assert_eq!(codec, DGRAM_CODEC_ID);
+        assert_ne!(session_id, 0);
+
+        let datagram = rt.block_on(async {
+            timeout(Duration::from_secs(3), conn.read_datagram())
+                .await
+                .expect("datagram in time")
+                .unwrap()
+        });
+        let (got_session, seq, got_pcm) =
+            crate::audio::decode_phone_sound_datagram(&datagram).unwrap();
+        assert_eq!((got_session, seq), (session_id, 0));
+        assert_eq!(got_pcm, pcm);
+
+        // The stream stays open as the lifecycle channel and ends cleanly with the sound.
+        let mut eof = [0u8; 1];
+        let end =
+            rt.block_on(async { timeout(Duration::from_secs(3), pc_recv.read(&mut eof)).await });
+        assert!(matches!(end, Ok(Ok(None))), "clean stream end");
+        link.shutdown();
+    }
+
+    #[test]
+    fn phone_sound_falls_back_to_the_stream_when_datagrams_are_disabled() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint_without_datagrams(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_pc_send, mut pc_recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                },
+            )
+            .await
+            .unwrap();
+            (send, recv)
+        });
+        let (request, _head) = pc_request(&asked);
+        let pcm: Vec<u8> = (0..crate::audio::AUDIO_PACKET_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let raw = raw_audio_body(&pcm);
+        let (body, mut writer) = pipe_file();
+        writer.write_all(&raw).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        link.answer_file_from(request, Some(body), None, "audio/pcm".into());
+
+        let answer = rt.block_on(transfer::read_answer(&mut pc_recv));
+        assert_eq!(
+            answer,
+            Some(TransferAnswer::Bytes {
+                size: None,
+                mime: "audio/pcm".into()
+            })
+        );
+        let got = rt.block_on(async {
+            timeout(Duration::from_secs(3), pc_recv.read_to_end(4096))
+                .await
+                .expect("bytes in time")
+                .unwrap()
+        });
+        assert_eq!(got, raw);
+        link.shutdown();
     }
 
     /// Asks with `head`, answers with a pipe that stays open and `mime`, sends one input on the

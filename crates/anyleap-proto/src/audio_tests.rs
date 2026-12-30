@@ -741,6 +741,100 @@ async fn sound_stream_plays_and_slow_receiver_drops_oldest() {
     assert_eq!(chunk[0], 21);
 }
 
+#[test]
+fn phone_sound_datagram_round_trips_and_rejects_bad_frames() {
+    assert_eq!(PHONE_SOUND_DATAGRAM_BYTES, 969);
+    let pcm: Vec<u8> = (0..AUDIO_PACKET_BYTES).map(|i| (i % 251) as u8).collect();
+    let bytes = encode_phone_sound_datagram(0x1234_5678, 42, &pcm).unwrap();
+    assert_eq!(bytes.len(), PHONE_SOUND_DATAGRAM_BYTES);
+    assert_eq!(bytes[0], PHONE_SOUND_DATAGRAM_KIND);
+    assert_eq!(&bytes[1..5], &0x1234_5678u32.to_be_bytes());
+    assert_eq!(&bytes[5..9], &42u32.to_be_bytes());
+    let (session_id, seq, got) = decode_phone_sound_datagram(&bytes).unwrap();
+    assert_eq!((session_id, seq), (0x1234_5678, 42));
+    assert_eq!(got, pcm);
+
+    // Wrong length, wrong kind and short frames are not sound datagrams.
+    assert!(decode_phone_sound_datagram(&bytes[..bytes.len() - 1]).is_none());
+    let mut wrong_kind = bytes.clone();
+    wrong_kind[0] = PING_DATAGRAM_KIND;
+    assert!(decode_phone_sound_datagram(&wrong_kind).is_none());
+    assert!(decode_phone_sound_datagram(&[]).is_none());
+    assert!(encode_phone_sound_datagram(1, 1, &[0u8; AUDIO_PACKET_BYTES - 1]).is_none());
+    assert!(encode_phone_sound_datagram(1, 1, &[0u8; AUDIO_PACKET_BYTES + 1]).is_none());
+}
+
+#[test]
+fn pcm_framer_cuts_raw_packets_into_frames_and_keeps_the_remainder() {
+    let mut framer = PcmFramer::new();
+    let packet: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+    let mut all = Vec::new();
+    for n in 0..4u64 {
+        all.extend(framer.push(n * 43_000, &packet));
+    }
+    assert_eq!(all.len(), 17);
+    assert_eq!(framer.remainder().len(), 64);
+    assert_eq!(
+        all.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        (0..17).collect::<Vec<_>>()
+    );
+    assert!(all.iter().all(|(_, f)| f.len() == AUDIO_PACKET_BYTES));
+    let next = framer.push(4 * 43_000, &packet);
+    assert_eq!(next.len(), 4);
+    assert_eq!(next[0].0, 17);
+    assert_eq!(framer.remainder().len(), 320);
+}
+
+#[test]
+fn pcm_framer_drops_the_partial_frame_on_a_pts_gap() {
+    let mut framer = PcmFramer::new();
+    framer.push(0, &[1u8; 4096]);
+    let seq_before = framer.seq();
+    let after = framer.push(1_000_000, &[2u8; 4096]);
+    assert_eq!(after.len(), 4);
+    assert_eq!(framer.remainder().len(), 256);
+    assert!(after[0].0 > seq_before);
+    assert!(after.iter().all(|(_, f)| f.iter().all(|b| *b == 2)));
+}
+
+#[tokio::test]
+async fn ping_pong_datagrams_measure_fresh_rtt() {
+    let p = pair().await;
+    let pings = PingWaiter::new();
+    // Nothing answers yet: the measurement gives up after its timeout.
+    assert_eq!(
+        pings.measure(&p.client, Duration::from_millis(100)).await,
+        None
+    );
+    let server = p.server.clone();
+    let echo = tokio::spawn(async move {
+        while let Ok(bytes) = server.read_datagram().await {
+            if let Some((PING_DATAGRAM_KIND, seq)) = decode_ping_datagram(&bytes) {
+                let _ = server.send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+            }
+        }
+    });
+    let measured = timeout(
+        Duration::from_secs(3),
+        pings.measure(&p.client, RTT_PING_TIMEOUT),
+    )
+    .await
+    .expect("pong in time");
+    assert!(measured.is_some(), "a fresh RTT in ms");
+
+    assert_eq!(
+        decode_ping_datagram(&encode_ping_datagram(9)),
+        Some((PING_DATAGRAM_KIND, 9))
+    );
+    assert_eq!(
+        decode_ping_datagram(&encode_pong_datagram(9)),
+        Some((PONG_DATAGRAM_KIND, 9))
+    );
+    assert_eq!(decode_ping_datagram(&[0x50, 0, 0]), None);
+    assert_eq!(decode_ping_datagram(&[0x52, 0, 0, 0, 1]), None);
+    echo.abort();
+}
+
 #[tokio::test]
 async fn phone_stop_closes_stream_cleanly_while_silent() {
     let p = pair().await;

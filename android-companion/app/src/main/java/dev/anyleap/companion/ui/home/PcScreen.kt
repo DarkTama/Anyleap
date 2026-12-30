@@ -89,6 +89,13 @@ fun PcScreen(
     LaunchedEffect(Unit) { money.retryOpen() }
     val noSources = config?.let { cfg -> cfg.apps.all { it.sources.isEmpty() } } == true
     val presence = signals.presence[pc.pcId]
+    val helperState: HelperState? = if (BuildConfig.HELPER) {
+        val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
+        helper
+    } else {
+        null
+    }
+    val helperReady = helperState == HelperState.Ready
 
     Scaffold(
         topBar = {
@@ -111,7 +118,7 @@ fun PcScreen(
                     online = states[pc.pcId] is LinkState.Online,
                     rttMs = signals.rttMs[pc.pcId],
                     presence = presence,
-                    debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence),
+                    debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence, helperReady = helperReady),
                     onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
                 )
             }
@@ -136,10 +143,9 @@ fun PcScreen(
                 PlaySoundSwitch(pc.name, pc.mayPlaySound) { on -> scope.launch { link.setMayPlaySound(pc.pcId, on) } }
                 MicSwitch(pc.name, pc.mayUseMic) { on -> scope.launch { link.setMayUseMic(pc.pcId, on) } }
                 if (BuildConfig.HELPER) {
-                    val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
                     ControlSwitch(pc.name, pc.mayControl) { on -> scope.launch { link.setMayControl(pc.pcId, on) } }
                     HearSoundSwitch(pc.name, pc.mayHearSound) { on -> scope.launch { link.setMayHearSound(pc.pcId, on) } }
-                    if (pc.mayControl && helper != HelperState.Ready) {
+                    if (pc.mayControl && !helperReady) {
                         Text(
                             "The phone helper is not running, so this PC cannot control the phone now.",
                             color = rgb(InkGold.WARNING),

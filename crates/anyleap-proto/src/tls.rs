@@ -159,7 +159,11 @@ pub fn transport_config() -> Arc<quinn::TransportConfig> {
     t.receive_window(RECEIVE_WINDOW_BYTES.into());
     t.stream_receive_window(STREAM_RECEIVE_WINDOW_BYTES.into());
     t.send_window(SEND_WINDOW_BYTES);
-    t.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+    // BBR keeps Wi-Fi router queues short where Cubic fills them to seconds of bufferbloat.
+    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // QUIC datagrams carry live audio frames and RTT pings ahead of stream head-of-line blocking.
+    t.datagram_receive_buffer_size(Some(64 * 1024));
+    t.datagram_send_buffer_size(64 * 1024);
     Arc::new(t)
 }
 

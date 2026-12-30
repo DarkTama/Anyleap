@@ -5,7 +5,9 @@ use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use super::streams::{accept_streams, StreamHook};
 use anyleap_proto::audio::{
+    decode_phone_sound_datagram, decode_ping_datagram, encode_pong_datagram, PingWaiter,
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PC_SOUND_PROTO, PHONE_MIC_PROTO,
+    PING_DATAGRAM_KIND, PONG_DATAGRAM_KIND, RTT_PING_TIMEOUT,
 };
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
@@ -27,7 +29,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,6 +192,102 @@ pub struct PhoneSoundStream {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
     pub permit: OwnedSemaphorePermit,
+    /// Sound datagrams of the same connection.
+    pub dgrams: SoundDatagramHub,
+}
+
+/// Routes the phone's QUIC datagrams for one connected phone: RTT Ping/Pong and Phone Sound
+/// frames (SPEC-50). Datagrams never wait behind a stream and never block the reader loop.
+#[derive(Clone)]
+pub struct SoundDatagramHub {
+    inner: Arc<SoundDatagramInner>,
+}
+
+struct SoundDatagramInner {
+    conn: quinn::Connection,
+    /// Active Phone Sound datagram sessions, keyed by their random session id.
+    sound: Mutex<HashMap<u32, mpsc::Sender<(u32, Vec<u8>)>>>,
+    pings: Arc<PingWaiter>,
+}
+
+impl SoundDatagramHub {
+    pub fn new(conn: quinn::Connection) -> Self {
+        Self {
+            inner: Arc::new(SoundDatagramInner {
+                conn,
+                sound: Mutex::default(),
+                pings: Arc::new(PingWaiter::new()),
+            }),
+        }
+    }
+
+    /// Spawns the connection's datagram reader: echoes Ping, resolves Pong waiters and routes
+    /// Phone Sound frames to the matching subscriber.
+    pub fn spawn_reader(&self) {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            while let Ok(bytes) = inner.conn.read_datagram().await {
+                match decode_ping_datagram(&bytes) {
+                    Some((PING_DATAGRAM_KIND, seq)) => {
+                        let _ = inner
+                            .conn
+                            .send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+                    }
+                    Some((PONG_DATAGRAM_KIND, seq)) => inner.pings.resolve_pong(seq),
+                    _ => {
+                        let Some((session_id, seq, pcm)) = decode_phone_sound_datagram(&bytes)
+                        else {
+                            continue;
+                        };
+                        let sender = inner.sound.lock().unwrap().get(&session_id).cloned();
+                        if let Some(tx) = sender {
+                            // Full queue drops the frame; the jitter buffer conceals it.
+                            let _ = tx.try_send((seq, pcm));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Subscribes to sound datagrams of `session_id`. Dropping the guard unsubscribes.
+    pub fn subscribe(
+        &self,
+        session_id: u32,
+    ) -> (SoundDatagramGuard, mpsc::Receiver<(u32, Vec<u8>)>) {
+        let (tx, rx) = mpsc::channel(64);
+        self.inner.sound.lock().unwrap().insert(session_id, tx);
+        (
+            SoundDatagramGuard {
+                hub: self.clone(),
+                session_id,
+            },
+            rx,
+        )
+    }
+
+    /// Fresh instant RTT measured with a Ping/Pong datagram pair; `None` when datagrams are
+    /// unavailable or no Pong arrives in time.
+    pub async fn measure_rtt(&self, wait: Duration) -> Option<u32> {
+        self.inner.pings.measure(&self.inner.conn, wait).await
+    }
+}
+
+/// Removes a sound datagram subscription when its stream ends.
+pub struct SoundDatagramGuard {
+    hub: SoundDatagramHub,
+    session_id: u32,
+}
+
+impl Drop for SoundDatagramGuard {
+    fn drop(&mut self) {
+        self.hub
+            .inner
+            .sound
+            .lock()
+            .unwrap()
+            .remove(&self.session_id);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +385,8 @@ struct Peer {
     slots: Slots,
     /// `None` until told: a phone below 14, or one without the helper in its build.
     control: Option<PhoneControl>,
+    /// Datagram routes (Phone Sound and RTT) of this connection.
+    dgrams: SoundDatagramHub,
 }
 
 pub struct LinkServer {
@@ -502,6 +602,7 @@ impl LinkServer {
         if !self.control(device_id).is_some_and(|c| c.sound) {
             return Err(PhoneSoundRefusal::TooOld);
         }
+        let dgrams = self.dgrams(device_id).ok_or(PhoneSoundRefusal::Offline)?;
         let head = FromPc::PhoneSound { mirror, retry };
         self.speaks(device_id, MIRROR_PROTO)
             .map_err(|_| PhoneSoundRefusal::Offline)?;
@@ -522,7 +623,12 @@ impl LinkServer {
             return Err(PhoneSoundRefusal::NobodyAnswered);
         };
         match answer {
-            Some(TransferAnswer::Bytes { .. }) => Ok(PhoneSoundStream { send, recv, permit }),
+            Some(TransferAnswer::Bytes { .. }) | Some(TransferAnswer::Ok) => Ok(PhoneSoundStream {
+                send,
+                recv,
+                permit,
+                dgrams,
+            }),
             Some(TransferAnswer::NotAllowed) => Err(PhoneSoundRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(PhoneSoundRefusal::Busy),
             Some(TransferAnswer::Gone) => Err(PhoneSoundRefusal::NoHelper),
@@ -789,6 +895,15 @@ impl LinkServer {
         }
     }
 
+    /// Datagram routes of a connected phone's session.
+    fn dgrams(&self, device_id: &str) -> Option<SoundDatagramHub> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.dgrams.clone())
+    }
+
     /// What a connected phone last said of being controlled by this PC.
     pub(crate) fn control(&self, device_id: &str) -> Option<PhoneControl> {
         self.connected.lock().unwrap().get(device_id)?.control
@@ -863,7 +978,13 @@ impl LinkServer {
         }
     }
 
-    fn sample_rtt(self: Arc<Self>, conn: quinn::Connection, device_id: String, name: String) {
+    fn sample_rtt(
+        self: Arc<Self>,
+        conn: quinn::Connection,
+        dgrams: SoundDatagramHub,
+        device_id: String,
+        name: String,
+    ) {
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(RTT_INTERVAL);
             loop {
@@ -871,7 +992,12 @@ impl LinkServer {
                     _ = conn.closed() => return,
                     _ = ticks.tick() => {}
                 }
-                let rtt_ms = conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                // A fresh Ping/Pong measurement recovers as soon as the route is clean, where
+                // QUIC's smoothed RTT decays only slowly from an old bufferbloated sample.
+                let rtt_ms = match dgrams.measure_rtt(RTT_PING_TIMEOUT).await {
+                    Some(ms) => ms,
+                    None => conn.rtt().as_millis().min(u32::MAX.into()) as u32,
+                };
                 let _ = self.events.send(ServerEvent::Rtt(LinkStatus {
                     device_id: device_id.clone(),
                     name: name.clone(),
@@ -1056,6 +1182,7 @@ impl LinkServer {
 
         let send = Arc::new(tokio::sync::Mutex::new(send));
         let slots = Slots::new();
+        let dgrams = SoundDatagramHub::new(conn.clone());
         let mut writer = send.lock().await;
         // Registered before `Welcome`, so a welcomed phone is always listed.
         {
@@ -1068,6 +1195,7 @@ impl LinkServer {
                 send: send.clone(),
                 slots: slots.clone(),
                 control: None,
+                dgrams: dgrams.clone(),
             };
             if let Some(older) = connected.insert(device_id.clone(), peer) {
                 older.conn.close(0u32.into(), b"replaced");
@@ -1088,7 +1216,8 @@ impl LinkServer {
         let welcomed = write_frame(&mut *writer, &welcome).await.is_ok();
         drop(writer);
         if welcomed {
-            Arc::clone(&self).sample_rtt(conn.clone(), device_id.clone(), name);
+            dgrams.spawn_reader();
+            Arc::clone(&self).sample_rtt(conn.clone(), dgrams, device_id.clone(), name);
             let hook = self.streams.lock().unwrap().clone();
             accept_streams(hook, device_id.clone(), proto, conn.clone(), slots);
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {

@@ -4,13 +4,13 @@
 use crate::framing::write_frame;
 use crate::transfer::TransferAnswer;
 use quinn::{RecvStream, SendStream, VarInt};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
 /// First protocol version supporting PC sound on the phone (SPEC-48).
@@ -28,6 +28,29 @@ pub const AUDIO_FRAMES_PER_PACKET: usize = 240;
 pub const AUDIO_PACKET_BYTES: usize = 960;
 /// Maximum frames queued on the PC before dropping oldest frames (40 * 5 ms = 200 ms).
 pub const SOUND_BACKLOG_MAX_FRAMES: usize = 40;
+
+/// The server's `raw` codec id (`\0raw`), sent on the stream after the phone sound answer.
+pub const RAW_CODEC_ID: u32 = 0x0072_6177;
+/// Codec id announcing phone sound frames as QUIC datagrams, followed by `session_id: u32 BE`
+/// on the stream (SPEC-50).
+pub const DGRAM_CODEC_ID: u32 = 0x4447_524D;
+/// Phone sound datagram kind: `[0x53][session_id: u32 BE][seq: u32 BE][pcm]`.
+pub const PHONE_SOUND_DATAGRAM_KIND: u8 = 0x53;
+/// `kind` (1) + `session_id` (4) + `seq` (4).
+pub const PHONE_SOUND_DATAGRAM_HEADER: usize = 9;
+/// One 5 ms PCM frame as a datagram: `9 + 960 = 969` bytes, below QUIC's 1200-byte minimum MTU.
+pub const PHONE_SOUND_DATAGRAM_BYTES: usize = PHONE_SOUND_DATAGRAM_HEADER + AUDIO_PACKET_BYTES;
+/// RTT Ping datagram: `[0x50][seq: u32 BE]`.
+pub const PING_DATAGRAM_KIND: u8 = 0x50;
+/// RTT Pong datagram: `[0x51][seq: u32 BE]`.
+pub const PONG_DATAGRAM_KIND: u8 = 0x51;
+pub const PING_DATAGRAM_BYTES: usize = 5;
+/// How long a Ping datagram waits for its Pong before the caller falls back to QUIC's estimate.
+pub const RTT_PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// A PTS step larger than this is a pause: the partial frame is dropped and `seq` moves on.
+const PTS_GAP_US: u64 = 100_000;
+/// The longest audio packet accepted from the server (its reads are 4096 bytes).
+const MAX_AUDIO_PACKET: usize = 64 * 1024;
 
 const FRAME_MS: u32 = AUDIO_FRAME_MS as u32;
 pub const TARGET_MIN_MS: u32 = 40;
@@ -431,6 +454,213 @@ pub async fn read_sound_frame<R: AsyncRead + Unpin>(
     let mut pcm = vec![0u8; len];
     r.read_exact(&mut pcm).await?;
     Ok(Some((seq, pcm)))
+}
+
+/// Encodes one 5 ms PCM frame as `[0x53][session_id: u32 BE][seq: u32 BE][pcm]`.
+pub fn encode_phone_sound_datagram(session_id: u32, seq: u32, pcm: &[u8]) -> Option<Vec<u8>> {
+    if pcm.len() != AUDIO_PACKET_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(PHONE_SOUND_DATAGRAM_BYTES);
+    out.push(PHONE_SOUND_DATAGRAM_KIND);
+    out.extend_from_slice(&session_id.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(pcm);
+    Some(out)
+}
+
+/// Decodes a phone sound datagram into `(session_id, seq, pcm)`; `None` for any other bytes.
+pub fn decode_phone_sound_datagram(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() != PHONE_SOUND_DATAGRAM_BYTES || bytes[0] != PHONE_SOUND_DATAGRAM_KIND {
+        return None;
+    }
+    let session_id = u32::from_be_bytes(bytes[1..5].try_into().ok()?);
+    let seq = u32::from_be_bytes(bytes[5..9].try_into().ok()?);
+    Some((
+        session_id,
+        seq,
+        bytes[PHONE_SOUND_DATAGRAM_HEADER..].to_vec(),
+    ))
+}
+
+/// Encodes a 5-byte RTT Ping datagram: `[0x50][seq: u32 BE]`.
+pub fn encode_ping_datagram(seq: u32) -> [u8; PING_DATAGRAM_BYTES] {
+    let mut out = [0u8; PING_DATAGRAM_BYTES];
+    out[0] = PING_DATAGRAM_KIND;
+    out[1..].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Encodes a 5-byte RTT Pong datagram: `[0x51][seq: u32 BE]`.
+pub fn encode_pong_datagram(seq: u32) -> [u8; PING_DATAGRAM_BYTES] {
+    let mut out = encode_ping_datagram(seq);
+    out[0] = PONG_DATAGRAM_KIND;
+    out
+}
+
+/// Decodes a Ping or Pong datagram as `(kind, seq)`; `None` for any other datagram.
+pub fn decode_ping_datagram(bytes: &[u8]) -> Option<(u8, u32)> {
+    if bytes.len() != PING_DATAGRAM_BYTES
+        || (bytes[0] != PING_DATAGRAM_KIND && bytes[0] != PONG_DATAGRAM_KIND)
+    {
+        return None;
+    }
+    let seq = u32::from_be_bytes(bytes[1..].try_into().ok()?);
+    Some((bytes[0], seq))
+}
+
+/// Pending Ping datagram waiters of one connection, resolved when the matching Pong arrives.
+#[derive(Default)]
+pub struct PingWaiter {
+    next: AtomicU32,
+    pending: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+}
+
+impl PingWaiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_seq(&self) -> u32 {
+        loop {
+            let seq = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if seq != 0 {
+                return seq;
+            }
+        }
+    }
+
+    /// Completes the waiter of `seq`, if that Ping is still waiting.
+    pub fn resolve_pong(&self, seq: u32) {
+        if let Some(tx) = self.pending.lock().unwrap().remove(&seq) {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Sends a Ping datagram on `conn` and waits up to `wait` for its Pong: round-trip in ms.
+    /// `None` when datagrams are unavailable, the send fails or no Pong comes in time.
+    pub async fn measure(&self, conn: &quinn::Connection, wait: Duration) -> Option<u32> {
+        if conn.max_datagram_size().is_none() {
+            return None;
+        }
+        let seq = self.next_seq();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(seq, tx);
+        let started = Instant::now();
+        if conn
+            .send_datagram(Vec::from(encode_ping_datagram(seq)).into())
+            .is_err()
+        {
+            self.pending.lock().unwrap().remove(&seq);
+            return None;
+        }
+        match timeout(wait, rx).await {
+            Ok(Ok(())) => Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32),
+            _ => {
+                self.pending.lock().unwrap().remove(&seq);
+                None
+            }
+        }
+    }
+}
+
+/// Cuts the server's raw PCM bytes into the 5 ms (960-byte) frames of `JitterBuffer`.
+/// The partial frame is kept across packets (4096 is not a multiple of 960), and dropped
+/// only on a PTS gap or stream end. `seq` stands for time in 5 ms steps.
+pub struct PcmFramer {
+    rem: Vec<u8>,
+    seq: u32,
+    last_pts_us: Option<u64>,
+}
+
+impl Default for PcmFramer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcmFramer {
+    pub fn new() -> Self {
+        Self {
+            rem: Vec::with_capacity(AUDIO_PACKET_BYTES),
+            seq: 0,
+            last_pts_us: None,
+        }
+    }
+
+    pub fn push(&mut self, pts_us: u64, pcm: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        if let Some(last) = self.last_pts_us {
+            if pts_us > last && pts_us - last > PTS_GAP_US {
+                // A pause: do not stitch the partial frame across it.
+                self.rem.clear();
+                self.seq = self.seq.wrapping_add(((pts_us - last) / 5000) as u32);
+            }
+        }
+        self.last_pts_us = Some(pts_us);
+        self.rem.extend_from_slice(pcm);
+        let mut out = Vec::new();
+        while self.rem.len() >= AUDIO_PACKET_BYTES {
+            let rest = self.rem.split_off(AUDIO_PACKET_BYTES);
+            let frame = std::mem::replace(&mut self.rem, rest);
+            out.push((self.seq, frame));
+            self.seq = self.seq.wrapping_add(1);
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.rem.clear();
+        self.seq = 0;
+        self.last_pts_us = None;
+    }
+
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// Bytes of the partial frame held for the next packet.
+    pub fn remainder(&self) -> &[u8] {
+        &self.rem
+    }
+}
+
+/// Reads the 4-byte codec id at the start of the server's audio stream.
+pub async fn read_audio_start<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<u32>> {
+    let mut head = [0u8; 4];
+    let mut got = 0;
+    while got < head.len() {
+        match r.read(&mut head[got..]).await? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    Ok(Some(u32::from_be_bytes(head)))
+}
+
+/// One server audio packet; `None` at a clean end between packets.
+pub async fn read_audio_packet<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<Option<(u64, bool, Vec<u8>)>> {
+    let mut head = [0u8; 12];
+    let mut got = 0;
+    while got < head.len() {
+        match r.read(&mut head[got..]).await? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    let flags = u64::from_be_bytes(head[..8].try_into().unwrap());
+    let size = u32::from_be_bytes(head[8..].try_into().unwrap()) as usize;
+    if flags & (1 << 63) != 0 || size > MAX_AUDIO_PACKET {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "audio packet"));
+    }
+    let config = flags & (1 << 62) != 0;
+    let pts_us = flags & !((1 << 62) | (1 << 61));
+    let mut payload = vec![0u8; size];
+    r.read_exact(&mut payload).await?;
+    Ok(Some((pts_us, config, payload)))
 }
 
 /// Bounded queue keeping at most `max_frames` (default 200 ms = 40 frames) awaiting send on the PC.

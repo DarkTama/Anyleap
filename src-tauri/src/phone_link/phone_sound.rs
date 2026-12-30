@@ -2,24 +2,28 @@
 //!
 //! The phone's helper starts its mirror server with `audio=true, audio_codec=raw`; the server's
 //! audio bytes (`[codec id u32 BE]` then `[pts_flags u64 BE][size u32 BE][PCM]` packets, 48 kHz
-//! stereo 16-bit LE) reach this PC unchanged. `PcmFramer` cuts them into the 5 ms frames of the
-//! shared `JitterBuffer`, and the output thread plays them on the default render device.
+//! stereo 16-bit LE) reach this PC unchanged. With QUIC datagrams negotiated, the phone frames
+//! each 5 ms packet as `[0x53][session_id][seq][PCM]` and keeps the stream only as the
+//! lifecycle channel; otherwise the raw stream is read as before. `PcmFramer` cuts the raw
+//! bytes into the 5 ms frames of the shared `JitterBuffer`, and the output thread plays them on
+//! the default render device.
 //! Logs hold states, counts and result codes only: never sound content.
 
 use super::linking::SERIAL_PREFIX;
-use super::server::{LinkServer, PhoneSoundRefusal, PhoneSoundStream, RETRY_SECS};
-use anyleap_proto::audio::{JitterBuffer, AUDIO_PACKET_BYTES, PHONE_TARGET_MIN_MS, TARGET_MIN_MS};
+use super::server::{
+    LinkServer, PhoneSoundRefusal, PhoneSoundStream, SoundDatagramHub, RETRY_SECS,
+};
+pub use anyleap_proto::audio::{read_audio_packet, read_audio_start, PcmFramer, RAW_CODEC_ID};
+use anyleap_proto::audio::{JitterBuffer, DGRAM_CODEC_ID, PHONE_TARGET_MIN_MS, TARGET_MIN_MS};
 use anyleap_proto::video::MIRROR_PROTO;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout, Instant};
 
@@ -27,12 +31,6 @@ pub const PHONE_SOUND_STATE_EVENT: &str = "phone-sound-state";
 /// No retry starts or waits past 55 s after the drop (the phone keeps its session for 60 s).
 const GIVE_UP: Duration = Duration::from_secs(55);
 const AWAKE_NOTE: Duration = Duration::from_secs(5);
-/// The server's `raw` codec id (`0x00 'r' 'a' 'w'`).
-pub const RAW_CODEC_ID: u32 = 0x0072_6177;
-/// A PTS step larger than this is a pause: the partial frame is dropped and `seq` moves on.
-const PTS_GAP_US: u64 = 100_000;
-/// The longest audio packet accepted from the server (its reads are 4096 bytes).
-const MAX_AUDIO_PACKET: usize = 64 * 1024;
 
 const STOPPED_ON_PHONE: &str = "Stopped on the phone.";
 const NO_SOUND: &str = "No sound on this phone. The picture still comes.";
@@ -129,10 +127,12 @@ pub fn check_phone_sound_conflict(
     Ok(())
 }
 
-/// What the server's 4-byte stream header said.
+/// What the server's stream header said.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AudioStart {
     Raw,
+    /// Frames follow as QUIC datagrams for the session id after the codec id.
+    Datagram,
     /// Codec id 0 or 1: the phone cannot capture audio (Android 10 or lower, or refused).
     Disabled,
     /// A codec this PC did not ask for.
@@ -142,103 +142,10 @@ pub enum AudioStart {
 pub fn audio_start(codec_id: u32) -> AudioStart {
     match codec_id {
         RAW_CODEC_ID => AudioStart::Raw,
+        DGRAM_CODEC_ID => AudioStart::Datagram,
         0 | 1 => AudioStart::Disabled,
         _ => AudioStart::Unsupported,
     }
-}
-
-/// Cuts the server's raw PCM bytes into the 5 ms (960-byte) frames of `JitterBuffer`.
-/// The partial frame is kept across packets (4096 is not a multiple of 960), and dropped
-/// only on a PTS gap or stream end. `seq` stands for time in 5 ms steps.
-pub struct PcmFramer {
-    rem: Vec<u8>,
-    seq: u32,
-    last_pts_us: Option<u64>,
-}
-
-impl Default for PcmFramer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PcmFramer {
-    pub fn new() -> Self {
-        Self {
-            rem: Vec::with_capacity(AUDIO_PACKET_BYTES),
-            seq: 0,
-            last_pts_us: None,
-        }
-    }
-
-    pub fn push(&mut self, pts_us: u64, pcm: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        if let Some(last) = self.last_pts_us {
-            if pts_us > last && pts_us - last > PTS_GAP_US {
-                // A pause: do not stitch the partial frame across it.
-                self.rem.clear();
-                self.seq = self.seq.wrapping_add(((pts_us - last) / 5000) as u32);
-            }
-        }
-        self.last_pts_us = Some(pts_us);
-        self.rem.extend_from_slice(pcm);
-        let mut out = Vec::new();
-        while self.rem.len() >= AUDIO_PACKET_BYTES {
-            let rest = self.rem.split_off(AUDIO_PACKET_BYTES);
-            let frame = std::mem::replace(&mut self.rem, rest);
-            out.push((self.seq, frame));
-            self.seq = self.seq.wrapping_add(1);
-        }
-        out
-    }
-
-    pub fn reset(&mut self) {
-        self.rem.clear();
-        self.seq = 0;
-        self.last_pts_us = None;
-    }
-
-    pub fn seq(&self) -> u32 {
-        self.seq
-    }
-}
-
-/// Reads the 4-byte codec id at the start of the server's audio stream.
-pub async fn read_audio_start<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<u32>> {
-    let mut head = [0u8; 4];
-    let mut got = 0;
-    while got < head.len() {
-        match r.read(&mut head[got..]).await? {
-            0 if got == 0 => return Ok(None),
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => got += n,
-        }
-    }
-    Ok(Some(u32::from_be_bytes(head)))
-}
-
-/// One server audio packet; `None` at a clean end between packets.
-pub async fn read_audio_packet<R: AsyncRead + Unpin>(
-    r: &mut R,
-) -> io::Result<Option<(u64, bool, Vec<u8>)>> {
-    let mut head = [0u8; 12];
-    let mut got = 0;
-    while got < head.len() {
-        match r.read(&mut head[got..]).await? {
-            0 if got == 0 => return Ok(None),
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => got += n,
-        }
-    }
-    let flags = u64::from_be_bytes(head[..8].try_into().unwrap());
-    let size = u32::from_be_bytes(head[8..].try_into().unwrap()) as usize;
-    if flags & (1 << 63) != 0 || size > MAX_AUDIO_PACKET {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "audio packet"));
-    }
-    let config = flags & (1 << 62) != 0;
-    let pts_us = flags & !((1 << 62) | (1 << 61));
-    let mut payload = vec![0u8; size];
-    r.read_exact(&mut payload).await?;
-    Ok(Some((pts_us, config, payload)))
 }
 
 fn play_audio_into(
@@ -289,15 +196,17 @@ async fn play_stream(
         send: _send,
         mut recv,
         permit,
+        dgrams,
     } = stream;
     let _permit = permit;
-    let raw = match read_audio_start(&mut recv).await {
+    let start = match read_audio_start(&mut recv).await {
         Ok(Some(id)) => audio_start(id),
         Ok(None) => return Played::Clean,
         Err(_) => return Played::Lost { frames: false },
     };
-    match raw {
+    match start {
         AudioStart::Raw => {}
+        AudioStart::Datagram => return play_datagrams(recv, dgrams, jitter, stop).await,
         AudioStart::Disabled | AudioStart::Unsupported => return Played::NoSound,
     }
     let mut framer = PcmFramer::new();
@@ -324,6 +233,48 @@ async fn play_stream(
             }
             Ok(None) => return Played::Clean,
             Err(_) => return Played::Lost { frames },
+        }
+    }
+}
+
+/// Plays frames arriving as QUIC datagrams for one session id, until the phone finishes the
+/// stream cleanly, `stop` is set or the link breaks.
+async fn play_datagrams(
+    mut recv: quinn::RecvStream,
+    dgrams: SoundDatagramHub,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    stop: &AtomicBool,
+) -> Played {
+    let mut sid = [0u8; 4];
+    if recv.read_exact(&mut sid).await.is_err() {
+        return Played::Lost { frames: false };
+    }
+    let session_id = u32::from_be_bytes(sid);
+    let (_guard, mut rx) = dgrams.subscribe(session_id);
+    let mut frames = false;
+    let mut eof = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Played::Stopped;
+        }
+        tokio::select! {
+            biased;
+            received = rx.recv() => match received {
+                Some((seq, pcm)) => {
+                    frames = true;
+                    let now = std::time::Instant::now();
+                    if let Ok(mut jb) = jitter.lock() {
+                        jb.push(seq, pcm, now);
+                    }
+                }
+                None => return Played::Lost { frames },
+            },
+            end = recv.read(&mut eof) => match end {
+                Ok(None) | Ok(Some(0)) => return Played::Clean,
+                Ok(Some(_)) => {}
+                Err(_) => return Played::Lost { frames },
+            },
+            _ = sleep(Duration::from_millis(20)) => {}
         }
     }
 }
@@ -836,6 +787,7 @@ pub fn on_app_exit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyleap_proto::audio::AUDIO_PACKET_BYTES;
 
     #[test]
     fn raw_packets_of_4096_bytes_become_960_byte_frames_with_a_kept_remainder() {
@@ -848,7 +800,7 @@ mod tests {
         }
         // 4 * 4096 = 16384 = 17 * 960 + 64
         assert_eq!(all_frames.len(), 17);
-        assert_eq!(framer.rem.len(), 64);
+        assert_eq!(framer.remainder().len(), 64);
         assert!(all_frames
             .iter()
             .all(|(_, f)| f.len() == AUDIO_PACKET_BYTES));
@@ -860,7 +812,7 @@ mod tests {
         for (_, f) in &all_frames {
             got.extend_from_slice(f);
         }
-        got.extend_from_slice(&framer.rem);
+        got.extend_from_slice(framer.remainder());
         let mut expected = Vec::new();
         for _ in 0..4 {
             expected.extend_from_slice(&packet);
@@ -870,7 +822,7 @@ mod tests {
         let next = framer.push(4 * 43_000, &packet);
         assert_eq!(next.len(), 4);
         assert_eq!(next[0].0, 17);
-        assert_eq!(framer.rem.len(), 320);
+        assert_eq!(framer.remainder().len(), 320);
     }
 
     #[test]
@@ -881,7 +833,7 @@ mod tests {
         let after_gap = framer.push(1_000_000, &[2u8; 4096]);
         // Partial frame dropped, no stitching across the gap.
         assert_eq!(after_gap.len(), 4);
-        assert_eq!(framer.rem.len(), 256);
+        assert_eq!(framer.remainder().len(), 256);
         assert!(after_gap[0].0 > seq_before, "seq moved on by the gap");
         assert!(after_gap.iter().all(|(_, f)| f.iter().all(|b| *b == 2)));
     }
@@ -912,6 +864,7 @@ mod tests {
     #[test]
     fn stream_start_codec_ids_are_named() {
         assert_eq!(audio_start(RAW_CODEC_ID), AudioStart::Raw);
+        assert_eq!(audio_start(DGRAM_CODEC_ID), AudioStart::Datagram);
         assert_eq!(audio_start(0), AudioStart::Disabled);
         assert_eq!(audio_start(1), AudioStart::Disabled);
         assert_eq!(audio_start(0x6f70_7573), AudioStart::Unsupported);
