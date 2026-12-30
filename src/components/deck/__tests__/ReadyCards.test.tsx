@@ -7,6 +7,8 @@ import type { FlexSupport } from "@/types/phone";
 
 const mockFlex = vi.fn<(serial: string) => Promise<FlexSupport | null>>();
 let flexHome: ((e: { payload: { sessionId: string; state: string } }) => void) | null = null;
+type LevelEvent = { deviceId: string; kind: "mic" | "sound"; level: number };
+const levelListeners = vi.hoisted(() => [] as Array<(e: LevelEvent) => void>);
 
 vi.mock("@/services/phoneHubService", () => ({
   phoneFlexSupport: (serial: string) => mockFlex(serial),
@@ -18,10 +20,22 @@ vi.mock("@/lib/tauri", () => ({
     flexHome = cb;
     return () => {};
   }),
+  onPhoneAudioLevel: vi.fn(async (cb: (e: LevelEvent) => void) => {
+    levelListeners.push(cb);
+    return () => {};
+  }),
 }));
+const mockPhoneSound = {
+  active: false,
+  state: "idle",
+  why: null as string | null,
+  busy: false,
+  toggle: vi.fn(),
+};
+
 vi.mock("@/components/phone/useAudioOnly", () => ({
   useAudioOnly: () => ({ playing: false, busy: false, toggle: vi.fn() }),
-  usePhoneSound: () => ({ active: false, state: "idle", why: null, busy: false, toggle: vi.fn() }),
+  usePhoneSound: () => mockPhoneSound,
 }));
 const mockPcSound = {
   active: false,
@@ -426,5 +440,117 @@ describe("ReadyCards PC sound output device (SPEC-49)", () => {
     await showPcSound();
     expect(box.querySelector('select[aria-label="PC sound output mode"]')).toBeNull();
     expect(box.textContent).toContain("The Windows output device could not be reached.");
+  });
+});
+
+describe("ReadyCards audio level meters", () => {
+  let root: Root;
+  let box: HTMLDivElement;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    levelListeners.length = 0;
+    mockMic.active = false;
+    mockMic.state = "idle";
+    mockMic.why = null;
+    mockMic.busy = false;
+    mockMic.outputs = [];
+    mockMic.selectedOutput = "";
+    mockPhoneSound.active = false;
+    mockPhoneSound.state = "idle";
+    mockPhoneSound.why = null;
+    mockPhoneSound.busy = false;
+    box = document.createElement("div");
+    document.body.appendChild(box);
+    root = createRoot(box);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    box.remove();
+  });
+
+  const show = async (ready: { id: string; state: string }[]) => {
+    await act(async () => {
+      root.render(
+        <ReadyCards
+          offers={{ adb: false, ready, missing: null } as never}
+          running={[]}
+          adbSerial={null}
+          companionId="abc"
+          openPanel={null}
+          busy={false}
+          onStart={vi.fn()}
+          onStop={vi.fn()}
+          onPanel={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+  };
+  const emitLevel = (e: LevelEvent) => {
+    act(() => {
+      for (const listener of [...levelListeners]) listener(e);
+    });
+  };
+  const meter = () => box.querySelector<HTMLElement>('[role="meter"]');
+  const bars = () => Array.from(box.querySelectorAll<HTMLDivElement>("[data-level]"));
+
+  it("shows the microphone meter only while live and updates from live events", async () => {
+    mockMic.active = true;
+    mockMic.state = "asking";
+    await show([{ id: "mic", state: "start" }]);
+    expect(meter()).toBeNull();
+
+    mockMic.state = "live";
+    await show([{ id: "mic", state: "start" }]);
+    expect(meter()).not.toBeNull();
+    expect(bars()).toHaveLength(20);
+
+    emitLevel({ deviceId: "abc", kind: "mic", level: 42 });
+    expect(bars()[19].dataset.level).toBe("42");
+    expect(box.textContent).toContain("Signal");
+
+    emitLevel({ deviceId: "other", kind: "mic", level: 99 });
+    emitLevel({ deviceId: "abc", kind: "sound", level: 99 });
+    expect(bars()[19].dataset.level).toBe("42");
+
+    emitLevel({ deviceId: "abc", kind: "mic", level: 93 });
+    expect(bars()[19].dataset.level).toBe("93");
+    expect(bars()[19].className).toContain("bg-status-danger");
+    expect(box.textContent).toContain("Clipping");
+
+    mockMic.active = false;
+    mockMic.state = "ended";
+    await show([{ id: "mic", state: "start" }]);
+    expect(meter()).toBeNull();
+
+    mockMic.active = true;
+    mockMic.state = "live";
+    await show([{ id: "mic", state: "start" }]);
+    expect(bars()[19].dataset.level).toBe("0");
+    expect(box.textContent).toContain("Quiet");
+  });
+
+  it("shows the Audio only meter whenever Phone Sound is live", async () => {
+    mockPhoneSound.active = true;
+    mockPhoneSound.state = "asking";
+    await show([{ id: "audio", state: "start" }]);
+    expect(meter()).toBeNull();
+
+    mockPhoneSound.state = "live";
+    await show([{ id: "audio", state: "start" }]);
+    expect(meter()).not.toBeNull();
+
+    emitLevel({ deviceId: "abc", kind: "sound", level: 67 });
+    expect(bars()[19].dataset.level).toBe("67");
+    expect(bars()[19].className).toContain("bg-gold-400");
+    emitLevel({ deviceId: "abc", kind: "mic", level: 95 });
+    emitLevel({ deviceId: "zzz", kind: "sound", level: 95 });
+    expect(bars()[19].dataset.level).toBe("67");
+
+    mockPhoneSound.active = false;
+    mockPhoneSound.state = "ended";
+    await show([{ id: "audio", state: "start" }]);
+    expect(meter()).toBeNull();
   });
 });

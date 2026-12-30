@@ -151,11 +151,12 @@ pub fn audio_start(codec_id: u32) -> AudioStart {
 fn play_audio_into(
     jitter: Arc<Mutex<JitterBuffer>>,
     on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 ) -> OutputGuard {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
     let thread = std::thread::spawn(move || {
-        crate::kvm::audio::run_phone_sound_playback(stop_c, jitter, on_open);
+        crate::kvm::audio::run_phone_sound_playback(stop_c, jitter, on_open, on_level);
     });
     OutputGuard {
         stop,
@@ -535,7 +536,12 @@ async fn run(
         let mut noted = SystemTime::now();
         let min_ms = mirror_audio_buffer_ms(&app);
         let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(min_ms)));
-        let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}));
+        let app_level = app.clone();
+        let id_level = device_id.clone();
+        let on_level: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |level| {
+            super::phone_mic::emit_phone_audio_level(&app_level, &id_level, "sound", level);
+        });
+        let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}), Some(on_level));
         let no_stop = AtomicBool::new(false);
         let playing = play_stream(stream, Arc::clone(&jitter), &no_stop);
         tokio::pin!(playing);
@@ -661,7 +667,7 @@ pub(crate) fn spawn_mirror(
                         return;
                     }
                     let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(min_ms)));
-                    let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}));
+                    let _output = play_audio_into(Arc::clone(&jitter), Arc::new(|_| {}), None);
                     let _ = play_stream(stream, jitter, &stop).await;
                     if stop.load(Ordering::Acquire) {
                         return;

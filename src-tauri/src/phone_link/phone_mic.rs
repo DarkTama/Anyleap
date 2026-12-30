@@ -20,6 +20,27 @@ use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 pub const PHONE_MIC_STATE_EVENT: &str = "phone-mic-state";
+pub const PHONE_AUDIO_LEVEL_EVENT: &str = "phone-audio-level";
+
+/// Live playback level (`0..=100`) for the phone microphone or Audio only card.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneAudioLevel {
+    pub device_id: String,
+    /// `"mic"` | `"sound"`
+    pub kind: String,
+    pub level: u8,
+}
+
+pub fn emit_phone_audio_level(app: &AppHandle, device_id: &str, kind: &str, level: u8) {
+    let payload = PhoneAudioLevel {
+        device_id: device_id.to_string(),
+        kind: kind.to_string(),
+        level: level.min(100),
+    };
+    let _ = app.emit(PHONE_AUDIO_LEVEL_EVENT, payload);
+}
+
 /// No retry starts or waits past 55 s after the drop (the phone keeps its session for 60 s).
 const GIVE_UP: Duration = Duration::from_secs(55);
 const AWAKE_NOTE: Duration = Duration::from_secs(5);
@@ -146,11 +167,12 @@ fn play_audio_into(
     jitter: Arc<Mutex<JitterBuffer>>,
     output: Option<String>,
     on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 ) -> OutputGuard {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
     let thread = std::thread::spawn(move || {
-        crate::kvm::audio::run_mic_playback(stop_c, jitter, output, on_open);
+        crate::kvm::audio::run_mic_playback(stop_c, jitter, output, on_open, on_level);
     });
     OutputGuard {
         stop,
@@ -479,7 +501,17 @@ async fn run(
         let jitter = Arc::new(Mutex::new(JitterBuffer::with_min_target_ms(
             PHONE_TARGET_MIN_MS,
         )));
-        let _output = play_audio_into(Arc::clone(&jitter), output.clone(), Arc::new(|_| {}));
+        let app_level = app.clone();
+        let id_level = device_id.clone();
+        let on_level: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |level| {
+            emit_phone_audio_level(&app_level, &id_level, "mic", level);
+        });
+        let _output = play_audio_into(
+            Arc::clone(&jitter),
+            output.clone(),
+            Arc::new(|_| {}),
+            Some(on_level),
+        );
         let no_stop = AtomicBool::new(false);
         let playing = play_stream(stream, Arc::clone(&jitter), &no_stop);
         tokio::pin!(playing);
@@ -749,6 +781,21 @@ mod tests {
         assert!(!json.contains("pcm") && !json.contains("960") && !json.contains("raw"));
         assert!(json.contains(r#""deviceId":"abc""#));
         assert!(json.contains(r#""output":"speakers""#));
+    }
+
+    #[test]
+    fn audio_level_payload_is_camel_case_and_holds_no_audio_content() {
+        let payload = PhoneAudioLevel {
+            device_id: "abc".into(),
+            kind: "sound".into(),
+            level: 100,
+        };
+        assert_eq!(PHONE_AUDIO_LEVEL_EVENT, "phone-audio-level");
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains(r#""deviceId":"abc""#));
+        assert!(json.contains(r#""kind":"sound""#));
+        assert!(json.contains(r#""level":100"#));
+        assert!(!json.contains("pcm"));
     }
 
     #[test]

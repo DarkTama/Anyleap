@@ -641,6 +641,41 @@ pub fn compute_pcm16_peak(pcm: &[u8]) -> f32 {
     (max_abs as f32 / 32768.0).clamp(0.0, 1.0)
 }
 
+/// Perceptual level of 16-bit signed little-endian PCM in `0..=100`: silence is `0`,
+/// near full-scale (`>= -1 dBFS`) is `100`. Bends RMS and peak over a 60 dB range so
+/// quiet speech is visible without hard steps at the top.
+pub fn pcm16_level_percent(pcm: &[u8]) -> u8 {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut max_abs = 0i32;
+    let mut sum_sq = 0.0f64;
+    for chunk in samples {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+        let abs = sample.abs();
+        if abs > max_abs {
+            max_abs = abs;
+        }
+        let s = sample as f64;
+        sum_sq += s * s;
+    }
+    let peak = max_abs as f64 / 32768.0;
+    if peak >= 0.891_251 {
+        return 100;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() / 32768.0;
+    let amp = rms * 0.7 + peak * 0.3;
+    if amp <= 0.000_001 {
+        return 0;
+    }
+    let db = 20.0 * amp.log10();
+    if db <= -60.0 {
+        return 0;
+    }
+    (((db + 60.0) / 59.0) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
 /// Opens the playback stream, with speed control where the device has it.
 /// `open` makes and initializes a new client; `true` asks for rate adjustment.
 pub fn open_with_rate<C, S>(
@@ -1180,12 +1215,16 @@ pub fn run_phone_sound_playback(
     stop: Arc<AtomicBool>,
     jitter: Arc<Mutex<JitterBuffer>>,
     on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 ) {
     #[cfg(windows)]
-    wasapi::run_jitter_playback(stop, jitter, on_open);
+    wasapi::run_jitter_playback(stop, jitter, on_open, on_level);
     #[cfg(not(windows))]
     {
         let _ = (stop, jitter);
+        if let Some(on_level) = on_level {
+            on_level(0);
+        }
         on_open(false);
     }
 }
@@ -1219,12 +1258,16 @@ pub fn run_mic_playback(
     jitter: Arc<Mutex<JitterBuffer>>,
     target: Option<String>,
     on_open: Arc<dyn Fn(bool) + Send + Sync>,
+    on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
 ) {
     #[cfg(windows)]
-    wasapi::run_jitter_playback_on(stop, jitter, target, on_open);
+    wasapi::run_jitter_playback_on(stop, jitter, target, on_open, on_level);
     #[cfg(not(windows))]
     {
         let _ = (stop, jitter, target);
+        if let Some(on_level) = on_level {
+            on_level(0);
+        }
         on_open(false);
     }
 }
@@ -1372,6 +1415,7 @@ mod wasapi {
     const AUDCLNT_BUFFERFLAGS_SILENT_FLAG: u32 = 0x2;
     const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
     const STATE_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+    const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 
     struct ComGuard(bool);
     impl ComGuard {
@@ -2852,8 +2896,9 @@ mod wasapi {
         stop: Arc<AtomicBool>,
         jitter_buf: Arc<Mutex<JitterBuffer>>,
         on_open: Arc<dyn Fn(bool) + Send + Sync>,
+        on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     ) {
-        run_jitter_playback_on(stop, jitter_buf, None, on_open);
+        run_jitter_playback_on(stop, jitter_buf, None, on_open, on_level);
     }
 
     /// As `run_jitter_playback`, on the default output when `target` is `None`, else on the
@@ -2863,6 +2908,7 @@ mod wasapi {
         jitter_buf: Arc<Mutex<JitterBuffer>>,
         target: Option<String>,
         on_open: Arc<dyn Fn(bool) + Send + Sync>,
+        on_level: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     ) {
         unsafe {
             let _com = ComGuard::init();
@@ -2870,6 +2916,9 @@ mod wasapi {
             let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
+                if let Some(on_level) = &on_level {
+                    on_level(0);
+                }
                 on_open(false);
                 return;
             };
@@ -2954,10 +3003,19 @@ mod wasapi {
                 }
                 let mut pending_pcm: VecDeque<u8> = VecDeque::with_capacity(AUDIO_PACKET_BYTES * 4);
                 let mut last_device_check = Instant::now();
+                let mut level_peak: u8 = 0;
+                let mut last_level_emit = Instant::now();
                 while !stop.load(Ordering::Acquire) {
                     let wait = WaitForSingleObject(ev_guard.0, 20);
                     if stop.load(Ordering::Acquire) {
                         break;
+                    }
+                    if let Some(on_level) = &on_level {
+                        if last_level_emit.elapsed() >= LEVEL_EMIT_INTERVAL {
+                            last_level_emit = Instant::now();
+                            on_level(level_peak);
+                            level_peak = 0;
+                        }
                     }
                     if last_device_check.elapsed() >= DEVICE_POLL_INTERVAL {
                         last_device_check = Instant::now();
@@ -2995,6 +3053,10 @@ mod wasapi {
                         } else {
                             vec![0u8; AUDIO_PACKET_BYTES]
                         };
+                        let level = pcm16_level_percent(&frame);
+                        if level > level_peak {
+                            level_peak = level;
+                        }
                         pending_pcm.extend(frame);
                     }
                     if rate
@@ -3025,6 +3087,9 @@ mod wasapi {
                     }
                 }
                 let _ = audio_client.Stop();
+            }
+            if let Some(on_level) = &on_level {
+                on_level(0);
             }
             if told_open {
                 on_open(false);
@@ -3243,6 +3308,51 @@ mod tests {
 
         apply_volume_pcm16(&mut buf, 0);
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    fn pcm16_from(samples: impl IntoIterator<Item = i16>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn pcm16_level_is_zero_for_silence_and_empty_or_odd_input() {
+        assert_eq!(pcm16_level_percent(&[]), 0);
+        assert_eq!(pcm16_level_percent(&[0x7f]), 0);
+        assert_eq!(pcm16_level_percent(&[0u8; 960]), 0);
+    }
+
+    #[test]
+    fn pcm16_level_is_mid_range_for_a_half_scale_tone() {
+        let tone: Vec<i16> = (0..480)
+            .map(|i| {
+                let x = (i as f32 / 480.0) * 4.0 * std::f32::consts::PI;
+                (x.sin() * 16_384.0) as i16
+            })
+            .collect();
+        let level = pcm16_level_percent(&pcm16_from(tone.clone()));
+        assert!((60..=95).contains(&level), "level={level}");
+        let quiet: Vec<i16> = tone.iter().map(|s| s / 16).collect();
+        let quiet_level = pcm16_level_percent(&pcm16_from(quiet));
+        assert!(
+            quiet_level > 0 && quiet_level < level,
+            "quiet={quiet_level}"
+        );
+    }
+
+    #[test]
+    fn pcm16_level_clips_at_near_full_scale() {
+        let full = pcm16_from([32_767i16, -32_768, 32_767, -32_768]);
+        assert_eq!(pcm16_level_percent(&full), 100);
+        let near = pcm16_from([30_000i16, -30_000]);
+        assert_eq!(pcm16_level_percent(&near), 100);
+        // Odd byte count ignores the trailing partial sample.
+        let mut odd = full.clone();
+        odd.push(0x55);
+        assert_eq!(pcm16_level_percent(&odd), 100);
     }
 
     #[test]

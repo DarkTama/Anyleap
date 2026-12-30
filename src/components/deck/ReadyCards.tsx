@@ -5,10 +5,12 @@ import { useAudioOnly, usePhoneSound } from "@/components/phone/useAudioOnly";
 import { useFlexSupport } from "@/components/phone/useFlexSupport";
 import { usePcSound } from "@/components/phone/usePcSound";
 import { usePhoneMic } from "@/components/phone/usePhoneMic";
+import { usePhoneAudioLevel } from "@/components/phone/usePhoneAudioLevel";
 import { soundAndroidNote, type CardId, type Offer, type PhoneOffers, type RunningSession } from "@/lib/deviceOffers";
 import { flexLinkOpen, getSarStatus, screenOpen } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { RUNNING_LABEL } from "./PhoneHeader";
+import { AudioLevelMeter } from "./AudioLevelMeter";
 import { BUTTON, CARD, HEADING, NOTE, PRIMARY, STOP } from "./ui";
 
 const CARDS: Record<CardId, { title: string; text: string; icon: typeof Monitor }> = {
@@ -71,6 +73,9 @@ export function ReadyCards(props: ReadyCardsProps) {
   const flex = useFlexSupport(props.adbSerial);
   const pcSound = usePcSound(companionId, setError, sarReady ? "virtual" : "all_pc");
   const mic = usePhoneMic(companionId ?? "", setError);
+  const micLevels = usePhoneAudioLevel(companionId ?? "", "mic", mic.state === "live");
+  const soundLive = !offers.adb && linkedAudio.state === "live";
+  const soundLevels = usePhoneAudioLevel(companionId ?? "", "sound", soundLive);
   const audioNote = !offers.adb ? soundAndroidNote(props.androidVersion) : null;
 
   const openWindow = (open: (deviceId: string) => Promise<void>) => {
@@ -272,6 +277,7 @@ export function ReadyCards(props: ReadyCardsProps) {
               {id === "audio" && !offers.adb && linkedAudio.why && linkedAudio.state === "ended" && (
                 <p className="text-[11px] font-medium text-status-warning">{linkedAudio.why}</p>
               )}
+              {id === "audio" && soundLive && <AudioLevelMeter levels={soundLevels} />}
               {id === "mic" && state !== "update" && (
                 <>
                   <label className="flex items-center gap-2 text-[11px] text-text-muted">
@@ -293,6 +299,7 @@ export function ReadyCards(props: ReadyCardsProps) {
                     </select>
                   </label>
                   <p className={NOTE}>{mic.active ? "Stop to change the output." : MIC_OUTPUT_NOTE}</p>
+                  {mic.state === "live" && <AudioLevelMeter levels={micLevels} />}
                   {mic.state === "asking" && <p className={NOTE}>Waiting for Allow on the phone.</p>}
                   {mic.state === "lost" && <p className={NOTE}>Connection lost. Reconnecting...</p>}
                   {mic.state === "ended" && mic.why && (

@@ -778,5 +778,15 @@ export const phoneMicOutputs = () => invoke<RenderOutput[]>("phone_mic_outputs")
 export const onPhoneMicState = (cb: (state: PhoneMicState) => void) =>
   listen<PhoneMicState>("phone-mic-state", (e) => cb(e.payload));
 
+/** Live playback level (`0..=100`) for the phone microphone or Audio only card. */
+export interface PhoneAudioLevel {
+  deviceId: string;
+  kind: "mic" | "sound";
+  level: number;
+}
+
+export const onPhoneAudioLevel = (cb: (level: PhoneAudioLevel) => void) =>
+  listen<PhoneAudioLevel>("phone-audio-level", (e) => cb(e.payload));
+
 export const onPcSoundState = (cb: (s: PcSoundState) => void) =>
   listen<PcSoundState>("pc-sound-state", (e) => cb(e.payload));
