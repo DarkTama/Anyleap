@@ -540,9 +540,7 @@ impl PingWaiter {
     /// Sends a Ping datagram on `conn` and waits up to `wait` for its Pong: round-trip in ms.
     /// `None` when datagrams are unavailable, the send fails or no Pong comes in time.
     pub async fn measure(&self, conn: &quinn::Connection, wait: Duration) -> Option<u32> {
-        if conn.max_datagram_size().is_none() {
-            return None;
-        }
+        conn.max_datagram_size()?;
         let seq = self.next_seq();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(seq, tx);

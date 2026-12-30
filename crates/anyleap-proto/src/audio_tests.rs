@@ -800,7 +800,7 @@ fn pcm_framer_drops_the_partial_frame_on_a_pts_gap() {
 #[tokio::test]
 async fn ping_pong_datagrams_measure_fresh_rtt() {
     let p = pair().await;
-    let pings = PingWaiter::new();
+    let pings = Arc::new(PingWaiter::new());
     // Nothing answers yet: the measurement gives up after its timeout.
     assert_eq!(
         pings.measure(&p.client, Duration::from_millis(100)).await,
@@ -811,6 +811,15 @@ async fn ping_pong_datagrams_measure_fresh_rtt() {
         while let Ok(bytes) = server.read_datagram().await {
             if let Some((PING_DATAGRAM_KIND, seq)) = decode_ping_datagram(&bytes) {
                 let _ = server.send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+            }
+        }
+    });
+    let client = p.client.clone();
+    let pings_r = Arc::clone(&pings);
+    let reader = tokio::spawn(async move {
+        while let Ok(bytes) = client.read_datagram().await {
+            if let Some((PONG_DATAGRAM_KIND, seq)) = decode_ping_datagram(&bytes) {
+                pings_r.resolve_pong(seq);
             }
         }
     });
@@ -833,6 +842,7 @@ async fn ping_pong_datagrams_measure_fresh_rtt() {
     assert_eq!(decode_ping_datagram(&[0x50, 0, 0]), None);
     assert_eq!(decode_ping_datagram(&[0x52, 0, 0, 0, 1]), None);
     echo.abort();
+    reader.abort();
 }
 
 #[tokio::test]
