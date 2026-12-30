@@ -203,10 +203,12 @@ pub struct SoundDatagramHub {
     inner: Arc<SoundDatagramInner>,
 }
 
+type SoundDatagramMap = HashMap<u32, mpsc::Sender<(u32, Vec<u8>)>>;
+
 struct SoundDatagramInner {
     conn: quinn::Connection,
     /// Active Phone Sound datagram sessions, keyed by their random session id.
-    sound: Mutex<HashMap<u32, mpsc::Sender<(u32, Vec<u8>)>>>,
+    sound: Mutex<SoundDatagramMap>,
     pings: Arc<PingWaiter>,
 }
 
