@@ -237,6 +237,7 @@ impl ScreenDiag {
 /// Passes the packets on until the stream ends. However long nothing comes: a phone with
 /// its screen off sends nothing, and only the end of the stream or the link is a loss.
 /// `given` hears the `pts` of each picture.
+#[cfg(test)]
 pub(crate) async fn play<R: AsyncRead + Unpin>(
     recv: R,
     sink: &Sink,
