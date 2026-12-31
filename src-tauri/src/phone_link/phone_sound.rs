@@ -193,6 +193,74 @@ async fn play_stream(
     jitter: Arc<Mutex<JitterBuffer>>,
     stop: &AtomicBool,
 ) -> Played {
+    let result = play_stream_inner(stream, jitter, stop).await;
+    crate::kvm::debug_log::note(|| format!("PHONE_SOUND_END result={result:?}"));
+    result
+}
+
+/// Counts, gaps and milliseconds only: never PCM content.
+struct SoundDiag {
+    mode: &'static str,
+    window_at: std::time::Instant,
+    rx_frames: u64,
+    max_gap_ms: u64,
+    last_rx: Option<std::time::Instant>,
+}
+
+impl SoundDiag {
+    fn new(mode: &'static str) -> Self {
+        Self {
+            mode,
+            window_at: std::time::Instant::now(),
+            rx_frames: 0,
+            max_gap_ms: 0,
+            last_rx: None,
+        }
+    }
+
+    fn frames(&mut self, now: std::time::Instant, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(prev) = self.last_rx {
+            let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
+            self.max_gap_ms = self.max_gap_ms.max(gap_ms);
+        }
+        self.last_rx = Some(now);
+        self.rx_frames += count;
+    }
+
+    fn maybe_log(&mut self, jitter: &Arc<Mutex<JitterBuffer>>) {
+        if !crate::kvm::debug_log::is_enabled() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(self.window_at) < Duration::from_secs(1) {
+            return;
+        }
+        let stats = jitter
+            .lock()
+            .map(|mut jb| jb.take_stats())
+            .unwrap_or_default();
+        let (rx, gap) = (self.rx_frames, self.max_gap_ms);
+        self.rx_frames = 0;
+        self.max_gap_ms = 0;
+        self.window_at = now;
+        let mode = self.mode;
+        crate::kvm::debug_log::note(|| {
+            format!(
+                "PHONE_SOUND_STATS mode={mode} rx_frames={rx} max_rx_gap_ms={gap} target_ms={} gaps={} gap_ms={} lost={} late={} skipped={}",
+                stats.target_ms, stats.gaps, stats.gap_ms, stats.lost, stats.late, stats.skipped
+            )
+        });
+    }
+}
+
+async fn play_stream_inner(
+    stream: PhoneSoundStream,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    stop: &AtomicBool,
+) -> Played {
     let PhoneSoundStream {
         send: _send,
         mut recv,
@@ -206,10 +274,16 @@ async fn play_stream(
         Err(_) => return Played::Lost { frames: false },
     };
     match start {
-        AudioStart::Raw => {}
-        AudioStart::Datagram => return play_datagrams(recv, dgrams, jitter, stop).await,
+        AudioStart::Raw => {
+            crate::kvm::debug_log::note(|| "PHONE_SOUND_START mode=raw".to_string());
+        }
+        AudioStart::Datagram => {
+            crate::kvm::debug_log::note(|| "PHONE_SOUND_START mode=datagram".to_string());
+            return play_datagrams(recv, dgrams, jitter, stop).await;
+        }
         AudioStart::Disabled | AudioStart::Unsupported => return Played::NoSound,
     }
+    let mut diag = SoundDiag::new("raw");
     let mut framer = PcmFramer::new();
     let mut frames = false;
     loop {
@@ -219,18 +293,22 @@ async fn play_stream(
         match read_audio_packet(&mut recv).await {
             Ok(Some((pts, config, payload))) => {
                 if config {
+                    diag.maybe_log(&jitter);
                     continue;
                 }
                 let cut = framer.push(pts, &payload);
                 if !cut.is_empty() {
                     frames = true;
                     let now = std::time::Instant::now();
+                    let count = cut.len() as u64;
                     if let Ok(mut jb) = jitter.lock() {
                         for (seq, pcm) in cut {
                             jb.push(seq, pcm, now);
                         }
                     }
+                    diag.frames(now, count);
                 }
+                diag.maybe_log(&jitter);
             }
             Ok(None) => return Played::Clean,
             Err(_) => return Played::Lost { frames },
@@ -252,6 +330,7 @@ async fn play_datagrams(
     }
     let session_id = u32::from_be_bytes(sid);
     let (_guard, mut rx) = dgrams.subscribe(session_id);
+    let mut diag = SoundDiag::new("datagram");
     let mut frames = false;
     let mut eof = [0u8; 1];
     loop {
@@ -267,6 +346,8 @@ async fn play_datagrams(
                     if let Ok(mut jb) = jitter.lock() {
                         jb.push(seq, pcm, now);
                     }
+                    diag.frames(now, 1);
+                    diag.maybe_log(&jitter);
                 }
                 None => return Played::Lost { frames },
             },
@@ -275,7 +356,9 @@ async fn play_datagrams(
                 Ok(Some(_)) => {}
                 Err(_) => return Played::Lost { frames },
             },
-            _ = sleep(Duration::from_millis(20)) => {}
+            _ = sleep(Duration::from_millis(20)) => {
+                diag.maybe_log(&jitter);
+            }
         }
     }
 }

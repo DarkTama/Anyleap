@@ -1,6 +1,7 @@
 /** The window that shows a phone's screen (SPEC-43): the picture, its state, Stop and Ask
  * again. A phone that lets this PC control it (SPEC-45) also takes mouse, touch and keys. */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { BAR_KEYS, ScreenBar } from "@/components/screen/ScreenBar";
 import { ScreenNoticeView, useScreenNotice } from "@/components/screen/ScreenNotice";
@@ -182,6 +183,17 @@ export function ScreenWindow({
           Decoder: window.VideoDecoder,
           draw,
           taken: (pts) => void screenTaken(deviceId, pts),
+          onStats: (s) =>
+            void invoke("screen_diag_note", {
+              kind: "mirror",
+              decoded: s.decoded,
+              dropped: s.dropped,
+              maxQueue: s.maxQueue,
+              avgDecodeMs: s.avgDecodeMs,
+              maxDecodeMs: s.maxDecodeMs,
+              avgDrawMs: s.avgDrawMs,
+              maxDrawMs: s.maxDrawMs,
+            }).catch(() => {}),
         });
         decoder.current.push(Array.isArray(message) ? new Uint8Array(message).buffer : message);
         return;

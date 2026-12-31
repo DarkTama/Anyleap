@@ -486,7 +486,9 @@ pub fn set_clipboard_image(data: &[u8]) -> Result<(), String> {
         return Err("Image too large".to_string());
     }
 
-    without_echo(|| {
+    let started = super::debug_log::is_enabled().then(std::time::Instant::now);
+    let kb = data.len() as u64 / 1024;
+    let result = without_echo(|| {
         #[cfg(windows)]
         unsafe {
             use windows::Win32::Foundation::HANDLE;
@@ -515,7 +517,12 @@ pub fn set_clipboard_image(data: &[u8]) -> Result<(), String> {
         }
 
         Ok(())
-    })
+    });
+    if let Some(started) = started {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        super::debug_log::note(|| format!("KVM_CLIP_IMG dir=recv kb={kb} elapsed_ms={elapsed_ms}"));
+    }
+    result
 }
 
 pub fn get_clipboard_text() -> Option<String> {

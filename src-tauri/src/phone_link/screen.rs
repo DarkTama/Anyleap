@@ -171,14 +171,87 @@ pub(crate) enum Played {
     Lost { pictures: bool },
 }
 
+/// Counts, kilobytes and milliseconds of the screen stream received; never picture content.
+struct ScreenDiag {
+    kind: &'static str,
+    window_at: std::time::Instant,
+    last_pkt: Option<std::time::Instant>,
+    pkts: u64,
+    bytes: u64,
+    key_frames: u64,
+    max_gap_ms: u64,
+}
+
+impl ScreenDiag {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            window_at: std::time::Instant::now(),
+            last_pkt: None,
+            pkts: 0,
+            bytes: 0,
+            key_frames: 0,
+            max_gap_ms: 0,
+        }
+    }
+
+    fn packet(&mut self, now: std::time::Instant, key: bool, bytes: u64) {
+        if let Some(prev) = self.last_pkt {
+            let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
+            self.max_gap_ms = self.max_gap_ms.max(gap_ms);
+        }
+        self.last_pkt = Some(now);
+        self.pkts += 1;
+        self.bytes += bytes;
+        if key {
+            self.key_frames += 1;
+        }
+    }
+
+    fn maybe_log(&mut self) {
+        if !crate::kvm::debug_log::is_enabled() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(self.window_at) < Duration::from_secs(1) {
+            return;
+        }
+        self.window_at = now;
+        let (kind, pkts, keys, kb, gap) = (
+            self.kind,
+            self.pkts,
+            self.key_frames,
+            self.bytes / 1024,
+            self.max_gap_ms,
+        );
+        self.pkts = 0;
+        self.bytes = 0;
+        self.key_frames = 0;
+        self.max_gap_ms = 0;
+        crate::kvm::debug_log::note(|| {
+            format!("SCREEN_RX_STATS kind={kind} pkts={pkts} keys={keys} kb={kb} max_gap_ms={gap}")
+        });
+    }
+}
+
 /// Passes the packets on until the stream ends. However long nothing comes: a phone with
 /// its screen off sends nothing, and only the end of the stream or the link is a loss.
 /// `given` hears the `pts` of each picture.
 pub(crate) async fn play<R: AsyncRead + Unpin>(
-    mut recv: R,
+    recv: R,
     sink: &Sink,
     given: impl Fn(u64),
 ) -> Played {
+    play_kind(recv, sink, given, "mirror").await
+}
+
+async fn play_kind<R: AsyncRead + Unpin>(
+    mut recv: R,
+    sink: &Sink,
+    given: impl Fn(u64),
+    kind: &'static str,
+) -> Played {
+    let mut diag = ScreenDiag::new(kind);
     let mut pictures = false;
     loop {
         match read_packet(&mut recv).await {
@@ -186,6 +259,11 @@ pub(crate) async fn play<R: AsyncRead + Unpin>(
                 if !packet.config {
                     pictures = true;
                     given(packet.pts_us);
+                }
+                if crate::kvm::debug_log::is_enabled() {
+                    let now = std::time::Instant::now();
+                    diag.packet(now, packet.key, packet.payload.len() as u64);
+                    diag.maybe_log();
                 }
                 let mut out = packet.pts_flags().to_be_bytes().to_vec();
                 out.extend(packet.payload);
@@ -718,6 +796,7 @@ async fn run(
     let held = AtomicBool::new(false);
     let helper = AtomicBool::new(false);
     let audio_buffer_ms = request.audio_buffer_ms;
+    let kind = if flex.is_some() { "flex" } else { "mirror" };
     let tell_phone = {
         let open = |retry: bool| {
             let (lookup, device_id, held, request) = (&lookup, &device_id, &held, &request);
@@ -768,7 +847,7 @@ async fn run(
                 )
             });
             let given = |pts| behind.lock().unwrap().given(pts);
-            let played = play(recv, &sink, given).await;
+            let played = play_kind(recv, &sink, given, kind).await;
             sound_stop.store(true, Ordering::Release);
             // The phone closes the attached sound stream when the mirror ends.
             drop(attached);
@@ -884,6 +963,31 @@ fn key(window: &str, device_id: String) -> String {
 pub fn screen_taken(app: AppHandle, window: tauri::WebviewWindow, device_id: String, pts: u64) {
     app.state::<Screens>()
         .taken(&key(window.label(), device_id), pts);
+}
+
+/// Decoder-side numbers for the diagnostic log (milliseconds and counts only). Off unless
+/// diagnostic logging is enabled.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn screen_diag_note(
+    kind: String,
+    decoded: u32,
+    dropped: u32,
+    max_queue: u32,
+    avg_decode_ms: u32,
+    max_decode_ms: u32,
+    avg_draw_ms: u32,
+    max_draw_ms: u32,
+) {
+    if !crate::kvm::debug_log::is_enabled() {
+        return;
+    }
+    let kind = if kind == "flex" { "flex" } else { "mirror" };
+    crate::kvm::debug_log::note(|| {
+        format!(
+            "SCREEN_DEC_STATS kind={kind} decoded={decoded} dropped={dropped} max_queue={max_queue} avg_decode_ms={avg_decode_ms} max_decode_ms={max_decode_ms} avg_draw_ms={avg_draw_ms} max_draw_ms={max_draw_ms}"
+        )
+    });
 }
 
 /// Not async: two of these must not pass each other.

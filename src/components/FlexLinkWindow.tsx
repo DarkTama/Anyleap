@@ -3,6 +3,7 @@
  * load panel (SPEC-47), full screen and the resize of the display with the window. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
 import { FlexLoadMeterButton, FlexLoadPanel } from "@/components/FlexLoadPanel";
@@ -284,6 +285,17 @@ export function FlexLinkWindow({ deviceId, name }: { deviceId: string; name: str
           Decoder: window.VideoDecoder,
           draw,
           taken: (pts) => void screenTaken(deviceId, pts),
+          onStats: (s) =>
+            void invoke("screen_diag_note", {
+              kind: "flex",
+              decoded: s.decoded,
+              dropped: s.dropped,
+              maxQueue: s.maxQueue,
+              avgDecodeMs: s.avgDecodeMs,
+              maxDecodeMs: s.maxDecodeMs,
+              avgDrawMs: s.avgDrawMs,
+              maxDrawMs: s.maxDrawMs,
+            }).catch(() => {}),
         });
         decoder.current.push(Array.isArray(message) ? new Uint8Array(message).buffer : message);
         return;

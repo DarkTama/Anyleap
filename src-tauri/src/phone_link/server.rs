@@ -210,6 +210,9 @@ struct SoundDatagramInner {
     /// Active Phone Sound datagram sessions, keyed by their random session id.
     sound: Mutex<SoundDatagramMap>,
     pings: Arc<PingWaiter>,
+    /// The spawned datagram reader task, kept so it can be aborted on shutdown. A live clone of
+    /// `conn` inside a detached task would keep the endpoint's UDP socket bound.
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SoundDatagramHub {
@@ -219,6 +222,7 @@ impl SoundDatagramHub {
                 conn,
                 sound: Mutex::default(),
                 pings: Arc::new(PingWaiter::new()),
+                reader: Mutex::default(),
             }),
         }
     }
@@ -227,8 +231,16 @@ impl SoundDatagramHub {
     /// Phone Sound frames to the matching subscriber.
     pub fn spawn_reader(&self) {
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            while let Ok(bytes) = inner.conn.read_datagram().await {
+        let handle = tokio::spawn(async move {
+            loop {
+                let bytes = tokio::select! {
+                    biased;
+                    _ = inner.conn.closed() => break,
+                    res = inner.conn.read_datagram() => match res {
+                        Ok(bytes) => bytes,
+                        Err(_) => break,
+                    },
+                };
                 match decode_ping_datagram(&bytes) {
                     Some((PING_DATAGRAM_KIND, seq)) => {
                         let _ = inner
@@ -250,6 +262,16 @@ impl SoundDatagramHub {
                 }
             }
         });
+        if let Some(old) = self.inner.reader.lock().unwrap().replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Stops the datagram reader task and releases its connection handle right away.
+    pub fn shutdown(&self) {
+        if let Some(handle) = self.inner.reader.lock().unwrap().take() {
+            handle.abort();
+        }
     }
 
     /// Subscribes to sound datagrams of `session_id`. Dropping the guard unsubscribes.
@@ -271,7 +293,11 @@ impl SoundDatagramHub {
     /// Fresh instant RTT measured with a Ping/Pong datagram pair; `None` when datagrams are
     /// unavailable or no Pong arrives in time.
     pub async fn measure_rtt(&self, wait: Duration) -> Option<u32> {
-        self.inner.pings.measure(&self.inner.conn, wait).await
+        tokio::select! {
+            biased;
+            _ = self.inner.conn.closed() => None,
+            rtt = self.inner.pings.measure(&self.inner.conn, wait) => rtt,
+        }
     }
 }
 
@@ -1013,6 +1039,7 @@ impl LinkServer {
     pub fn disconnect(&self, device_id: &str) {
         let mut connected = self.connected.lock().unwrap();
         if let Some(peer) = connected.remove(device_id) {
+            peer.dgrams.shutdown();
             peer.conn.close(0u32.into(), b"disconnected");
             self.emit(device_id, peer.name, false);
         }
@@ -1033,6 +1060,7 @@ impl LinkServer {
         .await;
         let delivered = matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))));
         peer.conn.close(0u32.into(), b"unpaired");
+        peer.dgrams.shutdown();
         // Emitted last: the listener stops an idle server, which would cut the delivery.
         self.emit(device_id, peer.name, false);
         delivered
@@ -1043,7 +1071,20 @@ impl LinkServer {
     }
 
     pub fn stop(&self) {
+        // Drop every connection handle held by a peer and stop its datagram reader before
+        // closing, so the endpoint's UDP socket unbinds as soon as the last handle is gone.
+        let peers: Vec<Peer> = self
+            .connected
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for peer in &peers {
+            peer.dgrams.shutdown();
+        }
         self.endpoint.close(0u32.into(), b"shutdown");
+        drop(peers);
     }
 
     /// Resolves once every connection has drained after `stop`.
@@ -1219,7 +1260,7 @@ impl LinkServer {
         drop(writer);
         if welcomed {
             dgrams.spawn_reader();
-            Arc::clone(&self).sample_rtt(conn.clone(), dgrams, device_id.clone(), name);
+            Arc::clone(&self).sample_rtt(conn.clone(), dgrams.clone(), device_id.clone(), name);
             let hook = self.streams.lock().unwrap().clone();
             accept_streams(hook, device_id.clone(), proto, conn.clone(), slots);
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
@@ -1228,6 +1269,7 @@ impl LinkServer {
                         eprintln!("[phone-link] {device_id} unpaired itself");
                         self.store.remove(&device_id);
                         self.disconnect(&device_id);
+                        dgrams.shutdown();
                         return;
                     }
                     PhoneMsg::Overview { ov } => ServerEvent::Overview {
@@ -1324,6 +1366,7 @@ impl LinkServer {
                 let _ = self.events.send(event);
             }
         }
+        dgrams.shutdown();
         // Closing a closed connection would hide that the phone closed it, which is how
         // `unpair` knows it was read.
         if conn.close_reason().is_none() {

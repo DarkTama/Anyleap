@@ -835,6 +835,8 @@ pub async fn send_image(
     format: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
+    let started = super::debug_log::is_enabled().then(std::time::Instant::now);
+    let kb = data.len() as u64 / 1024;
     let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
     let _ = s.set_priority(super::identity::transport_tuning::BULK_STREAM_PRIORITY);
     write_frame(&mut s, &StreamHeader::ClipboardImage { format })
@@ -843,6 +845,10 @@ pub async fn send_image(
     s.write_all(&data).await.map_err(|e| e.to_string())?;
     s.finish().map_err(|e| e.to_string())?;
     let _ = s.stopped().await;
+    if let Some(started) = started {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        super::debug_log::note(|| format!("KVM_CLIP_IMG dir=send kb={kb} elapsed_ms={elapsed_ms}"));
+    }
     Ok(())
 }
 
