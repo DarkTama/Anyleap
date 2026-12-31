@@ -26,7 +26,7 @@ interface Deps {
 const CONFIG = 0x4000_0000;
 const KEY = 0x2000_0000;
 const PTS_HIGH = 0x1fff_ffff;
-const REPORT_EVERY_MS = 100;
+const REPORT_EVERY_MS = 20;
 const STATS_EVERY_MS = 2000;
 /** How many chunks the decoder may hold before a stream waits for its next key frame: at sixty
  * frames a second the wait in the decoder stays below about 130 ms. */

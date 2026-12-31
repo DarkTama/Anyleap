@@ -170,17 +170,17 @@ describe("screen decoder", () => {
     expect(taken).toEqual([1, 2]);
   });
 
-  it("reports at most every 100 ms and never loses the last one", () => {
+  it("reports at most every 20 ms and never loses the last one", () => {
     screen.push(config());
     screen.push(key(1));
     dec().take();
     for (let pts = 2; pts <= 6; pts++) {
-      vi.advanceTimersByTime(10);
+      vi.advanceTimersByTime(3);
       screen.push(delta(pts));
       dec().take();
     }
     expect(taken).toEqual([1]);
-    vi.advanceTimersByTime(60);
+    vi.advanceTimersByTime(10);
     expect(taken).toEqual([1, 6]);
   });
 
