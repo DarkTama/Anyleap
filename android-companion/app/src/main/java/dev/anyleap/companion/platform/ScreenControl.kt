@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.CONTROL_MIME
+import dev.anyleap.companion.data.DIRECT_CONTROL_MIME
+import dev.anyleap.companion.data.DIRECT_VIDEO_MIME
 import dev.anyleap.companion.data.InputGate
 import dev.anyleap.companion.data.MirrorFeed
 import dev.anyleap.companion.data.MirrorWant
@@ -22,13 +24,16 @@ import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.data.clipboardForwardAllowed
+import dev.anyleap.companion.data.directEndpoint
 import dev.anyleap.companion.data.mirrorRefusal
 import dev.anyleap.companion.data.owner
 import dev.anyleap.companion.data.pauses
 import dev.anyleap.companion.data.soundAttachAllowed
+import java.net.Socket
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import uniffi.anyleap_proto.DirectTarget
 import uniffi.anyleap_proto.ScreenInput
 import uniffi.anyleap_proto.ScreenWant
 
@@ -135,6 +140,7 @@ class ScreenControl(
         stayAwake: Boolean = false,
         showTouches: Boolean = false,
         screenOff: Boolean = false,
+        direct: DirectTarget? = null,
     ) {
         val ready = helper()?.ready == true
         val refusal = mirrorRefusal(ready, retry, state.value, pcId, projected, session.refuses(pcId))
@@ -153,6 +159,7 @@ class ScreenControl(
                     stayAwake = stayAwake,
                     showTouches = showTouches,
                     screenOff = screenOff && control,
+                    direct = direct,
                 ),
                 retry,
             )
@@ -349,29 +356,42 @@ class ScreenControl(
             soundAttached = false
             mirrorGate = gate
         }
+        val wantNow = MirrorWant(
+            want.maxSide.toInt(),
+            want.fps.toInt(),
+            want.bitRate.toInt(),
+            ask.sound,
+            stayAwake = ask.stayAwake,
+            showTouches = ask.showTouches,
+            screenOff = ask.screenOff && ask.control,
+            control = ask.control,
+        )
         val (read, write) = ParcelFileDescriptor.createPipe()
         readEnd = read
         wake.acquire()
+        val directTarget = ask.direct
+        val directOwner = pc
+        val openDirect: (() -> Socket?)? = if (directTarget != null && directOwner != null) {
+            val target = directTarget
+            val owner = directOwner
+            val attempt: () -> Socket? = {
+                val peer = runCatching { port().directPeer(owner) }.getOrNull()
+                directEndpoint(target, peer)?.let { endpoint ->
+                    source.openDirectMirror(endpoint, wantNow)
+                }
+            }
+            attempt
+        } else {
+            null
+        }
         lateinit var opening: MirrorFeed
         opening = MirrorFeed(
-            open = {
-                source.openScreen(
-                    MirrorWant(
-                        want.maxSide.toInt(),
-                        want.fps.toInt(),
-                        want.bitRate.toInt(),
-                        ask.sound,
-                        stayAwake = ask.stayAwake,
-                        showTouches = ask.showTouches,
-                        screenOff = ask.screenOff && ask.control,
-                        control = ask.control,
-                    ),
-                )
-            },
+            open = { source.openScreen(wantNow) },
             writer = PacketWriter(ParcelFileDescriptor.AutoCloseOutputStream(write), { on(SessionEvent.Broke(gen)) }),
             awake = ::keepOn,
             onOpened = { on(SessionEvent.Opened(gen)) },
             onEnd = { opened -> handler.post { mirrorEnded(opening, gen, opened) } },
+            openDirect = openDirect,
             clipboard = { text -> clipboardFromPhone(opening, gen, text) },
         )
         synchronized(lock) { feed = opening }
@@ -440,19 +460,36 @@ class ScreenControl(
                     port().answerNot(effect.request, effect.why)
                 }
                 is SessionEffect.Stream -> {
-                    val hasFeed = synchronized(lock) { feed != null }
-                    val end = if (!hasFeed) {
-                        share?.takeReadEnd()
-                    } else {
+                    val currentFeed = synchronized(lock) { feed }
+                    if (currentFeed != null && currentFeed.isDirect) {
+                        // Pictures travel over the PC's direct TLS connection (SPEC-52); the loopback
+                        // socket only carries clipboard notes and the end of the session.
+                        readEnd?.let { runCatching { it.close() } }
+                        readEnd = null
+                        route = null
                         mirrored = effect.request
-                        readEnd?.detachFd().also { readEnd = null }
-                    }
-                    end?.let {
-                        Log.i(SCREEN_TAG, "stream begins")
-                        // Before the answer: the PC's first input may follow it at once.
-                        val (source, gate) = synchronized(lock) { feed to mirrorGate }
-                        if (source != null && gate != null) route = Route(effect.request, gate, source)
-                        port().answerFile(effect.request, it, null, if (route == null) "video/h264" else CONTROL_MIME)
+                        val control = synchronized(lock) { mirrorControl }
+                        Log.i(SCREEN_TAG, "stream begins direct")
+                        port().answerBytes(
+                            effect.request,
+                            ByteArray(0),
+                            if (control) DIRECT_CONTROL_MIME else DIRECT_VIDEO_MIME,
+                        )
+                    } else {
+                        val hasFeed = currentFeed != null
+                        val end = if (!hasFeed) {
+                            share?.takeReadEnd()
+                        } else {
+                            mirrored = effect.request
+                            readEnd?.detachFd().also { readEnd = null }
+                        }
+                        end?.let {
+                            Log.i(SCREEN_TAG, "stream begins")
+                            // Before the answer: the PC's first input may follow it at once.
+                            val (source, gate) = synchronized(lock) { feed to mirrorGate }
+                            if (source != null && gate != null) route = Route(effect.request, gate, source)
+                            port().answerFile(effect.request, it, null, if (route == null) "video/h264" else CONTROL_MIME)
+                        }
                     }
                 }
                 is SessionEffect.Notify -> {

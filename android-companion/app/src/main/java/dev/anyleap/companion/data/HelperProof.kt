@@ -123,6 +123,22 @@ class HelperSession(private val port: Int, private val token: ByteArray, private
     /** An audio-only server's sound (SPEC-50), or null. Closing it ends that server. */
     fun sound(answerMs: Long = ANSWER_MS): Socket? = stream(SOUND_WORD, answerMs)
 
+    /** An audio-only server's sound directly on the PC's TLS connection (SPEC-52), or null. */
+    fun directSound(endpoint: DirectEndpoint, answerMs: Long = ANSWER_MS): Socket? =
+        stream(endpoint.line(DIRECT_SOUND_WORD), answerMs)
+
+    /** The running mirror's sound directly on the PC's TLS connection (SPEC-52), or null. */
+    fun directMirrorAudio(endpoint: DirectEndpoint, answerMs: Long = ANSWER_MS): Socket? =
+        stream(endpoint.line(DIRECT_MIRROR_AUDIO_WORD), answerMs)
+
+    /** The mirror server's pictures directly on the PC's TLS connection (SPEC-52), or null. */
+    fun directMirror(endpoint: DirectEndpoint, want: MirrorWant, answerMs: Long = ANSWER_MS): Socket? =
+        stream(endpoint.line(DIRECT_MIRROR_WORD, want.words()), answerMs)
+
+    /** The same for the Flex of [ask] (SPEC-52). */
+    fun directFlex(endpoint: DirectEndpoint, ask: FlexAsk, answerMs: Long = ANSWER_MS): Socket? =
+        stream(endpoint.line(DIRECT_FLEX_WORD, ask.words()), answerMs)
+
     /** What the helper says to a command for its Flex: a word, a line of JSON, or null. */
     fun flexDo(command: FlexCommand, answerMs: Long = ANSWER_MS): String? = signedIn()?.use { socket ->
         try {

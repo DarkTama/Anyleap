@@ -1,5 +1,6 @@
 package dev.anyleap.companion.data
 
+import uniffi.anyleap_proto.DirectTarget
 import uniffi.anyleap_proto.FlexHomeWant
 import uniffi.anyleap_proto.FlexWant
 import uniffi.anyleap_proto.MirrorCodec
@@ -48,7 +49,12 @@ private fun flag(text: String): Boolean? = when (text) {
 }
 
 /** What one Flex is started with: its session number, checked numbers and fixed words. */
-data class FlexAsk(val session: UInt, val want: FlexWant) {
+data class FlexAsk(
+    val session: UInt,
+    val want: FlexWant,
+    /** The single-use direct media target of this request, when the PC offered one (SPEC-52). */
+    val direct: DirectTarget? = null,
+) {
     fun words(): String = with(want) {
         val home = if (home == FlexHomeWant.ANYFLEX) "anyflex" else "phone"
         "$FLEX_WORD $session $width $height $density $fps $bitRate h264 $home " +

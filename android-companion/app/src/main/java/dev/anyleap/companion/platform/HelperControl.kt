@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.data.DirectEndpoint
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.HelperFiles
@@ -111,6 +112,22 @@ class HelperControl(private val context: Context) : HelperPhone {
     /** An audio-only server's sound (SPEC-50). Blocks until the helper answers. */
     fun openSound(): Socket? =
         setup.running()?.let { (port, token) -> HelperSession(port, token).sound() }
+
+    /** An audio-only server's sound directly on the PC's TLS connection (SPEC-52). Blocks. */
+    fun openDirectSound(endpoint: DirectEndpoint): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).directSound(endpoint) }
+
+    /** The running mirror's sound directly on the PC's TLS connection (SPEC-52). Blocks. */
+    fun openDirectMirrorAudio(endpoint: DirectEndpoint): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).directMirrorAudio(endpoint) }
+
+    /** The mirror server's pictures directly on the PC's TLS connection (SPEC-52). Blocks. */
+    fun openDirectMirror(endpoint: DirectEndpoint, want: MirrorWant): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).directMirror(endpoint, want) }
+
+    /** The same for a Flex (SPEC-52). Blocks. */
+    fun openDirectFlex(endpoint: DirectEndpoint, ask: FlexAsk): Socket? =
+        setup.running()?.let { (port, token) -> HelperSession(port, token).directFlex(endpoint, ask) }
 
     /** What the helper says to a command for its Flex, or null without one. Blocks. */
     fun flexDo(command: FlexCommand): String? =

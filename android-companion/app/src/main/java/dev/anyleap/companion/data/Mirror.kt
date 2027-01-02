@@ -9,6 +9,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
+import uniffi.anyleap_proto.DirectTarget
 import uniffi.anyleap_proto.ScreenWant
 import uniffi.anyleap_proto.TransferAnswer
 
@@ -248,6 +249,8 @@ data class ScreenAsk(
     val stayAwake: Boolean = false,
     val showTouches: Boolean = false,
     val screenOff: Boolean = false,
+    /** The single-use direct media target of this request, when the PC offered one (SPEC-52). */
+    val direct: DirectTarget? = null,
 )
 
 /**
@@ -312,9 +315,14 @@ class MirrorFeed(
     private val onOpened: () -> Unit,
     /** The other side ended it, not [close]. [opened]: after the helper had said yes. */
     private val onEnd: (opened: Boolean) -> Unit,
+    /** A first attempt at the PC's direct TLS channel (SPEC-52); null falls back to [open]. */
+    private val openDirect: (() -> Socket?)? = null,
     /** The phone's clipboard text, forwarded only with the permission in the mirror's session. */
     private val clipboard: (String) -> Unit = {},
 ) {
+    @Volatile
+    var isDirect: Boolean = false
+        private set
     private var socket: Socket? = null
     private var closed = false
     /** Written by a thread of their own: nobody waits for the helper to take one. */
@@ -327,7 +335,9 @@ class MirrorFeed(
     private fun run() {
         var opened = false
         try {
-            val connected = open() ?: return
+            val direct = openDirect?.invoke()
+            isDirect = direct != null
+            val connected = direct ?: open() ?: return
             synchronized(this) {
                 if (closed) return connected.close()
                 socket = connected

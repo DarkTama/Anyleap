@@ -17,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import uniffi.anyleap_proto.CameraWire
+import uniffi.anyleap_proto.DirectPeer
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.MediaItemWire
 import uniffi.anyleap_proto.PcSoundPlayer
@@ -33,6 +34,8 @@ interface RequestPort {
     fun answerSound(request: ULong, player: PcSoundPlayer)
     fun acceptFile(request: ULong, fd: Int)
     fun confirmFile(request: ULong, saved: Boolean)
+    /** The connected address and certificate pin of [pcId], when its link is online (SPEC-52). */
+    fun directPeer(pcId: String): DirectPeer?
 }
 
 /**
@@ -97,9 +100,9 @@ class PcRequests(
         if (what is FromPc.PhoneSound) {
             synchronized(audioAdmission) {
                 if (what.mirror) {
-                    phoneSound().askedAttached(pcId, request, what.retry)
+                    phoneSound().askedAttached(pcId, request, what.retry, what.direct)
                 } else {
-                    phoneSound().asked(pcId, request, what.retry)
+                    phoneSound().asked(pcId, request, what.retry, what.direct)
                 }
             }
             return
@@ -128,6 +131,7 @@ class PcRequests(
                         stayAwake = what.stayAwake,
                         showTouches = what.showTouches,
                         screenOff = what.screenOff,
+                        direct = what.direct,
                     )
                     false
                 }
@@ -136,7 +140,7 @@ class PcRequests(
             return
         }
         if (what is FromPc.Flex) {
-            flex().asked(pcId, request, what.session, what.want, what.retry)
+            flex().asked(pcId, request, what.session, what.want, what.retry, what.direct)
             return
         }
         if (what is FromPc.File) fileRequests += request

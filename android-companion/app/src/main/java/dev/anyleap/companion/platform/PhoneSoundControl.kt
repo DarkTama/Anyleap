@@ -10,16 +10,19 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.data.DIRECT_MEDIA_MAGIC_BYTES
 import dev.anyleap.companion.data.SoundEffect
 import dev.anyleap.companion.data.SoundEvent
 import dev.anyleap.companion.data.SoundSession
 import dev.anyleap.companion.data.SoundState
+import dev.anyleap.companion.data.directEndpoint
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import uniffi.anyleap_proto.DirectTarget
 import uniffi.anyleap_proto.TransferAnswer
 
 private const val PHONE_SOUND_TAG = "AnyLeapPhoneSound"
@@ -48,6 +51,8 @@ class PhoneSoundControl(
     private val notices by lazy { SoundNotices(context) }
     private val random = SecureRandom()
     private val mirrorRequests: MutableSet<ULong> = ConcurrentHashMap.newKeySet()
+    /** Direct targets of requests that have not started yet (SPEC-52). */
+    private val directTargets: MutableMap<ULong, DirectTarget> = ConcurrentHashMap()
     @Volatile
     private var active: Active? = null
 
@@ -63,14 +68,17 @@ class PhoneSoundControl(
 
     @Synchronized
     fun on(event: SoundEvent) {
-        if (event is SoundEvent.Gone) mirrorRequests.remove(event.request)
+        if (event is SoundEvent.Gone) {
+            mirrorRequests.remove(event.request)
+            directTargets.remove(event.request)
+        }
         val effects = session.on(event)
         mutableState.value = session.state
         if (effects.isNotEmpty()) handler.post { effects.forEach(::run) }
     }
 
     /** Audio only for one PC: per-PC right, or one question per start. */
-    fun asked(pcId: String, request: ULong, retry: Boolean) {
+    fun asked(pcId: String, request: ULong, retry: Boolean, direct: DirectTarget? = null) {
         if (!BuildConfig.HELPER || helper() == null) {
             port().answerNot(request, TransferAnswer.Gone)
             return
@@ -79,11 +87,12 @@ class PhoneSoundControl(
             port().answerNot(request, TransferAnswer.Busy)
             return
         }
+        if (direct != null) directTargets[request] = direct
         on(SoundEvent.Asked(pcId, request, random.nextInt(), mayHear(pcId), notices.canAsk(), retry))
     }
 
     /** Sound attached to this PC's running helper mirror; validated on the phone. */
-    fun askedAttached(pcId: String, request: ULong, retry: Boolean) {
+    fun askedAttached(pcId: String, request: ULong, retry: Boolean, direct: DirectTarget? = null) {
         if (!BuildConfig.HELPER || helper() == null) {
             port().answerNot(request, TransferAnswer.Gone)
             return
@@ -96,6 +105,7 @@ class PhoneSoundControl(
             port().answerNot(request, TransferAnswer.NotAllowed)
             return
         }
+        if (direct != null) directTargets[request] = direct
         mirrorRequests += request
         on(SoundEvent.Asked(pcId, request, random.nextInt(), allowed = true, canAsk = false, retry))
     }
@@ -131,6 +141,7 @@ class PhoneSoundControl(
             when (effect) {
                 is SoundEffect.Answer -> {
                     mirrorRequests.remove(effect.request)
+                    directTargets.remove(effect.request)
                     Log.i(PHONE_SOUND_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
@@ -159,11 +170,35 @@ class PhoneSoundControl(
         var answered = false
         var attached = false
         var entry: Active? = null
+        var usedDirect = false
         try {
-            socket = if (mirror) {
-                screen().claimSoundAttach(effect.pcId) { helper()?.openMirrorAudio() }
+            val target = directTargets.remove(effect.request)
+            val endpoint = if (target != null) {
+                val peer = runCatching { port().directPeer(effect.pcId) }.getOrNull()
+                directEndpoint(target, peer)
             } else {
-                helper()?.openSound()
+                null
+            }
+            if (mirror) {
+                var openedDirect = false
+                socket = screen().claimSoundAttach(effect.pcId) {
+                    val directSocket = endpoint?.let { helper()?.openDirectMirrorAudio(it) }
+                    if (directSocket != null) {
+                        openedDirect = true
+                        directSocket
+                    } else {
+                        helper()?.openMirrorAudio()
+                    }
+                }
+                usedDirect = socket != null && openedDirect
+            } else {
+                val directSocket = endpoint?.let { helper()?.openDirectSound(it) }
+                if (directSocket != null) {
+                    socket = directSocket
+                    usedDirect = true
+                } else {
+                    socket = helper()?.openSound()
+                }
             }
             val openSocket = socket
             if (openSocket == null) {
@@ -173,19 +208,31 @@ class PhoneSoundControl(
                 return
             }
             attached = mirror
-            val (read, writeEnd) = ParcelFileDescriptor.createPipe()
-            write = writeEnd
-            fd = read.detachFd()
-            val started = Active(effect.pcId, effect.gen, openSocket, writeEnd, mirror) { gen ->
-                if (active?.gen == gen) on(SoundEvent.StreamEnded(gen))
+            if (usedDirect) {
+                val started = Active(effect.pcId, effect.gen, openSocket, null, mirror, direct = true) { gen ->
+                    if (active?.gen == gen) on(SoundEvent.StreamEnded(gen))
+                }
+                active = started
+                entry = started
+                // The Helper already streams on the PC's direct TLS connection (SPEC-52).
+                port().answerBytes(effect.request, DIRECT_MEDIA_MAGIC_BYTES, "audio/pcm")
+                answered = true
+                started.start()
+            } else {
+                val (read, writeEnd) = ParcelFileDescriptor.createPipe()
+                write = writeEnd
+                fd = read.detachFd()
+                val started = Active(effect.pcId, effect.gen, openSocket, writeEnd, mirror, direct = false) { gen ->
+                    if (active?.gen == gen) on(SoundEvent.StreamEnded(gen))
+                }
+                active = started
+                entry = started
+                // Before the answer: the PC may read the stream at once.
+                port().answerFile(effect.request, fd, null, "audio/pcm")
+                answered = true
+                fd = -1
+                started.start()
             }
-            active = started
-            entry = started
-            // Before the answer: the PC may read the stream at once.
-            port().answerFile(effect.request, fd, null, "audio/pcm")
-            answered = true
-            fd = -1
-            started.start()
         } catch (e: Exception) {
             Log.w(PHONE_SOUND_TAG, "start failed ${e.javaClass.simpleName}")
             runCatching { entry?.stop() }
@@ -212,8 +259,9 @@ class PhoneSoundControl(
         val pcId: String,
         val gen: Int,
         private val socket: Socket,
-        private val write: ParcelFileDescriptor,
+        private val write: ParcelFileDescriptor?,
         val mirror: Boolean,
+        private val direct: Boolean,
         private val ended: (Int) -> Unit,
     ) {
         private val running = AtomicBoolean(true)
@@ -226,16 +274,26 @@ class PhoneSoundControl(
         fun stop() {
             if (!running.getAndSet(false)) return
             runCatching { socket.close() }
-            runCatching { write.close() }
+            runCatching { write?.close() }
             runCatching { thread?.join(500) }
         }
 
         private fun loop() {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
-                val buffer = ByteArray(16 * 1024)
                 val input = socket.getInputStream()
+                if (direct) {
+                    // The Helper streams directly to the PC (SPEC-52); this loopback connection
+                    // only reports when that stream ends (PC Stop closes TLS and the Helper's app).
+                    val discard = ByteArray(64)
+                    while (running.get()) {
+                        val n = input.read(discard)
+                        if (n < 0) break
+                    }
+                    return
+                }
+                val out = ParcelFileDescriptor.AutoCloseOutputStream(write ?: return)
+                val buffer = ByteArray(16 * 1024)
                 while (running.get()) {
                     val n = input.read(buffer)
                     if (n < 0) break
@@ -246,7 +304,7 @@ class PhoneSoundControl(
             } catch (e: Exception) {
                 // An end like any other: close the pipe and tell the session.
             } finally {
-                runCatching { write.close() }
+                runCatching { write?.close() }
                 runCatching { socket.close() }
                 if (running.getAndSet(false)) ended(gen)
             }

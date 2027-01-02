@@ -1,12 +1,16 @@
 package dev.anyleap.companion.shell
 
 import dev.anyleap.companion.data.ClipboardPolicy
+import dev.anyleap.companion.data.DIRECT_FAIL
+import dev.anyleap.companion.data.DirectEndpoint
 import dev.anyleap.companion.data.FLEX_LOOK_MS
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.FlexWatch
 import dev.anyleap.companion.data.HomeAction
+import dev.anyleap.companion.data.InputGate
 import dev.anyleap.companion.data.KEY_LINE
+import dev.anyleap.companion.data.MAX_DIRECT_INPUT
 import dev.anyleap.companion.data.MAX_INPUT_LINE
 import dev.anyleap.companion.data.MirrorWant
 import dev.anyleap.companion.data.PhonePower
@@ -16,6 +20,7 @@ import dev.anyleap.companion.data.flexServerCommand
 import dev.anyleap.companion.data.homeCommand
 import dev.anyleap.companion.data.homePackage
 import dev.anyleap.companion.data.newDisplayId
+import dev.anyleap.companion.data.parseDirectInput
 import dev.anyleap.companion.data.passVideo
 import dev.anyleap.companion.data.phonePower
 import dev.anyleap.companion.data.planHome
@@ -267,13 +272,37 @@ class MirrorHost(
     fun serveFlex(app: Socket, ask: FlexAsk) =
         hold(Run(app, ask, false, null) { flexServerCommand(ask.want, version, it) })
 
+    /** Serves a mirror whose pictures go directly to the PC's TLS connection (SPEC-52). */
+    fun serveDirect(app: Socket, want: MirrorWant, endpoint: DirectEndpoint) =
+        hold(Run(app, null, want.sound, want, { serverCommand(want, version, it) }, endpoint))
+
+    /** The same for a Flex (SPEC-52). */
+    fun serveDirectFlex(app: Socket, ask: FlexAsk, endpoint: DirectEndpoint) =
+        hold(Run(app, ask, false, null, { flexServerCommand(ask.want, version, it) }, endpoint))
+
     /** An audio-only server for one PC (SPEC-50). Blocks until either side ends. */
-    fun serveSound(app: Socket) {
+    fun serveSound(app: Socket) = serveSound(app, null)
+
+    /** The same with the sound sent directly on the PC's TLS connection (SPEC-52). */
+    fun serveDirectSound(app: Socket, endpoint: DirectEndpoint) = serveSound(app, endpoint)
+
+    private fun serveSound(app: Socket, direct: DirectEndpoint?) {
         var said = false
         val run = SoundRun()
+        var tls: DirectTls? = null
+        if (direct != null) {
+            val connected = DirectTls.connect(direct)
+            if (connected == null) {
+                log("direct connect failed")
+                runCatching { app.writeLine(DIRECT_FAIL) }
+                return
+            }
+            tls = connected
+        }
         synchronized(this) {
             if (closed) {
                 runCatching { app.writeLine("NO") }
+                runCatching { tls?.close() }
                 return
             }
             soundRun?.end()
@@ -302,12 +331,39 @@ class MirrorHost(
             // The first byte says that the server is at work.
             sound.timeout(left().toInt())
             if (sound.input.read() < 0) throw IOException("server gone")
+            // A quiet pause must not end the stream once the server is at work.
+            sound.timeout(0)
             app.soTimeout = 0
             jar.delete()
             run.file = null
             app.writeLine("OK")
             said = true
-            val out = app.getOutputStream()
+            val tlsNow = tls
+            val out = tlsNow?.output ?: app.getOutputStream()
+            if (tlsNow != null) {
+                val connected = tlsNow
+                // Companion closes app (Stop) or its permission is revoked: stop now.
+                thread(isDaemon = true, name = "direct-sound-watch") {
+                    try {
+                        val input = app.getInputStream()
+                        while (input.read() >= 0) { /* nothing is sent this way */ }
+                    } catch (e: IOException) {
+                        // Closed.
+                    }
+                    runCatching { connected.close() }
+                    run.end()
+                }
+                // PC closes TLS (Stop): end the server and let Companion see the connection go.
+                thread(isDaemon = true, name = "direct-sound-tls") {
+                    try {
+                        val input = connected.input
+                        while (input.read() >= 0) { /* PC sends nothing on this stream */ }
+                    } catch (e: IOException) {
+                        // Closed.
+                    }
+                    run.end()
+                }
+            }
             val buffer = ByteArray(16 * 1024)
             while (!run.ended) {
                 val n = sound.input.read(buffer)
@@ -315,13 +371,65 @@ class MirrorHost(
                 out.write(buffer, 0, n)
                 out.flush()
             }
-            log("sound server ended")
+            log(if (tlsNow != null) "direct sound ended" else "sound server ended")
         } catch (e: Exception) {
             log("sound ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
             if (!said) runCatching { app.writeLine("NO") }
         } finally {
             synchronized(this) { if (soundRun === run) soundRun = null }
             run.end()
+            runCatching { tls?.close() }
+        }
+    }
+
+    /**
+     * The running mirror's sound on the PC's direct TLS connection (SPEC-52). Connects first so
+     * that a failed direct attempt lets Companion fall back to the loopback audio path.
+     */
+    fun serveDirectMirrorAudio(app: Socket, endpoint: DirectEndpoint) {
+        val tls = DirectTls.connect(endpoint)
+        if (tls == null) {
+            log("direct connect failed")
+            runCatching { app.writeLine(DIRECT_FAIL) }
+            return
+        }
+        val run = synchronized(this) { mirrorRun }
+        val audio = run?.claimAudio()
+        if (run == null || audio == null) {
+            runCatching { tls.close() }
+            reject(app)
+            return
+        }
+        var said = false
+        try {
+            app.writeLine("OK")
+            said = true
+            app.soTimeout = 0
+            thread(isDaemon = true, name = "direct-audio-watch") {
+                try {
+                    val input = app.getInputStream()
+                    while (input.read() >= 0) { /* nothing is sent this way */ }
+                } catch (e: IOException) {
+                    // Closed.
+                }
+                runCatching { tls.close() }
+            }
+            val out = tls.output
+            val input = audio.input
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                out.write(buffer, 0, n)
+                out.flush()
+            }
+            log("direct audio ended")
+        } catch (e: IOException) {
+            // An end like any other.
+            log("direct audio ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
+        } finally {
+            run.audioEnded()
+            runCatching { tls.close() }
         }
     }
 
@@ -530,6 +638,8 @@ class MirrorHost(
         /** Null for a Flex. */
         private val mirror: MirrorWant?,
         private val arguments: (scid: Int) -> List<String>,
+        /** Direct TLS endpoint of the PC, when its media goes there (SPEC-52). */
+        private val direct: DirectEndpoint? = null,
     ) {
         /** Only a PC that may control this phone gets clipboard updates and input. */
         private val canControl = mirror?.control ?: true
@@ -566,11 +676,29 @@ class MirrorHost(
         private var control: MirrorLink? = null
         @Volatile
         private var writer: InputWriter? = null
+        /** The PC's direct TLS connection, when this run uses one (SPEC-52). */
+        @Volatile
+        private var tls: DirectTls? = null
+        /** The input gate of the direct TLS connection; null when this PC may not control. */
+        private var directGate: InputGate? = null
 
         fun serve() {
             var said = false
             val out = guarded(app.getOutputStream())
             try {
+                val directEndpoint = direct
+                val directTls = if (directEndpoint != null) {
+                    val connected = DirectTls.connect(directEndpoint)
+                    if (connected == null) {
+                        log("direct connect failed")
+                        runCatching { app.writeLine(DIRECT_FAIL) }
+                        return
+                    }
+                    tls = connected
+                    connected
+                } else {
+                    null
+                }
                 val watch = flex?.let { FlexWatch(now) }
                 while (true) {
                     val picture = startServer()
@@ -580,13 +708,26 @@ class MirrorHost(
                         said = true
                         app.soTimeout = 0
                         appReady = true
+                        if (directTls != null) {
+                            directGate = if (canControl) {
+                                InputGate(
+                                    { System.nanoTime() / 1_000_000 },
+                                    { !ended && canControl },
+                                    flex = flex != null,
+                                )
+                            } else {
+                                null
+                            }
+                            thread(isDaemon = true, name = "direct-input") { fromDirect(directTls) }
+                        }
                         thread(isDaemon = true, name = "mirror-app") { fromApp() }
                         watch?.let { thread(isDaemon = true, name = "flex-watch") { look(it) } }
                     }
                     watch?.served()
                     startHome()
+                    val videoOut = directTls?.output ?: out
                     try {
-                        passVideo(picture.input, out) { w, h -> input.size(w.toUInt(), h.toUInt()) }
+                        passVideo(picture.input, videoOut) { w, h -> input.size(w.toUInt(), h.toUInt()) }
                     } catch (e: IOException) {
                         if (!synchronized(this) { again }) throw e
                     }
@@ -603,6 +744,42 @@ class MirrorHost(
                 log("mirror ${if (said) "ended" else "refused"} ${e.javaClass.simpleName}")
                 if (!said) runCatching { app.writeLine("NO") }
             }
+        }
+
+        /**
+         * Reads input and receipts of the PC from the direct TLS connection (SPEC-52). Any end
+         * ends the server and closes the Companion's loopback connection.
+         */
+        private fun fromDirect(tls: DirectTls) {
+            try {
+                val input = DataInputStream(BufferedInputStream(tls.input))
+                val gate = directGate
+                while (!ended) {
+                    val word = input.readLong()
+                    if ((word and Long.MIN_VALUE) != 0L) {
+                        val length = (word and 0x7FFF_FFFFL).toInt()
+                        if (length < 0 || length > MAX_DIRECT_INPUT) break
+                        val bytes = ByteArray(length)
+                        input.readFully(bytes)
+                        if (gate != null) {
+                            val parsed = parseDirectInput(String(bytes, Charsets.UTF_8))
+                            val line = gate.line(parsed) ?: continue
+                            val server = writer
+                            if (server != null) {
+                                try {
+                                    server.apply(line)
+                                } catch (e: IOException) {
+                                    if (writer === server) throw e
+                                }
+                            }
+                        }
+                    }
+                    // Without the top bit it is a receipt (the pts of the last picture read).
+                }
+            } catch (e: IOException) {
+                // An end like any other.
+            }
+            end()
         }
 
         /** Writes of pictures and clipboard notes to one stream, never between each other. */
@@ -854,8 +1031,9 @@ class MirrorHost(
                     val server = writer ?: continue
                     try {
                         if (said != KEY_LINE) {
-                            // Only a PC that may control the phone has its input passed on.
-                            if (canControl) server.apply(said)
+                            // Only a PC that may control the phone has its input passed on;
+                            // direct media (SPEC-52) sends its input on the TLS stream.
+                            if (canControl && direct == null) server.apply(said)
                         } else if (System.nanoTime() - asked >= KEY_EVERY_NS) {
                             asked = System.nanoTime()
                             server.keyFrame()
@@ -903,6 +1081,9 @@ class MirrorHost(
             control = null
             video = null
             file = null
+            tls?.let { runCatching { it.close() } }
+            tls = null
+            directGate = null
             restoreSettings()
         }
 

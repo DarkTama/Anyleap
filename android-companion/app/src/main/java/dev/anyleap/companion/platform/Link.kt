@@ -39,6 +39,7 @@ import kotlinx.coroutines.withContext
 import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.DebugStateWire
+import uniffi.anyleap_proto.DirectPeer
 import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.ScreenInput
@@ -283,6 +284,9 @@ class Link(
     override fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String) = phone.answerFile(request, fd, size, mime)
 
     override fun answerBytes(request: ULong, bytes: ByteArray, mime: String) = phone.answerBytes(request, bytes, mime)
+
+    /** The connected address and certificate pin of an online PC (SPEC-52). */
+    override fun directPeer(pcId: String): DirectPeer? = runCatching { phone.directPeer(pcId) }.getOrNull()
 
     override fun answerList(request: ULong, version: String, items: List<uniffi.anyleap_proto.MediaItemWire>) =
         phone.answerList(request, version, items)

@@ -8,6 +8,10 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.data.DIRECT_FLEX_WORD
+import dev.anyleap.companion.data.DIRECT_MIRROR_AUDIO_WORD
+import dev.anyleap.companion.data.DIRECT_MIRROR_WORD
+import dev.anyleap.companion.data.DIRECT_SOUND_WORD
 import dev.anyleap.companion.data.FLEXDO_WORD
 import dev.anyleap.companion.data.FLEX_WORD
 import dev.anyleap.companion.data.FlexAsk
@@ -22,6 +26,7 @@ import dev.anyleap.companion.data.SERVER_PROCESS
 import dev.anyleap.companion.data.SHELL_UID
 import dev.anyleap.companion.data.SIGN_IN_MS
 import dev.anyleap.companion.data.deadlineIn
+import dev.anyleap.companion.data.parseDirectCommand
 import dev.anyleap.companion.data.proof
 import dev.anyleap.companion.data.randomBytes
 import dev.anyleap.companion.data.readLineBy
@@ -186,6 +191,29 @@ class HelperServer(
                 if (mirror == null) return socket.writeLine("NO")
                 mirror.attachAudio(socket)
                 return
+            }
+            DIRECT_SOUND_WORD -> {
+                val command = parseDirectCommand(word, DIRECT_SOUND_WORD)?.takeIf { it.rest.isEmpty() }
+                if (command == null || mirror == null) return socket.writeLine("NO")
+                return show { mirror.serveDirectSound(socket, command.endpoint) }
+            }
+            DIRECT_MIRROR_AUDIO_WORD -> {
+                val command = parseDirectCommand(word, DIRECT_MIRROR_AUDIO_WORD)?.takeIf { it.rest.isEmpty() }
+                if (command == null || mirror == null) return socket.writeLine("NO")
+                mirror.serveDirectMirrorAudio(socket, command.endpoint)
+                return
+            }
+            DIRECT_MIRROR_WORD -> {
+                val command = parseDirectCommand(word, DIRECT_MIRROR_WORD)
+                val want = command?.let { MirrorWant.parse(it.rest) }
+                if (command == null || want == null || mirror == null) return socket.writeLine("NO")
+                return show { mirror.serveDirect(socket, want, command.endpoint) }
+            }
+            DIRECT_FLEX_WORD -> {
+                val command = parseDirectCommand(word, DIRECT_FLEX_WORD)
+                val ask = command?.let { FlexAsk.parse(it.rest) }
+                if (command == null || ask == null || mirror == null) return socket.writeLine("NO")
+                return show { mirror.serveDirectFlex(socket, ask, command.endpoint) }
             }
         }
         when (HelperWord.entries.find { it.name == word }) {

@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import dev.anyleap.companion.data.CONTROL_MIME
+import dev.anyleap.companion.data.DIRECT_CONTROL_MIME
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.InputGate
@@ -21,6 +22,7 @@ import dev.anyleap.companion.data.SessionEffect
 import dev.anyleap.companion.data.SessionEvent
 import dev.anyleap.companion.data.SessionState
 import dev.anyleap.companion.data.clipboardForwardAllowed
+import dev.anyleap.companion.data.directEndpoint
 import dev.anyleap.companion.data.flexActRefusal
 import dev.anyleap.companion.data.flexAppCommand
 import dev.anyleap.companion.data.flexDoAnswer
@@ -28,6 +30,8 @@ import dev.anyleap.companion.data.isPortraitOnly
 import dev.anyleap.companion.data.mirrorRefusal
 import dev.anyleap.companion.data.owner
 import dev.anyleap.companion.data.pauses
+import java.net.Socket
+import uniffi.anyleap_proto.DirectTarget
 import uniffi.anyleap_proto.FlexAct
 import uniffi.anyleap_proto.FlexWant
 import uniffi.anyleap_proto.ScreenInput
@@ -101,7 +105,14 @@ class FlexControl(
 
     /** A PC asks for Flex. `Gone`: the helper is not there. */
     @Synchronized
-    fun asked(pcId: String, request: ULong, number: UInt, want: FlexWant, retry: Boolean) {
+    fun asked(
+        pcId: String,
+        request: ULong,
+        number: UInt,
+        want: FlexWant,
+        retry: Boolean,
+        direct: DirectTarget? = null,
+    ) {
         val refusal = if (!mayControl(pcId)) {
             TransferAnswer.NotAllowed
         } else {
@@ -114,7 +125,7 @@ class FlexControl(
             return
         }
         // A session without a question needs its notice, which has the Stop.
-        on(SessionEvent.Asked(pcId, request, FlexAsk(number, want), 0, notices.canShow(), retry, allowed = true))
+        on(SessionEvent.Asked(pcId, request, FlexAsk(number, want, direct), 0, notices.canShow(), retry, allowed = true))
         // Another PC's is busy and keeps its number.
         if (state.owner == pcId) live = number
     }
@@ -206,6 +217,20 @@ class FlexControl(
         val (read, write) = ParcelFileDescriptor.createPipe()
         readEnd = read
         wake.acquire()
+        val directTarget = ask.direct
+        val openDirect: (() -> Socket?)? = if (directTarget != null) {
+            val target = directTarget
+            val ownerPc = owner
+            val attempt: () -> Socket? = {
+                val peer = runCatching { port().directPeer(ownerPc) }.getOrNull()
+                directEndpoint(target, peer)?.let { endpoint ->
+                    source.openDirectFlex(endpoint, ask)
+                }
+            }
+            attempt
+        } else {
+            null
+        }
         lateinit var started: MirrorFeed
         started = MirrorFeed(
             open = { source.openFlex(ask) },
@@ -213,6 +238,7 @@ class FlexControl(
             awake = ::keepOn,
             onOpened = { on(SessionEvent.Opened(opening)) },
             onEnd = { wasOpen -> handler.post { ended(started, opening, wasOpen) } },
+            openDirect = openDirect,
             clipboard = { text -> clipboardFromPhone(started, opening, text) },
         )
         feed = started
@@ -264,6 +290,16 @@ class FlexControl(
                 is SessionEffect.Stream -> {
                     val source = feed ?: return
                     val input = gate ?: return
+                    if (source.isDirect) {
+                        // Pictures travel over the PC's direct TLS connection (SPEC-52).
+                        readEnd?.let { runCatching { it.close() } }
+                        readEnd = null
+                        streamed = effect.request
+                        route = null
+                        Log.i(SCREEN_TAG, "flex stream begins direct")
+                        port().answerBytes(effect.request, ByteArray(0), DIRECT_CONTROL_MIME)
+                        return
+                    }
                     val end = readEnd?.detachFd() ?: return
                     readEnd = null
                     streamed = effect.request
