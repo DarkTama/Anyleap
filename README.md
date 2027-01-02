@@ -87,7 +87,7 @@ Download the latest build from [**GitHub Releases**](https://github.com/DarkTama
 
 - **No accounts, cloud, or tracking:** zero analytics, telemetry, or crash uploads; the only external requests are optional update checks to GitHub. See [PRIVACY.md](PRIVACY.md) and [docs/PRIVACY-AUDIT.md](docs/PRIVACY-AUDIT.md).
 - **Local network only:** USB or local Wi-Fi ADB, the Companion link, and Shared Mouse & Keyboard all run directly between your devices with no cloud servers or relays.
-- **Encrypted transport:** PC-to-PC input, clipboard, files and audio use mutually authenticated TLS 1.3 / QUIC (`anyleap-kvm/1`); the Companion uses its own pinned link (`anyleap-phone/1`).
+- **Encrypted transport:** PC-to-PC input, clipboard, files and audio use mutually authenticated TLS 1.3 / QUIC (`anyleap-kvm/1`); the Companion uses its own pinned link (`anyleap-phone/1`), and helper-backed Mirror, Flex and Audio only stream media and input directly from the phone helper over certificate-pinned TLS 1.3 authenticated with a single-use token.
 - **The phone decides:** Notifications, Money, Photos, sound playback and microphone use are switched on per PC on the phone and enforced there. Money stays encrypted on the phone and is left out of Android backups.
 - **Encrypted local data:** saved notification history and Money on the PC are protected with Windows DPAPI under your user account and are never sent to another PC.
 - **Pairing & trust:** unknown peers can only send a pairing request with the one-time 6-digit code; trusted fingerprints are stored locally and can be removed with **Forget**. Opt-in diagnostics logs redact titles, filenames and user paths, keep 7 days at most, and can be deleted at any time.

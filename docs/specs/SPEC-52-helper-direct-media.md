@@ -1,6 +1,6 @@
 # SPEC-52 — Direct Helper Media Channel (Bypass OEM App Freezers & Traffic Limiters)
 
-Status: Draft / Implementing on `test/v2-combined-1`
+Status: Implemented / Ready for v2.0.0
 
 ## 1. Problem Statement (Measured on Real Hardware)
 
