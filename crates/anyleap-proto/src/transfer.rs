@@ -61,6 +61,16 @@ pub enum FromPhone {
     },
 }
 
+/// Where the phone helper connects directly to the PC's TLS 1.3 media server (SPEC-52).
+/// `token` is 64 lowercase hex chars: its 32 raw bytes are written first on the TLS stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DirectTarget {
+    pub port: u16,
+    /// 64 lowercase hex chars (32-byte single-use CSPRNG token).
+    pub token: String,
+}
+
 /// What the PC sends first on a stream it opened.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -125,6 +135,9 @@ pub enum FromPc {
         mirror: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         retry: bool,
+        /// Direct TLS media target (SPEC-52). Absent: through the Companion/QUIC path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<DirectTarget>,
     },
     PhoneSoundEnd {},
     /// The phone's microphone on the PC (SPEC-51, protocol `PHONE_MIC_PROTO`): answered
@@ -155,6 +168,9 @@ pub enum FromPc {
         /// Turn the phone's screen off from the start (SPEC-45). Absent: off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_off: bool,
+        /// Direct TLS media target (SPEC-52). Absent: through the Companion/QUIC path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<DirectTarget>,
     },
     /// Flex through the phone helper (SPEC-45 §4.6): answered like `Mirror`, with `NotAllowed`
     /// for a PC that may not control. Only for a phone whose `Control` names `flex`. `session`
@@ -165,6 +181,9 @@ pub enum FromPc {
         /// As on `Camera`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         retry: bool,
+        /// Direct TLS media target (SPEC-52). Absent: through the Companion/QUIC path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<DirectTarget>,
     },
     /// Something in that Flex: answered `Saved` when done, else `Gone`, `NotAllowed` or
     /// `Failed`.
@@ -1540,6 +1559,7 @@ pub(crate) mod tests {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         };
         let text = serde_json::to_string(&head).unwrap();
         assert_eq!(
@@ -1566,6 +1586,7 @@ pub(crate) mod tests {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         };
         let json = serde_json::to_string(&plain).unwrap();
         for absent in ["stay_awake", "show_touches", "screen_off"] {
@@ -1583,6 +1604,7 @@ pub(crate) mod tests {
             stay_awake: true,
             show_touches: true,
             screen_off: true,
+            direct: None,
         };
         let json = serde_json::to_string(&with).unwrap();
         for present in [
@@ -1632,6 +1654,7 @@ pub(crate) mod tests {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         };
         assert!(!serde_json::to_string(&plain).unwrap().contains("sound"));
         let with = FromPc::Mirror {
@@ -1646,6 +1669,7 @@ pub(crate) mod tests {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         };
         let json = serde_json::to_string(&with).unwrap();
         assert!(json.contains(r#""sound":true"#), "{json}");
@@ -1671,6 +1695,7 @@ pub(crate) mod tests {
                 FromPc::PhoneSound {
                     mirror: false,
                     retry: false,
+                    direct: None,
                 },
                 r#"{"kind":"phone_sound"}"#,
             ),
@@ -1678,6 +1703,7 @@ pub(crate) mod tests {
                 FromPc::PhoneSound {
                     mirror: true,
                     retry: true,
+                    direct: None,
                 },
                 r#"{"kind":"phone_sound","mirror":true,"retry":true}"#,
             ),
@@ -1726,6 +1752,7 @@ pub(crate) mod tests {
             session: 7,
             want: crate::video::tests::flex_want(),
             retry: false,
+            direct: None,
         };
         let text = serde_json::to_string(&head).unwrap();
         assert!(!text.contains("screen_off"), "{text}");
@@ -1737,6 +1764,7 @@ pub(crate) mod tests {
             session: 7,
             want: off,
             retry: false,
+            direct: None,
         };
         let json = serde_json::to_string(&off).unwrap();
         assert!(json.contains(r#""screen_off":true"#), "{json}");
@@ -1818,6 +1846,7 @@ pub(crate) mod tests {
             FromPc::PhoneSound {
                 mirror: true,
                 retry: true,
+                direct: None,
             },
             FromPc::PhoneSoundEnd {},
             FromPc::PhoneMic { retry: true },
@@ -1834,11 +1863,13 @@ pub(crate) mod tests {
                 stay_awake: false,
                 show_touches: false,
                 screen_off: false,
+                direct: None,
             },
             FromPc::Flex {
                 session: 1,
                 want: crate::video::tests::flex_want(),
                 retry: false,
+                direct: None,
             },
             FromPc::FlexDo {
                 session: 1,
@@ -1862,5 +1893,129 @@ pub(crate) mod tests {
             .unwrap();
         let (_s, mut r) = p.server.accept_bi().await.unwrap();
         assert!(read_head::<FromPc140>(&mut r).await.is_some());
+    }
+
+    fn direct() -> DirectTarget {
+        DirectTarget {
+            port: 49152,
+            token: "ab".repeat(32),
+        }
+    }
+
+    #[test]
+    fn a_direct_target_round_trips_and_stays_optional_on_media_heads() {
+        let target = direct();
+        let json = serde_json::to_string(&target).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"port":49152,"token":"{}"}}"#, "ab".repeat(32))
+        );
+        assert_eq!(serde_json::from_str::<DirectTarget>(&json).unwrap(), target);
+
+        let want = crate::video::ScreenWant {
+            max_side: 1600,
+            fps: 60,
+            bit_rate: 8_000_000,
+        };
+        let heads = [
+            (
+                FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                    direct: None,
+                },
+                FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                    direct: Some(target.clone()),
+                },
+            ),
+            (
+                FromPc::Mirror {
+                    want,
+                    codec: MirrorCodec::H264,
+                    retry: false,
+                    sound: false,
+                    stay_awake: false,
+                    show_touches: false,
+                    screen_off: false,
+                    direct: None,
+                },
+                FromPc::Mirror {
+                    want,
+                    codec: MirrorCodec::H264,
+                    retry: false,
+                    sound: false,
+                    stay_awake: false,
+                    show_touches: false,
+                    screen_off: false,
+                    direct: Some(target.clone()),
+                },
+            ),
+            (
+                FromPc::Flex {
+                    session: 7,
+                    want: crate::video::tests::flex_want(),
+                    retry: false,
+                    direct: None,
+                },
+                FromPc::Flex {
+                    session: 7,
+                    want: crate::video::tests::flex_want(),
+                    retry: false,
+                    direct: Some(target.clone()),
+                },
+            ),
+        ];
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum BeforeDirect {
+            PhoneSound {
+                #[serde(default)]
+                mirror: bool,
+                #[serde(default)]
+                retry: bool,
+            },
+            Mirror {
+                want: crate::video::ScreenWant,
+                codec: MirrorCodec,
+            },
+            Flex {
+                session: u32,
+                want: crate::video::FlexWant,
+                #[serde(default)]
+                retry: bool,
+            },
+        }
+        for (plain, with) in heads {
+            let plain_json = serde_json::to_string(&plain).unwrap();
+            assert!(!plain_json.contains("direct"), "{plain_json}");
+            assert_eq!(serde_json::from_str::<FromPc>(&plain_json).unwrap(), plain);
+            // An older peer ignores the field it does not know.
+            assert!(serde_json::from_str::<BeforeDirect>(&plain_json).is_ok());
+
+            let with_json = serde_json::to_string(&with).unwrap();
+            assert!(
+                with_json.contains(r#""direct":{"port":49152"#),
+                "{with_json}"
+            );
+            assert_eq!(serde_json::from_str::<FromPc>(&with_json).unwrap(), with);
+            assert!(serde_json::from_str::<BeforeDirect>(&with_json).is_ok());
+        }
+    }
+
+    #[test]
+    fn direct_media_constants_are_the_wire_contract() {
+        assert_eq!(
+            crate::audio::DIRECT_MEDIA_MAGIC,
+            u32::from_be_bytes(*b"DIRC")
+        );
+        assert_eq!(crate::audio::DIRECT_MEDIA_MAGIC, 0x4449_5243);
+        assert_eq!(crate::video::DIRECT_VIDEO_MIME, "video/h264;direct");
+        assert_eq!(
+            crate::video::DIRECT_CONTROL_MIME,
+            "video/h264;control;direct"
+        );
     }
 }

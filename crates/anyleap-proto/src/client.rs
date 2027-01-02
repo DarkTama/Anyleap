@@ -117,6 +117,14 @@ pub struct PcBeaconInfo {
     pub fingerprint: String,
 }
 
+/// Where a connected PC is reached directly and the certificate pinned for it (SPEC-52).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DirectPeer {
+    pub host: String,
+    pub fingerprint: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct QrPairing {
@@ -2098,6 +2106,22 @@ impl PhoneLink {
         self.session_of(&pc_id).is_some_and(|s| may_open(s.proto))
     }
 
+    /// The connected address and pinned certificate fingerprint of `pc_id` if online, else
+    /// `None` (SPEC-52).
+    pub fn direct_peer(&self, pc_id: String) -> Option<DirectPeer> {
+        let pcs = self.pcs.lock().unwrap();
+        let pc = pcs.get(&pc_id)?;
+        let fingerprint = pc.target.lock().unwrap().fingerprint.clone();
+        let session = pc.session.lock().unwrap().clone()?;
+        if session.conn.close_reason().is_some() {
+            return None;
+        }
+        Some(DirectPeer {
+            host: session.conn.remote_address().ip().to_string(),
+            fingerprint,
+        })
+    }
+
     /// Stop a transfer the phone started. Nothing happens when it has ended already.
     pub fn cancel_transfer(&self, transfer: u64) {
         if let Some(c) = self.dialer.transfers.cancels.lock().unwrap().get(&transfer) {
@@ -2624,6 +2648,7 @@ mod tests {
             stream_priority(&FromPc::PhoneSound {
                 mirror: false,
                 retry: false,
+                direct: None,
             }),
             0
         );
@@ -2646,6 +2671,7 @@ mod tests {
                 &FromPc::PhoneSound {
                     mirror: false,
                     retry: false,
+                    direct: None,
                 },
             )
             .await
@@ -2657,7 +2683,8 @@ mod tests {
             head,
             FromPc::PhoneSound {
                 mirror: false,
-                retry: false
+                retry: false,
+                direct: None
             }
         );
         let pcm: Vec<u8> = (0..crate::audio::AUDIO_PACKET_BYTES)
@@ -2720,6 +2747,7 @@ mod tests {
                 &FromPc::PhoneSound {
                     mirror: false,
                     retry: false,
+                    direct: None,
                 },
             )
             .await
@@ -2816,6 +2844,7 @@ mod tests {
                 ..video::tests::flex_want()
             },
             retry: false,
+            direct: None,
         }
     }
 
@@ -2885,6 +2914,30 @@ mod tests {
                 name: "1.3.2".into()
             })
         );
+        link.shutdown();
+    }
+
+    #[test]
+    fn direct_peer_is_the_connected_address_and_pinned_fingerprint() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        assert!(link.direct_peer("a".into()).is_none());
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_conn, _s, _r) = rt.block_on(welcome(&ea));
+        let peer = rt
+            .block_on(timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(peer) = link.direct_peer("a".into()) {
+                        return peer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }))
+            .expect("the peer came online");
+        assert_eq!(peer.host, "127.0.0.1");
+        assert_eq!(peer.fingerprint, fingerprint(&pa.cert));
+        assert!(link.direct_peer("b".into()).is_none());
         link.shutdown();
     }
 
@@ -4300,6 +4353,7 @@ mod tests {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         }
     }
 

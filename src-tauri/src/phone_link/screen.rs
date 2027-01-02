@@ -27,7 +27,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::AsyncRead;
 use tokio::sync::{oneshot, watch};
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 /// What the window asks for: a picture that fits its place on screen, at the quality the Mirror
 /// preset starts with. The main display at a larger size sends more than eight megabits carry
@@ -112,6 +112,8 @@ pub(crate) fn mirror_request(wire: MirrorWire) -> MirrorRequest {
 /// No retry starts, or keeps waiting, later than this after the loss: the phone still has
 /// the session then, so a retry never puts a new question on it.
 const GIVE_UP: Duration = Duration::from_secs(55);
+/// How long the direct TLS stream of a Mirror/Flex answer may take to arrive (SPEC-52).
+const DIRECT_STREAM_WAIT: Duration = Duration::from_secs(5);
 
 /// A window that takes nothing of what it was given for this long is taken for dead: the phone
 /// keeps its screen on for it. Long, because the timers of a hidden window can be a minute late.
@@ -830,13 +832,10 @@ async fn run(
                 recv,
                 permit,
                 control,
+                direct,
                 ..
             } = stream;
             let _permit = permit;
-            *receipts.lock().unwrap() = Some((Receipts::new(send), control));
-            if control {
-                tell(&sink, "live", Some("control"));
-            }
             // Sound comes beside the picture, never holding it up (SPEC-50).
             let sound_stop = Arc::new(AtomicBool::new(false));
             let attached = (sound && helper.load(Ordering::Acquire)).then(|| {
@@ -848,7 +847,28 @@ async fn run(
                 )
             });
             let given = |pts| behind.lock().unwrap().given(pts);
-            let played = play_kind(recv, &sink, given, kind).await;
+            let played = if let Some(rx) = direct {
+                // The media comes on the helper's TLS socket (SPEC-52); the QUIC stream stays
+                // open as its lifecycle channel.
+                let _quic = (send, recv);
+                match timeout(DIRECT_STREAM_WAIT, rx).await {
+                    Ok(Ok(tls)) => {
+                        let (read, write) = tokio::io::split(tls);
+                        *receipts.lock().unwrap() = Some((Receipts::with_writer(write), control));
+                        if control {
+                            tell(&sink, "live", Some("control"));
+                        }
+                        play_kind(read, &sink, given, kind).await
+                    }
+                    _ => Played::Lost { pictures: false },
+                }
+            } else {
+                *receipts.lock().unwrap() = Some((Receipts::new(send), control));
+                if control {
+                    tell(&sink, "live", Some("control"));
+                }
+                play_kind(recv, &sink, given, kind).await
+            };
             sound_stop.store(true, Ordering::Release);
             // The phone closes the attached sound stream when the mirror ends.
             drop(attached);

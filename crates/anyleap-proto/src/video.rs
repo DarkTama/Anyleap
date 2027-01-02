@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{sleep, timeout, Instant};
 
@@ -36,6 +36,10 @@ pub const MAX_PACKET: usize = 4 * 1024 * 1024;
 const VIDEO_MIME: &str = "video/h264";
 /// The answer's type of a mirror that takes input, and what the app answers it with.
 pub const CONTROL_MIME: &str = "video/h264;control";
+/// The answer's type of a stream that comes directly over the helper's TLS socket (SPEC-52).
+pub const DIRECT_VIDEO_MIME: &str = "video/h264;direct";
+/// The same for a direct stream that takes input (SPEC-52).
+pub const DIRECT_CONTROL_MIME: &str = "video/h264;control;direct";
 /// Set in a word of the PC's half that is not a receipt: the length of an input follows.
 const INPUT_FLAG: u64 = 1 << 63;
 /// Of one input's JSON: room for the longest text with every character escaped.
@@ -686,6 +690,11 @@ impl Receipts {
     pub fn new(mut send: SendStream) -> Self {
         // Above files and the control stream: it carries a few bytes at a time.
         let _ = send.set_priority(1);
+        Self::with_writer(send)
+    }
+
+    /// The same over any writer: the write half of a direct TLS media stream (SPEC-52).
+    pub fn with_writer<W: AsyncWrite + Unpin + Send + 'static>(mut send: W) -> Self {
         let (newest, mut latest) = watch::channel(0u64);
         let (input, mut inputs) = mpsc::unbounded_channel::<ScreenInput>();
         tokio::spawn(async move {

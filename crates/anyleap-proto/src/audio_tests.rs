@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::timeout;
 
+#[test]
+fn direct_media_magic_is_the_four_byte_dirc_code() {
+    assert_eq!(DIRECT_MEDIA_MAGIC.to_be_bytes(), *b"DIRC");
+    assert_eq!(DIRECT_MEDIA_MAGIC, 0x4449_5243);
+}
+
 const SIM_FRAME_MS: f64 = 5.0;
 const TICK_MS: f64 = 10.0;
 const NETWORK_MS: f64 = 2.0;

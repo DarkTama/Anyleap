@@ -34,6 +34,9 @@ pub const RAW_CODEC_ID: u32 = 0x0072_6177;
 /// Codec id announcing phone sound frames as QUIC datagrams, followed by `session_id: u32 BE`
 /// on the stream (SPEC-50).
 pub const DGRAM_CODEC_ID: u32 = 0x4447_524D;
+/// `"DIRC"`: the 4-byte answer body telling the PC that Helper streams this phone sound
+/// directly on the TLS socket registered for the token (SPEC-52).
+pub const DIRECT_MEDIA_MAGIC: u32 = 0x4449_5243;
 /// Phone sound datagram kind: `[0x53][session_id: u32 BE][seq: u32 BE][pcm]`.
 pub const PHONE_SOUND_DATAGRAM_KIND: u8 = 0x53;
 /// `kind` (1) + `session_id` (4) + `seq` (4).

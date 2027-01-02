@@ -1,5 +1,6 @@
 //! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
+use super::direct::{AsyncTlsStream, DirectMediaServer};
 use super::install;
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
@@ -19,17 +20,20 @@ use anyleap_proto::phone::{
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
-use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
+use anyleap_proto::transfer::{
+    self, may_open, DirectTarget, FromPc, MediaMode, Slots, TransferAnswer,
+};
 use anyleap_proto::video::{
     cap_cameras, CameraWant, CameraWire, FlexAct, FlexWant, MirrorCodec, MirrorSettings,
-    ScreenWant, CAMERA_PROTO, CONTROL_MIME, MIRROR_PROTO, SCREEN_PROTO,
+    ScreenWant, CAMERA_PROTO, CONTROL_MIME, DIRECT_CONTROL_MIME, DIRECT_VIDEO_MIME, MIRROR_PROTO,
+    SCREEN_PROTO,
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -194,6 +198,8 @@ pub struct PhoneSoundStream {
     pub permit: OwnedSemaphorePermit,
     /// Sound datagrams of the same connection.
     pub dgrams: SoundDatagramHub,
+    /// The direct TLS media stream registered on this head (SPEC-52), when the phone answers it.
+    pub direct: Option<oneshot::Receiver<AsyncTlsStream>>,
 }
 
 /// Routes the phone's QUIC datagrams for one connected phone: RTT Ping/Pong and Phone Sound
@@ -358,6 +364,8 @@ pub struct VideoStream {
     pub lowered_fps: Option<u32>,
     /// The phone takes this PC's input on this stream (SPEC-45).
     pub control: bool,
+    /// The direct TLS media stream registered on this head (SPEC-52), when the phone answers it.
+    pub direct: Option<oneshot::Receiver<AsyncTlsStream>>,
 }
 
 /// The phone names the rate in its answer (`video/h264;fps=30`) when its camera refused the
@@ -428,6 +436,8 @@ pub struct LinkServer {
     pending: Semaphore,
     /// Who takes the streams a phone opens; set by `PhoneLink`.
     streams: Mutex<StreamHook>,
+    /// Direct TLS 1.3 media listener for the phone helper (SPEC-52).
+    direct: DirectMediaServer,
 }
 
 impl LinkServer {
@@ -446,6 +456,7 @@ impl LinkServer {
             }
         })?;
         let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
+        let direct = DirectMediaServer::start(identity.as_ref())?;
         let server = Arc::new(Self {
             endpoint: endpoint.clone(),
             port,
@@ -456,6 +467,7 @@ impl LinkServer {
             events: broadcast::channel(32).0,
             pending: Semaphore::new(MAX_PENDING),
             streams: Mutex::default(),
+            direct,
         });
         let accepting = Arc::clone(&server);
         tokio::spawn(async move {
@@ -560,7 +572,8 @@ impl LinkServer {
         wait: Duration,
     ) -> Result<VideoStream, VideoRefusal> {
         let head = FromPc::Camera { want, retry };
-        self.open_video(device_id, head, CAMERA_PROTO, wait).await
+        self.open_video(device_id, head, CAMERA_PROTO, wait, None)
+            .await
     }
 
     /// Asks the phone to show its screen and waits for the tap and Android's question.
@@ -572,7 +585,7 @@ impl LinkServer {
         retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
         let head = FromPc::Screen { want, retry };
-        self.open_video(device_id, head, SCREEN_PROTO, SCREEN_TAP_WAIT)
+        self.open_video(device_id, head, SCREEN_PROTO, SCREEN_TAP_WAIT, None)
             .await
     }
 
@@ -601,6 +614,7 @@ impl LinkServer {
         settings: MirrorSettings,
     ) -> Result<VideoStream, VideoRefusal> {
         let sound = want_sound && self.control(device_id).is_some_and(|c| c.sound);
+        let (direct, direct_rx) = self.direct_target(device_id);
         let head = FromPc::Mirror {
             want,
             codec: MirrorCodec::H264,
@@ -609,8 +623,9 @@ impl LinkServer {
             stay_awake: settings.stay_awake,
             show_touches: settings.show_touches,
             screen_off: settings.screen_off,
+            direct,
         };
-        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT, direct_rx)
             .await
     }
 
@@ -631,13 +646,18 @@ impl LinkServer {
             return Err(PhoneSoundRefusal::TooOld);
         }
         let dgrams = self.dgrams(device_id).ok_or(PhoneSoundRefusal::Offline)?;
-        let head = FromPc::PhoneSound { mirror, retry };
         self.speaks(device_id, MIRROR_PROTO)
             .map_err(|_| PhoneSoundRefusal::Offline)?;
         let (permit, mut send, mut recv) = self
             .open_stream(device_id)
             .await
             .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let (direct, direct_rx) = self.direct_target(device_id);
+        let head = FromPc::PhoneSound {
+            mirror,
+            retry,
+            direct,
+        };
         write_frame(&mut send, &head)
             .await
             .map_err(|_| PhoneSoundRefusal::Offline)?;
@@ -656,6 +676,7 @@ impl LinkServer {
                 recv,
                 permit,
                 dgrams,
+                direct: direct_rx,
             }),
             Some(TransferAnswer::NotAllowed) => Err(PhoneSoundRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(PhoneSoundRefusal::Busy),
@@ -735,12 +756,14 @@ impl LinkServer {
         retry: bool,
     ) -> Result<VideoStream, VideoRefusal> {
         self.speaks_flex(device_id)?;
+        let (direct, direct_rx) = self.direct_target(device_id);
         let head = FromPc::Flex {
             session,
             want,
             retry,
+            direct,
         };
-        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT)
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT, direct_rx)
             .await
     }
 
@@ -802,6 +825,7 @@ impl LinkServer {
         head: FromPc,
         since: u32,
         wait: Duration,
+        direct_rx: Option<oneshot::Receiver<AsyncTlsStream>>,
     ) -> Result<VideoStream, VideoRefusal> {
         self.speaks(device_id, since)?;
         let lost = |_| VideoRefusal::Offline;
@@ -814,14 +838,22 @@ impl LinkServer {
             return Err(VideoRefusal::NobodyTapped);
         };
         match answer {
-            Some(TransferAnswer::Bytes { mime, .. }) => Ok(VideoStream {
-                send,
-                recv,
-                permit,
-                lowered_fps: lowered_rate(&mime),
-                control: matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. })
-                    && mime == CONTROL_MIME,
-            }),
+            Some(TransferAnswer::Bytes { mime, .. }) => {
+                let direct_mime = matches!(mime.as_str(), DIRECT_VIDEO_MIME | DIRECT_CONTROL_MIME);
+                if direct_mime && direct_rx.is_none() {
+                    return Err(VideoRefusal::Failed);
+                }
+                let control_mime = matches!(mime.as_str(), CONTROL_MIME | DIRECT_CONTROL_MIME);
+                Ok(VideoStream {
+                    send,
+                    recv,
+                    permit,
+                    lowered_fps: lowered_rate(&mime),
+                    control: matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. })
+                        && control_mime,
+                    direct: if direct_mime { direct_rx } else { None },
+                })
+            }
             Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
             Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
             Some(TransferAnswer::Gone)
@@ -990,6 +1022,28 @@ impl LinkServer {
         )
     }
 
+    fn peer_ip(&self, device_id: &str) -> Option<IpAddr> {
+        let connected = self.connected.lock().unwrap();
+        Some(connected.get(device_id)?.conn.remote_address().ip())
+    }
+
+    /// Registers a single-use direct media token for this phone's connected IP (SPEC-52).
+    fn direct_target(
+        &self,
+        device_id: &str,
+    ) -> (
+        Option<DirectTarget>,
+        Option<oneshot::Receiver<AsyncTlsStream>>,
+    ) {
+        let Some(ip) = self.peer_ip(device_id) else {
+            return (None, None);
+        };
+        match self.direct.register(ip) {
+            Some((target, rx)) => (Some(target), Some(rx)),
+            None => (None, None),
+        }
+    }
+
     /// Best effort: a phone that is gone gets nothing, and its handler notices that.
     pub async fn send(&self, device_id: &str, msg: &PhoneMsg) {
         let send = self
@@ -1071,6 +1125,8 @@ impl LinkServer {
     }
 
     pub fn stop(&self) {
+        // The direct media listener goes with the server: no token outlives it.
+        self.direct.stop();
         // Drop every connection handle held by a peer and stop its datagram reader before
         // closing, so the endpoint's UDP socket unbinds as soon as the last handle is gone.
         let peers: Vec<Peer> = self

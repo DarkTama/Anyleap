@@ -5,6 +5,7 @@
 pub(crate) mod camera_tests;
 #[cfg(test)]
 mod dev_server;
+pub mod direct;
 pub mod dnd;
 pub mod end_dnd;
 pub mod flex;

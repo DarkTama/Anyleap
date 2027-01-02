@@ -495,6 +495,49 @@ fn mirror(retry: bool) -> FromPc {
         stay_awake: false,
         show_touches: false,
         screen_off: false,
+        direct: None,
+    }
+}
+
+/// A head without its per-request direct target (SPEC-52), which changes on every request.
+fn without_direct(head: FromPc) -> FromPc {
+    match head {
+        FromPc::Mirror {
+            want,
+            codec,
+            retry,
+            sound,
+            stay_awake,
+            show_touches,
+            screen_off,
+            ..
+        } => FromPc::Mirror {
+            want,
+            codec,
+            retry,
+            sound,
+            stay_awake,
+            show_touches,
+            screen_off,
+            direct: None,
+        },
+        FromPc::Flex {
+            session,
+            want,
+            retry,
+            ..
+        } => FromPc::Flex {
+            session,
+            want,
+            retry,
+            direct: None,
+        },
+        FromPc::PhoneSound { mirror, retry, .. } => FromPc::PhoneSound {
+            mirror,
+            retry,
+            direct: None,
+        },
+        other => other,
     }
 }
 
@@ -577,7 +620,7 @@ async fn a_mirror_window_asks_the_helper_with_its_own_settings() {
     assert_eq!(next(&mut rx).await, waiting_for_the_helper());
     let (head, _send, _recv) = asked(&phone).await;
     assert_eq!(
-        head,
+        without_direct(head),
         FromPc::Mirror {
             want: request.want,
             codec: MirrorCodec::H264,
@@ -586,6 +629,7 @@ async fn a_mirror_window_asks_the_helper_with_its_own_settings() {
             stay_awake: true,
             show_touches: true,
             screen_off: true,
+            direct: None,
         }
     );
     nothing_more(&phone).await;
@@ -616,7 +660,7 @@ async fn asked_with_a_helper(
     assert_eq!(next(&mut rx).await, state("asking"));
     assert_eq!(next(&mut rx).await, waiting_for_the_helper());
     let (head, send, recv) = asked(phone).await;
-    assert_eq!(head, mirror(false));
+    assert_eq!(without_direct(head), mirror(false));
     (rx, send, recv)
 }
 
@@ -681,7 +725,7 @@ async fn a_retry_stays_with_the_helper() {
     assert_eq!(next(&mut rx).await, state("live"));
     send.reset(quinn::VarInt::from_u32(1)).unwrap();
     assert_eq!(next(&mut rx).await, state("lost"));
-    assert_eq!(asked(&phone).await.0, mirror(true));
+    assert_eq!(without_direct(asked(&phone).await.0), mirror(true));
 }
 
 #[tokio::test(start_paused = true)]
@@ -800,7 +844,7 @@ async fn asked_to_control(
         Out::State("asking".into(), Some("control".into()))
     );
     let (head, send, recv) = asked(phone).await;
-    assert_eq!(head, mirror(false));
+    assert_eq!(without_direct(head), mirror(false));
     (rx, send, recv)
 }
 
@@ -836,7 +880,7 @@ async fn a_mirror_asked_with_sound_asks_the_phone_for_it_and_marks_it() {
     );
     let (head, _send, _recv) = asked(&phone).await;
     assert_eq!(
-        head,
+        without_direct(head),
         FromPc::Mirror {
             want: WANT,
             codec: MirrorCodec::H264,
@@ -845,6 +889,7 @@ async fn a_mirror_asked_with_sound_asks_the_phone_for_it_and_marks_it() {
             stay_awake: false,
             show_touches: false,
             screen_off: false,
+            direct: None,
         }
     );
 }
@@ -1025,11 +1070,12 @@ async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
     );
     let (head, send, recv) = asked(&phone).await;
     assert_eq!(
-        head,
+        without_direct(head),
         FromPc::Flex {
             session: 7,
             want: flex_want(),
-            retry: false
+            retry: false,
+            direct: None,
         }
     );
     let (_pipe, mut inputs, serving) = serve(send, recv, true);

@@ -14,7 +14,9 @@ use super::server::{
     LinkServer, PhoneSoundRefusal, PhoneSoundStream, SoundDatagramHub, RETRY_SECS,
 };
 pub use anyleap_proto::audio::{read_audio_packet, read_audio_start, PcmFramer, RAW_CODEC_ID};
-use anyleap_proto::audio::{JitterBuffer, DGRAM_CODEC_ID, PHONE_TARGET_MIN_MS, TARGET_MIN_MS};
+use anyleap_proto::audio::{
+    JitterBuffer, DGRAM_CODEC_ID, DIRECT_MEDIA_MAGIC, PHONE_TARGET_MIN_MS, TARGET_MIN_MS,
+};
 use anyleap_proto::video::MIRROR_PROTO;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ use std::time::{Duration, SystemTime};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
+use tokio::io::AsyncRead;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout, Instant};
 
@@ -31,6 +34,8 @@ pub const PHONE_SOUND_STATE_EVENT: &str = "phone-sound-state";
 /// No retry starts or waits past 55 s after the drop (the phone keeps its session for 60 s).
 const GIVE_UP: Duration = Duration::from_secs(55);
 const AWAKE_NOTE: Duration = Duration::from_secs(5);
+/// How long the direct TLS stream of a Phone Sound answer may take to arrive (SPEC-52).
+const DIRECT_STREAM_WAIT: Duration = Duration::from_secs(5);
 
 const STOPPED_ON_PHONE: &str = "Stopped on the phone.";
 const NO_SOUND: &str = "No sound on this phone. The picture still comes.";
@@ -133,6 +138,8 @@ pub enum AudioStart {
     Raw,
     /// Frames follow as QUIC datagrams for the session id after the codec id.
     Datagram,
+    /// The phone helper streams the audio directly on the registered TLS socket (SPEC-52).
+    Direct,
     /// Codec id 0 or 1: the phone cannot capture audio (Android 10 or lower, or refused).
     Disabled,
     /// A codec this PC did not ask for.
@@ -143,6 +150,7 @@ pub fn audio_start(codec_id: u32) -> AudioStart {
     match codec_id {
         RAW_CODEC_ID => AudioStart::Raw,
         DGRAM_CODEC_ID => AudioStart::Datagram,
+        DIRECT_MEDIA_MAGIC => AudioStart::Direct,
         0 | 1 => AudioStart::Disabled,
         _ => AudioStart::Unsupported,
     }
@@ -266,6 +274,7 @@ async fn play_stream_inner(
         mut recv,
         permit,
         dgrams,
+        direct,
     } = stream;
     let _permit = permit;
     let start = match read_audio_start(&mut recv).await {
@@ -276,14 +285,44 @@ async fn play_stream_inner(
     match start {
         AudioStart::Raw => {
             crate::kvm::debug_log::note(|| "PHONE_SOUND_START mode=raw".to_string());
+            play_raw(recv, jitter, stop, "raw").await
         }
         AudioStart::Datagram => {
             crate::kvm::debug_log::note(|| "PHONE_SOUND_START mode=datagram".to_string());
-            return play_datagrams(recv, dgrams, jitter, stop).await;
+            play_datagrams(recv, dgrams, jitter, stop).await
         }
-        AudioStart::Disabled | AudioStart::Unsupported => return Played::NoSound,
+        AudioStart::Direct => {
+            let Some(rx) = direct else {
+                return Played::Lost { frames: false };
+            };
+            let Ok(Ok(mut tls)) = timeout(DIRECT_STREAM_WAIT, rx).await else {
+                return Played::Lost { frames: false };
+            };
+            crate::kvm::debug_log::note(|| "PHONE_SOUND_START mode=direct".to_string());
+            let start = match read_audio_start(&mut tls).await {
+                Ok(Some(id)) => audio_start(id),
+                Ok(None) => return Played::Clean,
+                Err(_) => return Played::Lost { frames: false },
+            };
+            match start {
+                AudioStart::Raw => play_raw(tls, jitter, stop, "direct").await,
+                AudioStart::Disabled | AudioStart::Unsupported => Played::NoSound,
+                AudioStart::Datagram | AudioStart::Direct => Played::Lost { frames: false },
+            }
+        }
+        AudioStart::Disabled | AudioStart::Unsupported => Played::NoSound,
     }
-    let mut diag = SoundDiag::new("raw");
+}
+
+/// The raw server audio stream (`[pts_flags][size][PCM]`) into the shared `PcmFramer` and
+/// `JitterBuffer`, whether it arrives over the Companion/QUIC stream or directly over TLS.
+async fn play_raw<R: AsyncRead + Unpin>(
+    mut recv: R,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    stop: &AtomicBool,
+    mode: &'static str,
+) -> Played {
+    let mut diag = SoundDiag::new(mode);
     let mut framer = PcmFramer::new();
     let mut frames = false;
     loop {
@@ -954,6 +993,7 @@ mod tests {
     fn stream_start_codec_ids_are_named() {
         assert_eq!(audio_start(RAW_CODEC_ID), AudioStart::Raw);
         assert_eq!(audio_start(DGRAM_CODEC_ID), AudioStart::Datagram);
+        assert_eq!(audio_start(DIRECT_MEDIA_MAGIC), AudioStart::Direct);
         assert_eq!(audio_start(0), AudioStart::Disabled);
         assert_eq!(audio_start(1), AudioStart::Disabled);
         assert_eq!(audio_start(0x6f70_7573), AudioStart::Unsupported);
