@@ -17,6 +17,7 @@ import dev.anyleap.companion.data.FLEX_WORD
 import dev.anyleap.companion.data.FlexAsk
 import dev.anyleap.companion.data.FlexCommand
 import dev.anyleap.companion.data.HelperWord
+import dev.anyleap.companion.data.MAX_COMMAND_LINE
 import dev.anyleap.companion.data.MIRROR_AUDIO_WORD
 import dev.anyleap.companion.data.MIRROR_WORD
 import dev.anyleap.companion.data.MirrorWant
@@ -152,7 +153,7 @@ class HelperServer(
         }
         lastSignIn = clock()
         socket.writeLine("OK")
-        return socket.readLineBy(deadline)
+        return socket.readLineBy(deadline, max = MAX_COMMAND_LINE)
     }
 
     /** The screen or a Flex, for as long as the connection lasts. */

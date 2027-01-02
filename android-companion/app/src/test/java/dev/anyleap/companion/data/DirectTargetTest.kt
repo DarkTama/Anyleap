@@ -103,6 +103,8 @@ class DirectTargetTest {
         assertEquals("", parsed?.rest)
 
         val mirror = ep.line(DIRECT_MIRROR_WORD, "MIRROR 1600 60 8000000 h264 main sound control")
+        assertTrue(mirror.length > MAX_LINE)
+        assertTrue(mirror.length <= MAX_COMMAND_LINE)
         val parsedMirror = parseDirectCommand(mirror, DIRECT_MIRROR_WORD)
         assertEquals(ep, parsedMirror?.endpoint)
         assertEquals("MIRROR 1600 60 8000000 h264 main sound control", parsedMirror?.rest)

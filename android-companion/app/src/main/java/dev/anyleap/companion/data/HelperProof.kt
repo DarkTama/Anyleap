@@ -26,6 +26,9 @@ import javax.crypto.spec.SecretKeySpec
 /** Of the whole sign-in, not of one read. */
 const val SIGN_IN_MS = 3_000L
 const val MAX_LINE = 200
+/** Of an authenticated command line after sign-in (`DIRECT_MIRROR` / `DIRECT_FLEX` carry 64-hex
+ * fingerprint and token plus the mirror/Flex arguments, ~260 bytes). */
+const val MAX_COMMAND_LINE = 512
 /** Of the answer to a Flex command, read only after both sides have proved themselves: 64 tasks
  * with names of 255 are less than 24 KiB. */
 const val MAX_FLEX_REPLY = 32 * 1024
