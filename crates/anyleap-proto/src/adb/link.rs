@@ -24,11 +24,6 @@ impl Link {
             TcpStream::connect_timeout(&address, left(until).map_err(error)?).map_err(error)?;
         Ok(Link { sock, until })
     }
-
-    /// Gives a last step, such as removing what was written, time of its own.
-    pub(super) fn at_least(&mut self, time: Duration) {
-        self.until = self.until.max(Instant::now() + time);
-    }
 }
 
 fn left(until: Instant) -> io::Result<Duration> {

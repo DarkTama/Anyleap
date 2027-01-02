@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
-import { deviceOffers, phoneName, runningOn } from "@/lib/deviceOffers";
+import { deviceOffers, phoneName, runningOn, type RunningSession } from "@/lib/deviceOffers";
 import {
   buildRows,
   getNicknameKey,
@@ -21,6 +21,7 @@ import type { DeviceInfo, SavedDevice } from "@/lib/types";
 import { launchDisplay, reconnectPhone, stopSession } from "./launch";
 import { RUNNING_LABEL } from "./PhoneHeader";
 import { resolveBatteryChipData } from "./phoneOverviewStore";
+import { flexLinkOpen, phoneSoundStart, screenCloseWindow, screenOpen } from "@/lib/tauri";
 import { useBatteryPolling } from "./rack/useBatteryPolling";
 import { RackHeader } from "./rack/RackHeader";
 import { RackEmptyState } from "./rack/RackEmptyState";
@@ -39,6 +40,7 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
   const savedDevices = useAppStore((s) => s.savedDevices);
   const sessions = useAppStore((s) => s.sessions);
   const sessionModes = useAppStore((s) => s.sessionModes);
+  const helperWindows = useAppStore((s) => s.helperWindows);
   const currentMode = useAppStore((s) => s.currentMode);
   const setError = useAppStore((s) => s.setError);
   const nicknames = useAppStore((s) => s.nicknames);
@@ -109,7 +111,13 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
           // The stand-in serial only stands for the phone when nothing else does.
           const adbSerial = device && !(saved && isCompanionSerial(device.serial)) ? device.serial : undefined;
           const serial = adbSerial ?? (saved ? saved.lastSerial || `${saved.host}:${saved.port}` : "");
-          const running = runningOn({ device, saved }, sessions, sessionModes, Boolean(audioBySerial[serial]));
+          const running = runningOn(
+            { device, saved },
+            sessions,
+            sessionModes,
+            Boolean(audioBySerial[serial]),
+            helperWindows,
+          );
           const offers = deviceOffers({ device, saved, running: running.map((r) => r.kind) });
           const nickname = resolveDeviceNickname(nicknames, {
             serial: adbSerial,
@@ -129,7 +137,14 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
             device?.transports?.usb,
             device?.transports?.wifi,
           ].some((id) => Boolean(id) && id === selectedSerial);
-          const session = running.find((r) => r.sessionId);
+          const session =
+            running.find((r) => r.sessionId) ?? running.find((r) => r.via === "helper");
+          const stopRunning = (s: RunningSession) =>
+            run(key, () =>
+              s.via === "helper" && device?.companion
+                ? screenCloseWindow(device.companion.deviceId, s.kind === "flex")
+                : stopSession(s.sessionId!, s.kind),
+            );
           const cameraSerial = device && isCompanionSerial(device.serial) ? device.serial : serial;
           const camera =
             currentMode === "camera" && offers.ready.some((c) => c.id === "camera" && c.state === "start");
@@ -141,10 +156,26 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
               : offers.ready.find((c) => c.id === mode && (c.state === "start" || c.state === "connect"));
 
           const action = session
-            ? { label: "Stop", stop: true, run: () => void run(key, () => stopSession(session.sessionId!, session.kind)) }
+            ? { label: "Stop", stop: true, run: () => void stopRunning(session) }
             : camera && onLaunchCamera
               ? { label: "Start camera", run: () => onLaunchCamera(cameraSerial) }
-              : display
+              : display?.link
+                ? {
+                    label: `Start ${RUNNING_LABEL[mode]}`,
+                    run: () => {
+                      onSelectDevice(serial);
+                      const open = mode === "flex" ? flexLinkOpen : screenOpen;
+                      void run(key, () =>
+                        mode === "flex"
+                          ? open(device!.companion!.deviceId)
+                          : screenOpen(
+                              device!.companion!.deviceId,
+                              !useAppStore.getState().modeDefaults.mirror.noAudio,
+                            ),
+                      );
+                    },
+                  }
+                : display
                 ? {
                     label: `Start ${RUNNING_LABEL[mode]}`,
                     run: () => {
@@ -159,7 +190,15 @@ export function DeviceRack({ selectedSerial, onSelectDevice, onOpenPair, onLaunc
                       );
                     },
                   }
-                : // Nothing to start: an offline saved phone can still be connected.
+                : offers.ready.some((c) => c.id === "audio" && c.state === "start") && device?.companion
+                  ? {
+                      label: "Start Audio",
+                      run: () => {
+                        onSelectDevice(serial);
+                        void run(key, () => phoneSoundStart(device.companion!.deviceId));
+                      },
+                    }
+                  : // Nothing to start: an offline saved phone can still be connected.
                   !offers.adb && saved?.host && saved.port
                   ? {
                       label: "Connect",

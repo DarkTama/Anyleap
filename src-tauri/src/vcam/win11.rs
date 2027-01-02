@@ -339,6 +339,7 @@ impl VcamState {
                     paused: false,
                     consumer_count,
                     state: "test".to_string(),
+                    lowered_fps: None,
                     last_error: None,
                     dll_path,
                 }
@@ -354,6 +355,7 @@ impl VcamState {
                     paused: live.is_paused(),
                     consumer_count,
                     state: live.state_str(),
+                    lowered_fps: live.lowered_fps(),
                     last_error: live.last_error(),
                     dll_path,
                 }
@@ -367,6 +369,7 @@ impl VcamState {
                 paused: false,
                 consumer_count: 0,
                 state: if supported { "stopped" } else { "unsupported" }.to_string(),
+                lowered_fps: None,
                 last_error: self.ended.lock().unwrap().clone(),
                 dll_path,
             },

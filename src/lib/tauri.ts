@@ -1,3 +1,6 @@
+import type { ScreenInput } from "./screenInput";
+import type { FlexFollow, FlexWant } from "./flexLink";
+import type { MirrorWantWire } from "./mirrorWant";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { resolveSelectedLaunchSettings, selectedPreset } from "@/lib/modeActions";
 import type { ScrollConfigPayload, ScrollStyle } from "@/lib/modeSettings";
@@ -13,15 +16,27 @@ import type {
   MdnsService,
   OpenAppResult,
   MirrorRect,
+  PcSoundState,
   ReconnectResult,
   ReconnectTarget,
   SessionExited,
   SessionInfo,
   FlexHomeState,
   FlexHomeStateEvent,
+  FlexTask,
+  AllAppsOutcome,
+  FlexLoadSample,
 } from "./types";
 
 // --- Commands ---
+
+/** SPEC-49: Windows virtual output driver state. */
+export interface SarStatus {
+  installed: boolean;
+  accessible: boolean;
+}
+
+export const getSarStatus = () => invoke<SarStatus>("get_sar_status");
 
 export const listDevices = () => invoke<DeviceInfo[]>("list_devices");
 
@@ -91,6 +106,43 @@ export const flexHomeState = (sessionId: string) =>
 
 export const onFlexHomeState = (cb: EventCallback<FlexHomeStateEvent>): Promise<UnlistenFn> =>
   listen<FlexHomeStateEvent>("flex-home-state", cb);
+
+/** SPEC-47: session-scoped Flex taskbar commands. */
+export const flexListTasks = (sessionId: string) =>
+  invoke<FlexTask[]>("flex_list_tasks", { sessionId });
+
+export const flexSwitchTask = (sessionId: string, task: number) =>
+  invoke<void>("flex_switch_task", { sessionId, task });
+
+export const flexCloseTask = (sessionId: string, task: number) =>
+  invoke<FlexTask[]>("flex_close_task", { sessionId, task });
+
+export const flexGoHome = (sessionId: string) =>
+  invoke<void>("flex_go_home", { sessionId });
+
+export const flexAllApps = (sessionId: string) =>
+  invoke<AllAppsOutcome>("flex_all_apps", { sessionId });
+
+/** `null` = nothing was read: the phone is locked, asleep or its state unknown. */
+export const flexLoadSample = (sessionId: string, includeMemory: boolean) =>
+  invoke<FlexLoadSample | null>("flex_load_sample", { sessionId, includeMemory });
+
+export const setFlexLoadPanelOpen = (
+  windowLabel: string,
+  open: boolean,
+  panelWidthPx: number,
+) =>
+  invoke<boolean>("set_flex_load_panel_open", {
+    windowLabel,
+    open,
+    panelWidthPx,
+  });
+
+export const setFlexLoadPanelSize = (windowLabel: string, widthPx: number, heightPx: number) =>
+  invoke<void>("set_flex_load_panel_size", { windowLabel, widthPx, heightPx });
+
+export const setFlexTaskbarHeight = (windowLabel: string, heightPx: number) =>
+  invoke<void>("set_flex_taskbar_height", { windowLabel, heightPx });
 
 export interface SessionRestarting {
   id: string;
@@ -163,8 +215,8 @@ export const disconnectDevice = (host: string, port: number) =>
 
 // --- Control (M4) ---
 
-export const sendKeyevent = (serial: string, keycode: number) =>
-  invoke<void>("send_keyevent", { serial, keycode });
+export const sendKeyevent = (serial: string, keycode: number, sessionId?: string) =>
+  invoke<void>("send_keyevent", { serial, keycode, sessionId });
 
 export const openNotifications = (serial: string) =>
   invoke<void>("open_notifications", { serial });
@@ -185,8 +237,8 @@ export const mirrorRect = (title: string) =>
 export const toggleDeviceOrientation = (serial: string) =>
   invoke<string>("toggle_device_orientation", { serial });
 
-export const toggleFlexOrientation = (serial: string) =>
-  invoke<string>("toggle_flex_orientation", { serial });
+export const toggleFlexOrientation = (serial: string, sessionId?: string) =>
+  invoke<string>("toggle_flex_orientation", { serial, sessionId });
 
 export const setWheelSwipe = (serial: string, enabled: boolean) =>
   invoke<void>("set_wheel_swipe", { serial, enabled });
@@ -217,8 +269,8 @@ export type CameraAction =
   | "rotate_cw"
   | "rotate_ccw";
 
-export const sendCameraShortcut = (serial: string, action: CameraAction) =>
-  invoke<void>("send_camera_shortcut", { serial, action });
+export const sendCameraShortcut = (serial: string, action: CameraAction, sessionId?: string) =>
+  invoke<void>("send_camera_shortcut", { serial, action, sessionId });
 
 export const getVcamStatus = () =>
   invoke<import("./types").VcamStatus>("get_vcam_status");
@@ -302,6 +354,8 @@ export interface OverlayHoleRect {
 export const setMirrorOverlayHole = (rect: OverlayHoleRect | null) =>
   invoke<void>("set_mirror_overlay_hole", { rect });
 
+export const focusEmbeddedMirror = () => invoke<void>("focus_embedded_mirror");
+
 export const resetDeviceDisplay = (serial: string) =>
   invoke<void>("reset_device_display", { serial });
 // --- Extra mirroring features (SPEC-07) ---
@@ -325,6 +379,18 @@ export interface PullResult {
 
 export const saveScreenshot = (serial: string, destFile?: string | null) =>
   invoke<PullResult>("save_screenshot", { serial, destFile: destFile ?? null });
+
+/** Saves a PNG frame captured on this PC from a helper-backed screen window (no adb). */
+export const saveFrameScreenshot = (bytes: Uint8Array, label: string) =>
+  invoke<PullResult>("save_frame_screenshot", bytes, {
+    headers: { "x-screen-label": label },
+  });
+
+/** Saves a WebM recording captured on this PC from a helper-backed screen window (no adb). */
+export const saveFrameRecording = (bytes: Uint8Array, label: string) =>
+  invoke<PullResult>("save_frame_recording", bytes, {
+    headers: { "x-screen-label": label },
+  });
 
 export const getSystemResolution = () =>
   invoke<[number, number]>("get_system_resolution");
@@ -377,8 +443,8 @@ export const stopRecording = (serial: string, sessionId?: string) =>
 export const placeCall = (serial: string, number: string) =>
   invoke<string>("place_call", { serial, number });
 
-export const endCall = (serial: string) =>
-  invoke<void>("end_call", { serial });
+export const endCall = (serial: string, sessionId?: string) =>
+  invoke<void>("end_call", { serial, sessionId });
 
 export const getCallActive = (serial: string) =>
   invoke<boolean>("get_call_active", { serial });
@@ -586,15 +652,141 @@ export type ScreenMessage =
   | ArrayBuffer
   | number[];
 
-export const screenOpen = (deviceId: string) => invoke<void>("screen_open", { deviceId });
+export const screenOpen = (deviceId: string, sound = true) =>
+  invoke<void>("screen_open", { deviceId, sound });
 
-export function screenStart(deviceId: string, onMessage: (message: ScreenMessage) => void) {
+export function screenStart(
+  deviceId: string,
+  onMessage: (message: ScreenMessage) => void,
+  sound = true,
+  want?: MirrorWantWire,
+) {
   const channel = new Channel<ScreenMessage>();
   channel.onmessage = onMessage;
-  return invoke<void>("screen_start", { deviceId, channel });
+  return invoke<void>("screen_start", { deviceId, channel, sound, want });
 }
 
 export const screenTaken = (deviceId: string, pts: number) =>
   invoke<void>("screen_taken", { deviceId, pts });
 
+/** One input for a screen the phone lets this PC control. Never logged. */
+export const screenInput = (deviceId: string, input: ScreenInput) =>
+  invoke<void>("screen_input", { deviceId, input });
+
 export const screenStop = (deviceId: string) => invoke<void>("screen_stop", { deviceId });
+
+/** Phones with an open helper Mirror or Flex window (their Companion device ids). */
+export interface ActiveHelperWindows {
+  mirror: string[];
+  flex: string[];
+}
+
+export const screenActiveWindows = () =>
+  invoke<ActiveHelperWindows>("screen_active_windows");
+
+export const onHelperWindowsChanged = (cb: (windows: ActiveHelperWindows) => void) =>
+  listen<ActiveHelperWindows>("helper-windows-changed", (e) => cb(e.payload));
+
+/** Closes a helper Mirror or Flex window from the main window. */
+export const screenCloseWindow = (deviceId: string, flex: boolean) =>
+  invoke<void>("screen_close_window", { deviceId, flex });
+
+// SPEC-45: Flex through the phone helper, for a phone `adb` does not reach. Its window uses
+// `screenTaken`, `screenInput` and `screenStop`, which mean that window's session.
+export const flexLinkOpen = (deviceId: string) => invoke<void>("flex_link_open", { deviceId });
+
+export function flexLinkStart(deviceId: string, want: FlexWant, onMessage: (message: ScreenMessage) => void) {
+  const channel = new Channel<ScreenMessage>();
+  channel.onmessage = onMessage;
+  return invoke<void>("flex_link_start", { deviceId, want, channel });
+}
+
+export const flexLinkHome = (deviceId: string) => invoke<void>("flex_link_home", { deviceId });
+
+export const flexLinkFollow = (deviceId: string, picture: [number, number], area: [number, number]) =>
+  invoke<FlexFollow>("flex_link_follow", { deviceId, picture, area });
+
+export const flexLinkTurned = (deviceId: string, picture: [number, number]) =>
+  invoke<void>("flex_link_turned", { deviceId, picture });
+
+// SPEC-48: PC sound on the phone over the Companion.
+export const pcSoundStart = (
+  deviceId: string,
+  alsoPlayOnPc: boolean,
+  mode?: "virtual" | "all_pc",
+) =>
+  invoke<void>("pc_sound_start", {
+    deviceId,
+    alsoPlayOnPc,
+    mode: mode ?? null,
+  });
+
+export const pcSoundStop = (deviceId: string) => invoke<void>("pc_sound_stop", { deviceId });
+
+export const pcSoundSetAlsoPlayOnPc = (deviceId: string, alsoPlay: boolean) =>
+  invoke<void>("pc_sound_set_also_play_on_pc", { deviceId, alsoPlay });
+
+export const pcSoundState = (deviceId: string) =>
+  invoke<PcSoundState>("pc_sound_state", { deviceId });
+
+// SPEC-50: the phone's sound on the PC over the Companion.
+export interface PhoneSoundState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  why: string | null;
+}
+
+export const phoneSoundStart = (deviceId: string) =>
+  invoke<void>("phone_sound_start", { deviceId });
+
+export const phoneSoundStop = (deviceId: string) =>
+  invoke<void>("phone_sound_stop", { deviceId });
+
+export const phoneSoundState = (deviceId: string) =>
+  invoke<PhoneSoundState>("phone_sound_state", { deviceId });
+
+export const onPhoneSoundState = (cb: (state: PhoneSoundState) => void) =>
+  listen<PhoneSoundState>("phone-sound-state", (e) => cb(e.payload));
+
+// SPEC-51: the phone's microphone on the PC over the Companion.
+export interface PhoneMicState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  why: string | null;
+  /** The Windows render output id, or `null` for the default output. */
+  output: string | null;
+}
+
+/** One Windows render output the phone's microphone can play into (SPEC-51). */
+export interface RenderOutput {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export const phoneMicStart = (deviceId: string, output: string | null) =>
+  invoke<void>("phone_mic_start", { deviceId, output });
+
+export const phoneMicStop = (deviceId: string) =>
+  invoke<void>("phone_mic_stop", { deviceId });
+
+export const phoneMicState = (deviceId: string) =>
+  invoke<PhoneMicState>("phone_mic_state", { deviceId });
+
+export const phoneMicOutputs = () => invoke<RenderOutput[]>("phone_mic_outputs");
+
+export const onPhoneMicState = (cb: (state: PhoneMicState) => void) =>
+  listen<PhoneMicState>("phone-mic-state", (e) => cb(e.payload));
+
+/** Live playback level (`0..=100`) for the phone microphone or Audio only card. */
+export interface PhoneAudioLevel {
+  deviceId: string;
+  kind: "mic" | "sound";
+  level: number;
+}
+
+export const onPhoneAudioLevel = (cb: (level: PhoneAudioLevel) => void) =>
+  listen<PhoneAudioLevel>("phone-audio-level", (e) => cb(e.payload));
+
+export const onPcSoundState = (cb: (s: PcSoundState) => void) =>
+  listen<PcSoundState>("pc-sound-state", (e) => cb(e.payload));

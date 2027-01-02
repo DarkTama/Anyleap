@@ -49,7 +49,9 @@ sealed interface HelperState {
 fun helperText(state: HelperState): String = when (state) {
     HelperState.Unsupported -> "Control from a PC needs Android 11 or newer."
     HelperState.Off -> "Off."
-    HelperState.LeftOn -> "Off. Wireless debugging is still on. Turn it off in Developer options."
+    HelperState.LeftOn ->
+        "Off. Wireless debugging is still on: AnyLeap cannot switch it off automatically. " +
+            "Turn it off in Android settings, under Developer options."
     HelperState.Stopped -> "Not running."
     is HelperState.Held -> when (state.why) {
         Hold.NotSetUp -> "Not running: it is not set up."
@@ -63,7 +65,7 @@ fun helperText(state: HelperState): String = when (state) {
     }
     HelperState.WaitingForCode ->
         "Open Wireless debugging, then Pair device with pairing code. Keep it open and type the code into the notification."
-    HelperState.Ready -> "Ready. The helper is running. It cannot show or control this phone yet."
+    HelperState.Ready -> "Ready. A paired PC can ask to see this screen. To let one control this phone, turn on May control this phone on its page."
     is HelperState.Working -> when (state.step) {
         Step.Pairing -> "Pairing."
         Step.Finding -> "Looking for Wireless debugging."
@@ -90,7 +92,9 @@ private fun failureText(reason: Reason): String = when (reason) {
             "Not turned off completely: the helper did not answer. To take its right back on this phone, " +
                 "set up again, then tap Turn off. From a computer: adb shell pm revoke dev.anyleap.companion android.permission.WRITE_SECURE_SETTINGS. " +
                 "Uninstalling AnyLeap does the same. Check Wireless debugging in Developer options."
-        Reason.NotTurnedOffStillOn -> failureText(Reason.NotTurnedOff) + " It is still on."
+        Reason.NotTurnedOffStillOn -> failureText(Reason.NotTurnedOff) +
+            " It is still on: AnyLeap cannot switch it off automatically. " +
+            "Turn it off in Android settings, under Developer options."
 }
 
 /**
@@ -373,6 +377,12 @@ class HelperSetup(
                 else -> Unit
             }
         }
+    }
+
+    /** Where the helper of this package was started and what signs in there; null: none is known. */
+    fun running(): Pair<Int, ByteArray>? {
+        val record = load()?.takeIf { it.apk == phone.apk() } ?: return null
+        return (record.port ?: return null) to (record.token ?: return null)
     }
 
     /** Whether the stored helper is of this package and answers. */

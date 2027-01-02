@@ -9,7 +9,7 @@ import { launchAppWindow } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { defaultModeDefaults, resolveLaunchSettings } from "@/lib/modeSettings";
 
-function setup(mode: "mirror" | "flex" | "camera" | "hifi") {
+function setup(mode: "mirror" | "flex" | "camera") {
   const d = defaultModeDefaults();
   d.mirror = { ...d.mirror, noAudio: false };
   d.flex = { ...d.flex, noAudio: true };
@@ -24,7 +24,6 @@ describe("open-app new-window settings", () => {
     ["mirror", "mirror"],
     ["flex", "flex"],
     ["camera", "mirror"],
-    ["hifi", "hifi"],
   ] as const)("selected %s resolves %s settings", async (selected, resolved) => {
     const d = setup(selected);
     const expected = resolveLaunchSettings(resolved, d);

@@ -36,6 +36,8 @@ pub struct VcamStatus {
     pub paused: bool,
     pub consumer_count: u32,
     pub state: String,
+    /// Set when the phone records slower than it was asked to (SPEC-42).
+    pub lowered_fps: Option<u32>,
     pub last_error: Option<String>,
     pub dll_path: Option<String>,
 }
@@ -136,6 +138,7 @@ impl VcamState {
             paused: false,
             consumer_count: 0,
             state: "unsupported".to_string(),
+            lowered_fps: None,
             last_error: None,
             dll_path: None,
         }
@@ -530,6 +533,7 @@ mod tests {
             paused: false,
             consumer_count: 0,
             state: "stopped".to_string(),
+            lowered_fps: None,
             last_error: None,
             dll_path: None,
         };

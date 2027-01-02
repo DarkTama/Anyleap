@@ -49,5 +49,9 @@ fun linkText(
     }.joinToString("")
 }
 
-fun debuggingOffHint(pc: PairedPc, wifiEnabled: Boolean, presence: AdbTransport?): Boolean =
-    pc.usedWifiDebugging && !wifiEnabled && presence != AdbTransport.USB
+fun debuggingOffHint(
+    pc: PairedPc,
+    wifiEnabled: Boolean,
+    presence: AdbTransport?,
+    helperReady: Boolean = false,
+): Boolean = !helperReady && pc.usedWifiDebugging && !wifiEnabled && presence != AdbTransport.USB

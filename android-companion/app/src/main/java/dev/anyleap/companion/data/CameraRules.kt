@@ -18,7 +18,7 @@ sealed interface SessionState<out W> {
 }
 
 sealed interface SessionEvent<out W> {
-    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean, val retry: Boolean = false) : SessionEvent<W>
+    data class Asked<W>(val pcId: String, val request: ULong, val want: W, val token: Int, val canAsk: Boolean, val retry: Boolean = false, val allowed: Boolean = false) : SessionEvent<W>
     data class Tapped(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Declined(val pcId: String, val token: Int) : SessionEvent<Nothing>
     data class Gone(val request: ULong) : SessionEvent<Nothing>
@@ -63,11 +63,19 @@ class Session<W>(private val now: () -> Long) {
      */
     private val refused = mutableSetOf<String>()
 
+    /** The session began without a question: it goes on only while that is still allowed. */
+    private var unasked = false
+
+    fun refuses(pcId: String) = pcId in refused
+
     fun on(event: SessionEvent<W>): List<SessionEffect<W>> = when (event) {
         is SessionEvent.Asked -> asked(event)
         is SessionEvent.Tapped -> {
             val s = asking(event.pcId, event.token)
-            if (s == null) emptyList() else listOf(SessionEffect.CancelAsk, open(s.pcId, s.request, s.want))
+            if (s == null) emptyList() else {
+                unasked = false
+                listOf(SessionEffect.CancelAsk, open(s.pcId, s.request, s.want))
+            }
         }
         is SessionEvent.Declined -> {
             val s = asking(event.pcId, event.token)
@@ -104,11 +112,23 @@ class Session<W>(private val now: () -> Long) {
         val busy = listOf(SessionEffect.Answer(e.request, TransferAnswer.Busy))
         if (!e.retry) refused -= e.pcId
         else if (e.pcId in refused) return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
+        // Switched off, and the PC asks before the Stop of the switch is here: it ends, not rides on.
+        val live = (state as? SessionState.Running)?.pcId ?: (state as? SessionState.Waiting)?.pcId
+        if (unasked && !e.allowed && live == e.pcId) {
+            unasked = false
+            if (e.retry) refused += e.pcId
+            val ends = stop(TransferAnswer.NotAllowed)
+            return ends + if (e.retry) listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed)) else asked(e)
+        }
+        if (e.allowed && live == e.pcId) unasked = true
         fun ask(): List<SessionEffect<W>> {
+            unasked = e.allowed
             if (!e.canAsk) {
                 state = SessionState.Idle
                 return listOf(SessionEffect.Answer(e.request, TransferAnswer.NotAllowed))
             }
+            // Allowed beforehand: nothing is asked, the notice of the session tells.
+            if (e.allowed) return listOf(open(e.pcId, e.request, e.want))
             state = SessionState.Asking(e.pcId, e.request, e.token, e.want)
             return listOf(SessionEffect.Notify(e.pcId, e.token))
         }
@@ -117,7 +137,7 @@ class Session<W>(private val now: () -> Long) {
             is SessionState.Asking<W> -> if (s.pcId != e.pcId) busy else {
                 listOf(SessionEffect.Answer(s.request, TransferAnswer.Failed)) + ask().let {
                     // A question that can no longer be shown is taken down.
-                    if (e.canAsk) it else listOf(SessionEffect.CancelAsk) + it
+                    if (e.canAsk && !e.allowed) it else listOf(SessionEffect.CancelAsk) + it
                 }
             }
             is SessionState.Running -> if (s.pcId != e.pcId) busy else {
@@ -218,7 +238,94 @@ class Session<W>(private val now: () -> Long) {
     }
 }
 
-data class Lens(val id: String, val facing: String, val sizes: List<Pair<Int, Int>>, val fps: List<IntRange>, val torch: Boolean)
+/**
+ * One choice of the PC's camera list: the camera [cameraId] as it is, or at the zoom ratio
+ * [zoom]. [id] is what the PC sends back.
+ */
+data class Lens(
+    val id: String,
+    val facing: String,
+    val sizes: List<Pair<Int, Int>>,
+    val fps: List<IntRange>,
+    val torch: Boolean,
+    val zoom: Float? = null,
+    val cameraId: String = id,
+    /** The sizes that reach 60 frames a second in a high-speed session alone, with its range. */
+    val highSpeed: Map<Pair<Int, Int>, IntRange> = emptyMap(),
+)
+
+/** A camera of Android's list. [minZoom] is null below Android 11. */
+data class ListedCamera(
+    val id: String,
+    val facing: String,
+    val sizes: List<Pair<Int, Int>>,
+    val fps: List<IntRange>,
+    val torch: Boolean,
+    val minZoom: Float? = null,
+    val focal: Float? = null,
+    val sensorWidth: Float? = null,
+    /** What Android names for a high-speed session, size by size. */
+    val highSpeed: Map<Pair<Int, Int>, List<IntRange>> = emptyMap(),
+)
+
+/** How wide a camera sees; null when it does not say. */
+private fun ListedCamera.view(): Float? =
+    if (focal != null && focal > 0f && sensorWidth != null) sensorWidth / focal else null
+
+/**
+ * Every listed camera, each followed by its ultrawide entry: a smallest zoom ratio below 1
+ * (Android 11 and newer), and no listed camera of the same side that already sees clearly wider.
+ */
+fun expandLenses(cameras: List<ListedCamera>, sdkInt: Int): List<Lens> {
+    val listed = cameras.map { it.id }.toSet()
+    return cameras.flatMap { c ->
+        val lens = Lens(c.id, c.facing, c.sizes, c.fps, c.torch, highSpeed = highSpeedSizes(c))
+        val ratio = c.minZoom?.takeIf { sdkInt >= 30 && it > 0f && it < 1f }
+        val own = c.view()
+        val wider = own != null && cameras.any { o ->
+            val view = o.view()
+            o.facing == c.facing && view != null && view > own * 1.25f
+        }
+        val id = "${c.id}@$ratio"
+        // A camera of the list keeps its id.
+        if (ratio == null || wider || id in listed) listOf(lens)
+        // No high speed together with a zoom ratio.
+        else listOf(lens, lens.copy(id = id, zoom = ratio, highSpeed = emptyMap()))
+    }
+}
+
+/**
+ * Of [ListedCamera.sizes], those that a high-speed session records at 60; none when a normal
+ * range reaches 60. A range that stays at 60 is preferred.
+ */
+private fun highSpeedSizes(c: ListedCamera): Map<Pair<Int, Int>, IntRange> {
+    if (c.fps.any { it.last >= 60 }) return emptyMap()
+    return c.sizes.mapNotNull { size ->
+        c.highSpeed[size].orEmpty().filter { it.last == 60 }.maxByOrNull { it.first }?.let { size to it }
+    }.toMap()
+}
+
+/** What the camera is opened with. */
+data class Recording(val size: Pair<Int, Int>, val fps: IntRange?, val highSpeed: Boolean)
+
+/** [sizes]: those of the lens that the encoder takes too. */
+fun recording(lens: Lens, sizes: List<Pair<Int, Int>>, width: Int, height: Int, fps: Int): Recording? {
+    val size = chooseSize(sizes, width, height) ?: return null
+    val fast = lens.highSpeed[size]
+    // High speed only when 60 is what comes nearest to the wish.
+    return if (fast != null && chooseFps(lens.fps + listOf(fast), fps) == fast) {
+        Recording(size, fast, highSpeed = true)
+    } else {
+        Recording(size, chooseFps(lens.fps, fps), highSpeed = false)
+    }
+}
+
+/**
+ * What to open after the camera refused [refused]: a high-speed session becomes a normal one
+ * at 30, at the same size. Null: nothing is left to try.
+ */
+fun afterRefusal(refused: Recording, lens: Lens): Recording? =
+    if (refused.highSpeed) Recording(refused.size, chooseFps(lens.fps, 30), highSpeed = false) else null
 
 /** By id; an unknown one falls back to the facing, and "" or a missing facing to the back one. */
 fun chooseLens(lenses: List<Lens>, id: String?, facing: String): Lens? =

@@ -6,7 +6,6 @@ import { BUTTON, NOTE, STOP } from "./ui";
 export const RUNNING_LABEL: Record<RunningSession["kind"], string> = {
   mirror: "Mirror",
   flex: "Flex",
-  hifi: "High fidelity",
   camera: "Camera",
   audio: "Audio only",
 };

@@ -4,7 +4,10 @@ mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_adb;
+mod flex_control;
 mod flex_home;
+mod flex_load;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
@@ -22,6 +25,9 @@ mod test_dir;
 pub mod phone_hub;
 // --- end SPEC-27a ---
 pub mod phone_link;
+// --- SPEC-49 ---
+pub mod sar;
+// --- end SPEC-49 ---
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
@@ -117,6 +123,9 @@ pub fn run() {
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
+        .manage(phone_link::sound::PcSounds::default())
+        .manage(phone_link::phone_sound::PhoneSounds::default())
+        .manage(phone_link::phone_mic::PhoneMics::default())
         .invoke_handler(guard_companion_serials(tauri::generate_handler![
             activity::activity_add,
             activity::activity_clear,
@@ -126,6 +135,15 @@ pub fn run() {
             commands::stop_mirror,
             commands::list_sessions,
             flex_home::flex_home_state,
+            flex_adb::flex_list_tasks,
+            flex_adb::flex_switch_task,
+            flex_adb::flex_close_task,
+            flex_adb::flex_go_home,
+            flex_adb::flex_all_apps,
+            flex_adb::flex_load_sample,
+            flex_orientation::set_flex_load_panel_open,
+            flex_orientation::set_flex_load_panel_size,
+            flex_orientation::set_flex_taskbar_height,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,
@@ -147,6 +165,8 @@ pub fn run() {
             commands::launch_app,
             commands::take_screenshot,
             commands::save_screenshot,
+            commands::save_frame_screenshot,
+            commands::save_frame_recording,
             commands::get_system_resolution,
             commands::push_clipboard_image,
             commands::get_battery_info,
@@ -167,6 +187,7 @@ pub fn run() {
             embed::embed_mirror,
             embed::resize_embedded_mirror,
             embed::set_mirror_overlay_hole,
+            embed::focus_embedded_mirror,
             kvm::commands::kvm_get_status,
             kvm::commands::kvm_start_server,
             kvm::commands::kvm_stop_server,
@@ -268,7 +289,27 @@ pub fn run() {
             phone_link::screen::screen_open,
             phone_link::screen::screen_start,
             phone_link::screen::screen_taken,
+            phone_link::screen::screen_diag_note,
+            phone_link::screen::screen_input,
             phone_link::screen::screen_stop,
+            phone_link::screen::screen_active_windows,
+            phone_link::screen::screen_close_window,
+            phone_link::flex::flex_link_open,
+            phone_link::flex::flex_link_start,
+            phone_link::flex::flex_link_home,
+            phone_link::flex::flex_link_follow,
+            phone_link::flex::flex_link_turned,
+            phone_link::sound::pc_sound_start,
+            phone_link::sound::pc_sound_stop,
+            phone_link::sound::pc_sound_set_also_play_on_pc,
+            phone_link::sound::pc_sound_state,
+            phone_link::phone_sound::phone_sound_start,
+            phone_link::phone_sound::phone_sound_stop,
+            phone_link::phone_sound::phone_sound_state,
+            phone_link::phone_mic::phone_mic_start,
+            phone_link::phone_mic::phone_mic_stop,
+            phone_link::phone_mic::phone_mic_state,
+            phone_link::phone_mic::phone_mic_outputs,
             phone_link::transfers::phone_link_send_files,
             phone_link::transfers::phone_link_cancel_transfer,
             phone_link::transfers::phone_link_can_send_files,
@@ -291,6 +332,9 @@ pub fn run() {
             phone_link::settings::phone_link_settings,
             phone_link::settings::phone_link_set_forwarding,
             // --- end SPEC-35 ---
+            // --- SPEC-49 ---
+            sar::get_sar_status,
+            // --- end SPEC-49 ---
             show_main_window,
             hide_main_window,
             autostart::autostart_state,
@@ -316,7 +360,16 @@ pub fn run() {
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
             // --- SPEC-35 ---
-            app.manage(phone_link::screen::Screens::default());
+            let screens = phone_link::screen::Screens::default();
+            let screens_app = app.handle().clone();
+            screens.on_change(std::sync::Arc::new(move |active| {
+                let _ = tauri::Emitter::emit(
+                    &screens_app,
+                    phone_link::screen::HELPER_WINDOWS_EVENT,
+                    active,
+                );
+            }));
+            app.manage(screens);
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
             // SPEC-38: reconnect wireless phones and watch batteries, also with no window.
@@ -451,6 +504,7 @@ pub fn run() {
                         .set_pairing_open(false);
                 }
                 phone_link::screen::window_destroyed(window.app_handle(), label);
+                flex_orientation::remove_window_chrome(label);
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app
@@ -535,6 +589,10 @@ pub fn run() {
                 vcam::on_app_exit(app_handle);
                 // Before the link closes, so a phone that shows its screen hears of it.
                 phone_link::screen::on_app_exit(app_handle);
+                // Before the link closes, so a phone playing PC sound hears of it and speakers restore.
+                phone_link::sound::on_app_exit(app_handle);
+                phone_link::phone_sound::on_app_exit(app_handle);
+                phone_link::phone_mic::on_app_exit(app_handle);
                 // Before the rest of the cleanup, so the phones hear it first.
                 phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---

@@ -17,6 +17,7 @@
   "continuityAudioVolume": 100,
   "continuityMediaKeysFollowAudio": true,
   "continuityMuteLinkedWhileBridging": true,
+  "continuityAudioOutputDevice": false,
   "continuityLockTogether": true,
   "continuitySleepTogether": false,
   "continuityOpenOnLinkedMenu": true

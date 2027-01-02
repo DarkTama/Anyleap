@@ -34,9 +34,16 @@ private const val ASK_CHANNEL = "screen-requests"
 private const val USE_CHANNEL = "screen"
 private const val ASK_ID = 6
 private const val USE_ID = 7
+/** Of a session through the phone helper, which has no service of its own. */
+private const val MIRROR_ID = 9
+/** Of a Flex through the phone helper, which may run beside one. */
+private const val FLEX_ID = 10
 
 private const val ACTION_DECLINE = "dev.anyleap.companion.SCREEN_DECLINE"
 private const val ACTION_STOP = "dev.anyleap.companion.SCREEN_STOP"
+private const val ACTION_SWIPED = "dev.anyleap.companion.SCREEN_SWIPED"
+private const val ACTION_FLEX_STOP = "dev.anyleap.companion.FLEX_STOP"
+private const val ACTION_FLEX_SWIPED = "dev.anyleap.companion.FLEX_SWIPED"
 private const val EXTRA_RESULT = "result"
 private const val EXTRA_CONSENT = "consent"
 
@@ -53,7 +60,7 @@ class ScreenNotices(private val context: Context) {
     fun canAsk(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
         manager.getNotificationChannel(ASK_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 
-    fun ask(name: String, pcId: String, token: Int) {
+    fun ask(name: String, pcId: String, token: Int, sound: Boolean = false) {
         fun put(intent: Intent) = intent.putExtra(EXTRA_PC, pcId).putExtra(EXTRA_TOKEN, token)
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         // The token is the request code: two questions never share a PendingIntent. Both targets
@@ -66,7 +73,11 @@ class ScreenNotices(private val context: Context) {
             context, token, put(Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_DECLINE)), flags,
         )
         // The meaning comes first: a line that is cut still says what is at stake.
-        val text = "Everything on your screen is seen, notifications too."
+        val text = if (sound) {
+            "Everything on your screen is seen and its sound is sent, notifications too."
+        } else {
+            "Everything on your screen is seen, notifications too."
+        }
         val notice = NotificationCompat.Builder(context, ASK_CHANNEL)
             .setSmallIcon(R.drawable.ic_alert)
             .setContentTitle("Screen request from $name")
@@ -89,10 +100,66 @@ class ScreenNotices(private val context: Context) {
 
     fun cancelAsk() = manager.cancel(ASK_ID)
 
+    /** False: the notice of a session, and so its Stop, would not be seen. */
+    fun canShow(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+        manager.getNotificationChannel(USE_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+
+    /** While a session through the helper runs or waits. Android 14 lets it be swiped away. */
+    fun mirror(name: String, waiting: Boolean, control: Boolean, sound: Boolean = false) {
+        val swiped = PendingIntent.getBroadcast(
+            context, 0, Intent(context, ScreenActionReceiver::class.java).setAction(ACTION_SWIPED),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        try {
+            NotificationManagerCompat.from(context)
+                .notify(MIRROR_ID, inUse(name, waiting, swiped, control, sound))
+        } catch (e: SecurityException) {
+            Log.i(SCREEN_TAG, "notice not shown")
+        }
+    }
+
+    fun cancelMirror() = manager.cancel(MIRROR_ID)
+
+    /** While a Flex through the helper runs or waits. Android 14 lets it be swiped away. */
+    fun flex(name: String, waiting: Boolean) {
+        fun action(word: String) = PendingIntent.getBroadcast(
+            context, 0, Intent(context, ScreenActionReceiver::class.java).setAction(word),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notice = NotificationCompat.Builder(context, USE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_pc)
+            .setContentTitle(if (waiting) "Waiting for $name" else "Flex used by $name")
+            .setContentText("Apps run for that PC on a display of their own.")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(0, "Stop", action(ACTION_FLEX_STOP))
+            .setDeleteIntent(action(ACTION_FLEX_SWIPED))
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(FLEX_ID, notice)
+        } catch (e: SecurityException) {
+            Log.i(SCREEN_TAG, "notice not shown")
+        }
+    }
+
+    fun cancelFlex() = manager.cancel(FLEX_ID)
+
     /** While a session runs or waits. */
-    fun inUse(name: String, waiting: Boolean): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
+    fun inUse(
+        name: String, waiting: Boolean, swiped: PendingIntent? = null, control: Boolean = false, sound: Boolean = false,
+    ): Notification = NotificationCompat.Builder(context, USE_CHANNEL)
         .setSmallIcon(R.drawable.ic_pc)
-        .setContentTitle(if (waiting) "Waiting for $name" else "Screen seen by $name")
+        .setContentTitle(
+            when {
+                waiting -> "Waiting for $name"
+                control && sound -> "Controlled by $name, with sound"
+                control -> "Controlled by $name"
+                sound -> "Screen and sound sent to $name"
+                else -> "Screen seen by $name"
+            },
+        )
         // While the screen is shared Android 15 and newer hides the text and buttons of private
         // notices, also of the bundle it puts this one into: Stop has to stay in reach.
         .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -103,6 +170,7 @@ class ScreenNotices(private val context: Context) {
                 PendingIntent.FLAG_IMMUTABLE,
             ),
         )
+        .setDeleteIntent(swiped)
         .setOngoing(true)
         .setSilent(true)
         .setOnlyAlertOnce(true)
@@ -110,12 +178,16 @@ class ScreenNotices(private val context: Context) {
         .build()
 }
 
-/** Not exported: only the Decline and Stop buttons of the screen notices reach it. */
+/** Not exported: only the buttons of the screen notices and a swipe reach it. */
 class ScreenActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val screen = (context.applicationContext as CompanionApp).screen
+        val app = context.applicationContext as CompanionApp
+        val screen = app.screen
         when (intent.action) {
+            ACTION_FLEX_STOP -> app.flex.on(SessionEvent.Stop)
+            ACTION_FLEX_SWIPED -> app.flex.showNotice()
             ACTION_STOP -> screen.on(SessionEvent.Stop)
+            ACTION_SWIPED -> screen.showNotice()
             ACTION_DECLINE -> screen.on(
                 SessionEvent.Declined(intent.getStringExtra(EXTRA_PC) ?: return, intent.getIntExtra(EXTRA_TOKEN, 0)),
             )

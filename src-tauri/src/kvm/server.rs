@@ -581,8 +581,34 @@ async fn handle_connection(incoming: quinn::Incoming, ctx: ServerContext) {
 
     let (dg_conn, delta_tx) = (conn.clone(), ctx.mouse_delta_tx.clone());
     tasks.push(tokio::spawn(async move {
+        let mut rx_deltas: u64 = 0;
+        let mut max_gap_ms: u64 = 0;
+        let mut last_rx: Option<Instant> = None;
+        let mut window_at = Instant::now();
         while let Ok(dg) = dg_conn.read_datagram().await {
             if let Some(d) = decode_delta(&dg) {
+                if super::debug_log::is_enabled() {
+                    let now = Instant::now();
+                    if let Some(prev) = last_rx {
+                        let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
+                        max_gap_ms = max_gap_ms.max(gap_ms);
+                    }
+                    last_rx = Some(now);
+                    rx_deltas += 1;
+                    if now.saturating_duration_since(window_at) >= Duration::from_secs(2) {
+                        if rx_deltas > 0 {
+                            let rtt_ms = dg_conn.rtt().as_millis();
+                            super::debug_log::note(|| {
+                                format!(
+                                    "KVM_DELTA_RX count={rx_deltas} max_gap_ms={max_gap_ms} rtt_ms={rtt_ms}"
+                                )
+                            });
+                        }
+                        rx_deltas = 0;
+                        max_gap_ms = 0;
+                        window_at = now;
+                    }
+                }
                 let _ = delta_tx.send(d);
             }
         }

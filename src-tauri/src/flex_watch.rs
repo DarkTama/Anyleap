@@ -396,6 +396,29 @@ impl FlexStallDetector {
     }
 }
 
+fn power_states() -> &'static Mutex<HashMap<String, PhonePowerState>> {
+    static STATES: OnceLock<Mutex<HashMap<String, PhonePowerState>>> = OnceLock::new();
+    STATES.get_or_init(Mutex::default)
+}
+
+/// What the watcher of a session saw last; `None` once it stops watching.
+fn publish_power_state(session_id: &str, power: Option<PhonePowerState>) {
+    if let Ok(mut map) = power_states().lock() {
+        match power {
+            Some(power) => map.insert(session_id.to_string(), power),
+            None => map.remove(session_id),
+        };
+    }
+}
+
+/// Phone load is read only while the phone is known to be awake and unlocked
+/// (SPEC-47 section 3). No probe of its own: unknown, or a lost link, says no.
+pub(crate) fn load_readable(session_id: &str) -> bool {
+    power_states()
+        .lock()
+        .is_ok_and(|map| map.get(session_id) == Some(&PhonePowerState::Active))
+}
+
 /// The Flex window itself, not an app window on a display of its own.
 pub fn is_flex_session(args: &[String]) -> bool {
     args.iter().any(|a| a == "--flex-display")
@@ -569,6 +592,7 @@ pub fn spawn_flex_watcher(
                     if !session_still_active(&app, &session_id) {
                         break;
                     }
+                    publish_power_state(&session_id, Some(power));
                     let ts = now_ms();
                     // Readings so far were taken under the previous power state.
                     let (on, bad) = display_read_totals(&serial, &session_id);
@@ -589,6 +613,7 @@ pub fn spawn_flex_watcher(
                 }
             }
         }
+        publish_power_state(&session_id, None);
     });
 
     tx
@@ -597,6 +622,24 @@ pub fn spawn_flex_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_load_is_read_only_while_the_phone_is_known_to_be_unlocked() {
+        let id = "load-gate-test";
+        assert!(!load_readable(id), "nothing seen yet");
+        for power in [
+            PhonePowerState::Locked,
+            PhonePowerState::Asleep,
+            PhonePowerState::Unknown,
+        ] {
+            publish_power_state(id, Some(power));
+            assert!(!load_readable(id), "{power:?}");
+        }
+        publish_power_state(id, Some(PhonePowerState::Active));
+        assert!(load_readable(id), "starts by itself after an unlock");
+        publish_power_state(id, None);
+        assert!(!load_readable(id), "the watcher is gone");
+    }
 
     /// A lock and unlock with a still picture; `reads` are the display readings
     /// (`true` = ON) taken while the phone was locked.

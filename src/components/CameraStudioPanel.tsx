@@ -90,6 +90,12 @@ function formatResolutionLabel(size: string): string {
   return `${dims[0]}×${dims[1]}`;
 }
 
+function lensLabel(cam: CameraDeviceOption): string {
+  if (!cam.zoom) return `Camera ${cam.id} (${cam.facing.toUpperCase()}) — ${cam.resolution}`;
+  const side = cam.facing === "front" ? "Front" : cam.facing === "external" ? "External" : "Rear";
+  return `${side} ${Math.round(cam.zoom * 100) / 100}x — ${cam.resolution}`;
+}
+
 export function CameraStudioPanel({
   serial,
   deviceName,
@@ -149,6 +155,8 @@ export function CameraStudioPanel({
             ? { badge: "ERROR", dot: "bg-status-danger" }
             : null;
   const running = isStreaming && !trouble;
+  // The phone's camera refused 60 frames a second and opened slower.
+  const loweredFps = running ? (vcamStatus?.loweredFps ?? null) : null;
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -157,6 +165,8 @@ export function CameraStudioPanel({
       .catch(() => {});
   }, []);
 
+  // The Companion names lenses and rates that adb does not.
+  const listKey = `${overLink ? "link" : "adb"}:${serial}`;
   const fetchLenses = useCallback(
     (force = false) => {
       if (!serial || typeof listDeviceCameras !== "function") {
@@ -164,7 +174,7 @@ export function CameraStudioPanel({
         return;
       }
       if (!force) {
-        const cached = cameraListCache.get(serial);
+        const cached = cameraListCache.get(listKey);
         if (cached) {
           setCameras(cached);
           return;
@@ -175,14 +185,14 @@ export function CameraStudioPanel({
         .then((cams) => {
           const list = cams ?? [];
           if (list.length > 0) {
-            cameraListCache.set(serial, list);
+            cameraListCache.set(listKey, list);
           }
           setCameras(list);
         })
         .catch(() => setCameras([]))
         .finally(() => setLoadingLenses(false));
     },
-    [serial],
+    [serial, listKey],
   );
 
   useEffect(() => {
@@ -356,6 +366,9 @@ export function CameraStudioPanel({
     cameras.find((c) => c.facing === camera.facing) ??
     null;
 
+  // Only a list that says "no" hides the switch: over `adb` nothing is said.
+  const hasTorch = selectedCamera?.torch !== false;
+
   const resolutionOptions = (() => {
     const rawSizes = selectedCamera?.sizes ?? [];
     const curated = rawSizes.filter((s) => CURATED_WEBCAM_SIZES.has(s));
@@ -377,6 +390,8 @@ export function CameraStudioPanel({
 
   const fpsOptions = (() => {
     const rawFps = (selectedCamera?.fps ?? []).filter((f) => f >= 15);
+    // 60 that only a high-speed session gives is offered for those sizes alone.
+    if (selectedCamera?.highSpeed?.includes(camera.size)) rawFps.push(60);
     if (rawFps.length === 0) return [30, 60];
     return Array.from(new Set(rawFps)).sort((a, b) => a - b);
   })();
@@ -401,10 +416,11 @@ export function CameraStudioPanel({
           ? le30[le30.length - 1]
           : fpsOptions[0];
     }
+    if (!hasTorch && camera.torch) patch.torch = false;
     if (Object.keys(patch).length > 0) {
       editMode("camera", patch);
     }
-  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps]);
+  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps, camera.torch, hasTorch]);
 
   const lensValue =
     cameras.length > 0 && cameras.some((c) => c.id === camera.cameraId)
@@ -585,7 +601,7 @@ export function CameraStudioPanel({
                   : vcamStatus?.paused
                   ? "PAUSED"
                   : isStreaming
-                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${camera.fps}`
+                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${loweredFps ?? camera.fps}`
                     : isTesting
                       ? "TEST CARD"
                       : "STANDBY"}
@@ -611,6 +627,15 @@ export function CameraStudioPanel({
             )}
           </div>
         </div>
+
+        {loweredFps !== null && (
+          <div
+            role="status"
+            className="rounded-lg border border-status-warning/50 bg-ink-900 px-3 py-2 text-xs text-status-warning"
+          >
+            The phone could not record at 60 frames a second, so the picture runs at {loweredFps}.
+          </div>
+        )}
 
         {displayError && (
           <div
@@ -692,6 +717,7 @@ export function CameraStudioPanel({
             <span>{vcamStatus?.paused ? "Resume" : "Pause"}</span>
           </button>
 
+          {hasTorch && (
           <button
             type="button"
             aria-pressed={camera.torch}
@@ -705,6 +731,7 @@ export function CameraStudioPanel({
             <Zap className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Torch</span>
           </button>
+          )}
 
           {!overLink && (
             <button
@@ -817,7 +844,7 @@ export function CameraStudioPanel({
             {cameras.length > 0 ? (
               cameras.map((cam) => (
                 <option key={cam.id} value={`id:${cam.id}`} className={optionClass}>
-                  Camera {cam.id} ({cam.facing.toUpperCase()}) — {cam.resolution}
+                  {lensLabel(cam)}
                 </option>
               ))
             ) : (

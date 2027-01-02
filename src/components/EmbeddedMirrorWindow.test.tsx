@@ -85,6 +85,38 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
       },
     ),
     flexHomeState: (sessionId: string) => mockFlexHomeState(sessionId),
+    flexListTasks: vi.fn(() => Promise.resolve([])),
+    flexSwitchTask: vi.fn(() => Promise.resolve()),
+    flexCloseTask: vi.fn(() => Promise.resolve([])),
+    flexGoHome: vi.fn(() => Promise.resolve()),
+    flexAllApps: vi.fn(() => Promise.resolve("opened")),
+    flexLoadSample: vi.fn(() =>
+      Promise.resolve({
+        cpuAppsPercent: null,
+        cpuAnyleapPercent: null,
+        cpuRestPercent: null,
+        cpuTotalPercent: null,
+        memAppsMb: null,
+        memAnyleapMb: null,
+        memRestMb: null,
+        memFreeMb: null,
+        memTotalMb: null,
+        apps: [],
+        anyleapCpuPercent: null,
+        anyleapMemMb: null,
+        batteryLevel: null,
+        batteryStatus: null,
+        batteryCurrentMa: null,
+        temperatureC: null,
+        thermalStatus: null,
+        memoryWarning: false,
+        topMemoryApp: null,
+      }),
+    ),
+    setFlexLoadPanelOpen: vi.fn(() => Promise.resolve(false)),
+    setFlexLoadPanelSize: vi.fn(() => Promise.resolve()),
+    setFlexTaskbarHeight: vi.fn(() => Promise.resolve()),
+    focusEmbeddedMirror: vi.fn(() => Promise.resolve()),
     onFlexHomeState: vi.fn(
       (cb: (e: { payload: { sessionId: string; state: FlexHomeState } }) => void) => {
         flexHomeHandler = cb;
@@ -96,6 +128,12 @@ vi.mock("@/lib/tauri", async (importOriginal) => {
     getCallActive: vi.fn(() => Promise.resolve(false)),
   };
 });
+
+vi.mock("@/services/phoneHubService", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/services/phoneHubService")>()),
+  phoneListApps: vi.fn(() => Promise.resolve([])),
+  phoneAppIcon: vi.fn(() => Promise.resolve(null)),
+}));
 
 describe("EmbeddedMirrorWindow", () => {
   let host: HTMLDivElement;
@@ -317,7 +355,7 @@ describe("EmbeddedMirrorWindow", () => {
     await act(async () => {
       switchBtn?.click();
     });
-    expect(toggleFlexOrientation).toHaveBeenCalledWith("dev-1");
+    expect(toggleFlexOrientation).toHaveBeenCalledWith("dev-1", "sess-1");
     expect(host.querySelector('button[aria-label="Record screen"]')).not.toBeNull();
 
     await act(async () => {
@@ -518,5 +556,257 @@ describe("EmbeddedMirrorWindow", () => {
       );
     });
     expect(host.querySelector('button[aria-label="Scroll"]')).toBeNull();
+    expect(host.querySelector('nav[aria-label="Flex taskbar"]')).toBeNull();
   });
+
+  it("shows taskbar in Flex only and keeps an app entry when closing is refused", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    const closeTaskMock = vi.mocked(tauri.flexCloseTask);
+    listTasksMock.mockResolvedValue([{ task: 12, package: "com.example.docs", front: true }]);
+    closeTaskMock.mockRejectedValueOnce("The app did not close.");
+
+    mockListSessions.mockResolvedValue([
+      { id: "sess-tb", serial: "dev-tb", pid: 302, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-tb" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('button[aria-label="Close Docs"]')).not.toBeNull();
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Close Docs"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain("The app did not close.");
+    });
+    // Entry stays and alert is outside the native viewport.
+    expect(host.querySelector('button[aria-label="Docs"]')).not.toBeNull();
+    expect(host.querySelector("#mirror-viewport")?.contains(host.querySelector('[role="alert"]'))).toBe(false);
+
+    // Turning Show taskbar off hides both taskbar and load panel.
+    await act(async () => {
+      useAppStore.getState().updateMode("flex", { showTaskbar: false });
+    });
+    expect(host.querySelector('nav[aria-label="Flex taskbar"]')).toBeNull();
+  });
+
+  it("keeps the last load sample when opening the panel and ignores stale task reads after switch", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    const loadMock = vi.mocked(tauri.flexLoadSample);
+    const focusMock = vi.mocked(tauri.focusEmbeddedMirror);
+    listTasksMock.mockReset();
+    loadMock.mockReset();
+    focusMock.mockClear();
+
+    const sample = {
+      cpuAppsPercent: 10,
+      cpuAnyleapPercent: 4,
+      cpuRestPercent: 20,
+      cpuTotalPercent: 34,
+      memAppsMb: 500,
+      memAnyleapMb: 250,
+      memRestMb: 3000,
+      memFreeMb: 3000,
+      memTotalMb: 6750,
+      apps: [{ package: "com.example.docs", cpuPercent: 10, memMb: 500 }],
+      anyleapCpuPercent: 4,
+      anyleapMemMb: 250,
+      batteryLevel: 70,
+      batteryStatus: "charging",
+      batteryCurrentMa: 1500,
+      temperatureC: 35,
+      thermalStatus: "normal",
+      memoryWarning: false,
+      topMemoryApp: "com.example.docs",
+    };
+
+    let releaseSecondLoad!: (v: typeof sample) => void;
+    loadMock
+      .mockResolvedValueOnce(sample)
+      .mockImplementationOnce(() => new Promise((res) => { releaseSecondLoad = res; }));
+
+    let resolveStaleList!: (v: Array<{ task: number; package: string; front: boolean }>) => void;
+    let staleStarted = false;
+    listTasksMock
+      .mockResolvedValueOnce([
+        { task: 1, package: "com.example.docs", front: true },
+        { task: 2, package: "com.example.mail", front: false },
+      ])
+      .mockImplementationOnce(() => {
+        staleStarted = true;
+        return new Promise((res) => { resolveStaleList = res; });
+      })
+      .mockResolvedValueOnce([
+        { task: 1, package: "com.example.docs", front: false },
+        { task: 2, package: "com.example.mail", front: true },
+      ]);
+
+    mockListSessions.mockResolvedValue([
+      { id: "sess-r2", serial: "dev-r2", pid: 400, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-r2" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("14%");
+      expect(host.querySelector('button[aria-label="Mail"]')).not.toBeNull();
+    });
+
+    // Open the panel: sample stays visible immediately (never cleared to "–").
+    const meter = host.querySelector<HTMLButtonElement>('button[title="Load of Flex on the phone"]')!;
+    await act(async () => {
+      meter.click();
+    });
+    expect(host.querySelector('aside[aria-label="Phone load"]')?.textContent).toContain("70%, charging");
+    expect(host.querySelector('aside[aria-label="Phone load"]')?.textContent).not.toContain("using 1500 mA");
+    if (typeof releaseSecondLoad === "function") {
+      await act(async () => {
+        releaseSecondLoad(sample);
+      });
+    }
+
+    // Wait for the next background poll to start (returns a delayed stale snapshot).
+    await vi.waitFor(() => {
+      expect(staleStarted).toBe(true);
+    }, { timeout: 2500 });
+
+    // Click Mail with mouse (detail=1) -> focuses mirror, bumps epoch, forces fresh read.
+    await act(async () => {
+      host
+        .querySelector<HTMLButtonElement>('button[aria-label="Mail"]')!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    });
+    await vi.waitFor(() => {
+      expect(focusMock).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('button[aria-label="Mail"]')?.getAttribute("aria-current")).toBe("true");
+    });
+
+    // Stale read from before the switch resolves last and must be ignored.
+    await act(async () => {
+      resolveStaleList([
+        { task: 1, package: "com.example.docs", front: true },
+        { task: 2, package: "com.example.mail", front: false },
+      ]);
+    });
+    expect(host.querySelector('button[aria-label="Mail"]')?.getAttribute("aria-current")).toBe("true");
+  });
+
+  it("keeps reading the open apps after a close that ran while a read was in flight", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    listTasksMock.mockReset();
+    const docs = { task: 1, package: "com.example.docs", front: true };
+    const mail = { task: 2, package: "com.example.mail", front: false };
+    let endOldRead!: (v: Array<typeof docs>) => void;
+    let oldReadStarted = false;
+    listTasksMock
+      .mockResolvedValueOnce([docs, mail])
+      .mockImplementationOnce(() => {
+        oldReadStarted = true;
+        return new Promise((res) => { endOldRead = res; });
+      })
+      .mockResolvedValue([mail, { task: 3, package: "com.example.maps", front: true }]);
+    vi.mocked(tauri.flexCloseTask).mockResolvedValueOnce([mail]);
+    mockListSessions.mockResolvedValue([
+      { id: "sess-cl", serial: "dev-cl", pid: 401, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-cl" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+    await vi.waitFor(() => expect(oldReadStarted).toBe(true), { timeout: 2500 });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Close Docs"]')!.click();
+    });
+    await act(async () => endOldRead([docs, mail]));
+    expect(host.querySelector('button[aria-label="Docs"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(host.querySelector('button[aria-label="Maps"]')).not.toBeNull();
+    }, { timeout: 2500 });
+  });
+
+  it("shows no error from a session that restarted away while its command ran", async () => {
+    const tauri = await import("@/lib/tauri");
+    const listTasksMock = vi.mocked(tauri.flexListTasks);
+    listTasksMock.mockReset();
+    listTasksMock.mockResolvedValue([{ task: 1, package: "com.example.docs", front: false }]);
+    let failSwitch!: (reason: string) => void;
+    vi.mocked(tauri.flexSwitchTask).mockImplementationOnce(
+      () => new Promise((_, reject) => { failSwitch = reject; }),
+    );
+    mockListSessions.mockResolvedValue([
+      { id: "sess-old", serial: "dev-gone", pid: 500, started_at: 1, mode: "display", recording_path: null },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <EmbeddedMirrorWindow serial="dev-gone" initialMode="display" flexDisplay={true} displayMode="flex" />,
+      );
+    });
+    await vi.waitFor(() => expect(host.querySelector('button[aria-label="Docs"]')).not.toBeNull());
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Docs"]')!.click();
+    });
+    listTasksMock.mockResolvedValue([]);
+    await act(async () => {
+      void startedHandler!({
+        payload: { id: "sess-new", serial: "dev-gone", pid: 501, started_at: 2, mode: "display" },
+      });
+    });
+    // The old session's apps are gone with it, and so is what it says late.
+    await vi.waitFor(() => expect(host.querySelector('button[aria-label="Docs"]')).toBeNull());
+    await act(async () => failSwitch("This Flex session is no longer running."));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("asks again, after a pause, for an app icon that was not available", async () => {
+    const tauri = await import("@/lib/tauri");
+    const hub = await import("@/services/phoneHubService");
+    const icon = vi.mocked(hub.phoneAppIcon);
+    icon.mockReset();
+    icon.mockResolvedValueOnce(null).mockResolvedValue("data:image/png;base64,AA==");
+    vi.mocked(tauri.flexListTasks).mockReset();
+    vi.mocked(tauri.flexListTasks).mockImplementation(async () => [
+      { task: 1, package: "com.example.iconless", front: true },
+    ]);
+    mockListSessions.mockResolvedValue([
+      { id: "sess-ic", serial: "dev-ic", pid: 600, started_at: 1, mode: "display", recording_path: null },
+    ]);
+    let time = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
+    try {
+      await act(async () => {
+        root.render(
+          <EmbeddedMirrorWindow serial="dev-ic" initialMode="display" flexDisplay={true} displayMode="flex" />,
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 1700));
+      });
+      // Several reads of the list, one attempt: the pause holds.
+      expect(icon).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('button[aria-label="Iconless"] img')).toBeNull();
+
+      time += 30_000;
+      await vi.waitFor(
+        () => expect(host.querySelector('button[aria-label="Iconless"] img')).not.toBeNull(),
+        { timeout: 2500 },
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  }, 10_000);
 });

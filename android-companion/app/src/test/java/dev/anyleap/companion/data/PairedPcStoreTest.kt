@@ -41,9 +41,21 @@ class PairedPcStoreTest {
         // A file from before the right existed.
         file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1}]""")
         assertEquals(false, PairedPcStore(file).list().single().mayManage)
+        assertEquals(false, PairedPcStore(file).list().single().mayPlaySound)
         val store = PairedPcStore(file)
-        store.upsert(store.list().single().copy(mayManage = true))
+        store.upsert(store.list().single().copy(mayManage = true, mayPlaySound = true))
         assertEquals(true, PairedPcStore(file).list().single().mayManage)
+        assertEquals(true, PairedPcStore(file).list().single().mayPlaySound)
+    }
+
+    @Test
+    fun the_control_right_is_off_in_an_older_file_and_survives_a_restart() {
+        val file = File(tmp.root, "pcs.json")
+        file.writeText("""[{"pcId":"aaaa","name":"Desk","hosts":["h"],"port":4181,"fingerprint":"f","pairedAtMs":1,"mayManage":true}]""")
+        val store = PairedPcStore(file)
+        assertEquals(false, store.list().single().mayControl)
+        store.upsert(store.list().single().copy(mayControl = true))
+        assertEquals(true, PairedPcStore(file).list().single().mayControl)
     }
 
     @Test

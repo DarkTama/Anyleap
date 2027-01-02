@@ -17,7 +17,8 @@ private const val ASKED = "asked"
 
 /**
  * Opened by **Show screen**: asks Android's own question, which names only AnyLeap, so it checks
- * the PC and the token before it asks and again with the answer. It draws nothing. Not exported.
+ * the PC and the token before it asks and again with the answer. For a session through the phone
+ * helper the tap is the whole answer and Android asks nothing. It draws nothing. Not exported.
  */
 class ScreenConsentActivity : ComponentActivity() {
     private val screen get() = (application as CompanionApp).screen
@@ -30,6 +31,10 @@ class ScreenConsentActivity : ComponentActivity() {
         pcId = intent.getStringExtra(EXTRA_PC).orEmpty()
         token = intent.getIntExtra(EXTRA_TOKEN, 0)
         if (!screen.asking(pcId, token)) return finish()
+        if (screen.askingHelper(pcId, token)) {
+            screen.on(SessionEvent.Tapped(pcId, token))
+            return finish()
+        }
         // The question that is over takes Android's down with it.
         lifecycleScope.launch {
             screen.state.collect {

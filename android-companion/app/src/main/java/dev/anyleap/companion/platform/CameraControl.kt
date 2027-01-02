@@ -43,7 +43,7 @@ class CameraControl(
     private val wifi by lazy {
         @Suppress("DEPRECATION") // From Android 14 on the system makes this the low-latency mode.
         context.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:camera").apply { setReferenceCounted(false) }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "anyleap:camera").apply { setReferenceCounted(false) }
     }
 
     @Synchronized
@@ -69,9 +69,11 @@ class CameraControl(
                     Log.i(CAMERA_TAG, "answer ${effect.why.javaClass.simpleName}")
                     port().answerNot(effect.request, effect.why)
                 }
-                is SessionEffect.Stream -> encoder?.takeReadEnd()?.let {
-                    Log.i(CAMERA_TAG, "stream begins")
-                    port().answerFile(effect.request, it, null, "video/h264")
+                is SessionEffect.Stream -> encoder?.let { source ->
+                    source.takeReadEnd()?.let {
+                        Log.i(CAMERA_TAG, "stream begins")
+                        port().answerFile(effect.request, it, null, source.mime)
+                    }
                 }
                 is SessionEffect.Notify -> notices.ask(name(effect.pcId), effect.pcId, effect.token)
                 SessionEffect.CancelAsk -> notices.cancelAsk()

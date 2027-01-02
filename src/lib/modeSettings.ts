@@ -10,11 +10,11 @@ import type {
 } from "./types";
 import { DEFAULT_SETTINGS, PRESET_BUNDLES } from "./types";
 
-export type MirrorMode = "mirror" | "flex" | "camera" | "hifi";
+export type MirrorMode = "mirror" | "flex" | "camera";
 /** Modes that launch through `start_mirror` (everything except Camera). */
 export type DisplayMode = Exclude<MirrorMode, "camera">;
 
-export const MIRROR_MODES: MirrorMode[] = ["mirror", "flex", "camera", "hifi"];
+export const MIRROR_MODES: MirrorMode[] = ["mirror", "flex", "camera"];
 
 /** Same fields as CoreSettings minus flexDisplay (derived from the mode), plus scroll settings (SPEC-30). */
 export type ScrollStyle = "smooth" | "paged";
@@ -50,7 +50,6 @@ export const DEFAULT_SCROLL: Record<MirrorMode, ScrollSettings> = {
   mirror: { style: "smooth", speed: "auto", touchpadSpeed: 1, smooth: true, inertia: "off" },
   flex: { style: "smooth", speed: "auto", touchpadSpeed: 1, smooth: true, inertia: "off" },
   camera: { style: "smooth", speed: "auto", touchpadSpeed: 1, smooth: false, inertia: "off" },
-  hifi: { style: "smooth", speed: "auto", touchpadSpeed: 1, smooth: false, inertia: "off" },
 };
 
 export function toScrollConfig(s: ScrollSettings): ScrollConfigPayload {
@@ -107,7 +106,6 @@ export interface ModeDefaultsV2 {
   version: 2;
   mirror: ModeSettings;
   flex: ModeSettings;
-  hifi: ModeSettings;
   camera: CameraModeSettings;
 }
 
@@ -155,17 +153,6 @@ export function defaultModeDefaults(): ModeDefaultsV2 {
       renderFit: "unscaled",
       keepMirrorOnPowerPress: false,
       scroll: { ...DEFAULT_SCROLL.flex },
-    },
-    hifi: {
-      ...BASE_MODE_SETTINGS,
-      maxSize: 0,
-      videoBitRate: 20_000_000,
-      maxFps: 60,
-      videoCodec: "h265",
-      noWindowAspectRatioLock: false,
-      renderFit: "letterbox",
-      keepMirrorOnPowerPress: false,
-      scroll: { ...DEFAULT_SCROLL.hifi },
     },
     camera: {
       playAudio: true,
@@ -269,6 +256,10 @@ function pickModeSettings(raw: unknown, fallback: ModeSettings): ModeSettings {
   return {
     ...stripFlex({ ...merged, flexDisplay: false }),
     flexHome: normalizeFlexHome(rawObj.flexHome, fallback.flexHome ?? "anyflex"),
+    showTaskbar:
+      typeof rawObj.showTaskbar === "boolean"
+        ? rawObj.showTaskbar
+        : (fallback.showTaskbar ?? true),
     audioBuffer: normalizeAudioBuffer(rawObj.audioBuffer, fallback.audioBuffer ?? "auto"),
     scroll: normalizeScrollSettings(rawObj.scroll, fallback.scroll),
   };
@@ -284,7 +275,6 @@ export function normalizeModeDefaults(raw: unknown): ModeDefaultsV2 {
     version: 2,
     mirror: pickModeSettings(r.mirror, d.mirror),
     flex: pickModeSettings(r.flex, d.flex),
-    hifi: pickModeSettings(r.hifi, d.hifi),
     camera: {
       playAudio: typeof cam.playAudio === "boolean" ? cam.playAudio : d.camera.playAudio,
       bitrate:
@@ -373,29 +363,24 @@ export function migrateLegacy(
       ? preset
       : "medium";
 
-  // 1. Base copy: every mode starts as a copy of S minus flexDisplay.
+  // 1. Base copy: both display modes start as a copy of S minus flexDisplay.
   const base = { ...stripFlex(S), flexHome: normalizeFlexHome(S.flexHome) };
   const mirror: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.mirror } };
   const flex: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.flex } };
-  const hifi: ModeSettings = { ...base, scroll: { ...DEFAULT_SCROLL.hifi } };
 
-  // 2. Undo preset residue on quality.
+  // 2. Undo preset residue on quality. The retired High fidelity preset wrote this
+  //    signature into the single settings object; its residue is dropped from both modes.
   const hifiSignature =
     S.videoCodec === "av1" && S.videoBitRate === HIFI_BITRATE && S.maxFps === HIFI_FPS;
   if (hifiSignature) {
     Object.assign(mirror, PRESET_BUNDLES[bundleId]);
     Object.assign(flex, PRESET_BUNDLES[bundleId]);
-  } else {
-    hifi.videoBitRate = Math.max(S.videoBitRate, HIFI_BITRATE);
-    hifi.maxFps = Math.max(S.maxFps, HIFI_FPS);
   }
 
   // 3. Undo preset residue on window fit.
   if (S.flexDisplay) {
     mirror.noWindowAspectRatioLock = false;
     mirror.renderFit = "letterbox";
-    hifi.noWindowAspectRatioLock = false;
-    hifi.renderFit = "letterbox";
   } else {
     flex.noWindowAspectRatioLock = true;
     flex.renderFit = "unscaled";
@@ -403,16 +388,13 @@ export function migrateLegacy(
   if (S.renderFit === "stretched") {
     mirror.renderFit = "stretched";
     flex.renderFit = "stretched";
-    hifi.renderFit = "stretched";
   }
 
   // 4. Audio is never silently forced off.
   mirror.noAudio = false;
   flex.noAudio = false;
-  hifi.noAudio = false;
   mirror.keepMirrorOnPowerPress = true;
   flex.keepMirrorOnPowerPress = false;
-  hifi.keepMirrorOnPowerPress = false;
 
   // 5. Camera.
   const camera: CameraModeSettings = {
@@ -434,7 +416,7 @@ export function migrateLegacy(
   };
 
   return {
-    modeDefaults: { version: 2, mirror, flex, hifi, camera },
+    modeDefaults: { version: 2, mirror, flex, camera },
     audioNotice: S.noAudio === true,
   };
 }

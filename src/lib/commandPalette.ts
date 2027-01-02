@@ -84,6 +84,8 @@ export interface CommandPaletteContext {
   kvmHasPeers: boolean;
   switchTab: (tab: ShellTab) => void;
   startMode: (mode: MirrorMode) => void;
+  /** Audio only through the phone helper for the selected phone (SPEC-50). */
+  startAudioOnly: () => void;
   stopMirroring: () => void;
   toggleRecording: () => void;
   openLinkOnPhone: (url?: string) => void | Promise<void>;
@@ -134,6 +136,7 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
   const modeReason = (mode: MirrorMode) => {
     const card = ctx.modes?.find((c) => c.id === mode);
     if (card?.state === "update") return "Update the Companion on the phone";
+    if (card?.state === "missing") return card.note;
     if (card) return undefined;
     return noDeviceReason ?? "Selected device is offline";
   };
@@ -195,12 +198,18 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       run: () => ctx.startMode("camera"),
     },
     {
-      id: "mode-hifi",
-      label: "Start High Fidelity mode",
+      id: "mode-audio",
+      label: "Start Audio only",
       group: "Stream",
-      keywords: ["av1", "hevc", "60fps", "gaming", "launch"],
-      disabled: modeReason("hifi"),
-      run: () => ctx.startMode("hifi"),
+      keywords: ["sound", "phone", "audio", "listen"],
+      disabled: (() => {
+        const card = ctx.modes?.find((c) => c.id === "audio");
+        if (card?.state === "update") return "Update the Companion on the phone";
+        if (card?.state === "missing") return card.note;
+        if (card) return undefined;
+        return noDeviceReason ?? "Audio only needs the phone helper";
+      })(),
+      run: () => ctx.startAudioOnly(),
     },
     {
       id: "stop-mirror",

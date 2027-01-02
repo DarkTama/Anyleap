@@ -93,12 +93,12 @@ describe("PhoneMirroringSection", () => {
     el.remove();
   });
 
-  it("renders four mode tabs; selecting a tab writes no settings", async () => {
+  it("renders three mode tabs; selecting a tab writes no settings", async () => {
     await mount();
     const names = Array.from(el.querySelectorAll('[role="tab"]')).map((t) => t.textContent);
-    expect(names).toEqual(["Mirror", "Flex", "Camera", "High fidelity"]);
+    expect(names).toEqual(["Mirror", "Flex", "Camera"]);
     const before = structuredClone(useAppStore.getState().modeDefaults);
-    for (const n of ["Flex", "Camera", "High fidelity", "Mirror"]) {
+    for (const n of ["Flex", "Camera", "Mirror"]) {
       await act(async () => tab(n).click());
     }
     expect(useAppStore.getState().modeDefaults).toEqual(before);
@@ -128,13 +128,12 @@ describe("PhoneMirroringSection", () => {
 
   it("the audio switch writes the inverted flag to the selected mode only", async () => {
     await mount();
-    await act(async () => tab("High fidelity").click());
+    await act(async () => tab("Flex").click());
     const before = structuredClone(useAppStore.getState().modeDefaults);
     await act(async () => sw("Play phone audio on this PC").click());
     const after = useAppStore.getState().modeDefaults;
-    expect(after.hifi.noAudio).toBe(true);
+    expect(after.flex.noAudio).toBe(true);
     expect(after.mirror).toEqual(before.mirror);
-    expect(after.flex).toEqual(before.flex);
     expect(after.camera).toEqual(before.camera);
     expect(saveModeDefaults).toHaveBeenCalledTimes(1);
   });
@@ -142,6 +141,7 @@ describe("PhoneMirroringSection", () => {
   it("Flex display controls exist on the Flex tab only; the taskbar switch shows with both Flex homes", async () => {
     await mount();
     expect(el.textContent).not.toContain("Virtual display size");
+    expect(el.textContent).not.toContain("Show taskbar");
     expect(el.textContent).not.toContain("Quality preset");
     expect(el.textContent).not.toContain("Flex display (desktop mode)");
     await act(async () => tab("Flex").click());
@@ -151,6 +151,10 @@ describe("PhoneMirroringSection", () => {
     expect(el.textContent).toContain("Phone's own home");
     expect(el.textContent).toContain("Hide Android taskbar");
     expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
+    expect(sw("Show taskbar").getAttribute("aria-checked")).toBe("true");
+    await act(async () => sw("Show taskbar").click());
+    expect(useAppStore.getState().modeDefaults.flex.showTaskbar).toBe(false);
+    expect(useAppStore.getState().modeDefaults.mirror.showTaskbar).toBe(true);
     expect(el.textContent).toContain("Restore phone home screen after Flex");
     expect(sw("Restore phone home screen after Flex").getAttribute("aria-checked")).toBe("true");
     await act(async () => sw("Restore phone home screen after Flex").click());
@@ -171,8 +175,9 @@ describe("PhoneMirroringSection", () => {
 
     await act(async () => radio("AnyFlex").click());
     expect(el.textContent).toContain("Used when Flex opens on the phone's own home.");
-    await act(async () => tab("High fidelity").click());
+    await act(async () => tab("Mirror").click());
     expect(el.textContent).not.toContain("Virtual display size");
+    expect(el.textContent).not.toContain("Show taskbar");
     expect(el.textContent).not.toContain("Flex home");
   });
 
@@ -185,7 +190,7 @@ describe("PhoneMirroringSection", () => {
     expect(sw("Keep phone aspect ratio").hasAttribute("disabled")).toBe(false);
   });
 
-  it("on-screen keyboard switch is disabled with helper text on Flex, but toggles on Mirror and High fidelity", async () => {
+  it("on-screen keyboard switch is disabled with helper text on Flex, but toggles on Mirror", async () => {
     useAppStore.setState({
       modeDefaults: {
         ...defaultModeDefaults(),
@@ -196,11 +201,6 @@ describe("PhoneMirroringSection", () => {
     expect(sw("Use Android on-screen keyboard").hasAttribute("disabled")).toBe(false);
     await act(async () => sw("Use Android on-screen keyboard").click());
     expect(useAppStore.getState().modeDefaults.mirror.noKeyboardIme).toBe(true);
-
-    await act(async () => tab("High fidelity").click());
-    expect(sw("Use Android on-screen keyboard").hasAttribute("disabled")).toBe(false);
-    await act(async () => sw("Use Android on-screen keyboard").click());
-    expect(useAppStore.getState().modeDefaults.hifi.noKeyboardIme).toBe(true);
 
     const callsBeforeFlex = vi.mocked(saveModeDefaults).mock.calls.length;
     await act(async () => tab("Flex").click());
@@ -228,7 +228,7 @@ describe("PhoneMirroringSection", () => {
     useAppStore.setState({ modeDefaultsNotice: true });
     await mount();
     expect(el.textContent).toContain(
-      "Audio is now on in Mirror, Flex and High fidelity. Turn it off per mode here.",
+      "Audio is now on in Mirror and Flex. Turn it off per mode here.",
     );
     const dismiss = Array.from(el.querySelectorAll("button")).find((b) => b.textContent === "Dismiss")!;
     await act(async () => dismiss.click());
@@ -290,10 +290,6 @@ describe("PhoneMirroringSection", () => {
     const smoothSwitch = sw("Smooth scrolling");
     expect(smoothSwitch.getAttribute("aria-checked")).toBe("true");
     expect(smoothSwitch.hasAttribute("disabled")).toBe(false);
-
-    // High fidelity defaults Smooth scrolling to off.
-    await act(async () => tab("High fidelity").click());
-    expect(sw("Smooth scrolling").getAttribute("aria-checked")).toBe("false");
 
     await act(async () => tab("Mirror").click());
     const speedSelect = Array.from(el.querySelectorAll<HTMLSelectElement>("select")).find((sel) =>
@@ -410,7 +406,6 @@ describe("PhoneMirroringSection", () => {
     await act(async () => radio("200 ms").click());
     expect(useAppStore.getState().modeDefaults.mirror.audioBuffer).toBe(200);
     expect(useAppStore.getState().modeDefaults.flex.audioBuffer).toBe("auto");
-    expect(useAppStore.getState().modeDefaults.hifi.audioBuffer).toBe("auto");
     expect(restartWithAudioBuffer).not.toHaveBeenCalled();
 
     // Turning audio off disables Audio buffer with guidance.
@@ -454,16 +449,67 @@ describe("PhoneMirroringSection", () => {
       ["S2", 200, "app"],
     ]);
 
-    // Running USB session on High fidelity shows 50 ms on USB.
+    // Running USB session on Mirror (with Auto) shows 50 ms on USB.
     await act(async () => {
+      const current = useAppStore.getState().modeDefaults;
       useAppStore.setState({
         sessions: [{ id: "s-usb", serial: "USB123", pid: 3, started_at: 1, mode: "display" }],
-        sessionModes: { "s-usb": "hifi" },
-        currentMode: "hifi",
+        sessionModes: { "s-usb": "mirror" },
+        currentMode: "mirror",
+        modeDefaults: {
+          ...current,
+          mirror: { ...current.mirror, audioBuffer: "auto", noAudio: false },
+        },
       });
     });
-    await act(async () => tab("High fidelity").click());
+    await act(async () => tab("Mirror").click());
     expect(el.textContent).toContain("Currently 50 ms on USB.");
+  });
+
+  it("keeps the full per-mode settings once here, including the Flex DPI slider and size", async () => {
+    useAppStore.setState({
+      modeDefaults: {
+        ...defaultModeDefaults(),
+        flex: { ...defaultModeDefaults().flex, flexDisplaySize: "1920x1080/200" },
+      },
+    });
+    await mount();
+    // Mirror tab owns Show touches and Turn phone screen off.
+    expect(el.querySelectorAll("input[type=range]")).toHaveLength(0);
+    const mirrorLabels = Array.from(el.querySelectorAll('[role="switch"]')).map(
+      (b) => document.getElementById(b.getAttribute("aria-labelledby")!)?.textContent,
+    );
+    expect(mirrorLabels.filter((l) => l === "Show touches on the phone")).toHaveLength(1);
+    expect(mirrorLabels.filter((l) => l === "Turn phone screen off")).toHaveLength(1);
+
+    await act(async () => tab("Flex").click());
+    expect(el.textContent).toContain("Virtual display size");
+    expect(el.textContent).toContain("Use this PC's resolution");
+    expect(el.querySelectorAll("input[type=range]")).toHaveLength(1);
+    const flexLabels = Array.from(el.querySelectorAll('[role="switch"]')).map(
+      (b) => document.getElementById(b.getAttribute("aria-labelledby")!)?.textContent,
+    );
+    for (const label of [
+      "Hide Android taskbar",
+      "Keep Flex on when the phone is locked",
+      "Show taskbar",
+      "Restore phone home screen after Flex",
+      "Turn phone screen off",
+      "Show touches on the phone",
+    ]) {
+      expect(flexLabels.filter((l) => l === label), label).toHaveLength(1);
+    }
+
+    const size = el.querySelector<HTMLInputElement>('input[type="text"]')!;
+    expect(size.value).toBe("1920x1080/200");
+    const slider = el.querySelector<HTMLInputElement>('input[type="range"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(slider, "320");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(useAppStore.getState().modeDefaults.flex.flexDisplaySize).toBe("1920x1080/320");
+    expect(useAppStore.getState().modeDefaults.mirror.flexDisplaySize).toBe("");
   });
 
   it("renders 'Keep mirror on when the phone's power button is pressed' on Mirror tab (default ON) and persists changes", async () => {
@@ -481,7 +527,7 @@ describe("PhoneMirroringSection", () => {
 
     await act(async () => tab("Flex").click());
     expect(sw("Keep mirror on when the phone's power button is pressed")).toBeUndefined();
-    await act(async () => tab("High fidelity").click());
+    await act(async () => tab("Camera").click());
     expect(sw("Keep mirror on when the phone's power button is pressed")).toBeUndefined();
   });
 });

@@ -42,7 +42,7 @@ class ScreenEncoder(
     context: Context,
     private val projection: MediaProjection,
     private val handler: Handler,
-    private val on: (SessionEvent<ScreenWant>) -> Unit,
+    private val on: (SessionEvent<Nothing>) -> Unit,
     /** Android ended the projection: a lock, its own Stop, another app sharing. */
     private val stopped: (ScreenEncoder) -> Unit,
 ) {
@@ -57,7 +57,7 @@ class ScreenEncoder(
 
     @Suppress("DEPRECATION") // From Android 14 on the system makes this the low-latency mode.
     private val wifi = context.getSystemService(WifiManager::class.java)
-        .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "anyleap:screen").apply { setReferenceCounted(false) }
+        .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "anyleap:screen").apply { setReferenceCounted(false) }
 
     /** The size of what the user picked to show: the whole screen, or one app. */
     private var content = screen()

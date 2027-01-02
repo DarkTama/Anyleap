@@ -10,7 +10,7 @@ Camera Studio needs `adb`. A phone that is only paired through the Companion, or
 
 The phone's camera becomes "AnyLeap Camera" on the PC over the phone link. The user presses Start on the PC and taps one notification on the phone. Everything Camera Studio does with the picture stays: lens, size, frame rate, torch, rotation, zoom, framing, pause, photo.
 
-**Not in this spec:** the microphone, high-speed capture above the phone's normal range, Windows 10 (no native virtual camera there), the mirror. A phone that `adb` reaches keeps today's path, with all of these.
+**Not in this spec:** the microphone, more than 60 frames a second, Windows 10 (no native virtual camera there), the mirror. A phone that `adb` reaches keeps today's path, with all of these.
 
 ## 3. What Android allows
 
@@ -78,6 +78,32 @@ Where this differs from §4, this counts.
 - **Stop** during the wait refuses that PC's retries like any Stop (§4.4).
 - The notification says "Waiting for NAME" meanwhile. The screen session is not touched: it never loses its source this way.
 - A Companion without this change ends the stream cleanly, and the PC ends the session as before.
+
+## The ultrawide lens (QUEUE 19g)
+
+Seen on one phone: the ultrawide has an id of its own that Android leaves out of the camera list, and the listed rear camera reports zoom ratios from 0.6.
+
+- A listed camera whose smallest zoom ratio is below 1 (Android 11 and newer) gets a second entry right after it. Its id is the camera id, `@` and the ratio (`0@0.6`). Opening it opens the listed camera and sets that zoom ratio. The hidden id is never opened.
+- No second entry when a listed camera of the same side already sees more than a quarter wider (sensor width / focal length), or when a listed camera already has that id.
+- The phone never takes the id apart: it looks it up in its own list, so a made-up or stale id ends at the camera of the asked side, at normal zoom.
+- Wire: `CameraWire.zoom` (optional, above 0 and below 1) lets the PC write "Rear 0.6x". No new protocol number. An older PC shows the entry under its id and sends it back as it is. An older Companion sends no field.
+- Over `adb` such an id from the settings is not passed on; the side decides.
+- Torch: the switch is offered only for an entry whose camera has one.
+
+**A real phone still has to show:** that the ratio switches to the ultrawide (a wider picture, not the main lens shrunk), and that the torch works at 0.6x.
+
+## 60 frames a second (QUEUE 19g)
+
+Seen on one phone: the normal frame rate ranges end at 30, and 60 appears only among the high-speed sizes.
+
+- Only where no normal range reaches 60: the sizes (within the limits of §4.4) that have a high-speed range ending at exactly 60 are offered. A range that stays at 60 is preferred. A size that only does 120 is not offered.
+- The phone opens a constrained high-speed session when 60 is the rate nearest to the wish and the chosen size is one of these. The zoom entry never does.
+- A refused high-speed session is opened once more as a normal one at 30, at the same size. A refusal of that one ends as before. A camera in use is not a refusal.
+- Wire: `CameraWire.highSpeed` (optional) names the sizes; `fps` stays as it was, so an older PC offers what it did. The PC offers 60 only for the named sizes.
+- The phone says that it fell back in the answer of the stream, as `video/h264;fps=30`. The PC shows that the picture runs at 30, without an error. A PC that does not know the parameter ignores it.
+- Torch stays: Android allows the torch mode in a high-speed session.
+
+**A real phone still has to show:** that the high-speed session feeds the encoder 60 pictures a second, at both offered sizes, with the torch on, and in poor light; and whether a phone that refuses does so when the session is made (then the fallback works) or only as a camera error afterwards (then the session ends as failed).
 
 ## 5. Privacy and security
 

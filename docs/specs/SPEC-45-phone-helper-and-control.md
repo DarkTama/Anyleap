@@ -1,6 +1,6 @@
 # SPEC-45: Phone helper, and mirror with control without a PC's `adb`
 
-Status: Approved (2026-12-27). Build steps 2 and 3 are built behind a flag. Step 2 passed on an emulator; step 3 was not tried on an emulator or a phone, and neither on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
+Status: Approved (2026-12-27). Build steps 2 to 6 are built behind a flag. Step 2 passed on an emulator; steps 3 to 6 were not tried on an emulator or a phone, and none of them on a real phone (see Found while building). In v2 (QUEUE item 19, first part). Builds on SPEC-43.
 
 ## 1. Problem
 
@@ -181,7 +181,7 @@ Built behind `BuildConfig.HELPER` (debug builds, and a release built with `ANYLE
 
 **Known limits:**
 - Another app on the phone can occupy the helper's sign-in places. **Turn off** then says it failed.
-- The check before the token is sent proves that the other side can write global settings, not that it is `shell`. An app that the user gave that right by hand could pose as `adbd`. It gains nothing today; before step 4 sends pictures or input through the helper, the check must prove more.
+- Closed in step 4: the check before the token is sent proved only that the other side could write global settings, which an app can be granted. It is now a `content call`, over the same connection that starts the helper, to a provider of the Companion that counts it only from the user id of `shell`, which Android tells and no app can imitate. Not tried on a device.
 - A helper whose start was not confirmed, or whose Companion was ended during the start, has a token nobody stored. **Turn off** cannot reach it; it ends after an hour, or when the next helper starts. §4.3 says that **Turn off** also ends older helpers: it does not yet.
 - The helper ends after an hour unused and with a restart, and only it can take the right to write secure settings back. The right then stays until the user sets up again and taps **Turn off**, or takes it back from a computer. The page says so.
 - A helper of an earlier set-up that died leaves how Wireless Debugging was before the first set-up as the state **Turn off** restores.
@@ -214,4 +214,121 @@ Settled while building:
 - Two networks with the same router address, range and domain are one. After a refusal on one of them, neither is used without a tap until it has worked there again.
 - **Turn off** plans for 25 s. A helper that accepts a connection and then says nothing can add up to 13 s for its answer.
 - **Start now** tapped while a return is already running does nothing further.
+
+### Step 4: the phone's picture through the helper
+
+Built behind the same flag: a paired PC that debugging does not reach sees the whole screen in the window of SPEC-43, through the mirror server the helper runs (protocol 14). The plan is `docs/superpowers/plans/2026-12-29-spec45-step4-picture.md`. Picture only; input and the permission per PC are step 5, so each session is still asked for on the phone, naming the PC, but without Android's second question.
+
+Settled while building:
+- The screen stays on, dimmed, while pictures go to a window, as in SPEC-43. It is released when the session ends, when the link breaks (at once, not after the minute's wait) and when the window takes nothing. A screen switched off by hand is not woken; the session stays.
+- The helper's session has no foreground service of its own: the link service holds the process. Its notification comes back when it is swiped away.
+- A helper or server that ends is a clean end on the PC and refuses nothing. A retry that finds no session on the phone is answered as failed: a retry never puts a new question.
+- A PC that holds a session with Android's consent keeps that way; a PC that asks Android's way ends its own session through the helper first.
+
+**Not tried:** any emulator or phone; only unit tests against stand-ins have run. In particular not: the `content call` proof, that the server loads from a file only its owner reads, its name in the process list, the key frame it sends after a reset on a still screen, the screen staying on without a foreground service of the session, and the download of the server file in a build without it.
+
+**Known limits:**
+- The server takes the first connections to its socket without asking who connects. The name is random and an app cannot list the sockets on the Android versions the helper needs; if another app got there first, the helper's own connection fails and nothing is shown.
+- The helper is taken as ready from its last look (at the start, on the page, every 15 minutes). One that died since fails that request; the next one takes Android's way.
+- A second user or a work profile of the phone is not covered.
+
+### Step 5: control through the helper
+
+Built behind the same flag: **May control this phone** per PC, mouse, wheel, touch, keys and text in the window, the phone's buttons, and the choice of way behind **Mirror**. The plan is `docs/superpowers/plans/2026-12-29-spec45-step5-control.md`.
+
+Settled while building:
+- Input goes on the PC's half of the video stream, between the receipts, and only on a stream the phone answered as taking it (`video/h264;control`). No picture travels that way, so input never waits behind one.
+- The helper keeps what is held down, and lifts it: on the window losing focus or being hidden, after 2 s without a word from a window that holds something, on a turn of the phone, and at every end of the connection (window closed, **Stop**, permission off, unpaired, link lost, **Turn off**). Before the server ends, it also puts the clipboard back and switches a darkened display on.
+- A release that does not fit what is held, a second down for a finger that is down, and a mouse whose held buttons differ from the helper's all end in a clean state.
+- The phone tells a PC of protocol 14 whether it may control it and whether the helper runs; nothing else about the permission.
+- **Turn phone screen off** is offered, and the display is on again at every end the helper survives.
+
+**Not tried:** any emulator or phone; only unit tests against stand-ins have run. The server now also names the size of the pictures on their stream, and the helper takes that out: whether the picture still arrives is the first thing to check. In particular not: that a cancel followed by an up lifts a finger the way Android expects, that the pasted text arrives before the old clipboard is put back, that a paste reads the old clipboard at all, the display coming back after a session, the size the server names after a turn, and typing a PIN on the lock screen.
+
+**Known limits:**
+- A helper that is killed cannot lift anything, restore the clipboard or switch the display on. The power button brings the display back.
+- A clipboard that cannot be read keeps the pasted text.
+- A letter is sent as the key of that letter, so the phone's keyboard layout decides what appears if it is not the Latin one.
+- Tab moves on in the phone, not in the window; the buttons of the window are reached with Right Ctrl and a letter.
+
+### Step 6: Flex through the helper
+
+Built behind the same flag: Start, Resize, Open app and Home of §4.6, a second server beside the mirror's, a Flex window of its own on the PC, and the choice of way behind **Flex**. List, Switch, Close and Load came with step 7; State is not sent to the PC, the phone watches itself. The plan is `docs/superpowers/plans/2026-12-29-spec45-step6-flex.md`.
+
+Settled while building:
+- One connection carries one server. A phone has one Flex, beside its mirror: another PC is told it is in use, the same PC starting again replaces its own.
+- The helper reads the display's number from the server's output, keeps it under the session and takes it from no command. Nothing of the output is logged or kept beyond that line.
+- The phone says next to what it says of control that it can do Flex this way. Without that the PC offers and sends nothing of it.
+- **May control this phone** is checked at the start, at every command and at every input line. Off, **Stop** on the Flex notification, unpairing and **Turn off** end the Flex at once.
+- Keys for Home, Power, Recents and screenshot, the phone's panels and turning its screen off are dropped for a Flex, on the phone as well. **Back** is the Back key, which does not wake the phone.
+- A display that is dark while the phone is awake and unlocked gets a new server on the same stream: once per wake, never twice in 10 s, held input lifted first.
+- The window resizes the display without a restart, and follows a turn with the rules of `flex_orientation.rs`. A size that changes while the link is down is asked for by the next try.
+- **Open app** without `adb` starts Flex first when none runs. A start that is refused is the error, and the app is not opened later.
+
+**Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: that the helper's server makes the display and takes input on it as it does over `adb`, the line the server names the display with, a resize on the running server, AnyFlex and apps started on the display, the display after an unlock, mirror and Flex at once, and what an app that locks its own orientation does with a resized display.
+
+**Known limits:**
+- After a new server for a dark display, the apps that were open are closed and not opened again, as over `adb`.
+- The clean-up of the phone's launcher waits for the phone to be awake and unlocked. A helper that ends before that does not run it.
+- Mirror and Flex share the phone's clipboard: a paste in both within half a second can leave the pasted text on it.
+
+### Step 7: taskbar and Phone load through the helper
+
+Built behind the same flag: List, Switch, Close, All apps and Load of §4.6, a second `FlexControl` on the PC, and the taskbar, meter and Phone load panel of SPEC-47 in the Flex window of this way. The plan is `docs/superpowers/plans/2026-12-29-spec45-step7-taskbar.md`.
+
+Settled while building:
+- The helper reads and parses everything itself and answers in one line of JSON, at most 32 KiB. No text of a dump, no app outside this Flex and no process argument leaves the phone.
+- Switch and Close take only a task of the last list of this Flex; the helper reads it again and compares display and package first, and after a close the list alone counts.
+- At most 64 tasks are listed. Per Flex one list, one load and one action run at a time, each with a deadline; another is answered as busy.
+- Nothing is read while the phone is locked or asleep, or while the window is minimized or hidden. A figure that could not be read, or has no earlier reading, is unknown, never 0.
+- With the list on the phone, the window now goes back when the app that turned it leaves the top, as over `adb`. The follow adds at most one list in 3 s.
+- While keys are typed to the phone, Escape is the phone's and does not close the load panel.
+
+**Not tried:** any emulator or phone; no Rust or Kotlin test has run. In particular not: the forms of the phone's dumps on this way, `am task focus` and `am stack remove` from the helper, the menu key in AnyFlex, reading `/proc` of other apps from the helper, how long a load with memory takes, and the window growing for the panel.
+
+**Known limits:**
+- Show taskbar is read when the Flex is asked for; changed later, it counts at the next one.
+- A load with memory asks for one app after the other; with many processes the last figures are unknown.
+
+### Wave 2: Mirror settings and phone-side parity
+
+Added behind the same flag (QUEUE 19i / 19h), protocol stays 14:
+
+- A Mirror window sends its Mirror mode settings: picture size (0 = native, capped at 1920), frame rate and bit rate, clamped on the PC (`mirror_request` in `screen.rs`, `mirrorWant.ts`) and held to the same fixed bounds on the phone (`MirrorWant.parse`). `stay_awake`, `show_touches` and `screen_off` are optional fields of `FromPc::Mirror`, omitted when off, so older phones and PCs keep working; `FromPc::Flex` carries an optional `screen_off`.
+- The phone passes only fixed server flags: `stay_awake=true`, `show_touches=true`, `clipboard_autosync=true` only for a session that may control, and `clipboard_autosync=true` for Flex. The helper reads the phone's `show_touches` and `stay_on_while_plugged_in` before a session that changes them and puts them back at every end; a darkened screen is put back through the server's display-power message before the server ends.
+- Flex can turn the phone's physical screen off from the bar and at start (`modeDefaults.flex.turnScreenOff`), with the same restore at every end.
+- A clipboard copy on the phone while a controlled Mirror or Flex runs comes to the PC as the existing text transfer (`set_clipboard_text_from_phone`). It is capped at 64 KiB of UTF-8, never logged, and text the PC itself wrote (a paste or the old clipboard put back) is ignored as an echo for 5 s. Only the owning PC of a running session that may control gets it.
+- End call is on the helper Mirror bar as key code 6, through the same input gate as every other input; Flex drops it.
+
+**Not tried:** no emulator or phone and no Rust or Kotlin test run at hand-off; only the TypeScript tests and formatting were run. In particular not: the server honouring `show_touches`/`stay_awake` with `cleanup=false`, clipboard listener messages on the bundled server, the display-power message on a Flex, and the settings put back after a killed helper.
+
+### Not yet
+
+What Mirror over `adb` does and this way does not yet, each an open follow-up:
+
+| Not yet | What it needs |
+|---|---|
+| Phone sound on the PC | the server's audio stream through the helper (QUEUE 19a) |
+| Recording on the PC | the picture and sound of this way written by the PC's recorder |
+| Pasting a picture | a new step on the phone that puts a received picture on the clipboard; the file transfer could carry the picture, not paste it |
+| Dropping a file on the window | the existing PC to phone file transfer could carry it (to Downloads) |
+| Dropping an app (APK) to install it | an install command of the helper; the file transfer could carry the file |
+| Codecs other than H.264 and a bit rate or frame rate outside the fixed bounds | a decoder in the window and wider limits |
+| Scroll speed and paged scrolling | the PC's wheel mapping; no phone change |
+| Physical keyboard mode, a modifier held alone, the tilt gesture | PC input mapping; a physical keyboard needs a device from the server |
+| The window inside the main window, and the floating bar | PC only: the screen window's surface in the embedded view |
+
+What Flex over `adb` does and this way does not yet:
+
+| Not yet | What it needs |
+|---|---|
+| Phone sound on the PC, recording on the PC | as for Mirror |
+| Screenshot, Power, Recents, notifications, End call | commands of the helper that act for this display, not the phone's own screen |
+| Scroll speed and paged scrolling | the PC's wheel mapping |
+| H.265 and AV1, above 20 Mbit/s or 60 fps | a decoder in the window for them, wider limits |
+| The window inside the main window, and the floating bar | PC only |
+| Show touches, stay awake while plugged in, physical keyboard mode | settings sent with the request; a keyboard device from the server |
+| Pasting a picture, dropping a file or an APK | as for Mirror |
+| The strip that says why AnyFlex is not there | the start's outcome sent to the PC |
+| Apps reopened after a dark display | the list of open apps, kept by the helper |
 

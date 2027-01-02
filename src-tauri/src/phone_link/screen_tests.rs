@@ -1,13 +1,21 @@
 //! The screen's session (SPEC-43): its states and retry times without a phone, on a paused
 //! clock, then over the real server on loopback with a stand-in phone.
 use super::camera_tests::{asked, video, WAIT};
-use super::screen::{play, session, Lookup, Played, Screens, Sink, WANT};
+use super::screen::{
+    flex_label, mirror_request, play, session, ActiveWindows, FlexShown, FlexState, Lookup,
+    MirrorRequest, MirrorWire, Played, Screens, Sink, WANT,
+};
 use super::server::{VideoRefusal, SCREEN_TAP_WAIT};
 use super::streams_tests::{phone, rig, Phone, Rig};
 use anyleap_proto::framing::write_frame;
+use anyleap_proto::phone::PhoneMsg;
 use anyleap_proto::transfer::{FromPc, TransferAnswer};
-use anyleap_proto::video::{serve_video, SCREEN_PROTO};
+use anyleap_proto::video::{
+    serve_video, FlexAct, FlexHomeWant, FlexWant, InputAction, InputPoint, MirrorCodec,
+    ScreenInput, MIRROR_PROTO, SCREEN_PROTO,
+};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::InvokeResponseBody;
@@ -81,7 +89,8 @@ async fn run(tries: &[Try]) -> (Vec<Out>, Vec<u64>, u64) {
             }
         }
     };
-    session(&sink, open, |played| async move { played }).await;
+    let helper = AtomicBool::new(false);
+    session(&sink, false, &helper, open, |played| async move { played }).await;
     let at = at.into_inner().unwrap();
     (drain(&mut rx), at, start.elapsed().as_secs())
 }
@@ -260,10 +269,10 @@ async fn nothing_more(phone: &Phone) {
 }
 
 #[test]
-fn the_pc_asks_for_1600_at_60() {
+fn the_pc_asks_for_a_1280_picture_at_60() {
     assert_eq!(
         (WANT.max_side, WANT.fps, WANT.bit_rate),
-        (1600, 60, 8_000_000)
+        (1280, 60, 8_000_000)
     );
     assert_eq!(SCREEN_TAP_WAIT, Duration::from_secs(90));
 }
@@ -427,7 +436,15 @@ async fn a_window_that_takes_nothing_stops_the_phone_after_800_ms() {
     let screens = Screens::default();
     let (mut rx, send, recv) = started(&screens, &rig, &phone).await;
     let (mut pipe, body) = tokio::io::duplex(64 * 1024);
-    let serving = tokio::spawn(serve_video(send, recv, body));
+    let serving = tokio::spawn(serve_video(
+        send,
+        recv,
+        body,
+        "video/h264",
+        || (),
+        false,
+        |_| {},
+    ));
     assert_eq!(next(&mut rx).await, state("live"));
     let start = Instant::now();
     record(&mut pipe, start, 0..25).await;
@@ -462,6 +479,629 @@ async fn only_the_requests_the_pc_makes_again_by_itself_are_marked_as_retries() 
             }
         }
     };
-    session(&sink, open, |played| async move { played }).await;
+    let helper = AtomicBool::new(false);
+    session(&sink, false, &helper, open, |played| async move { played }).await;
     assert_eq!(marked.into_inner().unwrap(), [false, true, true, true]);
+}
+
+// Through the phone helper (SPEC-45).
+
+fn mirror(retry: bool) -> FromPc {
+    FromPc::Mirror {
+        want: WANT,
+        codec: MirrorCodec::H264,
+        retry,
+        sound: false,
+        stay_awake: false,
+        show_touches: false,
+        screen_off: false,
+        direct: None,
+    }
+}
+
+/// A head without its per-request direct target (SPEC-52), which changes on every request.
+fn without_direct(head: FromPc) -> FromPc {
+    match head {
+        FromPc::Mirror {
+            want,
+            codec,
+            retry,
+            sound,
+            stay_awake,
+            show_touches,
+            screen_off,
+            ..
+        } => FromPc::Mirror {
+            want,
+            codec,
+            retry,
+            sound,
+            stay_awake,
+            show_touches,
+            screen_off,
+            direct: None,
+        },
+        FromPc::Flex {
+            session,
+            want,
+            retry,
+            ..
+        } => FromPc::Flex {
+            session,
+            want,
+            retry,
+            direct: None,
+        },
+        FromPc::PhoneSound { mirror, retry, .. } => FromPc::PhoneSound {
+            mirror,
+            retry,
+            direct: None,
+        },
+        other => other,
+    }
+}
+
+#[test]
+fn a_mirror_settings_wire_is_clamped_to_the_phones_limits() {
+    // Missing or 0 numbers take the safe default: native at the largest side sent, 60 fps.
+    let d = mirror_request(MirrorWire::default());
+    assert_eq!(
+        (d.want.max_side, d.want.fps, d.want.bit_rate),
+        (1920, 60, 8_000_000)
+    );
+    assert!(!d.settings.stay_awake && !d.settings.show_touches && !d.settings.screen_off);
+    for (wire, expected) in [
+        (
+            MirrorWire {
+                max_side: 100,
+                fps: 0,
+                bit_rate: 1,
+                ..MirrorWire::default()
+            },
+            (640, 60, 500_000),
+        ),
+        (
+            MirrorWire {
+                max_side: 9000,
+                fps: 999,
+                bit_rate: u32::MAX,
+                ..MirrorWire::default()
+            },
+            (1920, 60, 20_000_000),
+        ),
+        (
+            MirrorWire {
+                max_side: 1600,
+                fps: 30,
+                bit_rate: 4_000_000,
+                stay_awake: true,
+                show_touches: true,
+                screen_off: true,
+            },
+            (1600, 30, 4_000_000),
+        ),
+    ] {
+        let got = mirror_request(wire);
+        assert_eq!(
+            (got.want.max_side, got.want.fps, got.want.bit_rate),
+            expected
+        );
+    }
+    let flags = mirror_request(MirrorWire {
+        stay_awake: true,
+        show_touches: true,
+        screen_off: true,
+        ..MirrorWire::default()
+    });
+    assert!(flags.settings.stay_awake && flags.settings.show_touches && flags.settings.screen_off);
+}
+
+#[tokio::test]
+async fn a_mirror_window_asks_the_helper_with_its_own_settings() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let request = MirrorRequest {
+        want: anyleap_proto::video::ScreenWant {
+            max_side: 1600,
+            fps: 30,
+            bit_rate: 4_000_000,
+        },
+        settings: anyleap_proto::video::MirrorSettings {
+            stay_awake: true,
+            show_touches: true,
+            screen_off: true,
+        },
+        ..MirrorRequest::default()
+    };
+    screens.start_mirror(&phone.device_id, lookup(&rig), sink, false, request);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(next(&mut rx).await, waiting_for_the_helper());
+    let (head, _send, _recv) = asked(&phone).await;
+    assert_eq!(
+        without_direct(head),
+        FromPc::Mirror {
+            want: request.want,
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: false,
+            stay_awake: true,
+            show_touches: true,
+            screen_off: true,
+            direct: None,
+        }
+    );
+    nothing_more(&phone).await;
+}
+
+fn waiting_for_the_helper() -> Out {
+    Out::State("asking".into(), Some("helper".into()))
+}
+
+/// Answers the request the phone holds.
+async fn answer(send: &mut quinn::SendStream, why: TransferAnswer) {
+    write_frame(send, &why).await.unwrap();
+    let _ = send.finish();
+}
+
+/// A session with a phone that has a helper, up to the request it was asked with.
+async fn asked_with_a_helper(
+    screens: &Screens,
+    rig: &Rig,
+    phone: &Phone,
+) -> (
+    mpsc::UnboundedReceiver<Out>,
+    quinn::SendStream,
+    quinn::RecvStream,
+) {
+    let (sink, mut rx) = sink();
+    screens.start(&phone.device_id, lookup(rig), sink);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(next(&mut rx).await, waiting_for_the_helper());
+    let (head, send, recv) = asked(phone).await;
+    assert_eq!(without_direct(head), mirror(false));
+    (rx, send, recv)
+}
+
+#[tokio::test]
+async fn a_phone_without_a_helper_is_asked_androids_way_at_once() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    answer(&mut send, TransferAnswer::Gone).await;
+    // The window names Android's question again.
+    assert_eq!(next(&mut rx).await, state("asking"));
+    let (head, mut send, _r) = asked(&phone).await;
+    assert_eq!(
+        head,
+        FromPc::Screen {
+            want: WANT,
+            retry: false
+        }
+    );
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("It was declined on the phone. To see the screen, ask again, tap Show screen on the phone and agree to Android's question.")
+    );
+}
+
+#[tokio::test]
+async fn a_no_through_the_helper_names_no_question_of_androids() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("It was declined on the phone. To see the screen, ask again and tap Show screen on the phone.")
+    );
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn a_phone_from_before_the_helper_is_asked_androids_way_only() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO - 1).await;
+    let screens = Screens::default();
+    let (mut rx, _send, _recv) = started(&screens, &rig, &phone).await;
+    assert!(drain(&mut rx).is_empty());
+    let got = rig.server.open_mirror(&phone.device_id, WANT, false).await;
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
+    nothing_more(&phone).await;
+}
+
+/// A lost stream of the helper's way is asked for the same way.
+#[tokio::test]
+async fn a_retry_stays_with_the_helper() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.reset(quinn::VarInt::from_u32(1)).unwrap();
+    assert_eq!(next(&mut rx).await, state("lost"));
+    assert_eq!(without_direct(asked(&phone).await.0), mirror(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_helper_that_is_away_on_a_retry_is_waited_for() {
+    let away = Try::No(VideoRefusal::NoHelper);
+    let (told, at, _) = run(&[LOSS, away, Try::Yes(Played::Clean)]).await;
+    assert_eq!(at, [0, 2, 7]);
+    assert_eq!(told.last(), Some(&ended(STOPPED)));
+}
+
+#[tokio::test]
+async fn a_window_that_hangs_ends_the_helpers_session_too() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::with_patience(Duration::from_millis(500));
+    let (mut rx, mut send, _recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    write_frame(&mut send, &video()).await.unwrap();
+    assert_eq!(next(&mut rx).await, state("live"));
+    send.write_all(&packet(true, 7, b"key")).await.unwrap();
+    assert_eq!(next(&mut rx).await, on_channel(true, 7, b"key"));
+    let Out::State(name, Some(_)) = next(&mut rx).await else {
+        panic!("no reason")
+    };
+    assert_eq!(name, "ended");
+    assert_eq!(asked(&phone).await.0, FromPc::ScreenEnd {});
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_end_through_the_helper_says_so() {
+    let (sink, mut rx) = sink();
+    let helper = AtomicBool::new(true);
+    let open = |_| async { Ok::<_, VideoRefusal>(()) };
+    session(&sink, false, &helper, open, |()| async { Played::Clean }).await;
+    assert_eq!(
+        drain(&mut rx),
+        [
+            state("asking"),
+            state("live"),
+            ended("The screen is no longer shared. It was stopped on the phone, or the phone helper stopped.")
+        ]
+    );
+}
+
+// Control (SPEC-45 §8).
+
+fn click() -> ScreenInput {
+    ScreenInput::Mouse {
+        action: InputAction::Down,
+        button: 1,
+        buttons: 1,
+        at: InputPoint {
+            x: 10,
+            y: 20,
+            w: 720,
+            h: 1600,
+        },
+    }
+}
+
+/// The phone says it lets this PC control it, and the PC has heard it.
+async fn allow(rig: &Rig, phone: &mut Phone) {
+    let said = PhoneMsg::Control {
+        allowed: true,
+        helper: true,
+        flex: true,
+        sound: true,
+        mic: true,
+    };
+    write_frame(&mut phone.control.0, &said).await.unwrap();
+    timeout(WAIT, async {
+        while rig.server.control(&phone.device_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("told");
+}
+
+/// Answers the request with a stream of this kind and gives what input arrives on it.
+fn serve(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    control: bool,
+) -> (
+    DuplexStream,
+    mpsc::UnboundedReceiver<ScreenInput>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (pipe, body) = tokio::io::duplex(64 * 1024);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let serving = tokio::spawn(async move {
+        let input = move |i| {
+            let _ = tx.send(i);
+        };
+        serve_video(send, recv, body, "video/h264", || (), control, input).await;
+    });
+    (pipe, rx, serving)
+}
+
+/// A session with a phone that lets this PC control it, up to the request.
+async fn asked_to_control(
+    screens: &Screens,
+    rig: &Rig,
+    phone: &mut Phone,
+) -> (
+    mpsc::UnboundedReceiver<Out>,
+    quinn::SendStream,
+    quinn::RecvStream,
+) {
+    allow(rig, phone).await;
+    let (sink, mut rx) = sink();
+    screens.start(&phone.device_id, lookup(rig), sink);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, send, recv) = asked(phone).await;
+    assert_eq!(without_direct(head), mirror(false));
+    (rx, send, recv)
+}
+
+#[tokio::test]
+async fn an_allowed_phone_is_asked_without_a_question_and_takes_input() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, send, recv) = asked_to_control(&screens, &rig, &mut phone).await;
+    let (_pipe, mut inputs, serving) = serve(send, recv, true);
+    assert_eq!(next(&mut rx).await, state("live"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("live".into(), Some("control".into()))
+    );
+    screens.input(&phone.device_id, click());
+    assert_eq!(timeout(WAIT, inputs.recv()).await.unwrap(), Some(click()));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_mirror_asked_with_sound_asks_the_phone_for_it_and_marks_it() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    allow(&rig, &mut phone).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    screens.start_with_sound(&phone.device_id, lookup(&rig), sink, true);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, _send, _recv) = asked(&phone).await;
+    assert_eq!(
+        without_direct(head),
+        FromPc::Mirror {
+            want: WANT,
+            codec: MirrorCodec::H264,
+            retry: false,
+            sound: true,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
+            direct: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_takes_no_input_is_sent_none() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, send, recv) = asked_with_a_helper(&screens, &rig, &phone).await;
+    // The phone answers `video/h264`: the screen only.
+    let (_pipe, mut inputs, serving) = serve(send, recv, false);
+    assert_eq!(next(&mut rx).await, state("live"));
+    screens.input(&phone.device_id, click());
+    assert!(timeout(Duration::from_millis(500), inputs.recv())
+        .await
+        .is_err());
+    assert!(drain(&mut rx).is_empty());
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_no_from_a_phone_that_lets_this_pc_control_it_speaks_of_stop() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    let (mut rx, mut send, _recv) = asked_to_control(&screens, &rig, &mut phone).await;
+    answer(&mut send, TransferAnswer::NotAllowed).await;
+    assert_eq!(
+        next(&mut rx).await,
+        ended("The phone did not allow it. It may have been stopped there, or its notifications are off. Check on the phone, then ask again.")
+    );
+    nothing_more(&phone).await;
+}
+
+// Flex (SPEC-45 §8), a session of its own beside the screen's.
+
+fn flex_want() -> FlexWant {
+    FlexWant {
+        width: 1200,
+        height: 800,
+        density: 0,
+        fps: 60,
+        bit_rate: 8_000_000,
+        codec: MirrorCodec::H264,
+        home: FlexHomeWant::Anyflex,
+        taskbar: true,
+        keep_on: true,
+        restore_launcher: true,
+        screen_off: false,
+    }
+}
+
+#[tokio::test]
+async fn a_companion_that_says_nothing_of_flex_is_sent_nothing_of_it() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    let said = PhoneMsg::Control {
+        allowed: true,
+        helper: true,
+        flex: false,
+        sound: false,
+        mic: false,
+    };
+    write_frame(&mut phone.control.0, &said).await.unwrap();
+    timeout(WAIT, async {
+        while rig.server.control(&phone.device_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("told");
+    let got = rig
+        .server
+        .open_flex(&phone.device_id, 7, flex_want(), false)
+        .await;
+    assert_eq!(got.err(), Some(VideoRefusal::TooOld));
+    let act = FlexAct::Home {};
+    assert!(rig.server.flex_do(&phone.device_id, 7, act).await.is_err());
+    let act = FlexAct::Tasks {};
+    assert!(rig
+        .server
+        .flex_read(&phone.device_id, 7, act)
+        .await
+        .is_err());
+    rig.server.end_flex(&phone.device_id, 7).await;
+    nothing_more(&phone).await;
+}
+
+#[tokio::test]
+async fn active_windows_track_open_helper_mirror_and_flex_until_stopped() {
+    let rig = rig().await;
+    let phone = phone(&rig, MIRROR_PROTO).await;
+    let screens = Screens::default();
+    assert_eq!(screens.active_windows(), ActiveWindows::default());
+
+    let (mirror_sink, _rx) = sink();
+    screens.start_mirror(
+        &phone.device_id,
+        lookup(&rig),
+        mirror_sink,
+        false,
+        MirrorRequest::default(),
+    );
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: vec![phone.device_id.clone()],
+            flex: Vec::new(),
+        }
+    );
+
+    let (flex_sink, _rx2) = sink();
+    screens.start_flex(
+        &phone.device_id,
+        lookup(&rig),
+        flex_sink,
+        FlexState::new(9, flex_want()),
+    );
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: vec![phone.device_id.clone()],
+            flex: vec![phone.device_id.clone()],
+        }
+    );
+
+    screens.stop(&phone.device_id);
+    assert_eq!(
+        screens.active_windows(),
+        ActiveWindows {
+            mirror: Vec::new(),
+            flex: vec![phone.device_id.clone()],
+        }
+    );
+    screens.stop(&flex_label(&phone.device_id));
+    assert_eq!(screens.active_windows(), ActiveWindows::default());
+}
+
+#[tokio::test]
+async fn active_windows_clears_when_a_session_ends_by_itself() {
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let none: Lookup = Arc::new(|| None);
+    screens.start_mirror("dev1", none, sink, false, MirrorRequest::default());
+    assert_eq!(screens.active_windows().mirror, vec!["dev1".to_string()]);
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        ended("The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.")
+    );
+    let cleared = timeout(WAIT, async {
+        loop {
+            if screens.active_windows().mirror.is_empty() {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cleared);
+}
+
+#[tokio::test]
+async fn a_flex_is_resized_and_its_closed_window_ends_it_on_the_phone() {
+    let rig = rig().await;
+    let mut phone = phone(&rig, MIRROR_PROTO).await;
+    allow(&rig, &mut phone).await;
+    let screens = Screens::default();
+    let (sink, mut rx) = sink();
+    let flex = FlexState::new(7, flex_want());
+    screens.start_flex(&phone.device_id, lookup(&rig), sink, flex.clone());
+    assert_eq!(next(&mut rx).await, state("asking"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("asking".into(), Some("control".into()))
+    );
+    let (head, send, recv) = asked(&phone).await;
+    assert_eq!(
+        without_direct(head),
+        FromPc::Flex {
+            session: 7,
+            want: flex_want(),
+            retry: false,
+            direct: None,
+        }
+    );
+    let (_pipe, mut inputs, serving) = serve(send, recv, true);
+    assert_eq!(next(&mut rx).await, state("live"));
+    assert_eq!(
+        next(&mut rx).await,
+        Out::State("live".into(), Some("control".into()))
+    );
+    assert_eq!(*flex.shown.borrow(), FlexShown::Live);
+    let label = flex_label(&phone.device_id);
+    let resize = ScreenInput::Resize {
+        width: 900,
+        height: 600,
+    };
+    screens.input(&label, resize.clone());
+    assert_eq!(timeout(WAIT, inputs.recv()).await.unwrap(), Some(resize));
+    // A later try starts with the size of now.
+    assert_eq!(flex.want.lock().unwrap().width, 900);
+    screens.stop(&label);
+    // What waits for this Flex must not take it for one that runs.
+    assert!(matches!(*flex.shown.borrow(), FlexShown::Ended(_)));
+    let (head, mut send, _recv) = asked(&phone).await;
+    assert_eq!(head, FromPc::FlexEnd { session: 7 });
+    answer(&mut send, TransferAnswer::Saved).await;
+    // A new window starts with no Flex to take for its own.
+    screens.forget(&label);
+    assert!(screens.flex(&label).is_none());
+    serving.abort();
 }

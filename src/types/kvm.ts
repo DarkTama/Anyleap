@@ -148,6 +148,8 @@ export interface KvmSettingsConfig {
   continuityAudioVolume: number;
   continuityMediaKeysFollowAudio: boolean;
   continuityMuteLinkedWhileBridging: boolean;
+  // SPEC-49: Main PC virtual output device on the Linked PC
+  continuityAudioOutputDevice: boolean;
   // SPEC-25c: Session & Open on Linked PC
   continuityLockTogether: boolean;
   continuitySleepTogether: boolean;

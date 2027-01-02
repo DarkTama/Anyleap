@@ -4,11 +4,9 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 /** More than this many listed ports: the oldest are dropped. */
 private const val MAX_PORTS = 8
@@ -118,11 +116,4 @@ fun searchLoopback(
         .takeWhile { !cancelled() && clock() < end }
         .filter(::portInUse)
         .firstOrNull(answers)
-}
-
-/** [read], or false when it fails or takes longer than [ms]. */
-fun within(ms: Long, read: () -> Boolean): Boolean {
-    val result = ArrayBlockingQueue<Boolean>(1)
-    thread(isDaemon = true) { result.offer(runCatching(read).getOrDefault(false)) }
-    return result.poll(ms, TimeUnit.MILLISECONDS) ?: false
 }

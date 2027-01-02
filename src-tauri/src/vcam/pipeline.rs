@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -244,6 +244,8 @@ pub struct LiveVcamSession {
     transform: Arc<Mutex<VcamTransformState>>,
     last_error: Arc<Mutex<Option<String>>>,
     live_state: Arc<Mutex<String>>,
+    /// The frame rate of a phone that records slower than asked; 0: as asked.
+    lowered_fps: Arc<AtomicU32>,
     preview_nv12: PreviewFrameSlot,
     audio_child: Mutex<Option<Child>>,
     worker: Option<JoinHandle<()>>,
@@ -312,6 +314,8 @@ impl LiveVcamSession {
         let last_error = Arc::new(Mutex::new(None));
         let live_state = Arc::new(Mutex::new("connecting".to_string()));
         let preview_nv12 = Arc::new(Mutex::new(None));
+        let lowered_fps = Arc::new(AtomicU32::new(0));
+        let fps_w = Arc::clone(&lowered_fps);
         let shared_settings = Arc::new(Mutex::new(settings.clone()));
 
         let tell_phone = Arc::new(AtomicBool::new(true));
@@ -345,6 +349,7 @@ impl LiveVcamSession {
                 transform_w,
                 err_w,
                 state_w,
+                fps_w,
                 prev_w,
             );
             if let CameraSource::Link { device_id } = source_w {
@@ -385,6 +390,7 @@ impl LiveVcamSession {
             transform,
             last_error,
             live_state,
+            lowered_fps,
             preview_nv12,
             audio_child: Mutex::new(audio_child),
             worker: Some(worker),
@@ -415,6 +421,10 @@ impl LiveVcamSession {
 
     pub fn is_paused(&self) -> bool {
         self.transform.lock().unwrap().paused
+    }
+
+    pub fn lowered_fps(&self) -> Option<u32> {
+        Some(self.lowered_fps.load(Ordering::Acquire)).filter(|&fps| fps > 0)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -552,6 +562,7 @@ fn run_pipeline_loop(
     transform: Arc<Mutex<VcamTransformState>>,
     last_error: Arc<Mutex<Option<String>>>,
     live_state: Arc<Mutex<String>>,
+    lowered_fps: Arc<AtomicU32>,
     preview_nv12: PreviewFrameSlot,
 ) -> Option<&'static str> {
     unsafe {
@@ -603,6 +614,11 @@ fn run_pipeline_loop(
             Ok(None) => continue,
             Ok(Some(mut feed)) => {
                 reconnect_attempts = 0;
+                let lowered = match &feed {
+                    Feed::Link(session) => session.lowered_fps,
+                    Feed::Adb(_) => None,
+                };
+                lowered_fps.store(lowered.unwrap_or(0), Ordering::Release);
                 loss.made_good();
                 *last_error.lock().unwrap() = None;
                 if matches!(feed, Feed::Link(_)) {

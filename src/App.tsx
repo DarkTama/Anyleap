@@ -13,6 +13,7 @@ import { useAppStore } from "@/store/useAppStore";
 import {
   getDefaultTransferFolders,
   listSessions,
+  onHelperWindowsChanged,
   onMirrorNotice,
   onSessionExited,
   onSessionReplaced,
@@ -31,6 +32,10 @@ import {
   onPhoneLinkReceived,
   onPhoneLinkTransfer,
   hideMainWindow,
+  flexLinkOpen,
+  screenActiveWindows,
+  screenOpen,
+  phoneSoundStart,
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
@@ -331,6 +336,7 @@ function App() {
         });
       }),
       onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
+      onHelperWindowsChanged((windows) => useAppStore.getState().setHelperWindows(windows)),
       // SPEC-38: Rust reconnects dropped wireless phones; this shows it and saves a new address.
       listen<Parameters<typeof applyPhoneReconnect>[0]>("phone-reconnect", (e) => {
         void applyPhoneReconnect(e.payload).catch(() => {});
@@ -355,6 +361,9 @@ function App() {
     };
     window.addEventListener("anyleap:open-settings", onWindowOpenSettings);
     window.addEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
+    screenActiveWindows()
+      .then((windows) => useAppStore.getState().setHelperWindows(windows))
+      .catch(() => {});
     listSessions()
       .then((list) => {
         setSessions(list);
@@ -544,12 +553,30 @@ function App() {
         if (mode === "camera") store.openModePanel("camera");
         setActiveTab("devices");
         if (!selectedSerial) return;
+        // Without debugging, a phone that allows it opens in the screen window (SPEC-45).
+        const linked = paletteModes(selectedSerial, devices, savedDevices).some((c) => c.id === mode && c.link);
+        const companionId = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
+        if (linked && companionId) {
+          if (mode === "flex") return void flexLinkOpen(companionId).catch((e) => setError(String(e)));
+          const sound = !useAppStore.getState().modeDefaults.mirror.noAudio;
+          return void screenOpen(companionId, sound).catch((e) => setError(String(e)));
+        }
         // As the Devices page starts it: a saved phone that is offline is connected first.
         if (mode !== "camera") void launchSelected(mode);
       },
       stopMirroring: () => {
         if (!activeSession) return;
         void stopMirror(activeSession.id).catch((err) => setError(String(err)));
+      },
+      startAudioOnly: () => {
+        if (!selectedSerial) return;
+        const id = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
+        if (!id) {
+          setError("Audio only needs the Companion on this phone.");
+          return;
+        }
+        setActiveTab("devices");
+        void phoneSoundStart(id).catch((e) => setError(String(e)));
       },
       toggleRecording: () => {
         if (!selectedSerial) return;

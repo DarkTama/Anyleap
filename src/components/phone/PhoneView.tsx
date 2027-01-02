@@ -38,6 +38,7 @@ import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
 import { IconSerial } from "./useAppIcon";
 import { NotificationsView } from "./NotificationsView";
+import { openBlocked } from "@/lib/openApp";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
 import { AppsView } from "./AppsView";
@@ -576,7 +577,7 @@ export function PhoneView({
                 offlineNote={
                   savedOnly ? companionNeededLine(Boolean(activeDevice?.companion)) : undefined
                 }
-                noAdb={noAdb}
+                noAdb={openBlocked(activeDevice?.serial, devices) !== null}
                 notifications={notifications}
                 onRefresh={onRefreshNotifications}
                 onOpenSettings={onOpenSettings}

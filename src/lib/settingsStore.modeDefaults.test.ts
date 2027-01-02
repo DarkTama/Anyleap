@@ -64,7 +64,7 @@ describe("loadModeDefaultsFrom", () => {
     const { store, data, calls } = fakeStore(REAL);
     const r = await loadModeDefaultsFrom(store);
     expect(r.notice).toBe(true);
-    for (const m of ["mirror", "flex", "hifi"] as const) {
+    for (const m of ["mirror", "flex"] as const) {
       expect(r.modeDefaults[m].noAudio).toBe(false);
       expect(r.modeDefaults[m].videoBitRate).toBe(50_000_000);
     }
@@ -93,6 +93,17 @@ describe("loadModeDefaultsFrom", () => {
     const { store } = fakeStore({ modeDefaults: old });
     const r = await loadModeDefaultsFrom(store);
     expect(r.modeDefaults.flex.flexHome).toBe("anyflex");
+  });
+
+  it("a saved modeDefaults with the retired hifi section loads cleanly and drops it", async () => {
+    const old = {
+      ...defaultModeDefaults(),
+      hifi: { maxSize: 0, audioBuffer: 200 },
+    };
+    const { store } = fakeStore({ modeDefaults: old });
+    const r = await loadModeDefaultsFrom(store);
+    expect("hifi" in r.modeDefaults).toBe(false);
+    expect(r.modeDefaults.mirror.audioBuffer).toBe("auto");
   });
 
   it("a half-written store (no modeDefaults) re-runs safely", async () => {

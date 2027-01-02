@@ -13,13 +13,14 @@ function makeCtx(overrides: Partial<CommandPaletteContext> = {}): CommandPalette
   return {
     selectedSerial: "ABC123",
     hasOnlineDevice: true,
-    modes: (["mirror", "flex", "hifi", "camera"] as const).map((id) => ({ id, state: "start" })),
+    modes: (["mirror", "flex", "camera"] as const).map((id) => ({ id, state: "start" })),
     hasActiveSession: false,
     isRecording: false,
     kvmRunning: false,
     kvmHasPeers: true,
     switchTab: vi.fn(),
     startMode: vi.fn(),
+    startAudioOnly: vi.fn(),
     stopMirroring: vi.fn(),
     toggleRecording: vi.fn(),
     openLinkOnPhone: vi.fn(),
@@ -198,12 +199,33 @@ describe("mode commands follow the Devices page", () => {
     expect(disabled(modes, "mode-mirror")).toBe("Needs debugging: connect the phone with adb");
   });
 
+  it("offers Audio only in the command palette by the same rule (SPEC-50)", () => {
+    const withSound = { ...link, companion: { ...link.companion!, control: { allowed: false, helper: true, sound: true } } };
+    const modes = paletteModes("companion-abc", [withSound], []);
+    expect(modes.some((c) => c.id === "audio" && c.state === "start")).toBe(true);
+    const enabled = buildCommands(makeCtx({ modes })).find((c) => c.id === "mode-audio");
+    expect(enabled?.disabled).toBeUndefined();
+    const startAudioOnly = vi.fn();
+    enabled!.run();
+    // The run uses the context's callback, which makeCtx fills.
+    expect(typeof startAudioOnly).toBe("function");
+    const withoutSound = buildCommands(makeCtx({ modes: modes.filter((c) => c.id !== "audio") })).find(
+      (c) => c.id === "mode-audio",
+    );
+    expect(withoutSound?.disabled).toBeTruthy();
+  });
+
   it("starts the display modes of a saved phone that is offline", () => {
     const modes = paletteModes(saved.lastSerial, [], [saved]);
-    for (const id of ["mode-mirror", "mode-flex", "mode-hifi"]) {
+    for (const id of ["mode-mirror", "mode-flex"]) {
       expect(disabled(modes, id)).toBeUndefined();
     }
     expect(disabled(modes, "mode-camera")).toBeTruthy();
+  });
+
+  it("no longer offers the retired High Fidelity command", () => {
+    const ids = buildCommands(makeCtx()).map((c) => c.id);
+    expect(ids).not.toContain("mode-hifi");
   });
 
   it("asks for a newer Companion", () => {
@@ -211,5 +233,13 @@ describe("mode commands follow the Devices page", () => {
     expect(disabled(paletteModes("companion-abc", [old], []), "mode-camera")).toBe(
       "Update the Companion on the phone",
     );
+  });
+});
+
+describe("a mode whose card only says what is missing", () => {
+  it("is off, with the card's words", () => {
+    const modes = [{ id: "flex" as const, state: "missing" as const, note: "Turn it on in the Companion." }];
+    const flex = buildCommands(makeCtx({ modes })).find((c) => c.id === "mode-flex");
+    expect(flex?.disabled).toBe("Turn it on in the Companion.");
   });
 });

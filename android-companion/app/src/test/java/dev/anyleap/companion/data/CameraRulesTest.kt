@@ -60,6 +60,68 @@ class CameraSessionTest {
         assertEquals(SessionState.Running("a", 1, null), s.state)
     }
 
+    // A PC the user lets control the phone is not asked about (SPEC-45 §8).
+
+    private fun allowed(pc: String = "a", request: ULong = 1u, canAsk: Boolean = true, retry: Boolean = false) =
+        s.on(Asked(pc, request, want, 11, canAsk, retry, allowed = true))
+
+    @Test fun anAllowedPcIsOpenedWithoutAQuestionAndASecondOneIsBusy() {
+        assertEquals(listOf(Open(1, want)), allowed())
+        assertEquals(listOf(Answer(2u, TransferAnswer.Busy)), allowed(pc = "b", request = 2u))
+    }
+
+    @Test fun anAllowedPcWhoseNoticeCannotBeShownIsRefused() {
+        assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed)), allowed(canAsk = false))
+        assertEquals(SessionState.Idle, s.state)
+    }
+
+    @Test fun afterStopItsOwnRetriesAreRefusedAndItsUsersNewRequestIsNot() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close), s.on(Stop))
+        assertEquals(listOf(Answer(2u, TransferAnswer.NotAllowed)), allowed(request = 2u, retry = true))
+        assertEquals(listOf(Open(2, want)), allowed(request = 3u))
+    }
+
+    @Test fun aSessionBegunWithoutAQuestionDoesNotGoOnOnceThatIsOff() {
+        allowed()
+        s.on(Opened(1))
+        s.on(Broke(1))
+        // The switch went off and its Stop is not here yet: the retry comes first.
+        assertEquals(listOf(Close, Answer(2u, TransferAnswer.NotAllowed)), retried())
+        assertEquals(SessionState.Idle, s.state)
+        assertEquals(refused(3u), allowed(request = 3u, retry = true))
+        assertEquals(listOf(Notify("a", 11)), asked(request = 4u))
+    }
+
+    @Test fun aNewRequestOfAPcNoLongerAllowedIsAsked() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close, Notify("a", 11)), asked(request = 2u))
+    }
+
+    // Each of these closes the source, on which the helper lifts all. Stop is also the permission
+    // going off; Ended is the PC's own end, unpairing, and with null the link service ending.
+    @Test fun everyEndOfAnAllowedSessionClosesItsSource() {
+        allowed()
+        s.on(Opened(1))
+        assertEquals(listOf(Close), s.on(Stop))
+        allowed()
+        s.on(Opened(2))
+        assertEquals(listOf(Close), s.on(Ended("a")))
+        allowed()
+        s.on(Opened(3))
+        assertEquals(listOf(Close), s.on(Ended(null)))
+        allowed()
+        s.on(Opened(4))
+        assertEquals(listOf(Close, Wait(4)), s.on(Broke(4)))
+    }
+
+    @Test fun aQuestionStillShownIsTakenDownWhenThePcIsAllowedMeanwhile() {
+        asked()
+        assertEquals(listOf(Answer(1u, TransferAnswer.Failed), CancelAsk, Open(1, want)), allowed(request = 2u))
+    }
+
     @Test fun blockedNotificationsDecline() {
         assertEquals(listOf(Answer(1u, TransferAnswer.NotAllowed)), asked(canAsk = false))
         assertEquals(SessionState.Idle, s.state)
@@ -403,6 +465,156 @@ class CameraChoiceTest {
         assertEquals(7..30, chooseFps(front.fps, 60))
         assertNull(chooseFps(emptyList(), 30))
         assertEquals(listOf(15, 30, 60), rates(back.fps + listOf(120..120)))
+    }
+
+    private fun listed(
+        id: String,
+        facing: String = "back",
+        minZoom: Float? = null,
+        torch: Boolean = true,
+        focal: Float? = null,
+        sensorWidth: Float? = null,
+    ) = ListedCamera(
+        id = id,
+        facing = facing,
+        sizes = listOf(1920 to 1080, 1280 to 720),
+        fps = listOf(15..30, 30..30),
+        torch = torch,
+        minZoom = minZoom,
+        focal = focal,
+        sensorWidth = sensorWidth,
+    )
+
+    private val hd = 1280 to 720
+    private val fullHd = 1920 to 1080
+
+    private fun fast(
+        highSpeed: Map<Pair<Int, Int>, List<IntRange>>,
+        normal: List<IntRange> = listOf(15..30, 30..30),
+        minZoom: Float? = null,
+    ) = expandLenses(listOf(listed("0", minZoom = minZoom).copy(fps = normal, highSpeed = highSpeed)), sdkInt = 34)
+
+    @Test fun highSpeedOnlyForTheSizesThatReachSixtyAndTheFixedRange() {
+        val lens = fast(mapOf(hd to listOf(30..60, 60..60, 120..120), fullHd to listOf(120..120)))[0]
+        assertEquals(mapOf(hd to 60..60), lens.highSpeed)
+        assertEquals(Recording(hd, 60..60, highSpeed = true), recording(lens, lens.sizes, 1280, 720, 60))
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 30))
+        assertEquals(Recording(fullHd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1920, 1080, 60))
+        // The encoder's sizes decide the size; nothing is left without one.
+        assertNull(recording(lens, emptyList(), 1280, 720, 60))
+    }
+
+    @Test fun highSpeedOnlyAtOneHundredTwentyIsNoSixty() {
+        val lens = fast(mapOf(hd to listOf(30..120, 120..120)))[0]
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), lens.highSpeed)
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 60))
+    }
+
+    @Test fun noHighSpeedWhereTheNormalRangesReachSixty() {
+        val lens = fast(mapOf(hd to listOf(60..60)), normal = listOf(30..30, 60..60))[0]
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), lens.highSpeed)
+        assertEquals(Recording(hd, 60..60, highSpeed = false), recording(lens, lens.sizes, 1280, 720, 60))
+    }
+
+    @Test fun noHighSpeedTogetherWithTheUltrawideEntry() {
+        val (main, wide) = fast(mapOf(hd to listOf(60..60)), minZoom = 0.6f)
+        assertEquals(mapOf(hd to 60..60), main.highSpeed)
+        assertEquals(emptyMap<Pair<Int, Int>, IntRange>(), wide.highSpeed)
+        assertEquals(Recording(hd, 30..30, highSpeed = false), recording(wide, wide.sizes, 1280, 720, 60))
+    }
+
+    @Test fun aRefusedSessionFallsBackToThirtyOnceAndNotInALoop() {
+        val lens = fast(mapOf(hd to listOf(60..60)))[0]
+        val first = recording(lens, lens.sizes, 1280, 720, 60)!!
+        val second = afterRefusal(first, lens)!!
+        assertEquals(Recording(hd, 30..30, highSpeed = false), second)
+        assertNull(afterRefusal(second, lens))
+    }
+
+    @Test fun ultrawideEntriesForHalfPointSixOneAndNone() {
+        val half = expandLenses(listOf(listed("0", minZoom = 0.5f)), sdkInt = 30)
+        assertEquals(listOf("0", "0@0.5"), half.map { it.id })
+        assertEquals(listOf(null, 0.5f), half.map { it.zoom })
+        assertEquals(listOf("0", "0"), half.map { it.cameraId })
+
+        val six = expandLenses(listOf(listed("0", minZoom = 0.6f)), sdkInt = 34)
+        assertEquals(listOf("0", "0@0.6"), six.map { it.id })
+        assertEquals(listOf(null, 0.6f), six.map { it.zoom })
+        assertEquals(listOf("0", "0"), six.map { it.cameraId })
+
+        val one = expandLenses(listOf(listed("0", minZoom = 1.0f)), sdkInt = 34)
+        assertEquals(listOf("0"), one.map { it.id })
+
+        val none = expandLenses(listOf(listed("0", minZoom = null)), sdkInt = 34)
+        assertEquals(listOf("0"), none.map { it.id })
+    }
+
+    @Test fun androidTenGetsNoUltrawideEntry() {
+        val got = expandLenses(listOf(listed("0", minZoom = 0.6f)), sdkInt = 29)
+        assertEquals(listOf("0"), got.map { it.id })
+        assertEquals(listOf(null), got.map { it.zoom })
+    }
+
+    @Test fun noSecondEntryWhenTheUltrawideIsAlreadyListed() {
+        val main = listed("0", minZoom = 0.6f, focal = 4.7f, sensorWidth = 6.4f)
+        val wide = listed("2", minZoom = 1.0f, focal = 2.2f, sensorWidth = 4.71f)
+        val got = expandLenses(listOf(main, wide), sdkInt = 34)
+        assertEquals(listOf("0", "2"), got.map { it.id })
+
+        // A listed telephoto is narrower, not the ultrawide: 0.6x is still added.
+        val tele = listed("3", minZoom = 1.0f, focal = 10.0f, sensorWidth = 4.8f)
+        val withTele = expandLenses(listOf(main, tele), sdkInt = 34)
+        assertEquals(listOf("0", "0@0.6", "3"), withTele.map { it.id })
+    }
+
+    @Test fun idsThatContainTheSeparatorStillResolveCleanly() {
+        val lenses = expandLenses(
+            listOf(
+                listed("cam@0", minZoom = 0.6f),
+                listed("1@0.6", facing = "front", minZoom = 1.0f, torch = false),
+                listed("0", facing = "external", minZoom = 0.6f),
+                listed("0@0.6", facing = "external", minZoom = 1.0f),
+            ),
+            sdkInt = 34,
+        )
+        val normal = chooseLens(lenses, "cam@0", "back")!!
+        assertEquals("cam@0", normal.cameraId)
+        assertNull(normal.zoom)
+
+        val wide = chooseLens(lenses, "cam@0@0.6", "back")!!
+        assertEquals("cam@0", wide.cameraId)
+        assertEquals(0.6f, wide.zoom)
+
+        // A real camera whose own id looks like a synthetic id opens itself at normal zoom.
+        val literal = chooseLens(lenses, "1@0.6", "front")!!
+        assertEquals("1@0.6", literal.cameraId)
+        assertNull(literal.zoom)
+
+        // A real camera keeps its id: the entry that would take it is not offered.
+        val extIds = lenses.filter { it.facing == "external" }.map { it.id }
+        assertEquals(listOf("0", "0@0.6"), extIds)
+        val realExt = chooseLens(lenses, "0@0.6", "external")!!
+        assertEquals("0@0.6", realExt.cameraId)
+        assertNull(realExt.zoom)
+    }
+
+    @Test fun madeUpOrStaleIdsNeverOpenUnlistedCamerasOrInventZoom() {
+        val lenses = expandLenses(
+            listOf(
+                listed("0", facing = "back", minZoom = 0.6f),
+                listed("1", facing = "front", minZoom = 1.0f, torch = false),
+            ),
+            sdkInt = 34,
+        )
+        // "2" is the hidden physical ultrawide id; "0@0.5" is stale from another phone; "0@0.2" is made up.
+        for (bad in listOf("2", "2@0.6", "0@0.5", "0@0.2", "99", "0@abc", "@0.6")) {
+            val chosen = chooseLens(lenses, bad, "back")!!
+            assertEquals(bad, "0", chosen.cameraId)
+            assertNull(bad, chosen.zoom)
+        }
+        val staleFront = chooseLens(lenses, "9@0.5", "front")!!
+        assertEquals("1", staleFront.cameraId)
+        assertNull(staleFront.zoom)
     }
 }
 

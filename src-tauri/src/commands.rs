@@ -97,6 +97,21 @@ pub struct CameraDeviceOption {
     pub zoom_range: Option<(f32, f32)>,
     #[serde(default)]
     pub sizes: Vec<String>,
+    /// Over the link only: the ratio of an ultrawide entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// Over the link only; `None` over `adb`, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torch: Option<bool>,
+    /// Over the link only: the sizes that reach 60 frames a second although `fps` ends below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_speed: Vec<String>,
+}
+
+/// An id `adb` knows: one with `@` is an entry of the Companion's list (SPEC-42), kept in the
+/// settings from a session over the link.
+pub(crate) fn adb_camera_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.contains('@'))
 }
 
 #[derive(Serialize, Clone)]
@@ -603,7 +618,7 @@ pub fn build_scrcpy_camera_args(serial: &str, s: &CameraSettings) -> Vec<String>
         serial.into(),
         "--video-source=camera".into(),
     ];
-    if let Some(ref id) = s.camera_id {
+    if let Some(id) = adb_camera_id(s.camera_id.as_deref()) {
         if !id.is_empty() {
             a.push(format!("--camera-id={}", id));
         }
@@ -746,6 +761,9 @@ pub fn parse_list_cameras_output(stdout: &str) -> Vec<CameraDeviceOption> {
             fps,
             zoom_range,
             sizes: Vec::new(),
+            zoom: None,
+            torch: None,
+            high_speed: Vec::new(),
         });
     }
     results
@@ -1187,11 +1205,18 @@ pub(crate) fn update_new_display_args(
         .collect()
 }
 
-fn resolve_flex_restart_args(app: &AppHandle, serial: &str, args: &[String]) -> Vec<String> {
+fn resolve_flex_restart_args(
+    app: &AppHandle,
+    serial: &str,
+    args: &[String],
+    window: Option<crate::flex_orientation::FlexWindow>,
+) -> Vec<String> {
     if !args_is_flex(args) {
         return args.to_vec();
     }
-    let live_size = crate::flex_orientation::get_flex_window_viewport_size(app, serial);
+    let live_size = window.and_then(|window| {
+        crate::flex_orientation::get_flex_window_viewport_size(app, serial, window)
+    });
     update_new_display_args(args, live_size)
 }
 
@@ -1276,6 +1301,13 @@ pub(crate) fn spawn_session_inner<'a>(
     flex_home: Option<AnyFlexPlan>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
+        check_session_args_vs_pc_sound(
+            mode,
+            &args,
+            window.preset.conflict_label(),
+            crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+            crate::phone_link::phone_sound::active_for_serial(app, &serial),
+        )?;
         if destroy_mirror_window {
             crate::embed::remove_embedded_scrcpy_hwnd(&serial);
             let mirror_label = mirror_label_for_serial(&serial);
@@ -1573,14 +1605,17 @@ pub(crate) fn spawn_session_inner<'a>(
                             .await
                             {
                                 drop(_retry_guard);
-                                let err_lines =
-                                    vec![crate::state::strip_notification_text_from_stderr_line(
-                                        &err,
-                                    )];
+                                let clean_err =
+                                    crate::state::strip_notification_text_from_stderr_line(&err);
+                                let last_error = if clean_err.is_empty() {
+                                    UNEXPECTED_EXIT_BANNER.to_string()
+                                } else {
+                                    clean_err.clone()
+                                };
                                 let tech = format_scrcpy_technical_log(
                                     payload.code,
                                     payload.signal,
-                                    &err_lines,
+                                    &[clean_err],
                                     Some(&err),
                                 );
                                 let _ = app2.emit(
@@ -1590,7 +1625,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                         serial: serial2.clone(),
                                         code: payload.code,
                                         signal: payload.signal,
-                                        last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                                        last_error,
                                         stderr: tech,
                                     },
                                 );
@@ -1672,6 +1707,41 @@ async fn ensure_phone_upload_dir_on_device(app: &AppHandle, serial: &str, dir: &
     }
 }
 
+pub fn check_mirror_vs_pc_sound(
+    no_audio: bool,
+    pc_sound_active: bool,
+    phone_sound_active: bool,
+    label: &str,
+) -> Result<(), String> {
+    if !no_audio && pc_sound_active {
+        return Err(format!(
+            "Stop PC sound on this phone first before starting {label} with sound."
+        ));
+    }
+    if !no_audio && phone_sound_active {
+        return Err(format!(
+            "Stop the phone's sound on this PC first before starting {label} with sound."
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_session_args_vs_pc_sound(
+    mode: &str,
+    args: &[String],
+    label: &str,
+    pc_sound_active: bool,
+    phone_sound_active: bool,
+) -> Result<(), String> {
+    if mode == "camera" {
+        return Ok(());
+    }
+    let no_audio = args
+        .iter()
+        .any(|a| a == "--no-audio" || a == "--no-audio-playback");
+    check_mirror_vs_pc_sound(no_audio, pc_sound_active, phone_sound_active, label)
+}
+
 /// Launch scrcpy for a device and track the session.
 #[tauri::command]
 pub async fn start_mirror(
@@ -1682,6 +1752,13 @@ pub async fn start_mirror(
     secure_detection: Option<bool>,
     preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    let preset_kind = Preset::of(preset.as_deref(), settings.flex_display);
+    check_mirror_vs_pc_sound(
+        settings.no_audio,
+        crate::phone_link::sound::is_pc_sound_active_for_serial(&app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(&app, &serial),
+        preset_kind.conflict_label(),
+    )?;
     let app_state = app.state::<AppState>();
     app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
     app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
@@ -1765,6 +1842,9 @@ fn camera_option(camera: CameraWire) -> CameraDeviceOption {
         fps: camera.fps,
         zoom_range: None,
         sizes: camera.sizes,
+        zoom: camera.zoom,
+        torch: Some(camera.torch),
+        high_speed: camera.high_speed,
     }
 }
 
@@ -1958,7 +2038,12 @@ unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool)
 }
 
 #[tauri::command]
-pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
+pub fn send_camera_shortcut(
+    app: AppHandle,
+    serial: String,
+    action: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
     // The session keeps the serial it started under; adb may name the phone since then.
     let vcam = app.state::<crate::vcam::VcamState>();
     let camera = crate::vcam::shortcut_camera(
@@ -2003,8 +2088,19 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             BOOL(1)
         }
 
-        let embedded_hwnd =
-            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _));
+        let embedded_hwnd = if let Some(sid) = session_id.as_deref() {
+            let pid = {
+                let state = app.state::<AppState>();
+                let map = state.sessions.lock().map_err(poison_error)?;
+                map.get(sid)
+                    .filter(|s| s.serial == serial)
+                    .map(|s| s.pid)
+                    .ok_or_else(|| "Session is no longer running".to_string())?
+            };
+            crate::embed::get_embedded_scrcpy_hwnd_for_pid(&serial, pid).map(|h| HWND(h as *mut _))
+        } else {
+            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _))
+        };
 
         let hwnd = if let Some(h) = embedded_hwnd {
             Some(h)
@@ -2012,7 +2108,14 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             let target_pid = {
                 let state = app.state::<AppState>();
                 let map = state.sessions.lock().map_err(poison_error)?;
-                map.values().find(|s| s.serial == serial).map(|s| s.pid)
+                if let Some(sid) = session_id.as_deref() {
+                    map.get(sid).filter(|s| s.serial == serial).map(|s| s.pid)
+                } else {
+                    map.values()
+                        .find(|s| s.serial == serial && s.mode == "camera")
+                        .or_else(|| map.values().find(|s| s.serial == serial))
+                        .map(|s| s.pid)
+                }
             };
 
             let mut by_pid = None;
@@ -2057,7 +2160,7 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, serial, action);
+        let _ = (app, serial, action, session_id);
     }
     Ok(())
 }
@@ -2253,6 +2356,41 @@ where
         let _ = wake_phone_default_display(app, serial).await;
     }
 
+    let pc_sound_active = crate::phone_link::sound::is_pc_sound_active_for_serial(app, serial);
+    let phone_sound_active = crate::phone_link::phone_sound::active_for_serial(app, serial);
+    if pc_sound_active || phone_sound_active {
+        let conflict = {
+            let state = app.state::<AppState>();
+            let map = state.sessions.lock().map_err(crate::state::poison_error)?;
+            let target = if let Some(sid) = expected_session_id {
+                map.get(sid).filter(|s| s.serial == serial)
+            } else {
+                crate::session_windows::default_session(
+                    map.iter()
+                        .filter(|(_, s)| s.serial == serial)
+                        .map(|(k, s)| (k.clone(), s.mode.as_str(), s.window, s.started_at)),
+                )
+                .and_then(|id| map.get(&id))
+            };
+            target.map(|s| {
+                (
+                    s.mode.clone(),
+                    s.args.clone(),
+                    s.window.preset.conflict_label(),
+                )
+            })
+        };
+        if let Some((mode, args, label)) = conflict {
+            check_session_args_vs_pc_sound(
+                &mode,
+                &args,
+                label,
+                pc_sound_active,
+                phone_sound_active,
+            )?;
+        }
+    }
+
     let ended = {
         let state = app.state::<AppState>();
         state.begin_in_place_restart(serial, expected_session_id, pred)?
@@ -2283,7 +2421,10 @@ where
     };
 
     let base_args = transform_args(&old.args)?;
-    let flex_args = resolve_flex_restart_args(app, serial, &base_args);
+    // The restarting session's own window: its process still runs here.
+    let flex_window =
+        crate::flex_orientation::flex_window_of(&old.args, old_window.embedded, old_pid);
+    let flex_args = resolve_flex_restart_args(app, serial, &base_args, flex_window);
     let new_args = apply_window_geometry_args(&flex_args, live_rect.as_ref());
 
     let _ = app.emit(
@@ -2318,6 +2459,11 @@ where
         Ok(info) => Ok(info),
         Err(err) => {
             let clean_err = crate::state::strip_notification_text_from_stderr_line(&err);
+            let last_error = if clean_err.is_empty() {
+                UNEXPECTED_EXIT_BANNER.to_string()
+            } else {
+                clean_err.clone()
+            };
             crate::kvm::debug_log::note(|| {
                 format!("SCRCPY_RESTART_FAILED serial={serial} id={old_id} reason={reason} err={clean_err}")
             });
@@ -2330,7 +2476,7 @@ where
                     serial: serial.to_string(),
                     code: None,
                     signal: None,
-                    last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                    last_error,
                     stderr: tech,
                 },
             );
@@ -3355,12 +3501,60 @@ pub(crate) fn keyevent_args(serial: &str, keycode: u32, display_id: Option<u32>)
     args
 }
 
+/// Selects the exact session targeted by a control command. When `session_id`
+/// is named it must belong to `serial` (never falls back to another session);
+/// otherwise the default display session is chosen.
+pub(crate) fn resolve_control_session_id<'a>(
+    sessions: impl Iterator<Item = (&'a str, &'a str, &'a str, WindowSpec, i64)>,
+    serial: &str,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    let own: Vec<(&'a str, &'a str, WindowSpec, i64)> = sessions
+        .filter(|(_, s_serial, ..)| *s_serial == serial)
+        .map(|(id, _, mode, spec, started_at)| (id, mode, spec, started_at))
+        .collect();
+    if let Some(sid) = session_id {
+        return own
+            .iter()
+            .find(|(id, ..)| *id == sid)
+            .map(|(id, ..)| (*id).to_string())
+            .ok_or_else(|| "Session is no longer running".to_string());
+    }
+    crate::session_windows::default_session(own.into_iter())
+        .map(str::to_string)
+        .ok_or_else(|| "No running session for device".to_string())
+}
+
 /// Send an Android key event to a device (`adb shell input keyevent`).
 /// Only Flex (virtual display) sessions get `input -d <id>`; Mirror sessions
 /// send the key to the default display. Power (26) while asleep/dozing wakes
 /// the default display via `KEYCODE_WAKEUP` (224).
 #[tauri::command]
-pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Result<(), String> {
+pub async fn send_keyevent(
+    app: AppHandle,
+    serial: String,
+    keycode: u32,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    // A named session has to be this phone's and running, whatever the key.
+    if let Some(sid) = session_id.as_deref() {
+        let state = app.state::<AppState>();
+        let sessions = state.sessions.lock().map_err(poison_error)?;
+        resolve_control_session_id(
+            sessions.values().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.serial.as_str(),
+                    s.mode.as_str(),
+                    s.window,
+                    s.started_at,
+                )
+            }),
+            &serial,
+            Some(sid),
+        )?;
+    }
+    let mut resolved_session_id = session_id.clone();
     let args = if keycode == 26 && query_phone_wakefulness_asleep(&app, &serial).await {
         resolve_power_key_args(&serial, "mWakefulness=Asleep")
     } else if keycode == 224 {
@@ -3371,7 +3565,37 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
         let target = if targeted {
             let state = app.state::<AppState>();
             let sessions = state.sessions.lock().map_err(poison_error)?;
-            let session = sessions.values().find(|s| s.serial == serial);
+            let chosen_id = match session_id.as_deref() {
+                Some(sid) => Some(resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    Some(sid),
+                )?),
+                None => resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    None,
+                )
+                .ok(),
+            };
+            resolved_session_id = chosen_id.clone();
+            let session = chosen_id.as_deref().and_then(|id| sessions.get(id));
             // Home on a Flex display whose home is AnyFlex goes to its task.
             anyflex = keycode == 3
                 && session
@@ -3403,12 +3627,33 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
                     }
                     None => None,
                 };
-                if let Ok(mut sessions) = app.state::<AppState>().sessions.lock() {
-                    if let Some(s) = sessions.values_mut().find(|s| s.serial == serial) {
-                        s.display_lookup_done = true;
-                        if let Some((id, size)) = found {
-                            s.display_id = Some(id);
-                            s.virtual_size = Some(size);
+                if let (Some(sid), Ok(mut sessions)) = (
+                    resolved_session_id.as_deref(),
+                    app.state::<AppState>().sessions.lock(),
+                ) {
+                    let virtual_sessions = sessions
+                        .values()
+                        .filter(|s| {
+                            s.serial == serial && s.mode != "camera" && args_is_flex(&s.args)
+                        })
+                        .count();
+                    if let Some(s) = sessions.get_mut(sid) {
+                        match found {
+                            // Whose display this is cannot be told: keep
+                            // nothing, so that it is asked for again.
+                            Some((id, _))
+                                if !crate::flex_orientation::owns_display_reading(
+                                    s.display_id,
+                                    id,
+                                    virtual_sessions,
+                                ) => {}
+                            _ => {
+                                s.display_lookup_done = true;
+                                if let Some((id, size)) = found {
+                                    s.display_id = Some(id);
+                                    s.virtual_size = Some(size);
+                                }
+                            }
                         }
                     }
                 }
@@ -3463,7 +3708,12 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
             .lock()
             .ok()
             .and_then(|mut ss| {
-                ss.values_mut().find(|s| s.serial == serial).map(|s| {
+                let target = if let Some(sid) = resolved_session_id.as_deref() {
+                    ss.get_mut(sid)
+                } else {
+                    ss.values_mut().find(|s| s.serial == serial)
+                };
+                target.map(|s| {
                     let first = !s.input_block_notified;
                     s.input_block_notified = true;
                     first
@@ -3824,6 +4074,14 @@ async fn capture_screenshot_bytes(app: &AppHandle, serial: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
+/// The largest payloads the frame capture commands accept.
+const FRAME_PNG_MAX_BYTES: usize = 32 * 1024 * 1024;
+const FRAME_WEBM_MAX_BYTES: usize = 512 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const EBML_MAGIC: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+/// The longest label taken for a file name.
+const MAX_LABEL_CHARS: usize = 64;
+
 fn sanitize_screenshot_serial(serial: &str) -> String {
     let s: String = serial
         .chars()
@@ -3836,10 +4094,11 @@ fn sanitize_screenshot_serial(serial: &str) -> String {
         })
         .collect();
     let trimmed = s.trim_matches('_');
-    if trimmed.is_empty() {
+    let capped: String = trimmed.chars().take(MAX_LABEL_CHARS).collect();
+    if capped.is_empty() {
         "device".to_string()
     } else {
-        trimmed.to_string()
+        capped
     }
 }
 
@@ -3866,7 +4125,7 @@ pub(crate) fn save_screenshot_to_dir(
                 .filter(|n| !n.is_empty())
                 .unwrap_or("Screenshot.png");
             (
-                crate::transfer_paths::unique_dest_path(&resolved.path, fname),
+                resolved.path.join(fname),
                 resolved
                     .fallback_from
                     .map(|p| p.to_string_lossy().into_owned()),
@@ -3880,19 +4139,56 @@ pub(crate) fn save_screenshot_to_dir(
             sanitize_screenshot_serial(serial),
             ts
         );
-        let target = crate::transfer_paths::unique_dest_path(&resolved.path, &filename);
         (
-            target,
+            resolved.path.join(filename),
             resolved
                 .fallback_from
                 .map(|p| p.to_string_lossy().into_owned()),
         )
     };
 
-    std::fs::write(&target_path, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))?;
+    let dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let filename = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Screenshot.png")
+        .to_string();
+    let name_path = std::path::Path::new(&filename);
+    let stem = name_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&filename)
+        .to_string();
+    let ext = name_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut saved_path = target_path;
+    let mut n = 0u32;
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&saved_path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                saved_path = dir.join(format!("{stem} ({n}){ext}"));
+            }
+            Err(e) => return Err(format!("Failed to save screenshot: {e}")),
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("Failed to save screenshot: {e}"))?;
 
     Ok(crate::phone_files::PullResult {
-        saved_path: target_path.to_string_lossy().into_owned(),
+        saved_path: saved_path.to_string_lossy().into_owned(),
         fallback_from,
     })
 }
@@ -3916,6 +4212,126 @@ pub async fn save_screenshot(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     save_screenshot_to_dir(&bytes, &serial, dest_file.as_deref(), now_secs)
+}
+
+/// The raw body and `x-screen-label` header of a frame saved from a mirror or Flex window
+/// that uses the phone helper, held to [max_bytes] and [magic]. No path, no serial and no adb
+/// takes part.
+fn frame_payload<'a>(
+    bytes: &'a [u8],
+    label: Option<&'a str>,
+    what: &str,
+    max_bytes: usize,
+    magic: &[u8],
+) -> Result<(&'a [u8], &'a str), String> {
+    if bytes.is_empty() {
+        return Err(format!("{what} captured 0 bytes"));
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!("{what} is too large"));
+    }
+    if !bytes.starts_with(magic) {
+        return Err(format!("{what} is not the expected file type"));
+    }
+    let label = label.filter(|value| !value.is_empty()).unwrap_or("device");
+    Ok((bytes, label))
+}
+
+/// Saves a PNG frame captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub async fn save_frame_screenshot(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Screenshot bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || save_screenshot_to_dir(&bytes, &label, None, now_secs))
+        .await
+        .map_err(|e| format!("Screenshot save task failed: {e}"))?
+}
+
+/// Saves a WebM recording captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub async fn save_frame_recording(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Recording bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || -> Result<crate::phone_files::PullResult, String> {
+        let mut path = build_recording_path(&label, now_secs)?;
+        path.set_extension("webm");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let dir = path
+            .parent()
+            .ok_or_else(|| "Could not determine the recording folder".to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recording.webm")
+            .to_string();
+        let name_path = std::path::Path::new(&name);
+        let stem = name_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name)
+            .to_string();
+        let ext = name_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut target = dir.join(&name);
+        let mut n = 0u32;
+        let mut file = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => break file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    target = dir.join(format!("{stem} ({n}){ext}"));
+                }
+                Err(e) => return Err(format!("Failed to save recording: {e}")),
+            }
+        };
+        std::io::Write::write_all(&mut file, &bytes)
+            .map_err(|e| format!("Failed to save recording: {e}"))?;
+        Ok(crate::phone_files::PullResult {
+            saved_path: target.to_string_lossy().into_owned(),
+            fallback_from: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("Recording save task failed: {e}"))?
 }
 /// Get primary monitor resolution (width, height)
 #[tauri::command]
@@ -3959,6 +4375,54 @@ mod tests {
         assert_eq!(nav_target(true, None, true, false), NavTarget::Lookup);
         assert_eq!(nav_target(true, None, true, true), NavTarget::Default);
         assert_eq!(nav_target(false, Some(7), true, false), NavTarget::Default);
+    }
+
+    #[test]
+    fn control_session_targets_the_named_flex_or_camera_session() {
+        let embedded_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: true,
+            windowless: false,
+        };
+        let floating_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: false,
+            windowless: false,
+        };
+        let camera = WindowSpec {
+            preset: Preset::Mirror,
+            embedded: true,
+            windowless: false,
+        };
+        let sessions = [
+            ("cam-1", "SER1", "camera", camera, 30),
+            ("flex-1", "SER1", "display", embedded_flex, 10),
+            ("flex-2", "SER1", "display", floating_flex, 20),
+            ("other-flex", "SER2", "display", embedded_flex, 40),
+        ];
+
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-1")),
+            Ok("flex-1".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-2")),
+            Ok("flex-2".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("cam-1")),
+            Ok("cam-1".to_string())
+        );
+        // Never falls back to another session or another phone when explicitly named.
+        assert!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("other-flex")).is_err()
+        );
+        assert!(resolve_control_session_id(sessions.into_iter(), "SER1", Some("missing")).is_err());
+        // Without a name, display beats camera and newest wins.
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", None),
+            Ok("flex-2".to_string())
+        );
     }
 
     #[test]
@@ -4190,6 +4654,11 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         let with_phone = format!(r#"{unknown}, "flexHome": "phone"}}"#);
         let parsed: CoreSettings = serde_json::from_str(&with_phone).unwrap();
         assert_eq!(parsed.flex_home, FlexHome::Phone);
+        // A retired High fidelity key in an old settings file is ignored.
+        let with_legacy =
+            format!(r#"{unknown}, "high_fidelity": true, "hifi": {{"maxFps": 60}}}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_legacy).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
     }
 
     #[test]
@@ -4212,7 +4681,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
 
     #[test]
     fn flex_uses_sdk_keyboard_without_ime_policy_while_mirror_keeps_uhid() {
-        // Mirror / High fidelity (`flex_display = false`) keep today's behaviour.
+        // Mirror (`flex_display = false`) keeps today's behaviour.
         let mut mirror_off = base_settings();
         mirror_off.flex_display = false;
         mirror_off.no_keyboard_ime = false;
@@ -4316,6 +4785,46 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         assert_eq!(cameras[0].fps, vec![15, 24, 30]);
         assert_eq!(cameras[1].sizes, vec!["1280x720", "640x480"]);
         assert_eq!(cameras[1].fps, vec![15, 30]);
+    }
+
+    #[test]
+    fn link_camera_option_carries_zoom_ratio_and_torch() {
+        let wide = camera_option(CameraWire {
+            id: "0@0.6".into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into(), "1920x1080".into()],
+            fps: vec![15, 30],
+            torch: true,
+            zoom: Some(0.6),
+            high_speed: Vec::new(),
+        });
+        assert_eq!(wide.id, "0@0.6");
+        assert_eq!(wide.resolution, "1920x1080");
+        assert_eq!(wide.zoom, Some(0.6));
+        assert_eq!(wide.torch, Some(true));
+
+        let front = camera_option(CameraWire {
+            id: "1".into(),
+            facing: "front".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: false,
+            zoom: None,
+            high_speed: vec!["1280x720".into()],
+        });
+        assert_eq!(front.zoom, None);
+        assert_eq!(front.high_speed, ["1280x720"]);
+        assert_eq!(front.fps, [30]);
+        assert_eq!(front.torch, Some(false));
+    }
+
+    #[test]
+    fn an_entry_id_of_the_companion_never_reaches_adb() {
+        let s: CameraSettings =
+            serde_json::from_str(r#"{"facing":"back","cameraId":"0@0.6"}"#).unwrap();
+        let args = build_scrcpy_camera_args("SER123", &s);
+        assert!(!args.iter().any(|a| a.starts_with("--camera-id")));
+        assert!(args.contains(&"--camera-facing=back".to_string()));
     }
 
     #[test]
@@ -4650,6 +5159,23 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
         assert!(r2.saved_path.contains(" (1).png"));
         assert_eq!(std::fs::read(&r2.saved_path).unwrap(), b"png2");
 
+        // An existing explicit file is never overwritten: the write creates a new name.
+        let explicit = custom.join("fixed.png");
+        std::fs::write(&explicit, b"old").unwrap();
+        let r4 = save_screenshot_to_dir(
+            b"new",
+            "SER1",
+            Some(explicit.to_str().unwrap()),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            r4.saved_path,
+            custom.join("fixed (1).png").to_string_lossy().into_owned()
+        );
+        assert_eq!(std::fs::read(&explicit).unwrap(), b"old");
+        assert_eq!(std::fs::read(&r4.saved_path).unwrap(), b"new");
+
         // Regular file as configured dir triggers fallback notice data
         let bad_file = base.join("not_a_dir");
         std::fs::write(&bad_file, b"x").unwrap();
@@ -4670,6 +5196,53 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
             crate::transfer_paths::DEFAULT_PHONE_UPLOAD_DIR,
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn frame_payload_holds_its_size_and_magic() {
+        assert_eq!(FRAME_PNG_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(FRAME_WEBM_MAX_BYTES, 512 * 1024 * 1024);
+        let png = [&b"\x89PNG\r\n\x1a\n"[..], &[1u8, 2, 3, 4][..]].concat();
+        assert!(
+            frame_payload(&[], Some("x"), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err()
+        );
+        let (bytes, label) = frame_payload(
+            &png,
+            Some("phone"),
+            "Screenshot",
+            FRAME_PNG_MAX_BYTES,
+            PNG_MAGIC,
+        )
+        .unwrap();
+        assert_eq!(bytes, png.as_slice());
+        assert_eq!(label, "phone");
+        assert_eq!(
+            frame_payload(&png, Some(""), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)
+                .unwrap()
+                .1,
+            "device"
+        );
+        assert!(frame_payload(&png, None, "Screenshot", png.len() - 1, PNG_MAGIC).is_err());
+        assert!(frame_payload(&png, None, "Screenshot", png.len(), PNG_MAGIC).is_ok());
+        let webm = [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0u8, 1, 2][..]].concat();
+        assert!(frame_payload(&webm, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_ok());
+        assert!(frame_payload(&png, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_err());
+        assert!(frame_payload(&webm, None, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err());
+    }
+
+    #[test]
+    fn labels_used_as_file_names_are_capped_and_sanitized() {
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_screenshot_serial(&long).len(), 64);
+        assert_eq!(sanitize_screenshot_serial("SER:5555"), "SER_5555");
+        assert_eq!(sanitize_screenshot_serial("___"), "device");
+        if let Ok(path) = build_recording_path(&long, 1_700_000_000) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let kept = "a".repeat(64);
+            let too_long = "a".repeat(65);
+            assert!(name.starts_with(kept.as_str()));
+            assert!(!name.starts_with(too_long.as_str()));
+        }
     }
 }
 
@@ -5760,6 +6333,13 @@ pub(crate) async fn spawn_app_window(
     settings.embedded = false;
     let device_label = query_device_model(app, &serial).await;
     let args = build_app_window_args(&serial, &settings, package, &device_label);
+    check_session_args_vs_pc_sound(
+        "display",
+        &args,
+        window.preset.conflict_label(),
+        crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(app, &serial),
+    )?;
     if !args
         .iter()
         .any(|a| a == "--no-audio" || a == "--no-audio-playback")
@@ -5834,7 +6414,12 @@ fn build_recording_path(
         })
         .collect();
     let model = sanitized.trim_matches('_');
-    let prefix = if model.is_empty() { "device" } else { model };
+    let capped: String = model.chars().take(MAX_LABEL_CHARS).collect();
+    let prefix = if capped.is_empty() {
+        "device"
+    } else {
+        capped.as_str()
+    };
     let ts = format_timestamp_yyyymmdd_hhmmss(now_secs);
     Ok(dir.join(format!("{}-{}.mp4", prefix, ts)))
 }
@@ -6105,8 +6690,12 @@ pub async fn place_call(app: AppHandle, serial: String, number: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn end_call(app: AppHandle, serial: String) -> Result<(), String> {
-    send_keyevent(app, serial, 6).await
+pub async fn end_call(
+    app: AppHandle,
+    serial: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    send_keyevent(app, serial, 6, session_id).await
 }
 
 /// True when any telephony call-state field in a `dumpsys telephony.registry`

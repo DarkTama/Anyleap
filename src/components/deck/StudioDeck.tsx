@@ -18,7 +18,7 @@ import {
 } from "@/lib/deviceStatus";
 import { reconnectSavedDevice, refreshAndReconnectDevices, repairKeyFor, syncDevicesAndMigrate } from "@/lib/deviceSync";
 import { forgetSaved } from "@/lib/savedDevices";
-import { disconnectDevice, getDeviceDetails } from "@/lib/tauri";
+import { disconnectDevice, getDeviceDetails, screenCloseWindow } from "@/lib/tauri";
 import { phoneAudioStop } from "@/services/phoneHubService";
 import { DeviceRack } from "./DeviceRack";
 import { launchDisplay, reconnectPhone, stopSession } from "./launch";
@@ -42,6 +42,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
   const savedDevices = useAppStore((s) => s.savedDevices);
   const sessions = useAppStore((s) => s.sessions);
   const sessionModes = useAppStore((s) => s.sessionModes);
+  const helperWindows = useAppStore((s) => s.helperWindows);
   const nicknames = useAppStore((s) => s.nicknames);
   const selectedSerial = useAppStore((s) => s.selectedSerial);
   const setSelectedSerial = useAppStore((s) => s.setSelectedSerial);
@@ -85,6 +86,7 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
     sessions,
     sessionModes,
     Boolean(activeSerial && audioBySerial[activeSerial]),
+    helperWindows,
   );
   const offers = deviceOffers({ device, saved, running: running.map((r) => r.kind) });
 
@@ -160,6 +162,8 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
     run(async () => {
       if (session.sessionId) {
         await stopSession(session.sessionId, session.kind);
+      } else if (session.via === "helper" && companion?.deviceId) {
+        await screenCloseWindow(companion.deviceId, session.kind === "flex");
       } else if (activeSerial) {
         await phoneAudioStop(activeSerial);
         applyAudioState(activeSerial, false);
@@ -175,7 +179,9 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
 
   const hasCamera = offers.ready.some((c) => c.id === "camera" && c.state !== "update");
   const settingsMode =
-    (openPanel === "mirror" || openPanel === "flex") && offers.ready.some((c) => c.id === openPanel)
+    (openPanel === "mirror" || openPanel === "flex") &&
+    // Mirror without `adb` has nothing to set; Flex takes its settings either way.
+    offers.ready.some((c) => c.id === openPanel && (!c.link || c.id === "flex"))
       ? openPanel
       : null;
 
@@ -280,6 +286,8 @@ export function StudioDeck({ onOpenPair, onViewPhoneDetails }: StudioDeckProps) 
                 running={running}
                 adbSerial={activeSerial}
                 companionId={companion?.deviceId}
+                androidVersion={overview?.androidVersion ?? details?.androidVersion ?? null}
+                phoneName={name}
                 openPanel={openPanel}
                 busy={busy}
                 onStart={(mode) =>

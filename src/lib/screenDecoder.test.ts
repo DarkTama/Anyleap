@@ -170,17 +170,17 @@ describe("screen decoder", () => {
     expect(taken).toEqual([1, 2]);
   });
 
-  it("reports at most every 100 ms and never loses the last one", () => {
+  it("reports at most every 20 ms and never loses the last one", () => {
     screen.push(config());
     screen.push(key(1));
     dec().take();
     for (let pts = 2; pts <= 6; pts++) {
-      vi.advanceTimersByTime(10);
+      vi.advanceTimersByTime(3);
       screen.push(delta(pts));
       dec().take();
     }
     expect(taken).toEqual([1]);
-    vi.advanceTimersByTime(60);
+    vi.advanceTimersByTime(10);
     expect(taken).toEqual([1, 6]);
   });
 
@@ -197,6 +197,28 @@ describe("screen decoder", () => {
     expect(taken).toEqual([1, 3]);
     vi.advanceTimersByTime(1000);
     expect(taken).toEqual([1, 3]);
+  });
+
+  it("lets go of a decoder that falls behind and starts again at the next key frame", () => {
+    screen.push(config());
+    screen.push(key(1));
+    for (let pts = 2; pts <= 8; pts++) screen.push(delta(pts));
+    const first = dec();
+    expect(first.decodeQueueSize).toBe(8);
+    // The next picture would wait behind eight chunks in the decoder: dropped, and the decoder
+    // is let go, so what waits is not shown late.
+    screen.push(delta(9));
+    expect(first.state).toBe("closed");
+    expect(taken).toEqual([8]);
+    vi.advanceTimersByTime(100);
+    expect(taken).toEqual([8, 9]);
+    // Nothing before a key frame opens a new decoder; the key frame brings the configuration.
+    screen.push(delta(10));
+    expect(FakeDecoder.all).toHaveLength(1);
+    screen.push(key(11));
+    expect(FakeDecoder.all).toHaveLength(2);
+    expect(dec().codecs).toEqual(["avc1.640028"]);
+    expect(dec().chunks).toEqual([{ type: "key", timestamp: 11, data: [...SPS, 9, 11] }]);
   });
 
   it("draws each frame and closes it", () => {

@@ -37,6 +37,7 @@ const companion: CompanionInfo = {
   linkQuestion: null,
   camera: true,
   screen: true,
+  pcSound: true,
 };
 const USB: DeviceInfo = {
   serial: "USB1",
@@ -82,6 +83,7 @@ beforeEach(() => {
     devices: [],
     savedDevices: [],
     sessions: [],
+    helperWindows: { mirror: [], flex: [] },
     sessionModes: {},
     nicknames: {},
     selectedSerial: null,
@@ -130,7 +132,13 @@ const cards = () =>
 describe("the four states", () => {
   it("both paths", async () => {
     await page({ devices: [{ ...USB, companion }] });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity", "Camera", "Audio only"]);
+    expect(cards()).toEqual([
+      "Mirror",
+      "Flex",
+      "Camera",
+      "Audio only",
+      "PC sound on this phone",
+    ]);
     expect(region("Companion")!.textContent).toContain("Connected");
     expect(region("Companion")!.textContent).toContain("5 ms · Good");
     expect(region("Debugging")!.textContent).toContain("USB");
@@ -142,7 +150,7 @@ describe("the four states", () => {
   it("debugging only", async () => {
     answers.phone_link_install_state = { state: "missing", installed: null, bundled: "1.0" };
     await page({ devices: [USB] });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity", "Camera", "Audio only"]);
+    expect(cards()).toEqual(["Mirror", "Flex", "Camera", "Audio only"]);
     expect(main().textContent).toContain("Needs the Companion");
     expect(main().textContent).toContain("Messages, notifications, Money, gallery");
     expect(buttons()).toContain("Install Companion");
@@ -156,18 +164,99 @@ describe("the four states", () => {
   });
 
   it("Companion only", async () => {
+    answers.pc_sound_state = {
+      deviceId: "abc",
+      state: "idle",
+      alsoPlayOnPc: false,
+      pcSpeakers: "unmuted",
+      why: null,
+    };
+    answers.pc_sound_start = null;
     await page({ devices: [overLink()] });
-    expect(cards()).toEqual(["Show screen", "Camera"]);
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone"]);
     expect(main().textContent).toContain("Needs debugging");
-    expect(main().textContent).toContain("Mirror with control, Flex, High fidelity, Audio only");
+    expect(main().textContent).toContain("Mirror with control, Flex, Audio only");
     expect(main().textContent).not.toContain("companion-abc");
     await press("Show screen");
-    expect(calls).toContainEqual(["screen_open", { deviceId: "abc" }]);
+    expect(calls).toContainEqual(["screen_open", { deviceId: "abc", sound: true }]);
+    await press("Start PC sound on this phone");
+    expect(calls).toContainEqual([
+      "pc_sound_start",
+      { deviceId: "abc", alsoPlayOnPc: false, mode: "all_pc" },
+    ]);
+    await act(async () => {
+      main().querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    await press("Start PC sound on this phone");
+    expect(calls).toContainEqual([
+      "pc_sound_start",
+      { deviceId: "abc", alsoPlayOnPc: true, mode: "all_pc" },
+    ]);
     await press("Show how");
     expect(main().textContent).toContain("Developer options");
     expect(onOpenPair).not.toHaveBeenCalled();
     await press("Open Phone");
     expect(onOpenPhone).toHaveBeenCalledWith("companion-abc");
+  });
+
+  it("mirror through the phone helper is not named as missing", async () => {
+    await page({ devices: [overLink({ control: { allowed: true, helper: true } })] });
+    expect(main().textContent).toContain("Needs debugging");
+    expect(main().textContent).toContain("Flex, Audio only");
+    expect(main().textContent).not.toContain("Mirror with control, Flex");
+  });
+
+  it("Flex through the phone helper starts from the card and from the list", async () => {
+    answers.flex_link_open = null;
+    await page({ devices: [overLink({ control: { allowed: true, helper: true, flex: true } })] });
+    expect(cards()).toEqual(["Mirror", "Flex", "Camera", "PC sound on this phone"]);
+    expect(region("Needs debugging")!.textContent).toContain("Audio only");
+    expect(region("Needs debugging")!.textContent).not.toContain("Mirror with control");
+    expect(region("Needs debugging")!.textContent).not.toContain("Flex");
+    await press("Start Flex");
+    await press("Start Flex", list());
+    expect(calls.filter(([c]) => c === "flex_link_open")).toEqual([
+      ["flex_link_open", { deviceId: "abc" }],
+      ["flex_link_open", { deviceId: "abc" }],
+    ]);
+    // Its settings, without what this way cannot do.
+    await press("Flex settings");
+    expect(main().textContent).toContain("Keep Flex on when the phone is locked");
+    expect(main().textContent).not.toContain("Turn phone screen off");
+    expect(buttons()).not.toContain("Reset Density");
+  });
+
+  it("hides Needs debugging when the helper already offers Mirror, Flex and Audio only", async () => {
+    answers.pc_sound_state = {
+      deviceId: "abc",
+      state: "idle",
+      alsoPlayOnPc: false,
+      pcSpeakers: "unmuted",
+      why: null,
+    };
+    await page({
+      devices: [
+        overLink({ control: { allowed: true, helper: true, flex: true, sound: true } }),
+      ],
+    });
+    expect(cards()).toEqual([
+      "Mirror",
+      "Flex",
+      "Camera",
+      "Audio only",
+      "PC sound on this phone",
+    ]);
+    expect(region("Needs debugging")).toBeNull();
+  });
+
+  it("a Flex card says what the phone lacks, and Needs debugging names Flex", async () => {
+    await page({ devices: [overLink({ control: { allowed: false, helper: true, flex: true } })] });
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone", "Flex"]);
+    const flex = region("Flex")!;
+    expect(flex.textContent).toContain("turn on May control this phone");
+    expect(flex.querySelectorAll("button")).toHaveLength(0);
+    expect(main().textContent).toContain("Mirror with control, Flex, Audio only");
+    expect(buttons(list())).not.toContain("Start Flex");
   });
 
   it("a dead adb entry does not hide the Companion, whichever address is selected", async () => {
@@ -182,7 +271,13 @@ describe("the four states", () => {
     };
     for (const selectedSerial of [address, "companion-abc", "HW1"]) {
       await page({ devices: [dead, overLink()], savedDevices: [savedPhone], selectedSerial });
-      expect(cards(), selectedSerial).toEqual(["Show screen", "Camera", "Mirror", "Flex", "High fidelity"]);
+      expect(cards(), selectedSerial).toEqual([
+        "Show screen",
+        "Camera",
+        "PC sound on this phone",
+        "Mirror",
+        "Flex",
+      ]);
       expect(region("Companion")!.textContent).toContain("Connected");
     }
   });
@@ -196,7 +291,7 @@ describe("the four states", () => {
   it("no path", async () => {
     answers.reconnect_wireless = { status: "unreachable" };
     await page({ savedDevices: [savedPhone] });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
+    expect(cards()).toEqual(["Mirror", "Flex"]);
     expect(main().textContent).toContain("Not connected");
     expect(main().querySelector("h2")!.textContent).toBe("Saved Phone");
     expect(buttons()).not.toContain("Open Phone");
@@ -217,8 +312,8 @@ describe("the four states", () => {
   });
 
   it("the list names the mode its button starts", async () => {
-    await page({ devices: [USB], currentMode: "hifi" });
-    expect(buttons(list())).toContain("Start High fidelity");
+    await page({ devices: [USB], currentMode: "mirror" });
+    expect(buttons(list())).toContain("Start Mirror");
   });
 
   it("says when the phone was last heard from", async () => {
@@ -235,7 +330,7 @@ describe("questions and warnings", () => {
     answers.phone_link_answer = null;
     await page({ devices: [overLink({ linkQuestion: { hwSerial: "HW2", model: "Model B" } })] });
     expect(main().textContent).toContain("Is Test Phone the same phone as Model B?");
-    expect(cards()).toEqual(["Camera"]);
+    expect(cards()).toEqual(["Camera", "PC sound on this phone"]);
     expect(main().textContent).not.toContain("Needs debugging");
     await press("Same phone");
     expect(calls).toContainEqual([
@@ -259,9 +354,9 @@ describe("questions and warnings", () => {
     expect(onOpenPair).toHaveBeenCalled();
   });
 
-  it("asks for a newer Companion instead of starting screen and camera", async () => {
-    await page({ devices: [overLink({ camera: false, screen: false })] });
-    expect(cards()).toEqual(["Show screen", "Camera"]);
+  it("asks for a newer Companion instead of starting screen, camera, and PC sound", async () => {
+    await page({ devices: [overLink({ camera: false, screen: false, pcSound: false })] });
+    expect(cards()).toEqual(["Show screen", "Camera", "PC sound on this phone"]);
     expect(region("Ready to use")!.querySelectorAll("button")).toHaveLength(0);
     expect(region("Ready to use")!.textContent).toContain("Update the Companion on the phone");
   });
@@ -281,22 +376,40 @@ describe("starting and stopping", () => {
     expect(useAppStore.getState().modeDefaults).toBe(before);
   });
 
-  it("opens the settings of Mirror and Flex in place", async () => {
+  it("opens read-only summaries of Mirror and Flex in place with a link to Settings", async () => {
     await page({ devices: [USB] });
     expect(main().textContent).not.toContain("Show touches");
     await press("Mirror settings");
     expect(main().textContent).toContain("Show touches");
+    expect(main().querySelectorAll('[role="switch"], [role="radio"], input, select')).toHaveLength(0);
     await press("Flex settings");
     expect(main().textContent).toContain("Flex home");
+    expect(main().textContent).toContain("AnyFlex");
     expect(main().textContent).toContain("Hide Android taskbar");
-    expect(main().textContent).toContain("Used when Flex opens on the phone's own home.");
-    expect(buttons()).toContain("Match PC Resolution");
+    expect(main().querySelectorAll('[role="switch"], [role="radio"], input, select')).toHaveLength(0);
+    expect(buttons()).not.toContain("Match PC Resolution");
     expect(buttons()).toContain("Reset Density");
-    await press("Phone's own home");
-    expect(useAppStore.getState().modeDefaults.flex.flexHome).toBe("phone");
+    expect(buttons()).toContain("More settings");
+    await act(async () => {
+      useAppStore.setState({
+        modeDefaults: {
+          ...useAppStore.getState().modeDefaults,
+          flex: { ...useAppStore.getState().modeDefaults.flex, flexHome: "phone" },
+        },
+      });
+    });
     expect(useAppStore.getState().modeDefaults.mirror.flexHome).toBe("anyflex");
-    expect(main().textContent).toContain("Hide Android taskbar");
-    expect(main().textContent).not.toContain("Used when Flex opens on the phone's own home.");
+    expect(main().textContent).toContain("Phone's own home");
+    const heard: Array<{ section: string; mode: string }> = [];
+    const listener = (e: Event) =>
+      heard.push((e as CustomEvent<{ section: string; mode: string }>).detail);
+    window.addEventListener("anyleap:open-settings", listener);
+    try {
+      await press("More settings");
+      expect(heard).toEqual([{ section: "phone", mode: "flex" }]);
+    } finally {
+      window.removeEventListener("anyleap:open-settings", listener);
+    }
     await press("Flex settings");
     expect(main().textContent).not.toContain("Hide Android taskbar");
   });
@@ -337,12 +450,51 @@ describe("starting and stopping", () => {
     expect(calls).toContainEqual(["stop_mirror", { sessionId: "s1" }]);
   });
 
+  it("shows an open helper Mirror window as running and closes it from Stop", async () => {
+    answers.screen_close_window = null;
+    await page({
+      devices: [overLink({ control: { allowed: true, helper: true } })],
+      helperWindows: { mirror: ["abc"], flex: [] },
+    });
+    expect(main().querySelector("header")!.textContent).toContain("Mirror running");
+    expect(cards()).toEqual(["Mirror", "Camera", "PC sound on this phone"]);
+    expect(buttons(region("Ready to use")!)).toContain("Stop Mirror");
+    expect(buttons(list())).toContain("Stop");
+    await press("Stop Mirror", region("Ready to use")!);
+    expect(calls).toContainEqual([
+      "screen_close_window",
+      { deviceId: "abc", flex: false },
+    ]);
+  });
+
+  it("shows an open helper Flex window as running in the card and list, and stops it", async () => {
+    answers.screen_close_window = null;
+    await page({
+      devices: [overLink({ control: { allowed: true, helper: true, flex: true } })],
+      helperWindows: { mirror: [], flex: ["abc"] },
+    });
+    expect(main().querySelector("header")!.textContent).toContain("Flex running");
+    expect(cards()).toEqual([
+      "Mirror",
+      "Flex",
+      "Camera",
+      "PC sound on this phone",
+    ]);
+    expect(buttons(region("Ready to use")!)).toContain("Stop Flex");
+    expect(buttons(list())).toContain("Stop");
+    await press("Stop", list());
+    expect(calls).toContainEqual([
+      "screen_close_window",
+      { deviceId: "abc", flex: true },
+    ]);
+  });
+
   it("keeps the card and its Stop when the path drops", async () => {
     await page({
       savedDevices: [savedPhone],
       sessions: [{ id: "s1", serial: "192.0.2.10:5555", mode: "display", pid: 1, started_at: 0 }],
     });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
+    expect(cards()).toEqual(["Mirror", "Flex"]);
     expect(buttons(region("Ready to use")!)).toContain("Stop Mirror");
   });
 
@@ -461,7 +613,7 @@ describe("start of a saved phone that is offline", () => {
     answers.reconnect_wireless = connected;
     answers.start_mirror = { id: "s1", serial: "192.0.2.10:5555", mode: "display" };
     await page({ savedDevices: [savedPhone] });
-    expect(cards()).toEqual(["Mirror", "Flex", "High fidelity"]);
+    expect(cards()).toEqual(["Mirror", "Flex"]);
     expect(region("Ready to use")!.textContent).toContain("connect to the phone first");
     expect(buttons()).toContain("Try now");
     await press("Start Mirror");

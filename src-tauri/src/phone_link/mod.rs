@@ -5,8 +5,11 @@
 pub(crate) mod camera_tests;
 #[cfg(test)]
 mod dev_server;
+pub mod direct;
 pub mod dnd;
 pub mod end_dnd;
+pub mod flex;
+pub(crate) mod flex_apps;
 pub mod install;
 pub mod linking;
 pub mod media;
@@ -16,11 +19,16 @@ pub mod money;
 pub mod money_sources;
 pub mod notifs;
 pub mod pairing;
+pub mod phone_mic;
+pub mod phone_sound;
 pub mod screen;
 #[cfg(test)]
 mod screen_tests;
 pub mod server;
 pub mod settings;
+pub mod sound;
+#[cfg(test)]
+mod sound_tests;
 pub mod store;
 pub mod streams;
 #[cfg(test)]
@@ -37,6 +45,7 @@ use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
 use crate::phone_hub::feed::PhoneOverviewEvent;
 use crate::phone_hub::overview::PhoneOverview;
+use anyleap_proto::audio::PC_SOUND_PROTO;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
 use anyleap_proto::dnd::DndWire;
@@ -649,6 +658,7 @@ impl PhoneLink {
             | ServerEvent::MoneyConfig { .. }
             | ServerEvent::MoneyStored { .. }
             | ServerEvent::MediaAccess { .. }
+            | ServerEvent::Control { .. }
             | ServerEvent::Forgotten => {}
         }
         None
@@ -710,7 +720,9 @@ impl PhoneLink {
                         link_question: live.questions.get(&phone.device_id).cloned(),
                         camera: connected && speaks(&phone.device_id, CAMERA_PROTO),
                         screen: connected && speaks(&phone.device_id, SCREEN_PROTO),
+                        pc_sound: connected && speaks(&phone.device_id, PC_SOUND_PROTO),
                         rules: state.and_then(|s| s.rules),
+                        control: server.as_ref().and_then(|s| s.control(&phone.device_id)),
                     },
                     record: phone,
                 }
@@ -1134,6 +1146,10 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
         ServerEvent::DataRules { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
+        }
+        // The device list offers Mirror by what the phone says of it.
+        ServerEvent::Control { .. } => {
+            let _ = app.emit(CHANGED_EVENT, ());
         }
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());

@@ -41,6 +41,8 @@ pub struct KvmSettings {
     pub continuity_audio_volume: u8,
     pub continuity_media_keys_follow_audio: bool,
     pub continuity_mute_linked_while_bridging: bool,
+    /// SPEC-49: Linked PC creates the Main PC as a Windows output device.
+    pub continuity_audio_output_device: bool,
     pub continuity_lock_together: bool,
     pub continuity_sleep_together: bool,
     pub continuity_open_on_linked_menu: bool,
@@ -70,6 +72,7 @@ impl Default for KvmSettings {
             continuity_audio_volume: 100,
             continuity_media_keys_follow_audio: true,
             continuity_mute_linked_while_bridging: true,
+            continuity_audio_output_device: false,
             continuity_lock_together: true,
             continuity_sleep_together: false,
             continuity_open_on_linked_menu: true,
@@ -170,6 +173,7 @@ pub fn groups_of(patch: &Map<String, Value>) -> Groups {
             "continuityAudioVolume",
             "continuityMediaKeysFollowAudio",
             "continuityMuteLinkedWhileBridging",
+            "continuityAudioOutputDevice",
         ]),
         session: any(&[
             "continuityLockTogether",
@@ -446,6 +450,7 @@ fn apply_settings(app: &AppHandle, s: &KvmSettings, groups: Groups) {
         }
     }
     if groups.audio {
+        audio::set_output_device(s.continuity_audio_output_device);
         audio::set_audio_settings(
             s.continuity_audio_bridge,
             s.continuity_audio_volume,
@@ -607,6 +612,7 @@ mod tests {
             continuity_audio_volume: 65,
             continuity_media_keys_follow_audio: false,
             continuity_mute_linked_while_bridging: false,
+            continuity_audio_output_device: false,
             continuity_lock_together: false,
             continuity_sleep_together: true,
             continuity_open_on_linked_menu: false,

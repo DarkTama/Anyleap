@@ -227,10 +227,14 @@ pub fn echoing() -> u16 {
 pub struct Seen {
     /// The services opened, in order.
     pub services: Vec<String>,
+    /// The connection each of them came on, counted from 1.
+    pub connections: Vec<usize>,
     /// What was written to a service's standard input.
     pub input: Vec<u8>,
-    /// The global setting the shell check writes.
-    pub setting: Option<String>,
+    /// The connection the input came on.
+    pub input_connection: Option<usize>,
+    /// The number the shell check's call handed to the Companion.
+    pub proof: Option<String>,
 }
 
 pub struct Adbd {
@@ -243,7 +247,9 @@ pub struct Adbd {
 pub fn adbd(behaviour: Adbd) -> (u16, Arc<Mutex<Seen>>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let record = seen.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
     let port = listen(move |mut sock| {
+        let connection = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         match read_message(&mut sock) {
             Some((CNXN, ..)) => {}
             _ => return,
@@ -276,19 +282,18 @@ pub fn adbd(behaviour: Adbd) -> (u16, Arc<Mutex<Seen>>) {
                     send(&mut tls, message(OKAY, 100 + id, id, &[]));
                     let mut record = record.lock().unwrap();
                     record.services.push(service.clone());
-                    if let Some(value) =
-                        service.strip_prefix("exec:settings put global anyleap_shell_check ")
-                    {
-                        record.setting = Some(value.to_string());
-                    } else if service.starts_with("exec:settings delete ") {
-                        record.setting = None;
-                    } else {
+                    record.connections.push(connection);
+                    if !service.starts_with("exec:content call ") {
                         continue; // waits for the token
                     }
+                    record.proof = service.rsplit(' ').next().map(str::to_string);
                     send(&mut tls, message(CLSE, 100 + id, id, &[]));
                 }
                 WRTE => {
-                    record.lock().unwrap().input.extend(&data);
+                    let mut record = record.lock().unwrap();
+                    record.input.extend(&data);
+                    record.input_connection = Some(connection);
+                    drop(record);
                     send(&mut tls, message(OKAY, 100 + id, id, &[]));
                     if let Some(line) = behaviour.helper {
                         send(&mut tls, message(WRTE, 100 + id, id, line.as_bytes()));
@@ -301,12 +306,12 @@ pub fn adbd(behaviour: Adbd) -> (u16, Arc<Mutex<Seen>>) {
     (port, seen)
 }
 
-/// Reads the setting of the stand-in, as the Companion reads Android's.
+/// Reads what the stand-in's call handed over, as the Companion reads its provider's record.
 pub struct Check(pub Arc<Mutex<Seen>>);
 
 impl ShellCheck for Check {
     fn seen(&self, nonce: String) -> bool {
-        self.0.lock().unwrap().setting.as_deref() == Some(nonce.as_str())
+        self.0.lock().unwrap().proof.as_deref() == Some(nonce.as_str())
     }
 }
 

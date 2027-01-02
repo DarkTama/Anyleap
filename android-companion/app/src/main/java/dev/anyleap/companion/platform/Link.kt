@@ -6,11 +6,13 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.data.Choices
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
 import dev.anyleap.companion.data.LinkSignals
+import dev.anyleap.companion.data.MAX_CLIPBOARD_NOTE
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
 import dev.anyleap.companion.data.TransferPort
@@ -37,8 +39,10 @@ import kotlinx.coroutines.withContext
 import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.AdbTransport
 import uniffi.anyleap_proto.DebugStateWire
+import uniffi.anyleap_proto.DirectPeer
 import uniffi.anyleap_proto.ForwardingAppWire
 import uniffi.anyleap_proto.PhoneOverviewWire
+import uniffi.anyleap_proto.ScreenInput
 import uniffi.anyleap_proto.LinkListener
 import uniffi.anyleap_proto.FromPc
 import uniffi.anyleap_proto.FromPhone
@@ -52,6 +56,7 @@ import uniffi.anyleap_proto.NotifWire
 import uniffi.anyleap_proto.PairProof
 import uniffi.anyleap_proto.PcBeaconInfo
 import uniffi.anyleap_proto.PcSharing
+import uniffi.anyleap_proto.PcSoundPlayer
 import uniffi.anyleap_proto.PcTarget
 import uniffi.anyleap_proto.PhoneLink
 import uniffi.anyleap_proto.TransferAnswer
@@ -69,8 +74,13 @@ class Link(
     private val requests: Lazy<PcRequests>,
     private val mediaAccess: Lazy<MediaAccess>,
     private val history: HistoryStore,
-    /** A PC was unpaired here or removed this phone: its camera and screen sessions end. */
+    /** This PC may no longer control the phone: a session that could ends. */
+    private val controlOff: (pcId: String) -> Unit,
+    /** A PC was unpaired here or removed this phone: its camera, screen, and sound sessions end. */
     private val pcGone: (pcId: String) -> Unit,
+    private val pcSoundRevoked: (pcId: String) -> Unit = {},
+    private val phoneSoundRevoked: (pcId: String) -> Unit = {},
+    private val micRevoked: (pcId: String) -> Unit = {},
 ) : LinkListener, TransferPort, RequestPort {
     /** This phone's own certificate fingerprint, once the link has been built. */
     @Volatile var fingerprint: String? = null
@@ -238,13 +248,45 @@ class Link(
     /** Called on a link thread: only hands over. Every request gets exactly one answer from [PcRequests]. */
     override fun onPcRequest(pcId: String, request: ULong, what: FromPc) = requests.value.handle(pcId, request, what)
 
+    /** Ids of clipboard texts sent from a mirror, apart from the transfer batches' own. */
+    private val mirrorClipboardIds = java.util.concurrent.atomic.AtomicLong(1L shl 63)
+
+    /**
+     * A phone clipboard copy seen during a Mirror or Flex that may control it (SPEC-45): sent to
+     * that PC as text so its clipboard takes it. Never logged, and bounded in size.
+     */
+    fun sendMirrorClipboard(pcId: String, text: String) {
+        if (text.isEmpty() || text.toByteArray().size > MAX_CLIPBOARD_NOTE) return
+        if (!runCatching { phone.canTransfer(pcId) }.getOrDefault(false)) return
+        // Never stored in Windows Clipboard History or Cloud Clipboard, nor re-synced by KVM.
+        phone.sendText(pcId, mirrorClipboardIds.getAndIncrement().toULong(), text, true)
+    }
+
     override fun onFileCopied(request: ULong, complete: Boolean) = requests.value.fileCopied(request, complete)
 
     override fun onRequestGone(request: ULong) = requests.value.gone(request)
 
+    override fun onVideoBehind(request: ULong) = requests.value.videoBehind(request)
+
+    override fun onVideoLost(request: ULong) = requests.value.videoLost(request)
+
+    override fun onScreenInput(request: ULong, input: ScreenInput) = requests.value.screenInput(request, input)
+
+    /** Whether the phone helper answers, for what the PCs that may control the phone show. */
+    @Volatile private var helperReady = false
+
+    fun setHelperReady(ready: Boolean) {
+        helperReady = ready
+        // Not a reason to build the link: without a PC nobody is told.
+        if (store.list().isNotEmpty()) scope.launch { pcSet.withLock { setPcs() } }
+    }
+
     override fun answerFile(request: ULong, fd: Int, size: ULong?, mime: String) = phone.answerFile(request, fd, size, mime)
 
     override fun answerBytes(request: ULong, bytes: ByteArray, mime: String) = phone.answerBytes(request, bytes, mime)
+
+    /** The connected address and certificate pin of an online PC (SPEC-52). */
+    override fun directPeer(pcId: String): DirectPeer? = runCatching { phone.directPeer(pcId) }.getOrNull()
 
     override fun answerList(request: ULong, version: String, items: List<uniffi.anyleap_proto.MediaItemWire>) =
         phone.answerList(request, version, items)
@@ -253,6 +295,9 @@ class Link(
 
     override fun answerCameras(request: ULong, cameras: List<uniffi.anyleap_proto.CameraWire>) =
         phone.answerCameras(request, cameras)
+
+    override fun answerSound(request: ULong, player: PcSoundPlayer) =
+        phone.answerSound(request, player)
 
     override fun acceptFile(request: ULong, fd: Int) = phone.acceptFile(request, fd)
 
@@ -358,6 +403,18 @@ class Link(
     private fun setPcs() {
         // Before the PCs, so a new session never starts without being told its right.
         phone.setManagers(store.list().filter { it.mayManage }.map { it.pcId })
+        // Only a build with the helper says who may control: a PC offers nothing otherwise.
+        // `flex` says this build carries Flex through the helper (SPEC-45).
+        // `sound` says the helper build carries the mirror server's audio path (SPEC-50).
+        // `mic` is true in every build (SPEC-51); the core sends it only to protocol 15 PCs.
+        val helperBuild = BuildConfig.HELPER
+        phone.setControl(
+            store.list().filter { helperBuild && it.mayControl }.map { it.pcId },
+            helperBuild && helperReady,
+            helperBuild,
+            helperBuild,
+            true,
+        )
         // Likewise what it is sent: until the core is told, a PC is sent nothing.
         phone.setSharing(store.list().map { PcSharing(it.pcId, it.sendNotifications, it.sendMoney, it.sendPhotos) })
         phone.setPcs(store.list().map { it.toTarget() })
@@ -398,6 +455,8 @@ class Link(
             )
             setPcs()
         }
+        // Paired again, so the permission is off.
+        controlOff(paired.pcId)
         paired
     }
 
@@ -407,6 +466,39 @@ class Link(
             store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayManage = on)) }
             setPcs()
         }
+    }
+
+    /** Lets the PC play its sound on this phone (SPEC-48). Turning it off stops any active playback. */
+    suspend fun setMayPlaySound(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayPlaySound = on)) }
+        }
+        if (!on) pcSoundRevoked(pcId)
+    }
+
+    /** Lets the PC receive the phone's sound alone (SPEC-50). Off ends that PC's sound at once. */
+    suspend fun setMayHearSound(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayHearSound = on)) }
+        }
+        if (!on) phoneSoundRevoked(pcId)
+    }
+
+    /** Lets the PC use this phone's microphone (SPEC-51). Off ends that PC's session at once. */
+    suspend fun setMayUseMic(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayUseMic = on)) }
+        }
+        if (!on) micRevoked(pcId)
+    }
+
+    /** Lets the PC control the phone, or not. Off ends a running session at once. */
+    suspend fun setMayControl(pcId: String, on: Boolean) = withContext(NonCancellable + Dispatchers.IO) {
+        pcSet.withLock {
+            store.list().find { it.pcId == pcId }?.let { store.upsert(it.copy(mayControl = on)) }
+            setPcs()
+        }
+        if (!on) controlOff(pcId)
     }
 
     /**
