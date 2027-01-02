@@ -687,7 +687,7 @@ fn input_frame(input: &ScreenInput) -> Vec<u8> {
 
 impl Receipts {
     /// `send` is the PC's half of the camera stream, after the head. Needs a tokio runtime.
-    pub fn new(mut send: SendStream) -> Self {
+    pub fn new(send: SendStream) -> Self {
         // Above files and the control stream: it carries a few bytes at a time.
         let _ = send.set_priority(1);
         Self::with_writer(send)

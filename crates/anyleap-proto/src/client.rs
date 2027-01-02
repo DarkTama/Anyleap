@@ -2116,8 +2116,15 @@ impl PhoneLink {
         if session.conn.close_reason().is_some() {
             return None;
         }
+        let ip = match session.conn.remote_address().ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
         Some(DirectPeer {
-            host: session.conn.remote_address().ip().to_string(),
+            host: ip.to_string(),
             fingerprint,
         })
     }
@@ -2926,14 +2933,17 @@ mod tests {
         link.set_pcs(vec![target_of("a", &pa, &ea)]);
         let (_conn, _s, _r) = rt.block_on(welcome(&ea));
         let peer = rt
-            .block_on(timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(peer) = link.direct_peer("a".into()) {
-                        return peer;
+            .block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(peer) = link.direct_peer("a".into()) {
+                            return peer;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }))
+                })
+                .await
+            })
             .expect("the peer came online");
         assert_eq!(peer.host, "127.0.0.1");
         assert_eq!(peer.fingerprint, fingerprint(&pa.cert));
