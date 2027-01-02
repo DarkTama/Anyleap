@@ -136,6 +136,7 @@ fun parseDirectCommand(line: String, word: String): DirectCommand? {
     if (parts.size < 5 || parts[0] != word) return null
     val rest = if (parts.size == 6) parts[5] else ""
     if (parts.size == 6 && rest.isEmpty()) return null
+    if ((word == DIRECT_SOUND_WORD || word == DIRECT_MIRROR_AUDIO_WORD) && rest.isNotEmpty()) return null
     val endpoint = parseDirectEndpoint(parts[1], parts[2], parts[3], parts[4]) ?: return null
     return DirectCommand(endpoint, rest)
 }

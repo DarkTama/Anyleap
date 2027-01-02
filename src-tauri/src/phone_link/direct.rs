@@ -746,7 +746,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_token_is_rejected() {
         let server = server();
-        let (target, mut rx) = server
+        let (target, rx) = server
             .register_for(IpAddr::V4(Ipv4Addr::LOCALHOST), Duration::from_millis(1))
             .unwrap();
         let token = decode_token(&target.token);
