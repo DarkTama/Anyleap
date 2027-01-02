@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { StudioDeck } from "@/components/deck/StudioDeck";
 import { PhoneView, type PhoneSubTab } from "@/components/phone/PhoneView";
 import { ComputersView } from "@/components/computers/ComputersView";
@@ -13,6 +13,7 @@ import { useAppStore } from "@/store/useAppStore";
 import {
   getDefaultTransferFolders,
   listSessions,
+  onHelperWindowsChanged,
   onMirrorNotice,
   onSessionExited,
   onSessionReplaced,
@@ -20,7 +21,6 @@ import {
   onSessionStarted,
   setTransferFoldersConfig,
   onScreenPower,
-  startMirror,
   stopMirror,
   saveScreenshot,
   startRecording,
@@ -32,20 +32,21 @@ import {
   onPhoneLinkReceived,
   onPhoneLinkTransfer,
   hideMainWindow,
+  flexLinkOpen,
+  screenActiveWindows,
+  screenOpen,
+  phoneSoundStart,
 } from "@/lib/tauri";
 import { announceReceived } from "@/lib/companionSend";
 import { useCompanionSendStore } from "@/stores/companionSendStore";
-import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { sessionFor, sessionIdFor } from "@/lib/sessionChoice";
+import { MSG_NEEDS_REPAIR, PAIR_WIRELESS_LABEL, phonePath, resolveDeviceNickname, resolveDeviceTarget } from "@/lib/deviceStatus";
+import { launchSelected } from "@/components/deck/launch";
 import { surfaceAdbError } from "@/lib/adbError";
-import { refreshAndReconnectDevices } from "@/lib/deviceSync";
+import { applyPhoneReconnect, refreshAndReconnectDevices } from "@/lib/deviceSync";
 import { useCompanionEvents } from "@/lib/companionEvents";
 import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
-import { deviceHealth } from "@/lib/deviceHealth";
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification,
-} from "@tauri-apps/plugin-notification";
+import { usePhoneAudioListener } from "@/components/phone/useAudioOnly";
 import { listSaved } from "@/lib/savedDevices";
 import { loadControlConfig } from "@/lib/controlConfig";
 import {
@@ -61,14 +62,15 @@ import {
   isValidAndroidPackage,
   migrateInvalidPerAppEntries,
 } from "@/lib/notificationStorage";
-import { resolveLaunchSettings, toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
-import { launchMode, type OpenSettingsPayload } from "@/lib/modeActions";
+import { toScrollConfig, type MirrorMode, type ModeDefaultsV2 } from "@/lib/modeSettings";
 import {
-  isNativeVcamSession,
+  launchMode,
+  type OpenPhoneTabPayload,
+  type OpenSettingsPayload,
+} from "@/lib/modeActions";
+import {
   isStaleSessionExit,
-  mirrorLabelForSerial,
-  shouldCloseMirrorWindowOnExit,
-  shouldKeepMirrorWindowOpen,
+  lastWindowedSessionEnded,
 } from "@/lib/mirrorWindowPlan";
 import {
   onPhoneNotifications,
@@ -81,21 +83,15 @@ import { DND_ACCESS_LINE, DND_ASKED_LINE } from "@/components/phone/useCompanion
 import type { PhoneHubNotification } from "@/types/phone";
 import { UpdateModal } from "@/components/shell/UpdateModal";
 import { useAppUpdateStore } from "@/stores/appUpdateStore";
-import {
-  TRANSFER_BAR_CLOSE_WAIT_MS,
-  TRANSFER_BAR_REVEAL_VERIFY_MS,
-  decideTransferBarWindowAction,
-} from "@/components/desktop/transferBarWindowPolicy";
 import { useKvmStore } from "@/stores/kvmStore";
 import { kvmPrefsLoaded } from "@/stores/kvmPrefs";
-import { kvmDebugNote, kvmOpenUrlOnLinked } from "@/services/kvmService";
+import { kvmOpenUrlOnLinked } from "@/services/kvmService";
 import { logActivity, useActivityStore } from "@/stores/activityStore";
-import { buildCommands, dndSerial, normalizeOpenableUrl } from "@/lib/commandPalette";
-import type { StudioMode } from "@/components/deck/LaunchMatrix";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { buildCommands, dndSerial, normalizeOpenableUrl, paletteModes } from "@/lib/commandPalette";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 const EMPTY_NOTIFICATIONS: PhoneHubNotification[] = [];
@@ -106,6 +102,21 @@ interface AppToast {
   onAction?: () => void;
 }
 
+
+/** Tells Rust what the log calls this phone when its session ends (SPEC-38). */
+function sendSessionLabel(serial: string) {
+  const { devices, savedDevices, nicknames } = useAppStore.getState();
+  const resolved = resolveDeviceTarget(serial, devices, savedDevices);
+  const device = resolved.device ?? undefined;
+  const saved = resolved.saved ?? undefined;
+  const label =
+    resolveDeviceNickname(nicknames, { serial, device, saved }) ||
+    saved?.label ||
+    device?.model ||
+    device?.product ||
+    serial;
+  void invoke("session_label", { serial, label, deviceId: resolved.hwSerial ?? serial })?.catch(() => {});
+}
 
 function App() {
   const error = useAppStore((s) => s.error);
@@ -130,17 +141,11 @@ function App() {
   const [phoneSubTab, setPhoneSubTab] = useState<PhoneSubTab>("overview");
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<SettingsFocusTarget | null>(null);
   const [selectedPhoneSerial, setSelectedPhoneSerial] = useState<string | null>(null);
-  const seenNotifKeysBySerialRef = useRef<Map<string, Set<string>>>(new Map());
   const prevOnlineSerialsRef = useRef<Set<string>>(new Set());
   const [pairOpen, setPairOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<AppToast | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [hudNotice, setHudNotice] = useState<string | null>(null);
-  const hudNoticeRef = useRef<string | null>(null);
-  const hudNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wasHudNoticeRef = useRef(false);
-  const hudOpIdRef = useRef(0);
   const restartingSerialsRef = useRef<Set<string>>(new Set());
   const restartingIdsRef = useRef<Map<string, string>>(new Map());
   const restartingModesRef = useRef<Map<string, MirrorMode>>(new Map());
@@ -154,10 +159,9 @@ function App() {
     (s) => s.status.allow_control ?? s.status.is_host_running
   );
 
-  const onlineDevices = devices.filter((d) => d.state === "device");
-  // SPEC-35: a Companion-only phone has notifications too. The cleanup below stays on adb
-  // devices, so a link that reconnects does not announce its notifications again.
-  const phoneDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
+  const onlineDevices = devices.filter((d) => phonePath(d) === "adb");
+  // SPEC-35: a Companion-only phone has notifications too.
+  const phoneDevices = devices.filter((d) => phonePath(d) !== null);
   const activePhoneSerial =
     selectedPhoneSerial && phoneDevices.some((d) => d.serial === selectedPhoneSerial)
       ? selectedPhoneSerial
@@ -177,7 +181,6 @@ function App() {
     for (const prevSerial of prevOnlineSerialsRef.current) {
       if (!current.has(prevSerial)) {
         markSerialDisconnected(prevSerial);
-        seenNotifKeysBySerialRef.current.delete(prevSerial);
       }
     }
     prevOnlineSerialsRef.current = current;
@@ -188,53 +191,10 @@ function App() {
     void usePhoneHubStore.getState().loadPersistedSettings();
   }, []);
 
-  // What the Companions push: the list, and a toast for what is new.
+  // What the Companions push. Rust shows the notification for what is new (SPEC-38).
   useEffect(() => {
-    const unlistenPromise = onPhoneNotifications(async ({ serial, items }) => {
+    const unlistenPromise = onPhoneNotifications(({ serial, items }) => {
       applyNotifications(serial, items);
-
-      const seenMap = seenNotifKeysBySerialRef.current;
-      const existingSeen = seenMap.get(serial);
-      if (!existingSeen) {
-        seenMap.set(serial, new Set(items.map((n) => n.key)));
-        return;
-      }
-
-      const { desktopNotifications: toastsEnabled } = useAppStore.getState().appPrefs;
-      const { mutedPackages, sensitivePackages } = usePhoneHubStore.getState();
-      const mutedSet = new Set(mutedPackages);
-      const sensitiveSet = new Set(sensitivePackages);
-
-      const fresh = items.filter((n) => !existingSeen.has(n.key));
-      for (const n of fresh) {
-        existingSeen.add(n.key);
-      }
-
-      if (!toastsEnabled) return;
-      const unmutedFresh = fresh.filter((n) => !mutedSet.has(n.package));
-      if (unmutedFresh.length === 0) return;
-
-      let granted = await isPermissionGranted().catch(() => false);
-      if (!granted) {
-        const perm = await requestPermission().catch(() => "denied");
-        granted = perm === "granted";
-      }
-      if (granted) {
-        for (const n of unmutedFresh) {
-          const appName = n.appLabel || n.package;
-          if (sensitiveSet.has(n.package)) {
-            sendNotification({
-              title: appName,
-              body: `New notification from ${appName}`,
-            });
-          } else {
-            sendNotification({
-              title: n.title || appName,
-              body: n.text || undefined,
-            });
-          }
-        }
-      }
     });
 
     return () => {
@@ -243,6 +203,7 @@ function App() {
   }, [applyNotifications]);
 
   usePhoneOverviewListener();
+  usePhoneAudioListener();
 
   // SPEC-35: Companion phones repeat their Overview only while a view shows it.
   useCompanionEvents(
@@ -266,6 +227,7 @@ function App() {
         restartingSerialsRef.current.delete(e.payload.serial);
         restartingIdsRef.current.delete(e.payload.serial);
         restartingModesRef.current.delete(e.payload.serial);
+        sendSessionLabel(e.payload.serial);
         if (e.payload.mode !== "camera") {
           const st = useAppStore.getState();
           const sessionMode = st.sessionModes[e.payload.id] ?? savedMode ?? launchMode(st.currentMode);
@@ -302,48 +264,9 @@ function App() {
           restartingIdsRef.current.delete(targetSerial);
           restartingModesRef.current.delete(targetSerial);
         }
-        if (endedSession) {
-          const resolved = resolveDeviceTarget(
-            endedSession.serial,
-            state.devices,
-            state.savedDevices,
-          );
-          const dev = resolved.device ?? undefined;
-          const saved = resolved.saved ?? undefined;
-          const label =
-            resolveDeviceNickname(state.nicknames, {
-              serial: endedSession.serial,
-              device: dev,
-              saved,
-            }) ||
-            saved?.label ||
-            dev?.model ||
-            dev?.product ||
-            endedSession.serial;
-          const durationMs = Math.max(0, Date.now() - endedSession.started_at);
-          logActivity({
-            kind: endedSession.mode === "camera" ? "camera" : "mirror",
-            title:
-              endedSession.mode === "camera"
-                ? `Camera Studio ${label}`
-                : `Mirrored ${label}`,
-            detail: e.payload.last_error || undefined,
-            deviceId: resolved.hwSerial ?? undefined,
-            durationMs,
-          });
-          if (endedSession.recording_path) {
-            logActivity({
-              kind: "mirror",
-              title: `Recording saved (${label})`,
-              detail: endedSession.recording_path,
-              deviceId: resolved.hwSerial ?? undefined,
-              durationMs,
-            });
-          }
-        }
         if (targetSerial) {
           if (
-            shouldCloseMirrorWindowOnExit({
+            lastWindowedSessionEnded({
               exitedSerial: targetSerial,
               activeSessions: useAppStore.getState().sessions,
               restartingSerials: restartingSerialsRef.current,
@@ -352,24 +275,6 @@ function App() {
             useAppStore.getState().setDeviceToggle(targetSerial, "swipeScroll", false);
             useAppStore.getState().setDeviceToggle(targetSerial, "screenOff", false);
           }
-          const mirrorLabel = mirrorLabelForSerial(targetSerial);
-          const closeMirror = () => {
-            if (
-              !shouldCloseMirrorWindowOnExit({
-                exitedSerial: targetSerial,
-                activeSessions: useAppStore.getState().sessions,
-                restartingSerials: restartingSerialsRef.current,
-              })
-            ) {
-              return;
-            }
-            WebviewWindow.getByLabel(mirrorLabel)
-              .then((w) => w?.destroy().catch(() => w?.close().catch(() => {})))
-              .catch(() => {});
-          };
-          closeMirror();
-          setTimeout(closeMirror, 150);
-          setTimeout(closeMirror, 500);
         }
         if (e.payload.last_error) {
           setError(e.payload.last_error);
@@ -387,13 +292,6 @@ function App() {
         setToast({ text: msg });
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(null), 4000);
-        hudNoticeRef.current = msg;
-        setHudNotice(msg);
-        if (hudNoticeTimerRef.current) clearTimeout(hudNoticeTimerRef.current);
-        hudNoticeTimerRef.current = setTimeout(() => {
-          hudNoticeRef.current = null;
-          setHudNotice(null);
-        }, 4000);
       }),
       listen<ModeDefaultsV2>("mode-defaults", (e) => {
         if (e.payload) useAppStore.getState().setModeDefaults(e.payload);
@@ -407,23 +305,19 @@ function App() {
           tick: (prev?.tick ?? 0) + 1,
         }));
       }),
+      listen<OpenPhoneTabPayload>("open-phone-tab", (e) => {
+        if (!e.payload) return;
+        setSelectedPhoneSerial(e.payload.serial);
+        setPhoneSubTab(e.payload.tab);
+        setActiveTab("phone");
+      }),
       onMirrorNotice((e) => {
         setToast({ text: e.payload.text });
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(null), 6000);
       }),
       onPhoneLinkReceived((e) => {
-        void announceReceived(e, {
-          windowInSight: async () => {
-            const win = getCurrentWindow();
-            return (await win.isVisible()) && (await win.isFocused());
-          },
-          notify: async (title, body) => {
-            let granted = await isPermissionGranted().catch(() => false);
-            if (!granted) granted = (await requestPermission().catch(() => "denied")) === "granted";
-            if (granted) sendNotification({ title, body: body || undefined });
-          },
-          log: (kind, title) => logActivity({ kind, title, deviceId: e.deviceId }),
+        announceReceived(e, {
           toast: (text, open) => {
             setToast({
               text,
@@ -442,6 +336,11 @@ function App() {
         });
       }),
       onPhoneLinkTransfer((e) => useCompanionSendStore.getState().apply(e)),
+      onHelperWindowsChanged((windows) => useAppStore.getState().setHelperWindows(windows)),
+      // SPEC-38: Rust reconnects dropped wireless phones; this shows it and saves a new address.
+      listen<Parameters<typeof applyPhoneReconnect>[0]>("phone-reconnect", (e) => {
+        void applyPhoneReconnect(e.payload).catch(() => {});
+      }),
     ];
     const onWindowOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent<OpenSettingsPayload>).detail;
@@ -453,7 +352,18 @@ function App() {
         tick: (prev?.tick ?? 0) + 1,
       }));
     };
+    const onWindowOpenPhoneTab = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenPhoneTabPayload>).detail;
+      if (!detail) return;
+      setSelectedPhoneSerial(detail.serial);
+      setPhoneSubTab(detail.tab);
+      setActiveTab("phone");
+    };
     window.addEventListener("anyleap:open-settings", onWindowOpenSettings);
+    window.addEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
+    screenActiveWindows()
+      .then((windows) => useAppStore.getState().setHelperWindows(windows))
+      .catch(() => {});
     listSessions()
       .then((list) => {
         setSessions(list);
@@ -466,8 +376,8 @@ function App() {
       .catch(() => {});
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      if (hudNoticeTimerRef.current) clearTimeout(hudNoticeTimerRef.current);
       window.removeEventListener("anyleap:open-settings", onWindowOpenSettings);
+      window.removeEventListener("anyleap:open-phone-tab", onWindowOpenPhoneTab);
       unlisteners.forEach((p) => p.then((un) => un()));
     };
   }, [setSessions, upsertSession, removeSession, setError]);
@@ -487,12 +397,6 @@ function App() {
       cancelled = true;
     };
   }, [setSavedDevices, setError]);
-
-  // Background health check: notice dropped wireless phones and reconnect via mDNS.
-  useEffect(() => {
-    deviceHealth.start();
-    return () => deviceHealth.stop();
-  }, []);
 
   // Load the persisted control-bar config on launch.
   useEffect(() => {
@@ -615,372 +519,16 @@ function App() {
     };
   }, []);
 
-  // Floating, always-on-top control window: open while mirroring, close when idle.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const allWindows = await WebviewWindow.getAll();
-      if (cancelled) return;
-      const existingControls = allWindows.find((w) => w.label === "controls");
-
-      // Close any mirror windows whose sessions have ended (unless restarting in-place).
-      // Always read live store state after awaiting getAll() so an in-flight
-      // session-started event never races a stale sessions closure.
-      for (const w of allWindows) {
-        if (
-          w.label.startsWith("mirror-") &&
-          !shouldKeepMirrorWindowOpen(
-            w.label,
-            useAppStore.getState().sessions,
-            restartingSerialsRef.current,
-          )
-        ) {
-          await w.destroy().catch(() => w.close().catch(() => {}));
-        }
-      }
-      if (cancelled) return;
-
-      const windowSessions = sessions.filter((s) => !isNativeVcamSession(s));
-      if (windowSessions.length > 0) {
-        const lastSession = windowSessions[windowSessions.length - 1];
-        const serial = lastSession.serial;
-        const mode = lastSession.mode || "display";
-        const mirrorLabel = mirrorLabelForSerial(serial);
-        const existingMirror = await WebviewWindow.getByLabel(mirrorLabel);
-        if (cancelled) return;
-        const st = useAppStore.getState();
-        const sessionMode = st.sessionModes[lastSession.id] ?? st.currentMode;
-        const isEmbedded =
-          sessionMode === "camera"
-            ? st.modeDefaults.camera.embedded
-            : resolveLaunchSettings(sessionMode, st.modeDefaults).embedded;
-        const isFlex = sessionMode === "flex";
-        const preset = launchMode(sessionMode);
-
-        const openMirrorWindow = (attempt = 0) => {
-          if (cancelled) return;
-          if (
-            !useAppStore
-              .getState()
-              .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
-          ) {
-            return;
-          }
-          try {
-            const w = new WebviewWindow(mirrorLabel, {
-              url: `index.html?mirror=1&serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(mode)}&flex=${isFlex ? 1 : 0}&preset=${encodeURIComponent(preset)}`,
-              title: mode === "camera" ? `AnyLeap Camera Studio — ${serial}` : `AnyLeap Workstation — ${serial}`,
-              width: 480,
-              height: 860,
-              resizable: true,
-              decorations: false,
-              transparent: false,
-            });
-            w.once("tauri://error", (e) => {
-              console.error("mirror window:", e);
-              if (!cancelled && attempt < 3) {
-                setTimeout(() => {
-                  void WebviewWindow.getByLabel(mirrorLabel).then((live) => {
-                    if (!live && !cancelled) openMirrorWindow(attempt + 1);
-                  });
-                }, 200);
-              }
-            });
-          } catch (e) {
-            console.error("mirror window create failed:", e);
-          }
-        };
-
-        if (isEmbedded) {
-          if (existingControls) {
-            await existingControls.close().catch(() => {});
-          }
-          if (!existingMirror) {
-            openMirrorWindow();
-          } else if (!restartingSerialsRef.current.has(serial)) {
-            // If an old wrapper was mid-teardown when the session reopened, recreate once it finishes destroying.
-            void existingMirror
-              .once("tauri://destroyed", () => {
-                if (
-                  !cancelled &&
-                  !restartingSerialsRef.current.has(serial) &&
-                  useAppStore
-                    .getState()
-                    .sessions.some((s) => s.serial === serial && !isNativeVcamSession(s))
-                ) {
-                  openMirrorWindow();
-                }
-              })
-              .catch(() => {});
-          }
-        } else {
-          if (existingMirror) {
-            await existingMirror.close().catch(() => {});
-          }
-          if (!existingControls) {
-            try {
-              const w = new WebviewWindow("controls", {
-                url: `index.html?control=1&serial=${encodeURIComponent(serial)}&flex=${isFlex ? 1 : 0}&preset=${encodeURIComponent(preset)}`,
-                title: "AnyLeap Controls",
-                width: 88,
-                height: 560,
-                x: 24,
-                y: 80,
-                resizable: false,
-                decorations: false,
-                alwaysOnTop: true,
-                skipTaskbar: true,
-                transparent: true,
-                shadow: false,
-              });
-              w.once("tauri://error", (e) => console.error("controls window:", e));
-            } catch (e) {
-              console.error("controls window create failed:", e);
-            }
-          }
-        }
-      } else {
-        if (existingControls) await existingControls.close().catch(() => {});
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [sessions]);
-
-  // Manage native OS topmost Desktop HUD Overlay window
-  const kvmIndicatorHud = useKvmStore((s) => s.settings.indicatorHud);
-  const kvmHudCorner = useKvmStore((s) => s.settings.indicatorHudCorner);
   const kvmHasPeers = useKvmStore((s) => s.status.connected_peers.length > 0 || s.topology.computers.length > 1);
-  const continuityTransfers = useKvmStore((s) => s.continuityTransfers);
-  const continuityNotice = useKvmStore((s) => s.continuityNotice);
-  // The cursor is on this machine when it is a controller that is not trapped,
-  // or a receiver that a remote controller has entered.
-  const kvmOwnsCursor = useKvmStore(
-    (s) => !!s.status.receiver_entered || (!!s.status.controller_edge && !s.status.is_input_trapped)
-  );
-
-  const destroyExistingHudWindow = useCallback(async () => {
-    const w = await WebviewWindow.getByLabel("kvm-hud").catch(() => null);
-    if (w) {
-      await w.close().catch(() => {});
-      void kvmDebugNote("HUD_CLOSE").catch(() => {});
-    }
-  }, []);
-
-  const closeHudWindow = useCallback(async () => {
-    hudOpIdRef.current += 1;
-    await destroyExistingHudWindow();
-  }, [destroyExistingHudWindow]);
-
-  const openHudWindow = useCallback(
-    async (opts: { width: number; height: number; url: string }): Promise<boolean> => {
-      const opId = ++hudOpIdRef.current;
-      const MARGIN = 16;
-      const screenW = window.screen.availWidth || 1920;
-      const screenH = window.screen.availHeight || 1080;
-      const right = kvmHudCorner === "top-right" || kvmHudCorner === "bottom-right";
-      const bottom = kvmHudCorner === "bottom-left" || kvmHudCorner === "bottom-right";
-      const x = right ? Math.max(MARGIN, screenW - opts.width - MARGIN) : MARGIN;
-      const y = bottom ? Math.max(MARGIN, screenH - opts.height - MARGIN) : MARGIN;
-
-      await destroyExistingHudWindow();
-      if (hudOpIdRef.current !== opId) {
-        return false;
-      }
-      try {
-        const w = new WebviewWindow("kvm-hud", {
-          url: opts.url,
-          title: "AnyLeap KVM HUD",
-          width: opts.width,
-          height: opts.height,
-          x,
-          y,
-          resizable: false,
-          decorations: false,
-          alwaysOnTop: true,
-          skipTaskbar: true,
-          transparent: true,
-          shadow: false,
-          focus: false,
-        });
-        w.once("tauri://created", () => {
-          void kvmDebugNote("HUD_CREATE").catch(() => {});
-          void w.setIgnoreCursorEvents(true).catch(() => {});
-        });
-        w.once("tauri://error", (e) => console.error("kvm-hud window error:", e));
-        return true;
-      } catch (e) {
-        console.error("Failed to spawn native desktop HUD overlay:", e);
-        return false;
-      }
-    },
-    [kvmHudCorner, destroyExistingHudWindow]
-  );
-
-  // Transient toast: appears on the machine that just received the cursor,
-  // stays ~1.8 s, is click-through, and never lingers over the user's work.
-  useEffect(() => {
-    if (hudNoticeRef.current) return;
-    let cancelled = false;
-    let closeTimer: ReturnType<typeof setTimeout> | undefined;
-
-    if (!(kvmIndicatorHud && kvmHasPeers && kvmOwnsCursor)) {
-      void closeHudWindow();
-      return;
-    }
-
-    (async () => {
-      const opened = await openHudWindow({
-        width: 200,
-        height: 36,
-        url: "index.html?kvm_hud=1",
-      });
-      if (cancelled || !opened) return;
-      closeTimer = setTimeout(() => void closeHudWindow(), 1800);
-    })();
-
-    return () => {
-      cancelled = true;
-      if (closeTimer) clearTimeout(closeTimer);
-    };
-  }, [kvmIndicatorHud, kvmHudCorner, kvmHasPeers, kvmOwnsCursor, openHudWindow, closeHudWindow]);
-
-  // Show admin-window leap-blocked notice in the floating HUD overlay even if
-  // the main window is hidden behind the elevated window.
-  useEffect(() => {
-    if (hudNotice) {
-      wasHudNoticeRef.current = true;
-      void openHudWindow({
-        width: 460,
-        height: 44,
-        url: `index.html?kvm_hud=1&notice=${encodeURIComponent(hudNotice)}`,
-      });
-    } else if (wasHudNoticeRef.current) {
-      wasHudNoticeRef.current = false;
-      void closeHudWindow();
-    }
-  }, [hudNotice, openHudWindow, closeHudWindow]);
-
-  // Manage native OS topmost floating Transfer Bar window (independent of leap HUD)
-  const transferBarQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const hadTransferBarContentRef = useRef(false);
-
-  const spawnTransferBarWindow = useCallback(() => {
-    const BAR_WIDTH = 340;
-    const BAR_HEIGHT = 40;
-    const MARGIN_BOTTOM = 24;
-    const screenW = window.screen.availWidth || 1920;
-    const screenH = window.screen.availHeight || 1080;
-    const x = Math.max(0, Math.round((screenW - BAR_WIDTH) / 2));
-    const y = Math.max(0, screenH - BAR_HEIGHT - MARGIN_BOTTOM);
-
-    const state = useKvmStore.getState();
-    const n = state.continuityNotice;
-    const initPayload = JSON.stringify({
-      transfers: state.continuityTransfers,
-      notice: n
-        ? {
-            text: n.text,
-            remainingMs: Math.max(
-              0,
-              (n.expiresAt ?? n.timestamp + (n.minDurationMs ?? 4000)) - Date.now(),
-            ),
-            condition: n.condition ?? null,
-            conditionCleared: n.conditionCleared ?? false,
-          }
-        : null,
-    });
-
-    try {
-      const w = new WebviewWindow("kvm-transfer-bar", {
-        url: `index.html?kvm_transfer_bar=1&init=${encodeURIComponent(initPayload)}`,
-        title: "AnyLeap Continuity Transfers",
-        width: BAR_WIDTH,
-        height: BAR_HEIGHT,
-        x,
-        y,
-        resizable: false,
-        decorations: false,
-        alwaysOnTop: true,
-        skipTaskbar: true,
-        transparent: true,
-        shadow: false,
-        focus: false,
-      });
-      void w.once("tauri://error", (e) => console.error("kvm-transfer-bar window error:", e));
-    } catch (e) {
-      console.error("Failed to spawn floating transfer bar:", e);
-    }
-  }, []);
-
-  const closeTransferBarAndWait = useCallback(async () => {
-    const w = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-    if (w) await w.close().catch(() => {});
-    const deadline = Date.now() + TRANSFER_BAR_CLOSE_WAIT_MS;
-    while (Date.now() < deadline) {
-      const cur = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-      if (!cur) return;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }, []);
-
-  // Bar window operations run serialized so an open never races a pending close.
-  const syncTransferBarWindow = useCallback(
-    async (hasContent: boolean) => {
-      const hadContent = hadTransferBarContentRef.current;
-      hadTransferBarContentRef.current = hasContent;
-      const existing = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-      const action = decideTransferBarWindowAction({
-        hasContent,
-        hadContent,
-        windowExists: existing !== null,
-      });
-      if (action === "close") {
-        await closeTransferBarAndWait();
-      } else if (action === "open") {
-        spawnTransferBarWindow();
-      } else if (action === "recreate") {
-        await closeTransferBarAndWait();
-        spawnTransferBarWindow();
-      } else if (action === "reveal" && existing) {
-        await existing.show().catch(() => {});
-        // Window may be mid self-close: if it vanished, recreate it.
-        await new Promise((r) => setTimeout(r, TRANSFER_BAR_REVEAL_VERIFY_MS));
-        const still = await WebviewWindow.getByLabel("kvm-transfer-bar").catch(() => null);
-        const st = useKvmStore.getState();
-        if (!still && (st.continuityNotice !== null || st.continuityTransfers.length > 0)) {
-          spawnTransferBarWindow();
-        }
-      }
-    },
-    [spawnTransferBarWindow, closeTransferBarAndWait],
-  );
-
-  const transferBarTriggerKey = `${continuityTransfers.map((t) => t.id).join(",")}|${continuityNotice?.id ?? ""}`;
-  useEffect(() => {
-    const hasContent = continuityTransfers.length > 0 || continuityNotice !== null;
-    transferBarQueueRef.current = transferBarQueueRef.current
-      .then(() => syncTransferBarWindow(hasContent))
-      .catch(() => {});
-  }, [
-    transferBarTriggerKey,
-    continuityTransfers.length,
-    continuityNotice,
-    syncTransferBarWindow,
-  ]);
 
   const paletteCommands = useMemo(() => {
     const hasOnlineDevice = Boolean(
       selectedSerial &&
-        devices.some((d) => d.serial === selectedSerial && d.state === "device"),
+        devices.some((d) => d.serial === selectedSerial && phonePath(d) === "adb"),
     );
-    const activeSession = selectedSerial
-      ? sessions.find((s) => s.serial === selectedSerial) ?? sessions[0]
-      : sessions[0];
-    const isRecording = Boolean(
-      selectedSerial && sessions.some((s) => s.serial === selectedSerial && !!s.recording_path),
-    );
+    const chosen = selectedSerial ? sessionFor(sessions, selectedSerial) : undefined;
+    const activeSession = chosen ?? sessions[0];
+    const isRecording = Boolean(chosen?.recording_path);
 
     const toggleDnd = async (serial: string) => {
       const dnd = await phoneLinkDnd(serial);
@@ -993,31 +541,50 @@ function App() {
     return buildCommands({
       selectedSerial,
       hasOnlineDevice,
+      modes: paletteModes(selectedSerial, devices, savedDevices),
       hasActiveSession: Boolean(activeSession),
       isRecording,
       kvmRunning,
       kvmHasPeers,
       switchTab: setActiveTab,
-      startMode: (mode: StudioMode) => {
+      startMode: (mode: MirrorMode) => {
         const store = useAppStore.getState();
         store.setCurrentMode(mode);
+        if (mode === "camera") store.openModePanel("camera");
         setActiveTab("devices");
         if (!selectedSerial) return;
-        if (mode !== "camera") {
-          void startMirror(selectedSerial, resolveLaunchSettings(mode, store.modeDefaults)).catch((err) => {
-            const msg = String(err);
-            store.setError(msg);
-            logActivity({ kind: "mirror", title: "Failed to start mirror", detail: msg });
-          });
+        // Without debugging, a phone that allows it opens in the screen window (SPEC-45).
+        const linked = paletteModes(selectedSerial, devices, savedDevices).some((c) => c.id === mode && c.link);
+        const companionId = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
+        if (linked && companionId) {
+          if (mode === "flex") return void flexLinkOpen(companionId).catch((e) => setError(String(e)));
+          const sound = !useAppStore.getState().modeDefaults.mirror.noAudio;
+          return void screenOpen(companionId, sound).catch((e) => setError(String(e)));
         }
+        // As the Devices page starts it: a saved phone that is offline is connected first.
+        if (mode !== "camera") void launchSelected(mode);
       },
       stopMirroring: () => {
         if (!activeSession) return;
         void stopMirror(activeSession.id).catch((err) => setError(String(err)));
       },
+      startAudioOnly: () => {
+        if (!selectedSerial) return;
+        const id = resolveDeviceTarget(selectedSerial, devices, savedDevices).device?.companion?.deviceId;
+        if (!id) {
+          setError("Audio only needs the Companion on this phone.");
+          return;
+        }
+        setActiveTab("devices");
+        void phoneSoundStart(id).catch((e) => setError(String(e)));
+      },
       toggleRecording: () => {
         if (!selectedSerial) return;
-        const op = isRecording ? stopRecording(selectedSerial) : startRecording(selectedSerial);
+        const id = sessionIdFor(sessions, selectedSerial);
+        const named: [] | [string] = id ? [id] : [];
+        const op = isRecording
+          ? stopRecording(selectedSerial, ...named)
+          : startRecording(selectedSerial, ...named);
         void op.then(upsertSession).catch((err) => setError(String(err)));
       },
       openLinkOnPhone: (urlArg?: string) => {

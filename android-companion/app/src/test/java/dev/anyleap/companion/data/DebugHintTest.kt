@@ -20,6 +20,8 @@ class DebugHintTest {
         assertFalse(debuggingOffHint(pc, wifiEnabled = false, presence = null))
         // Over a cable the PC can mirror anyway.
         assertFalse(debuggingOffHint(mirroring, wifiEnabled = false, presence = AdbTransport.USB))
+        // With the phone helper running, mirroring does not need wireless debugging.
+        assertFalse(debuggingOffHint(mirroring, wifiEnabled = false, presence = null, helperReady = true))
     }
 
     @Test

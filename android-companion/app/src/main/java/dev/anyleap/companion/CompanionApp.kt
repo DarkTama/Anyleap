@@ -2,27 +2,47 @@ package dev.anyleap.companion
 
 import android.app.Application
 import android.util.Log
+import dev.anyleap.companion.data.SessionEvent
+import dev.anyleap.companion.data.SoundEvent
+import dev.anyleap.companion.data.FavouriteStore
+import dev.anyleap.companion.data.FlexNote
 import dev.anyleap.companion.data.ForwardingStore
+import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.HistoryStore
 import dev.anyleap.companion.data.IdentityVault
+import dev.anyleap.companion.data.MicEvent
 import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.data.PairedPcStore
+import dev.anyleap.companion.data.WallpaperStore
 import dev.anyleap.companion.platform.CompanionNotificationListener
 import dev.anyleap.companion.platform.DebugView
 import dev.anyleap.companion.platform.Forwarding
+import dev.anyleap.companion.platform.HelperControl
 import dev.anyleap.companion.platform.KeystoreKeyWrapper
 import dev.anyleap.companion.platform.BookLedger
+import dev.anyleap.companion.platform.CameraControl
+import dev.anyleap.companion.platform.CameraNotices
 import dev.anyleap.companion.platform.Downloads
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.platform.MediaAccess
 import dev.anyleap.companion.platform.MediaServer
+import dev.anyleap.companion.platform.MicControl
+import dev.anyleap.companion.platform.MicNotices
 import dev.anyleap.companion.platform.PcRequests
+import dev.anyleap.companion.platform.PhoneSoundControl
+import dev.anyleap.companion.platform.FlexControl
+import dev.anyleap.companion.platform.ScreenControl
+import dev.anyleap.companion.platform.ScreenNotices
+import dev.anyleap.companion.platform.SoundControl
+import dev.anyleap.companion.platform.SoundNotices
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.platform.MoneySender
 import dev.anyleap.companion.platform.Transfers
+import dev.anyleap.companion.platform.WallpaperBitmapCache
 import dev.anyleap.companion.ui.money.LockSession
 import java.io.File
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,17 +74,121 @@ class CompanionApp : Application() {
     val unpairStore by lazy { PairedPcStore(File(filesDir, "unpairs.json")) }
     /** The apps the user turned off. */
     val forwardingStore by lazy { ForwardingStore(File(filesDir, "blocked.json")) }
+    /** Favourite apps pinned to AnyFlex, shared by all Flex display instances. */
+    val favouriteStore by lazy { FavouriteStore(File(filesDir, "flex-favourites.json")) }
+    /** Whether AnyFlex was seen working on this system version. */
+    val flexNote by lazy { FlexNote(File(filesDir, "flex-worked")) }
+    /** Private AnyFlex wallpaper copy and dim setting, shared by Settings and all Flex displays. */
+    val wallpaperStore by lazy { WallpaperStore(File(filesDir, "flex-wallpaper.jpg"), File(filesDir, "flex-wallpaper.json")) }
+    /** Decoded AnyFlex wallpaper cache, one decoded picture per display size. */
+    val wallpaperCache by lazy { WallpaperBitmapCache(wallpaperStore) }
     /** How long PCs keep notification history. */
     val historyStore by lazy { HistoryStore(File(filesDir, "history.json")) }
     val link by lazy {
-        Link(this, identityVault, pcStore, unpairStore, forwardingStore, lazy { money }, lazy { transfers }, lazy { pcRequests }, lazy { mediaAccess }, historyStore)
+        Link(
+            this,
+            identityVault,
+            pcStore,
+            unpairStore,
+            forwardingStore,
+            lazy { money },
+            lazy { transfers },
+            lazy { pcRequests },
+            lazy { mediaAccess },
+            historyStore,
+            controlOff = {
+                screen.controlOff(it)
+                flex.controlOff(it)
+            },
+            pcGone = {
+                camera.on(SessionEvent.Ended(it))
+                screen.on(SessionEvent.Ended(it))
+                flex.on(SessionEvent.Ended(it))
+                sound.on(SoundEvent.Ended(it))
+                phoneSound.on(SoundEvent.Ended(it))
+                mic.on(MicEvent.Ended(it))
+            },
+            pcSoundRevoked = { sound.on(SoundEvent.PermissionRevoked(it)) },
+            phoneSoundRevoked = { phoneSound.hearRevoked(it) },
+            micRevoked = { mic.on(MicEvent.PermissionRevoked(it)) },
+        )
+    }
+
+    /** The one camera session of this process. */
+    val camera: CameraControl by lazy {
+        CameraControl(this, { link }) { id -> pcStore.list().find { it.pcId == id }?.name }
+    }
+
+    /** The one screen session of this process. */
+    val screen: ScreenControl by lazy {
+        ScreenControl(
+            this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+            sendClipboard = { pcId, text -> link.sendMirrorClipboard(pcId, text) },
+        ) {
+            if (BuildConfig.HELPER) helper else null
+        }
+    }
+
+    /** The one Flex through the phone helper, beside a screen session (SPEC-45). */
+    val flex: FlexControl by lazy {
+        FlexControl(
+            this, { link }, { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayControl = { id -> pcStore.list().find { it.pcId == id }?.mayControl == true },
+            sendClipboard = { pcId, text -> link.sendMirrorClipboard(pcId, text) },
+        ) {
+            if (BuildConfig.HELPER) helper else null
+        }
+    }
+
+    /** The one PC sound playback session of this process (SPEC-48). */
+    val sound: SoundControl by lazy {
+        SoundControl(
+            this,
+            { link },
+            pcName = { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayPlay = { id -> pcStore.list().find { it.pcId == id }?.mayPlaySound == true },
+            persistAllow = { id -> CoroutineScope(Dispatchers.IO).launch { link.setMayPlaySound(id, true) } },
+        )
+    }
+
+    /** The phone's sound sent to a PC through the helper (SPEC-50). */
+    val phoneSound: PhoneSoundControl by lazy {
+        PhoneSoundControl(
+            this, { link },
+            pcName = { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayHear = { id -> pcStore.list().find { it.pcId == id }?.mayHearSound == true },
+            persistHear = { id -> CoroutineScope(Dispatchers.IO).launch { link.setMayHearSound(id, true) } },
+            pcSoundBusy = {
+                sound.state.value.let {
+                    it is dev.anyleap.companion.data.SoundState.Asking ||
+                        it is dev.anyleap.companion.data.SoundState.Playing ||
+                        it is dev.anyleap.companion.data.SoundState.Waiting
+                }
+            },
+            screen = { screen },
+            helper = { if (BuildConfig.HELPER) helper else null },
+        )
+    }
+
+    /** The phone's microphone sent to a PC over the Companion (SPEC-51). */
+    val mic: MicControl by lazy {
+        MicControl(
+            this,
+            { link },
+            pcName = { id -> pcStore.list().find { it.pcId == id }?.name },
+            mayUseMic = { id -> pcStore.list().find { it.pcId == id }?.mayUseMic == true },
+            persistMic = { id -> CoroutineScope(Dispatchers.IO).launch { link.setMayUseMic(id, true) } },
+        )
     }
 
     /** What the user lets the PCs see of the photos. */
     val mediaAccess: MediaAccess by lazy { MediaAccess(this) { mode -> link.setMediaAccess(mode) } }
     val mediaServer by lazy { MediaServer(this, mediaAccess) }
     private val downloads by lazy { Downloads(this) { id -> pcStore.list().find { it.pcId == id }?.name } }
-    private val pcRequests: PcRequests by lazy { PcRequests(this, link, mediaServer, downloads) { link.isLauncherApp(it) } }
+    private val pcRequests: PcRequests by lazy {
+        PcRequests(this, link, mediaServer, downloads, { link.isLauncherApp(it) }, { camera }, { screen }, { sound }, { phoneSound }, { mic }) { flex }
+    }
 
     /** How many activities of this app are started: a result notice is only needed when none is. */
     private val startedActivities = java.util.concurrent.atomic.AtomicInteger()
@@ -108,6 +232,9 @@ class CompanionApp : Application() {
     }
     val forwarding by lazy { Forwarding(this, forwardingStore, link) }
 
+    /** The phone helper (SPEC-45); only touched with the build flag. */
+    val helper by lazy { HelperControl(this) }
+
     /** A PC to stay linked to, or one still to be told it was removed. */
     val hasLinkWork get() = pcStore.list().isNotEmpty() || unpairStore.list().isNotEmpty()
 
@@ -128,9 +255,24 @@ class CompanionApp : Application() {
             override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
             override fun onActivityDestroyed(activity: android.app.Activity) {}
         })
+        // A helper may have outlived the last process: only its own answer says so.
+        if (BuildConfig.HELPER) thread { helper.setup.check() }
         // Ongoing "Sending to" notices of a killed process have no transfer behind them any more.
         runCatching { dev.anyleap.companion.platform.TransferNotifier(this).clearLeftovers() }
+        // Likewise a camera, screen, or sound question of a killed process: nobody waits for its answer.
+        runCatching { CameraNotices(this).cancelAsk() }
+        runCatching { ScreenNotices(this).cancelAsk() }
+        runCatching { SoundNotices(this).cancelAsk() }
+        runCatching { SoundNotices(this).cancelPhoneSoundAsk() }
+        runCatching { MicNotices(this).cancelAsk() }
+        runCatching { ScreenNotices(this).cancelMirror() }
         val scope = CoroutineScope(Dispatchers.IO)
+        if (BuildConfig.HELPER) {
+            scope.launch {
+                helper.setup.state.map { it == HelperState.Ready }.distinctUntilChanged()
+                    .collect { link.setHelperReady(it) }
+            }
+        }
         // One reader, off the main thread: bursts collapse and the newest set is sent last.
         // A change of the user's choices counts like a change of the notifications.
         scope.launch {

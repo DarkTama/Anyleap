@@ -1,5 +1,11 @@
 //! The phone side of the link (runs inside the Companion through UniFFI).
 
+use crate::audio::{
+    decode_ping_datagram, encode_phone_sound_datagram, encode_pong_datagram, read_audio_packet,
+    read_audio_start, serve_sound, PcSoundPlayer, PcmFramer, PingWaiter, AUDIO_CHANNELS,
+    AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, DGRAM_CODEC_ID, PHONE_MIC_PROTO, PHONE_SOUND_DATAGRAM_BYTES,
+    PING_DATAGRAM_KIND, PONG_DATAGRAM_KIND, RAW_CODEC_ID, RTT_PING_TIMEOUT,
+};
 use crate::beacon::{PcBeacon, BEACON_PORT};
 use crate::dnd::DndWire;
 use crate::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
@@ -20,11 +26,16 @@ use crate::transfer::{
     self, may_open, Cancel, FromPc, FromPhone, MediaItemWire, MediaMode, Slots, Space,
     TransferAnswer, TransferState, MAX_TEXT_BYTES,
 };
+use crate::video::{
+    self, cap_cameras, check_flex, check_screen, check_want, is_package, CameraWire, FlexAct,
+    ScreenInput, VideoEnd, MIRROR_PROTO,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncRead;
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, mpsc, watch, Notify, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
@@ -106,6 +117,14 @@ pub struct PcBeaconInfo {
     pub fingerprint: String,
 }
 
+/// Where a connected PC is reached directly and the certificate pinned for it (SPEC-52).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DirectPeer {
+    pub host: String,
+    pub fingerprint: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct QrPairing {
@@ -174,6 +193,15 @@ pub trait LinkListener: Send + Sync {
     fn on_file_copied(&self, request: u64, complete: bool);
     /// The PC gave up on a request that was not answered yet.
     fn on_request_gone(&self, request: u64);
+    /// Pictures of this video request are being dropped and the PC has caught up: ask the
+    /// source for a key frame. At most once a second until one goes out.
+    fn on_video_behind(&self, request: u64);
+    /// The video stream of this request ended without its source having ended it: the PC
+    /// gave up, the link broke or the pipe held no whole packets.
+    fn on_video_lost(&self, request: u64);
+    /// The PC does something to the mirror of this request, one whose answer said it takes
+    /// input. Nothing in it is checked yet. Must not block: the stream is served beside it.
+    fn on_screen_input(&self, request: u64, input: ScreenInput);
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -221,6 +249,8 @@ struct Session {
     slots: Slots,
 }
 
+type ControlState = Option<(HashSet<String>, bool, bool, bool, bool)>;
+
 /// What the app last handed over. Kept so that a new connection gets it at once.
 #[derive(Clone, Default)]
 struct Outbox {
@@ -232,6 +262,9 @@ struct Outbox {
     money_config: watch::Sender<Option<MoneyConfigWire>>,
     /// The PCs that may change settings; `None` until the app says.
     managers: watch::Sender<Option<HashSet<String>>>,
+    /// The PCs that may control the phone, whether the helper runs, whether it can send the
+    /// phone's sound (SPEC-50) and its microphone (SPEC-51); `None` until the app says.
+    control: watch::Sender<ControlState>,
     rtt_reporting: watch::Sender<bool>,
     /// What PCs may browse of the media; `None` until the app says (v7 PCs only).
     media: watch::Sender<Option<MediaMode>>,
@@ -432,6 +465,19 @@ async fn send_unpair(session: &Session) -> bool {
     matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))))
 }
 
+/// Echoes Ping datagrams and resolves Pong waiters of one live session.
+async fn datagram_reader(conn: quinn::Connection, pings: Arc<PingWaiter>) {
+    while let Ok(bytes) = conn.read_datagram().await {
+        match decode_ping_datagram(&bytes) {
+            Some((PING_DATAGRAM_KIND, seq)) => {
+                let _ = conn.send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+            }
+            Some((PONG_DATAGRAM_KIND, seq)) => pings.resolve_pong(seq),
+            _ => {}
+        }
+    }
+}
+
 /// A failed write means a dead link, which the read loop notices.
 async fn send_result(session: &Session, id: u32, result: ActionResult) {
     let msg = PhoneMsg::ActionResult { id, result };
@@ -591,7 +637,7 @@ impl Dialer {
     }
 
     /// Everything the phone sends on one live session, plus the RTT samples.
-    async fn feed(self: Arc<Self>, pc_id: String, session: Session) {
+    async fn feed(self: Arc<Self>, pc_id: String, session: Session, pings: Arc<PingWaiter>) {
         let mut overview = self.outbox.overview.subscribe();
         let mut debug = self.outbox.debug.subscribe();
         let mut dnd = self.outbox.dnd.subscribe();
@@ -599,6 +645,9 @@ impl Dialer {
         let mut forwarding = self.outbox.forwarding.subscribe();
         let mut money_config = self.outbox.money_config.subscribe();
         let mut managers = self.outbox.managers.subscribe();
+        let mut control = self.outbox.control.subscribe();
+        // What this session was last told about control.
+        let mut told_control = None;
         let mut media = self.outbox.media.subscribe();
         let mut reporting = self.outbox.rtt_reporting.subscribe();
         let mut rules = self.outbox.rules.subscribe();
@@ -609,6 +658,7 @@ impl Dialer {
         forwarding.mark_changed();
         money_config.mark_changed();
         managers.mark_changed();
+        control.mark_changed();
         media.mark_changed();
         overview.mark_changed();
         debug.mark_changed();
@@ -690,6 +740,38 @@ impl Dialer {
                         None
                     }
                 }
+                Ok(()) = control.changed() => {
+                    let now = control
+                        .borrow_and_update()
+                        .as_ref()
+                        .map(|(allowed, helper, flex, sound, mic)| {
+                            (
+                                allowed.contains(&pc_id),
+                                *helper,
+                                *flex,
+                                *sound,
+                                *mic && session.proto >= PHONE_MIC_PROTO,
+                            )
+                        });
+                    // An older PC does not know the message. A companion without the helper
+                    // says nothing of control to a protocol-14 PC, where Control only named
+                    // helper capabilities it does not have.
+                    let speaks_control = session.proto >= MIRROR_PROTO
+                        && (session.proto >= PHONE_MIC_PROTO
+                            || now.is_some_and(|(_, helper, ..)| helper));
+                    if now != told_control && speaks_control {
+                        told_control = now;
+                        now.map(|(allowed, helper, flex, sound, mic)| PhoneMsg::Control {
+                            allowed,
+                            helper,
+                            flex,
+                            sound,
+                            mic,
+                        })
+                    } else {
+                        None
+                    }
+                }
                 Ok(()) = media.changed() => {
                     let mode = *media.borrow_and_update();
                     // An older PC does not know the message.
@@ -702,7 +784,10 @@ impl Dialer {
                     None
                 }
                 _ = ticks.tick(), if *reporting.borrow() => {
-                    let ms = session.conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                    let ms = match pings.measure(&session.conn, RTT_PING_TIMEOUT).await {
+                        Some(ms) => ms,
+                        None => session.conn.rtt().as_millis().min(u32::MAX.into()) as u32,
+                    };
                     self.listener.on_rtt(pc_id.clone(), ms);
                     None
                 }
@@ -817,9 +902,16 @@ impl Dialer {
                         }
                     }
                     report(LinkState::Online);
-                    let feeder = AbortOnDrop(tokio::spawn(
-                        Arc::clone(&self).feed(pc_id.clone(), session.clone()),
-                    ));
+                    let pings = Arc::new(PingWaiter::new());
+                    let datagrams = AbortOnDrop(tokio::spawn(datagram_reader(
+                        session.conn.clone(),
+                        Arc::clone(&pings),
+                    )));
+                    let feeder = AbortOnDrop(tokio::spawn(Arc::clone(&self).feed(
+                        pc_id.clone(),
+                        session.clone(),
+                        pings,
+                    )));
                     // Only a PC that speaks the transfer version may open streams.
                     let acceptor = may_open(session.proto).then(|| {
                         AbortOnDrop(tokio::spawn(
@@ -920,6 +1012,7 @@ impl Dialer {
                     }
                     drop(feeder);
                     drop(acceptor);
+                    drop(datagrams);
                     slot.lock().unwrap().take();
                     set_offline(true);
                     lost = true;
@@ -1056,6 +1149,9 @@ enum Reply {
     Confirm {
         saved: bool,
     },
+    Sound {
+        player: Arc<PcSoundPlayer>,
+    },
 }
 
 /// The transfers in flight: the ones the phone started (to cancel) and the requests of PCs
@@ -1073,6 +1169,103 @@ fn is_media(head: &FromPc) -> bool {
         head,
         FromPc::MediaList { .. } | FromPc::MediaThumb { .. } | FromPc::MediaOriginal { .. }
     )
+}
+
+/// QUIC stream priority for an answer: live audio is realtime (`0`), the rest bulk (`-1`).
+fn stream_priority(head: &FromPc) -> i32 {
+    match head {
+        FromPc::PhoneSound { .. } | FromPc::PhoneMic { .. } => 0,
+        _ => -1,
+    }
+}
+
+/// Session ids of phone sound datagram streams; never 0.
+static NEXT_DGRAM_SESSION: AtomicU32 = AtomicU32::new(1);
+
+fn next_dgram_session() -> u32 {
+    loop {
+        let id = NEXT_DGRAM_SESSION.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Answers a `PhoneSound` request whose 5 ms PCM frames travel as QUIC datagrams (SPEC-50).
+/// Writes `Ok` on `send`. A phone that cannot capture audio sends its 4-byte codec id instead
+/// (so the PC still reports that there is no sound); otherwise `[DGRAM_CODEC_ID][session_id]`
+/// follows and the stream stays open until the sound ends, finished cleanly or reset.
+async fn serve_phone_sound_datagrams<F: AsyncRead + Unpin>(
+    mut send: quinn::SendStream,
+    mut body: F,
+    conn: &quinn::Connection,
+    cancel: &Cancel,
+) -> TransferState {
+    let failed = || TransferState::Failed {
+        why: TransferAnswer::Failed,
+    };
+    let _ = send.set_priority(0);
+    if write_frame(&mut send, &TransferAnswer::Ok).await.is_err() {
+        return failed();
+    }
+    let codec = match read_audio_start(&mut body).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            let _ = send.finish();
+            return TransferState::Saved;
+        }
+        Err(_) => {
+            let _ = send.reset(quinn::VarInt::from_u32(0));
+            return failed();
+        }
+    };
+    if codec != RAW_CODEC_ID {
+        if send.write_all(&codec.to_be_bytes()).await.is_err() {
+            return failed();
+        }
+        let _ = send.finish();
+        return TransferState::Saved;
+    }
+    let session_id = next_dgram_session();
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(&DGRAM_CODEC_ID.to_be_bytes());
+    head[4..].copy_from_slice(&session_id.to_be_bytes());
+    if send.write_all(&head).await.is_err() {
+        return failed();
+    }
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let mut framer = PcmFramer::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = send.reset(quinn::VarInt::from_u32(1));
+                return TransferState::Cancelled;
+            }
+            _ = &mut stopped => return TransferState::Cancelled,
+            packet = read_audio_packet(&mut body) => match packet {
+                Ok(Some((pts, config, payload))) => {
+                    if config {
+                        continue;
+                    }
+                    for (seq, pcm) in framer.push(pts, &payload) {
+                        if let Some(bytes) = encode_phone_sound_datagram(session_id, seq, &pcm) {
+                            // A full queue drops this frame instead of blocking the capture.
+                            let _ = conn.send_datagram(bytes.into());
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = send.reset(quinn::VarInt::from_u32(0));
+                    return failed();
+                }
+            }
+        }
+    }
+    let _ = send.finish();
+    TransferState::Saved
 }
 
 /// How long a PC may take to send the head of a stream it opened.
@@ -1189,6 +1382,7 @@ impl Dialer {
         while let Ok((send, recv)) = session.conn.accept_bi().await {
             tokio::spawn(Arc::clone(&self).take_pc_stream(
                 pc_id.clone(),
+                session.conn.clone(),
                 session.slots.clone(),
                 send,
                 recv,
@@ -1199,6 +1393,7 @@ impl Dialer {
     async fn take_pc_stream(
         self: Arc<Self>,
         pc_id: String,
+        conn: quinn::Connection,
         slots: Slots,
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
@@ -1206,7 +1401,7 @@ impl Dialer {
         let permit = slots.take().await;
         // A head that does not come ends this stream, not the ones behind it.
         let head = timeout(HEAD_WAIT, transfer::read_head::<FromPc>(&mut recv)).await;
-        let Ok(Some(head)) = head else {
+        let Ok(Some(mut head)) = head else {
             transfer::reject_head(&mut send, &mut recv);
             return;
         };
@@ -1214,28 +1409,83 @@ impl Dialer {
             transfer::refuse(&mut send, &mut recv, TransferAnswer::NotAllowed).await;
             return;
         }
+        if let FromPc::Camera { want, .. } = &mut head {
+            // The app is only ever asked for what is within the limits.
+            let Some(checked) = check_want(want.clone()) else {
+                transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+                return;
+            };
+            *want = checked;
+        }
+        if matches!(&head, FromPc::Screen { want, .. } | FromPc::Mirror { want, .. }
+            if check_screen(*want).is_none())
+        {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
+        // A Flex names a session, and its one text is a package name (SPEC-45 §4.6).
+        let bad = match &head {
+            FromPc::Flex { session, want, .. } => *session == 0 || check_flex(*want).is_none(),
+            FromPc::FlexDo {
+                act: FlexAct::Open { package },
+                ..
+            } => !is_package(package),
+            _ => false,
+        };
+        if bad {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
+        if matches!(
+            &head,
+            FromPc::PcSound {
+                sample_rate,
+                channels,
+                frame_ms,
+                ..
+            } if *sample_rate != AUDIO_SAMPLE_RATE
+                || *channels != AUDIO_CHANNELS
+                || *frame_ms != AUDIO_FRAME_MS
+        ) {
+            transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
+            return;
+        }
         let request = self.transfers.next_request.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         self.transfers.requests.lock().unwrap().insert(request, tx);
-        self.serve_request(pc_id, request, head, (send, recv), permit, rx)
+        self.serve_request(pc_id, request, head, (send, recv), conn, permit, rx)
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn serve_request(
         &self,
         pc_id: String,
         request: u64,
         head: FromPc,
         (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
+        conn: quinn::Connection,
         _permit: OwnedSemaphorePermit,
         mut replies: mpsc::UnboundedReceiver<Reply>,
     ) {
-        let _ = send.set_priority(-1);
+        let priority = stream_priority(&head);
+        let _ = send.set_priority(priority);
         let size = match &head {
             FromPc::File { size, .. } => *size,
             _ => None,
         };
         let media = is_media(&head);
+        let video = matches!(
+            head,
+            FromPc::Camera { .. }
+                | FromPc::Screen { .. }
+                | FromPc::Mirror { .. }
+                | FromPc::Flex { .. }
+        );
+        let sound = matches!(head, FromPc::PcSound { .. });
+        let phone_sound = matches!(&head, FromPc::PhoneSound { .. });
+        // The streams that may take input: the phone's screen through the helper, and a Flex.
+        let mirror = matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. });
         self.listener.on_pc_request(pc_id.clone(), request, head);
         let mut switched_off = false;
         let first = tokio::select! {
@@ -1276,12 +1526,49 @@ impl Dialer {
                     mime,
                 };
                 let body = Some(std::io::Cursor::new(bytes));
-                let serving = transfer::serve(send, &answer, body, |_| {}, &cancel);
+                let serving =
+                    transfer::serve_with_priority(send, &answer, body, |_| {}, &cancel, priority);
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
+            }
+            // The app's pipe: framed pictures until the camera or the screen stops.
+            Some(Reply::File { file, mime, .. }) if video => {
+                let behind = || self.listener.on_video_behind(request);
+                // Only a mirror can be controlled, and only when the app says so.
+                let control = mirror && mime == video::CONTROL_MIME;
+                let input = |input| self.listener.on_screen_input(request, input);
+                let served = video::serve_video(send, recv, file, &mime, behind, control, input);
+                if served.await != VideoEnd::Ended {
+                    self.listener.on_video_lost(request);
+                }
+            }
+            Some(Reply::Sound { player }) if sound => {
+                serve_sound(send, recv, player).await;
+            }
+            // Sound for a request that did not ask for it.
+            Some(Reply::Sound { .. }) => {
+                transfer::refuse(&mut send, &mut recv, TransferAnswer::Failed).await;
             }
             Some(Reply::File { file, size, mime }) => {
                 let answer = TransferAnswer::Bytes { size, mime };
-                let serving = transfer::serve(send, &answer, Some(file), |_| {}, &cancel);
+                let datagrams = phone_sound
+                    && conn
+                        .max_datagram_size()
+                        .is_some_and(|m| m >= PHONE_SOUND_DATAGRAM_BYTES);
+                let serving = async {
+                    if datagrams {
+                        serve_phone_sound_datagrams(send, file, &conn, &cancel).await
+                    } else {
+                        transfer::serve_with_priority(
+                            send,
+                            &answer,
+                            Some(file),
+                            |_| {},
+                            &cancel,
+                            priority,
+                        )
+                        .await
+                    }
+                };
                 self.while_allowed(&pc_id, media, &cancel, serving).await;
             }
             Some(Reply::List { version, items }) => {
@@ -1684,6 +1971,7 @@ impl PhoneLink {
             items: batch.items,
             up_to: batch.up_to,
             more: batch.more,
+            removed: batch.removed,
         };
         handle.spawn(async move {
             let mut send = session.send.lock().await;
@@ -1716,6 +2004,33 @@ impl PhoneLink {
         self.dialer.outbox.rules.send_if_modified(|current| {
             let changed = current.history_days != days;
             current.history_days = days;
+            changed
+        });
+    }
+
+    /// The PCs that may control the phone, whether the helper runs, whether this build can do
+    /// Flex through it, and whether this phone can send its sound and its microphone, for what
+    /// those PCs show (SPEC-45, SPEC-50, SPEC-51).
+    pub fn set_control(
+        &self,
+        pc_ids: Vec<String>,
+        helper: bool,
+        flex: bool,
+        sound: bool,
+        mic: bool,
+    ) {
+        let control = Some((
+            pc_ids.into_iter().collect::<HashSet<_>>(),
+            helper,
+            flex,
+            sound,
+            mic,
+        ));
+        self.dialer.outbox.control.send_if_modified(|current| {
+            let changed = *current != control;
+            if changed {
+                *current = control;
+            }
             changed
         });
     }
@@ -1791,6 +2106,29 @@ impl PhoneLink {
         self.session_of(&pc_id).is_some_and(|s| may_open(s.proto))
     }
 
+    /// The connected address and pinned certificate fingerprint of `pc_id` if online, else
+    /// `None` (SPEC-52).
+    pub fn direct_peer(&self, pc_id: String) -> Option<DirectPeer> {
+        let pcs = self.pcs.lock().unwrap();
+        let pc = pcs.get(&pc_id)?;
+        let fingerprint = pc.target.lock().unwrap().fingerprint.clone();
+        let session = pc.session.lock().unwrap().clone()?;
+        if session.conn.close_reason().is_some() {
+            return None;
+        }
+        let ip = match session.conn.remote_address().ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        Some(DirectPeer {
+            host: ip.to_string(),
+            fingerprint,
+        })
+    }
+
     /// Stop a transfer the phone started. Nothing happens when it has ended already.
     pub fn cancel_transfer(&self, transfer: u64) {
         if let Some(c) = self.dialer.transfers.cancels.lock().unwrap().get(&transfer) {
@@ -1813,6 +2151,19 @@ impl PhoneLink {
     /// the PC's `known`, call `answer_not(Unchanged)` instead.
     pub fn answer_list(&self, request: u64, version: String, items: Vec<MediaItemWire>) {
         self.dialer.reply(request, Reply::List { version, items });
+    }
+
+    /// Answer `FromPc::Cameras`. A camera request (`FromPc::Camera`) is answered with
+    /// `answer_file`: the read end of the pipe the encoder writes packets into.
+    pub fn answer_cameras(&self, request: u64, cameras: Vec<CameraWire>) {
+        // Strings, numbers and booleans: this cannot fail.
+        let bytes = serde_json::to_vec(&cap_cameras(cameras)).unwrap_or_default();
+        self.answer_bytes(request, bytes, "application/json".into());
+    }
+
+    /// Answer `FromPc::PcSound`: streams incoming PCM frames into `player`.
+    pub fn answer_sound(&self, request: u64, player: Arc<PcSoundPlayer>) {
+        self.dialer.reply(request, Reply::Sound { player });
     }
 
     /// Refuse or end a request: `NotAllowed`, `Gone`, `Unchanged`, `NoSpace` or `Failed`.
@@ -1953,6 +2304,7 @@ mod tests {
     use crate::money::wire::{MoneyRecord, MAX_BATCH_ITEMS};
     use crate::phone::{DataRulesWire, QrPayload, PHONE_LINK_PORT};
     use crate::settings::ForwardingAppWire;
+    use crate::video::{CameraWant, ScreenWant};
 
     #[derive(Debug, PartialEq)]
     enum Asked {
@@ -1968,6 +2320,9 @@ mod tests {
         PcRequest(String, u64, FromPc),
         Copied(u64, bool),
         Gone(u64),
+        Behind(u64),
+        Lost(u64),
+        Input(u64, ScreenInput),
     }
 
     struct Actions(std::sync::mpsc::Sender<Asked>);
@@ -2021,6 +2376,15 @@ mod tests {
         fn on_request_gone(&self, request: u64) {
             let _ = self.0.send(Asked::Gone(request));
         }
+        fn on_video_behind(&self, request: u64) {
+            let _ = self.0.send(Asked::Behind(request));
+        }
+        fn on_video_lost(&self, request: u64) {
+            let _ = self.0.send(Asked::Lost(request));
+        }
+        fn on_screen_input(&self, request: u64, input: ScreenInput) {
+            let _ = self.0.send(Asked::Input(request, input));
+        }
         fn on_correct_money(&self, pc_id: String, id: u32, op: MoneyOp) {
             let _ = self.0.send(Asked::CorrectMoney(pc_id, id, op));
         }
@@ -2036,6 +2400,39 @@ mod tests {
         let endpoint =
             quinn::Endpoint::server(crate::tls::server_config(&pc).unwrap(), any).unwrap();
         (pc, endpoint)
+    }
+
+    /// A PC endpoint whose transport parameters advertise no QUIC datagrams.
+    fn pc_endpoint_without_datagrams(rt: &tokio::runtime::Runtime) -> (Identity, quinn::Endpoint) {
+        let pc = Identity::generate().unwrap();
+        let _guard = rt.enter();
+        let mut cfg = crate::tls::server_config(&pc).unwrap();
+        let mut t = quinn::TransportConfig::default();
+        t.datagram_receive_buffer_size(None);
+        cfg.transport_config(Arc::new(t));
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let endpoint = quinn::Endpoint::server(cfg, any).unwrap();
+        (pc, endpoint)
+    }
+
+    /// A read end for the phone's pipe and its write end; the body becomes a `tokio::fs::File`.
+    fn pipe_file() -> (tokio::fs::File, impl std::io::Write) {
+        let (read, write) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = std::fs::File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = std::fs::File::from(std::os::windows::io::OwnedHandle::from(read));
+        (tokio::fs::File::from_std(read), write)
+    }
+
+    /// One server audio packet: flags (pts_us = 0) + size + PCM.
+    fn raw_audio_body(pcm: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&crate::audio::RAW_CODEC_ID.to_be_bytes());
+        raw.extend_from_slice(&0u64.to_be_bytes());
+        raw.extend_from_slice(&(pcm.len() as u32).to_be_bytes());
+        raw.extend_from_slice(pcm);
+        raw
     }
 
     fn target_of(id: &str, pc: &Identity, endpoint: &quinn::Endpoint) -> PcTarget {
@@ -2101,6 +2498,408 @@ mod tests {
         link.shutdown();
     }
 
+    /// The `Control` a PC is told among what it is sent first, if any.
+    fn told_control(
+        rt: &tokio::runtime::Runtime,
+        recv: &mut quinn::RecvStream,
+    ) -> Option<PhoneMsg> {
+        rt.block_on(async {
+            loop {
+                let next = read_frame_skip_unknown::<_, PhoneMsg>(recv);
+                match timeout(Duration::from_millis(600), next).await {
+                    Ok(Ok(Some(msg @ PhoneMsg::Control { .. }))) => return Some(msg),
+                    Ok(Ok(Some(_))) => {}
+                    _ => return None,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn control_is_told_per_pc_and_follows_each_change() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], false, true, false, false);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome(&eb));
+        let control = |allowed, helper, sound, mic| {
+            Some(PhoneMsg::Control {
+                allowed,
+                helper,
+                flex: true,
+                sound,
+                mic,
+            })
+        };
+        assert_eq!(
+            told_control(&rt, &mut ra),
+            control(true, false, false, false)
+        );
+        assert_eq!(
+            told_control(&rt, &mut rb),
+            control(false, false, false, false)
+        );
+        link.set_control(vec!["a".into()], true, true, true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(true, true, true, true));
+        assert_eq!(told_control(&rt, &mut rb), control(false, true, true, true));
+        link.set_control(Vec::new(), true, true, true, true);
+        assert_eq!(told_control(&rt, &mut ra), control(false, true, true, true));
+        // Nothing changed for the other one.
+        assert_eq!(told_control(&rt, &mut rb), None);
+        link.shutdown();
+    }
+
+    /// A protocol 14 PC is told of control, sound and Flex as before and nothing of the
+    /// microphone (SPEC-51).
+    #[test]
+    fn a_pc_below_15_is_not_told_of_the_microphone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], true, true, true, true);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO));
+        let told = |allowed, helper, sound, mic| {
+            Some(PhoneMsg::Control {
+                allowed,
+                helper,
+                flex: true,
+                sound,
+                mic,
+            })
+        };
+        assert_eq!(told_control(&rt, &mut ra), told(true, true, true, true));
+        assert_eq!(told_control(&rt, &mut rb), told(false, true, true, false));
+        // And the wire to the protocol 14 PC carries no microphone field at all.
+        assert_eq!(
+            serde_json::to_string(&PhoneMsg::Control {
+                allowed: true,
+                helper: true,
+                flex: true,
+                sound: true,
+                mic: false,
+            })
+            .unwrap(),
+            r#"{"kind":"control","allowed":true,"helper":true,"flex":true,"sound":true}"#
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_pc_below_14_and_a_companion_without_the_helper_say_nothing_of_control() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert_eq!(told_control(&rt, &mut ra), None);
+        link.set_control(vec!["b".into()], true, true, false, true);
+        link.set_pcs(vec![target_of("b", &pb, &eb)]);
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, MIRROR_PROTO - 1));
+        assert_eq!(told_control(&rt, &mut rb), None);
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_non_flex_companion_tells_flex_false() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        link.set_control(vec!["a".into()], false, false, false, false);
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome(&ea));
+        assert_eq!(
+            told_control(&rt, &mut ra),
+            Some(PhoneMsg::Control {
+                allowed: true,
+                helper: false,
+                flex: false,
+                sound: false,
+                mic: false,
+            })
+        );
+        link.shutdown();
+    }
+
+    /// A companion without the helper says nothing of control to a protocol 14 PC, while a
+    /// protocol 15 PC still learns of the microphone only.
+    #[test]
+    fn a_non_helper_companion_says_nothing_of_control_to_a_protocol_14_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((pa, ea), (pb, eb)) = (pc_endpoint(&rt), pc_endpoint(&rt));
+        let (link, _asked) = new_link();
+        link.set_control(Vec::new(), false, false, false, true);
+        link.set_pcs(vec![target_of("a", &pa, &ea), target_of("b", &pb, &eb)]);
+        let (_ca, _sa, mut ra) = rt.block_on(welcome_as(&ea, MIRROR_PROTO));
+        let (_cb, _sb, mut rb) = rt.block_on(welcome_as(&eb, PHONE_MIC_PROTO));
+        assert_eq!(told_control(&rt, &mut ra), None);
+        assert_eq!(
+            told_control(&rt, &mut rb),
+            Some(PhoneMsg::Control {
+                allowed: false,
+                helper: false,
+                flex: false,
+                sound: false,
+                mic: true,
+            })
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn live_audio_answers_use_realtime_stream_priority() {
+        assert_eq!(
+            stream_priority(&FromPc::PhoneSound {
+                mirror: false,
+                retry: false,
+                direct: None,
+            }),
+            0
+        );
+        assert_eq!(stream_priority(&FromPc::PhoneMic { retry: false }), 0);
+        assert_eq!(stream_priority(&FromPc::PhoneSoundEnd {}), -1);
+    }
+
+    #[test]
+    fn phone_sound_uses_datagrams_when_the_pc_negotiates_them() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_pc_send, mut pc_recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                    direct: None,
+                },
+            )
+            .await
+            .unwrap();
+            (send, recv)
+        });
+        let (request, head) = pc_request(&asked);
+        assert_eq!(
+            head,
+            FromPc::PhoneSound {
+                mirror: false,
+                retry: false,
+                direct: None
+            }
+        );
+        let pcm: Vec<u8> = (0..crate::audio::AUDIO_PACKET_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let raw = raw_audio_body(&pcm);
+        let (body, mut writer) = pipe_file();
+        writer.write_all(&raw).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        link.answer_file_from(request, Some(body), None, "audio/pcm".into());
+
+        let answer = rt.block_on(transfer::read_answer(&mut pc_recv));
+        assert_eq!(answer, Some(TransferAnswer::Ok));
+        let (codec, session_id) = rt.block_on(async {
+            let mut head = [0u8; 8];
+            timeout(Duration::from_secs(3), pc_recv.read_exact(&mut head))
+                .await
+                .expect("header in time")
+                .unwrap();
+            (
+                u32::from_be_bytes(head[..4].try_into().unwrap()),
+                u32::from_be_bytes(head[4..].try_into().unwrap()),
+            )
+        });
+        assert_eq!(codec, DGRAM_CODEC_ID);
+        assert_ne!(session_id, 0);
+
+        let datagram = rt.block_on(async {
+            timeout(Duration::from_secs(3), conn.read_datagram())
+                .await
+                .expect("datagram in time")
+                .unwrap()
+        });
+        let (got_session, seq, got_pcm) =
+            crate::audio::decode_phone_sound_datagram(&datagram).unwrap();
+        assert_eq!((got_session, seq), (session_id, 0));
+        assert_eq!(got_pcm, pcm);
+
+        // The stream stays open as the lifecycle channel and ends cleanly with the sound.
+        let mut eof = [0u8; 1];
+        let end =
+            rt.block_on(async { timeout(Duration::from_secs(3), pc_recv.read(&mut eof)).await });
+        assert!(matches!(end, Ok(Ok(None))), "clean stream end");
+        link.shutdown();
+    }
+
+    #[test]
+    fn phone_sound_falls_back_to_the_stream_when_datagrams_are_disabled() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint_without_datagrams(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_pc_send, mut pc_recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(
+                &mut send,
+                &FromPc::PhoneSound {
+                    mirror: false,
+                    retry: false,
+                    direct: None,
+                },
+            )
+            .await
+            .unwrap();
+            (send, recv)
+        });
+        let (request, _head) = pc_request(&asked);
+        let pcm: Vec<u8> = (0..crate::audio::AUDIO_PACKET_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let raw = raw_audio_body(&pcm);
+        let (body, mut writer) = pipe_file();
+        writer.write_all(&raw).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        link.answer_file_from(request, Some(body), None, "audio/pcm".into());
+
+        let answer = rt.block_on(transfer::read_answer(&mut pc_recv));
+        assert_eq!(
+            answer,
+            Some(TransferAnswer::Bytes {
+                size: None,
+                mime: "audio/pcm".into()
+            })
+        );
+        let got = rt.block_on(async {
+            timeout(Duration::from_secs(3), pc_recv.read_to_end(4096))
+                .await
+                .expect("bytes in time")
+                .unwrap()
+        });
+        assert_eq!(got, raw);
+        link.shutdown();
+    }
+
+    /// Asks with `head`, answers with a pipe that stays open and `mime`, sends one input on the
+    /// PC's half. The answer the PC got, and whether the app was told that input.
+    fn input_through(head: FromPc, mime: &str) -> (TransferAnswer, bool) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (send, mut recv) = rt.block_on(async {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &head).await.unwrap();
+            (send, recv)
+        });
+        let (request, _) = pc_request(&asked);
+        let (read, write) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = std::fs::File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = std::fs::File::from(std::os::windows::io::OwnedHandle::from(read));
+        let read = tokio::fs::File::from_std(read);
+        link.answer_file_from(request, Some(read), None, mime.into());
+        let answer = rt.block_on(transfer::read_answer(&mut recv)).unwrap();
+        let _guard = rt.enter();
+        let receipts = video::Receipts::new(send);
+        receipts.input(ScreenInput::Back { down: true });
+        let told = std::iter::from_fn(|| asked.recv_timeout(Duration::from_secs(1)).ok())
+            .any(|a| a == Asked::Input(request, ScreenInput::Back { down: true }));
+        // Ends the source, so that no read is left waiting.
+        drop(write);
+        link.shutdown();
+        (answer, told)
+    }
+
+    #[test]
+    fn input_reaches_the_app_only_for_a_mirror_it_answered_with_control() {
+        let answer = |mime: &str| TransferAnswer::Bytes {
+            size: None,
+            mime: mime.into(),
+        };
+        let control = video::CONTROL_MIME;
+        assert_eq!(
+            input_through(mirror(screen_want()), control),
+            (answer(control), true)
+        );
+        let screen = FromPc::Screen {
+            want: screen_want(),
+            retry: false,
+        };
+        for (head, mime) in [(mirror(screen_want()), "video/h264"), (screen, control)] {
+            assert_eq!(input_through(head, mime), (answer("video/h264"), false));
+        }
+    }
+
+    fn flex(session: u32, width: u32) -> FromPc {
+        FromPc::Flex {
+            session,
+            want: video::FlexWant {
+                width,
+                ..video::tests::flex_want()
+            },
+            retry: false,
+            direct: None,
+        }
+    }
+
+    #[test]
+    fn input_reaches_the_app_for_a_flex_it_answered_with_control() {
+        let answer = TransferAnswer::Bytes {
+            size: None,
+            mime: video::CONTROL_MIME.into(),
+        };
+        assert_eq!(
+            input_through(flex(1, 1280), video::CONTROL_MIME),
+            (answer, true)
+        );
+    }
+
+    #[test]
+    fn a_flex_outside_the_limits_never_reaches_the_app() {
+        let open = |package: &str| FromPc::FlexDo {
+            session: 1,
+            act: FlexAct::Open {
+                package: package.into(),
+            },
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        for head in [flex(0, 1280), flex(1, 319), open("a;reboot"), open("")] {
+            let answer = rt.block_on(async {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_frame(&mut send, &head).await.unwrap();
+                transfer::read_answer(&mut recv).await
+            });
+            assert_eq!(answer, Some(TransferAnswer::Failed), "{head:?}");
+        }
+        // The next one that is within them is the first the app hears of.
+        rt.block_on(async {
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &open("com.example.app"))
+                .await
+                .unwrap();
+            send
+        });
+        assert_eq!(pc_request(&asked).1, open("com.example.app"));
+        link.shutdown();
+    }
+
     #[test]
     fn hello_carries_the_app_version() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2122,6 +2921,33 @@ mod tests {
                 name: "1.3.2".into()
             })
         );
+        link.shutdown();
+    }
+
+    #[test]
+    fn direct_peer_is_the_connected_address_and_pinned_fingerprint() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, _asked) = new_link();
+        assert!(link.direct_peer("a".into()).is_none());
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (_conn, _s, _r) = rt.block_on(welcome(&ea));
+        let peer = rt
+            .block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(peer) = link.direct_peer("a".into()) {
+                            return peer;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            })
+            .expect("the peer came online");
+        assert_eq!(peer.host, "127.0.0.1");
+        assert_eq!(peer.fingerprint, fingerprint(&pa.cert));
+        assert!(link.direct_peer("b".into()).is_none());
         link.shutdown();
     }
 
@@ -2429,6 +3255,53 @@ mod tests {
     }
 
     #[test]
+    fn rows_by_hand_pass_the_limits_with_real_ids_only() {
+        use crate::money::manual::ManualTx;
+        let put = |id: String| MoneyOp::Put {
+            tx: ManualTx {
+                id,
+                direction: crate::money::types::TxDirection::Out,
+                amount_minor: 1,
+                currency: "IDR".into(),
+                category: "x".repeat(65),
+                note: Some("x".repeat(201)),
+                timestamp_ms: 1,
+            },
+        };
+        let remove = |tx: String| MoneyOp::Remove { tx };
+        // Text is not cut here: the book refuses it, so nothing is silently changed.
+        assert_eq!(cap_op(put("manual-1".into())), Some(put("manual-1".into())));
+        assert_eq!(
+            cap_op(remove("manual-1".into())),
+            Some(remove("manual-1".into()))
+        );
+        for bad in [String::new(), "x".repeat(4000)] {
+            assert_eq!(cap_op(put(bad.clone())), None);
+            assert_eq!(cap_op(remove(bad)), None);
+        }
+    }
+
+    #[test]
+    fn a_batch_of_a_peer_cannot_grow_the_list_of_deleted_ids() {
+        let mut removed: Vec<String> = (0..600).map(|n| format!("manual-{n}")).collect();
+        removed.push("x".repeat(4000));
+        let batch = crate::money::wire::cap_batch(MoneyBatch {
+            epoch: "e".into(),
+            from: 0,
+            items: Vec::new(),
+            up_to: 1,
+            more: false,
+            removed,
+        });
+        assert_eq!(batch.removed.len(), 500);
+        assert_eq!(
+            batch.removed.first().map(String::as_str),
+            Some("manual-100")
+        );
+        assert_eq!(batch.removed.last().map(String::as_str), Some("manual-599"));
+    }
+
+    #[test]
     fn money_config_is_sent_on_connect_and_change_only() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (pa, ea) = pc_endpoint(&rt);
@@ -2467,6 +3340,7 @@ mod tests {
             items: vec![],
             up_to: 5,
             more: false,
+            removed: vec!["manual-1".into()],
         };
         link.send_money_batch("a".into(), batch);
         assert_eq!(
@@ -2476,7 +3350,8 @@ mod tests {
                 from: 3,
                 items: vec![],
                 up_to: 5,
-                more: false
+                more: false,
+                removed: vec!["manual-1".into()],
             }
         );
         assert!(rt.block_on(silent(&mut rb)));
@@ -2584,6 +3459,7 @@ mod tests {
             items: vec![],
             up_to: 1,
             more: false,
+            removed: Vec::new(),
         }
     }
 
@@ -3323,6 +4199,284 @@ mod tests {
         link.shutdown();
     }
 
+    /// The PC's side of a camera stream: the head, with its half left open.
+    async fn ask_camera(
+        conn: &quinn::Connection,
+        want: CameraWant,
+    ) -> (quinn::SendStream, quinn::RecvStream) {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &FromPc::Camera { want, retry: false })
+            .await
+            .unwrap();
+        (send, recv)
+    }
+
+    #[test]
+    fn a_camera_request_answered_with_a_pipe_becomes_the_video_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = crate::video::tests::want();
+        want.bit_rate = None;
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, want.clone()));
+        let (request, what) = pc_request(&asked);
+        // The app is given the wish with the limits applied.
+        want.bit_rate = Some(4_000_000);
+        assert_eq!(what, FromPc::Camera { want, retry: false });
+        let from = scratch("camera.bin");
+        let mut pictures = crate::video::tests::frame(true, false, 0, b"sps");
+        pictures.extend(crate::video::tests::frame(false, true, 5_000, b"key"));
+        std::fs::write(&from, pictures).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264".into()
+                })
+            );
+            let config = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(config.config && config.payload == b"sps");
+            let key = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(key.key && key.pts_us == 5_000 && key.payload == b"key");
+            assert!(video::read_packet(&mut recv).await.unwrap().is_none());
+        });
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_lowered_frame_rate_of_the_app_reaches_the_pc() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, crate::video::tests::want()));
+        let (request, _) = pc_request(&asked);
+        let from = scratch("camera-30.bin");
+        std::fs::write(&from, crate::video::tests::frame(false, true, 0, b"key")).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264;fps=30".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264;fps=30".into()
+                })
+            );
+        });
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_camera_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = crate::video::tests::want();
+        want.width = 4096;
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, want));
+        assert_eq!(
+            rt.block_on(transfer::read_answer(&mut recv)),
+            Some(TransferAnswer::Failed)
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    fn screen_want() -> ScreenWant {
+        ScreenWant {
+            max_side: 1600,
+            fps: 60,
+            bit_rate: 8_000_000,
+        }
+    }
+
+    #[test]
+    fn a_screen_request_answered_with_a_pipe_becomes_the_video_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let want = screen_want();
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want, retry: false }));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, FromPc::Screen { want, retry: false });
+        let from = scratch("screen.bin");
+        std::fs::write(
+            &from,
+            crate::video::tests::frame(false, true, 5_000, b"key"),
+        )
+        .unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            assert_eq!(
+                transfer::read_answer(&mut recv).await,
+                Some(TransferAnswer::Bytes {
+                    size: None,
+                    mime: "video/h264".into()
+                })
+            );
+            // Packets, not the bytes of a file.
+            let key = video::read_packet(&mut recv).await.unwrap().unwrap();
+            assert!(key.key && key.pts_us == 5_000 && key.payload == b"key");
+            assert!(video::read_packet(&mut recv).await.unwrap().is_none());
+        });
+        // A source that ended its pipe itself loses nothing.
+        assert!(asked.recv_timeout(Duration::from_millis(300)).is_err());
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_screen_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let mut want = screen_want();
+        want.max_side = 4096;
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Screen { want, retry: false }));
+        assert_eq!(
+            rt.block_on(transfer::read_answer(&mut recv)),
+            Some(TransferAnswer::Failed)
+        );
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    fn mirror(want: ScreenWant) -> FromPc {
+        FromPc::Mirror {
+            want,
+            codec: video::MirrorCodec::H264,
+            retry: false,
+            sound: false,
+            stay_awake: false,
+            show_touches: false,
+            screen_off: false,
+            direct: None,
+        }
+    }
+
+    #[test]
+    fn a_mirror_that_ends_without_its_source_ending_it_is_reported_lost() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &mirror(screen_want())));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, mirror(screen_want()));
+        // Half a packet head.
+        let from = scratch("mirror.bin");
+        std::fs::write(&from, [0u8; 5]).unwrap();
+        let file = tokio::fs::File::from_std(std::fs::File::open(&from).unwrap());
+        link.answer_file_from(request, Some(file), None, "video/h264".into());
+        rt.block_on(async {
+            // The end of the broken stream may overtake the answer.
+            let _ = transfer::read_answer(&mut recv).await;
+        });
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Asked::Lost(request)
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_mirror_wish_over_the_limits_fails_without_asking_the_app() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        for bad in [
+            ScreenWant {
+                max_side: u32::MAX,
+                ..screen_want()
+            },
+            ScreenWant {
+                fps: 0,
+                ..screen_want()
+            },
+            ScreenWant {
+                bit_rate: u32::MAX,
+                ..screen_want()
+            },
+        ] {
+            let (_send, mut recv) = rt.block_on(ask(&conn, &mirror(bad)));
+            assert_eq!(
+                rt.block_on(transfer::read_answer(&mut recv)),
+                Some(TransferAnswer::Failed)
+            );
+        }
+        assert!(asked.try_recv().is_err());
+        link.shutdown();
+    }
+
+    #[test]
+    fn a_camera_request_the_pc_gives_up_is_reported_gone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask_camera(&conn, crate::video::tests::want()));
+        let (request, _) = pc_request(&asked);
+        recv.stop(quinn::VarInt::from_u32(1)).unwrap();
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Asked::Gone(request)
+        );
+        link.shutdown();
+    }
+
+    #[test]
+    fn the_cameras_go_back_capped_as_json() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (pa, ea) = pc_endpoint(&rt);
+        let (link, asked) = new_link();
+        link.set_pcs(vec![target_of("a", &pa, &ea)]);
+        let (conn, _s, _r) = rt.block_on(welcome(&ea));
+        let (_send, mut recv) = rt.block_on(ask(&conn, &FromPc::Cameras {}));
+        let (request, what) = pc_request(&asked);
+        assert_eq!(what, FromPc::Cameras {});
+        let camera = CameraWire {
+            id: "0".into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: true,
+            zoom: None,
+            high_speed: Vec::new(),
+        };
+        link.answer_cameras(request, vec![camera.clone(); 20]);
+        let (answer, bytes) = rt.block_on(async {
+            let answer = transfer::read_answer(&mut recv).await.unwrap();
+            (answer, recv.read_to_end(usize::MAX).await.unwrap())
+        });
+        assert_eq!(
+            answer,
+            TransferAnswer::Bytes {
+                size: Some(bytes.len() as u64),
+                mime: "application/json".into()
+            }
+        );
+        let got: Vec<CameraWire> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(got, vec![camera; 16]);
+        link.shutdown();
+    }
+
     #[test]
     fn a_refused_request_is_answered_without_bytes() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3487,6 +4641,9 @@ mod tests {
         fn on_pc_request(&self, _: String, _: u64, _: FromPc) {}
         fn on_file_copied(&self, _: u64, _: bool) {}
         fn on_request_gone(&self, _: u64) {}
+        fn on_video_behind(&self, _: u64) {}
+        fn on_video_lost(&self, _: u64) {}
+        fn on_screen_input(&self, _: u64, _: ScreenInput) {}
     }
 
     /// `can_transfer` the moment `Online` is reported, for a PC that speaks `proto`.

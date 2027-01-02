@@ -1,16 +1,13 @@
 import { create } from "zustand";
 import type {
-  ContinuityNotice,
   AutoLinkPrefs,
   DiscoveredPeer,
   EdgeSide,
   KvmActivityItem,
   KvmAudioStatePayload,
-  KvmContinuityNoticePayload,
   KvmSettingsConfig,
   KvmSnapshot,
   KvmStatus,
-  KvmTransferProgressPayload,
   LinkedMuteState,
   MonitorDisplay,
   ScreenRect,
@@ -36,15 +33,9 @@ import {
   kvmSendFile,
   kvmUpdateSettings,
   kvmGetAudioState,
-  listenKvmTransferProgress,
   listenKvmAudioState,
-  listenKvmContinuityNotice,
 } from "@/services/kvmService";
 import { listen } from "@tauri-apps/api/event";
-import {
-  doesSecureStateClearNotice,
-  type SecureStateSnapshot,
-} from "@/components/desktop/transferBarReducer";
 import { logActivity } from "./activityStore";
 import { unionRect as layoutUnionRect } from "@/components/computers/topologyLayout";
 import { loadKvmPrefs } from "./kvmPrefs";
@@ -68,8 +59,6 @@ export interface KvmState {
   activityFeed: KvmActivityItem[];
   cursorPos: { normX: number; normY: number } | null;
   monitorChangeNotice: string | null;
-  continuityTransfers: KvmTransferProgressPayload[];
-  continuityNotice: ContinuityNotice | null;
   audioState: KvmAudioStatePayload;
   /** "Link automatically", per paired PC. */
   autoLink: AutoLinkPrefs;
@@ -82,8 +71,6 @@ export interface KvmState {
   init: () => Promise<void>;
   refreshStatus: () => Promise<void>;
   dismissMonitorChangeNotice: () => void;
-  dismissContinuityNotice: () => void;
-  dismissTransferProgress: (id: string) => void;
   setAllowControl: (enabled: boolean) => Promise<void>;
   startServer: () => Promise<void>;
   stopServer: () => Promise<void>;
@@ -129,83 +116,6 @@ const defaultStatus: KvmStatus = {
 
 // The same file Rust tests its defaults against.
 const defaultSettings = kvmDefaultSettings as KvmSettingsConfig;
-
-export function reduceTransferProgress(
-  transfers: KvmTransferProgressPayload[],
-  payload: KvmTransferProgressPayload
-): KvmTransferProgressPayload[] {
-  const pct =
-    payload.state === "awaiting_fetch"
-      ? 0
-      : Math.max(0, Math.min(100, Math.round(payload.pct)));
-  const item: KvmTransferProgressPayload = { ...payload, pct };
-  const idx = transfers.findIndex((t) => t.id === payload.id);
-  if (idx >= 0) {
-    const next = [...transfers];
-    next[idx] = item;
-    return next;
-  }
-  return [...transfers, item];
-}
-
-export function removeTransferProgress(
-  transfers: KvmTransferProgressPayload[],
-  id: string
-): KvmTransferProgressPayload[] {
-  return transfers.filter((t) => t.id !== id);
-}
-
-export function reduceContinuityNotice(
-  _current: ContinuityNotice | null,
-  payload: KvmContinuityNoticePayload,
-  now = Date.now()
-): ContinuityNotice | null {
-  const text = payload.text.trim();
-  if (!text) return null;
-  const notice: ContinuityNotice = {
-    id: `notice-${now}`,
-    text,
-    timestamp: now,
-  };
-  if (
-    typeof payload.minDurationMs === "number" &&
-    Number.isFinite(payload.minDurationMs) &&
-    payload.minDurationMs > 0
-  ) {
-    notice.minDurationMs = payload.minDurationMs;
-    notice.expiresAt = now + payload.minDurationMs;
-  }
-  if (payload.condition) {
-    notice.condition = payload.condition;
-    notice.conditionCleared = false;
-    if (notice.expiresAt === undefined) {
-      notice.minDurationMs = 6000;
-      notice.expiresAt = now + 6000;
-    }
-  }
-  return notice;
-}
-
-/**
- * Mark a conditional continuity notice cleared, expiring it immediately if its
- * minimum display duration has already elapsed.
- */
-export function applyContinuityNoticeConditionClear(
-  current: ContinuityNotice | null,
-  matches: (condition: NonNullable<ContinuityNotice["condition"]>) => boolean,
-  now = Date.now()
-): ContinuityNotice | null {
-  if (!current?.condition) return current;
-  if (!matches(current.condition)) return current;
-  const expiresAt = current.expiresAt ?? current.timestamp + (current.minDurationMs ?? 4000);
-  if (now >= expiresAt) {
-    return null;
-  }
-  return {
-    ...current,
-    conditionCleared: true,
-  };
-}
 
 const VALID_LINKED_MUTES: readonly LinkedMuteState[] = [
   "unsupported",
@@ -312,8 +222,6 @@ export const useKvmStore = create<KvmState>((set, get) => {
   activityFeed: [],
   cursorPos: null,
   monitorChangeNotice: null,
-  continuityTransfers: [],
-  continuityNotice: null,
   audioState: { streaming: false, level: 0, linkedMute: "unknown" },
   autoLink: {},
   placement: "right",
@@ -323,11 +231,6 @@ export const useKvmStore = create<KvmState>((set, get) => {
     set({ monitorChangeNotice: null });
     void kvmDismissLayoutNotice().catch(fail);
   },
-  dismissContinuityNotice: () => set({ continuityNotice: null }),
-  dismissTransferProgress: (id: string) =>
-    set((state) => ({
-      continuityTransfers: removeTransferProgress(state.continuityTransfers, id),
-    })),
 
   init: async () => {
     // Before the status: Rust has switched "Allow control" on by the time this answers.
@@ -358,13 +261,6 @@ export const useKvmStore = create<KvmState>((set, get) => {
           applySnapshot(event.payload);
           void get().refreshStatus();
         });
-        void listen<{ name: string; address: string }>("kvm-linked", (event) => {
-          logActivity({
-            kind: "kvm",
-            title: `Connected KVM peer ${event.payload.name}`,
-            detail: event.payload.address,
-          });
-        });
         for (const name of [
           "kvm-peer-connected",
           "kvm-peer-disconnected",
@@ -394,100 +290,10 @@ export const useKvmStore = create<KvmState>((set, get) => {
         void listen<KvmActivityItem>("kvm-activity", (event) => {
           get().addActivity(event.payload);
         });
-        const staleDragTimers = new Map<string, ReturnType<typeof setTimeout>>();
-        void listenKvmTransferProgress((payload) => {
-          const prevTimer = staleDragTimers.get(payload.id);
-          if (prevTimer) {
-            clearTimeout(prevTimer);
-            staleDragTimers.delete(payload.id);
-          }
-
-          set((state) => ({
-            continuityTransfers: reduceTransferProgress(state.continuityTransfers, payload),
-          }));
-          const isDone =
-            payload.state === "done" ||
-            (payload.state === undefined && payload.pct >= 100);
-          const isFailedOrCancelled =
-            payload.state === "failed" || payload.state === "cancelled";
-          if (isDone || isFailedOrCancelled) {
-            const delayMs = isDone ? 1500 : 4000;
-            setTimeout(() => {
-              const current = get().continuityTransfers.find(
-                (t) => t.id === payload.id
-              );
-              if (!current) return;
-              const stillTerminal =
-                current.state === "done" ||
-                current.state === "failed" ||
-                current.state === "cancelled" ||
-                (current.state === undefined && current.pct >= 100);
-              if (stillTerminal) {
-                get().dismissTransferProgress(payload.id);
-              }
-            }, delayMs);
-          } else if (
-            payload.kind === "drag" &&
-            payload.state === "active" &&
-            payload.pct >= 100
-          ) {
-            const timer = setTimeout(() => {
-              staleDragTimers.delete(payload.id);
-              const current = get().continuityTransfers.find(
-                (t) => t.id === payload.id
-              );
-              if (
-                current &&
-                current.kind === "drag" &&
-                current.state === "active" &&
-                current.pct >= 100
-              ) {
-                get().dismissTransferProgress(payload.id);
-              }
-            }, 15_000);
-            staleDragTimers.set(payload.id, timer);
-          }
-        });
         void listenKvmAudioState((payload) => {
           set((state) => ({
             audioState: reduceAudioState(state.audioState, payload),
           }));
-        });
-        void listenKvmContinuityNotice((payload) => {
-          const next = reduceContinuityNotice(get().continuityNotice, payload);
-          set({ continuityNotice: next });
-          if (next) {
-            const id = next.id;
-            const waitMs = next.minDurationMs ?? 4000;
-            setTimeout(() => {
-              const cur = get().continuityNotice;
-              if (cur?.id === id && (!cur.condition || cur.conditionCleared)) {
-                set({ continuityNotice: null });
-              }
-            }, waitMs);
-          }
-        });
-        void listen<SecureStateSnapshot>("secure-state", (e) => {
-          set((state) => ({
-            continuityNotice: applyContinuityNoticeConditionClear(
-              state.continuityNotice,
-              (c) => doesSecureStateClearNotice(c, e.payload)
-            ),
-          }));
-        });
-        void listen<{ serial: string }>("session-exited", (e) => {
-          set((state) => ({
-            continuityNotice: applyContinuityNoticeConditionClear(
-              state.continuityNotice,
-              (c) => c.serial === e.payload.serial
-            ),
-          }));
-        });
-        void listen<{ id?: string }>("kvm-continuity-notice-dismissed", (e) => {
-          const cur = get().continuityNotice;
-          if (cur && (!e.payload?.id || cur.id === e.payload.id)) {
-            set({ continuityNotice: null });
-          }
         });
         void kvmGetAudioState()
           .then((audioState) =>
@@ -709,8 +515,6 @@ export const useKvmStore = create<KvmState>((set, get) => {
       activityFeed: [],
       cursorPos: null,
       monitorChangeNotice: null,
-      continuityTransfers: [],
-      continuityNotice: null,
       audioState: { streaming: false, level: 0, linkedMute: "unknown" },
       autoLink: {},
       placement: "right",

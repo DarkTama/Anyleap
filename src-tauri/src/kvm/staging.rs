@@ -347,6 +347,81 @@ fn collect_dir_recursive(
     Ok(())
 }
 
+/// Deals with a drag's staged files once `DoDragDrop` has returned.
+///
+/// A successful drop keeps them: a target may accept the drop and copy afterwards.
+/// How much that holds on disk is bounded like every staged transfer, by the staging
+/// limit per transfer and by [`TOTAL_STAGING_CAP_MB`], which evicts the oldest first.
+pub fn finish_drag_staging(root: &Path, id: &str, dropped: bool) {
+    match staging_dir_for(root, id).filter(|_| dropped) {
+        // A marker that cannot be written leaves the folder to the 24 h sweep.
+        Some(dir) => drop(std::fs::write(dropped_marker(&dir), b"")),
+        None => cleanup_staging_entry(root, id),
+    }
+}
+
+/// How long the files of a successful drop stay: the target may still be copying.
+pub const DROPPED_KEEP: Duration = Duration::from_secs(600);
+
+/// Removes the drops kept longer than [`DROPPED_KEEP`].
+pub fn sweep_dropped(root: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for marker in entries.flatten().map(|entry| entry.path()) {
+        if marker.extension().is_none_or(|e| e != "dropped") {
+            continue;
+        }
+        let Ok(modified) = marker.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_expired(modified, now, DROPPED_KEEP) {
+            let dir = marker.with_extension("");
+            // What cannot be removed yet keeps the marker, for the next pass.
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                let _ = std::fs::remove_file(&marker);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Runs `job` off the async loop unless the last one is still at it.
+pub fn one_at_a_time(
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    job: impl FnOnce() + Send + 'static,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    /// Freed also when the job panics.
+    struct Running(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let running = Running(busy.clone());
+    Some(tokio::task::spawn_blocking(move || {
+        let _running = running;
+        job();
+    }))
+}
+
+/// The loop's sweep of what was dropped: a big one takes a while to delete.
+pub fn sweep_off_the_loop(
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    root: PathBuf,
+    now: SystemTime,
+) -> Option<tokio::task::JoinHandle<()>> {
+    one_at_a_time(busy, move || {
+        sweep_dropped(&root, now);
+    })
+}
+
 /// Remove `<root>/<id>` recursively if present.
 pub fn cleanup_staging_entry(root: &Path, id: &str) {
     if let Some(dir) = staging_dir_for(root, id) {
@@ -354,35 +429,43 @@ pub fn cleanup_staging_entry(root: &Path, id: &str) {
             let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = std::fs::remove_file(done_marker(&dir));
+        let _ = std::fs::remove_file(dropped_marker(&dir));
     }
 }
 
 /// Entries preserved across peer disconnects: `_cursors` (cleared by cursor_scheme),
-/// `open-<transfer_id>` (Open-on-Linked temporary copies) and fully received clips with
-/// their markers. The last two are swept only after 24 h.
+/// `open-<transfer_id>` (Open-on-Linked temporary copies), fully received clips and
+/// dropped drags with their markers. All but `_cursors` are swept by age.
 fn is_preserved_on_disconnect(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == "_cursors" || name.starts_with("open-"))
-        || (done_marker(path).is_file() && path.is_dir())
-        || (path.extension().is_some_and(|e| e == "done") && path.with_extension("").is_dir())
+        || (path.is_dir() && (done_marker(path).is_file() || dropped_marker(path).is_file()))
+        || (path
+            .extension()
+            .is_some_and(|e| e == "done" || e == "dropped")
+            && path.with_extension("").is_dir())
 }
 
-/// Remove the staging entries inside `root`, preserving `_cursors`, `open-*` and fully
-/// received clips.
-pub fn cleanup_all_staging(root: &Path) {
+/// The staging entries an ended link leaves behind: all but `_cursors`, `open-*` and fully
+/// received clips. Only lists, so it may run while `state.kvm` is held.
+pub fn disconnect_leftovers(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_preserved_on_disconnect(&path) {
-            continue;
-        }
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !is_preserved_on_disconnect(path))
+        .collect()
+}
+
+pub fn remove_staged(paths: &[PathBuf]) {
+    for path in paths {
         if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_dir_all(path);
         } else {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -676,8 +759,17 @@ pub fn record_file_received(
 /// Marks a fully received staged clip, `<dir>.done`: its files are on the clipboard, so they
 /// outlive the link (and an app restart) until the 24 h sweep.
 fn done_marker(dir: &Path) -> PathBuf {
+    marker(dir, ".done")
+}
+
+/// Marks a dropped drag, `<dir>.dropped`; its time is the time of the drop.
+fn dropped_marker(dir: &Path) -> PathBuf {
+    marker(dir, ".dropped")
+}
+
+fn marker(dir: &Path, suffix: &str) -> PathBuf {
     let mut name = dir.as_os_str().to_os_string();
-    name.push(".done");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -1000,16 +1092,18 @@ pub fn clear_pending_outbound_clips() {
     pending_outbound_clips().lock().unwrap().clear();
 }
 
-pub fn cancel_all_transfers() {
+/// Forgets every transfer and returns the staged folders to delete.
+#[must_use]
+pub fn take_all_transfers() -> Vec<PathBuf> {
     let removed: Vec<ActiveTransfer> = {
         let mut reg = registry().lock().unwrap();
         reg.drain().map(|(_, v)| v).collect()
     };
-    for entry in removed {
-        if entry.destination == TransferDestination::Staging {
-            let _ = std::fs::remove_dir_all(&entry.base_dir);
-        }
-    }
+    removed
+        .into_iter()
+        .filter(|entry| entry.destination == TransferDestination::Staging)
+        .map(|entry| entry.base_dir)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1154,6 +1248,54 @@ mod tests {
         );
     }
 
+    fn empty_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anyleap-stg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn dropped_folder(root: &Path, id: &str) -> PathBuf {
+        let dir = root.join(id).join("photos");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        finish_drag_staging(root, id, true);
+        root.join(id)
+    }
+
+    #[test]
+    fn a_dropped_folder_stays_for_ten_minutes() {
+        let tmp = empty_root("kept");
+        let dir = dropped_folder(&tmp, "drag-1");
+        assert!(dir.join("photos").join("a.txt").is_file());
+        let now = SystemTime::now();
+        assert_eq!(sweep_dropped(&tmp, now + Duration::from_secs(590)), 0);
+        assert!(dir.exists());
+        // A link that ends meanwhile leaves it alone.
+        remove_staged(&disconnect_leftovers(&tmp));
+        assert!(dir.exists());
+        assert_eq!(sweep_dropped(&tmp, now + Duration::from_secs(660)), 1);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_dropped_folder_left_by_a_closed_app_goes_with_the_24h_clean_up() {
+        let tmp = empty_root("left");
+        let dir = dropped_folder(&tmp, "drag-2");
+        assert!(dir.exists());
+        let later = SystemTime::now() + Duration::from_secs(25 * 3600);
+        cleanup_expired_staging(&tmp, STAGING_MAX_AGE, later);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_drag_is_cleaned_at_once() {
+        let tmp = empty_root("cancelled");
+        std::fs::create_dir_all(tmp.join("drag-3")).unwrap();
+        finish_drag_staging(&tmp, "drag-3", false);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
     #[test]
     fn staging_cleanup_removes_entry_all_and_expired_over_24h() {
         let root = std::env::temp_dir().join(format!("anyleap-stg-clean-{}", std::process::id()));
@@ -1167,7 +1309,7 @@ mod tests {
         assert!(!root.join("drag-1").exists());
         assert!(root.join("drag-2").exists());
 
-        cleanup_all_staging(&root);
+        remove_staged(&disconnect_leftovers(&root));
         assert!(!root.join("drag-2").exists());
         assert!(root.join("_cursors").exists());
 
@@ -1211,7 +1353,7 @@ mod tests {
         std::fs::create_dir_all(root.join("clip-z")).unwrap();
         std::fs::write(done_marker(&root.join("clip-z")), []).unwrap();
 
-        cleanup_all_staging(&root);
+        remove_staged(&disconnect_leftovers(&root));
         assert!(root.join("clip-z").exists());
         assert!(!root.join("drag-x").exists());
         assert!(root.join("open-y").exists());
@@ -1256,7 +1398,7 @@ mod tests {
         let drag = stage("keep-drag", TransferKind::Drag, &one);
 
         cancel_transfer("keep-half");
-        cleanup_all_staging(tmp.path());
+        remove_staged(&disconnect_leftovers(&tmp));
 
         assert!(whole.join("a.txt").exists(), "still on the clipboard");
         assert!(!half.exists());
@@ -1397,6 +1539,42 @@ mod tests {
         // Now total = 400 (open) + 300 (drag-new) = 700. Incoming 900 with cap 1200 -> 700 - 300 + 900 = 1300 > 1200 -> refused.
         assert!(enforce_staging_cap(&root, 900, 1200).is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_runs_off_the_loop_and_never_twice_at_once() {
+        let busy = std::sync::Arc::default();
+        let here = std::thread::current().id();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ran, on) = std::sync::mpsc::channel();
+        let first = one_at_a_time(&busy, move || {
+            ran.send(std::thread::current().id()).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        });
+        assert_ne!(on.recv().unwrap(), here, "the delete blocks the loop");
+        assert!(one_at_a_time(&busy, || panic!("two at a time")).is_none());
+        go.send(()).unwrap();
+        first.unwrap().await.unwrap();
+        one_at_a_time(&busy, || {}).unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_loops_sweep_deletes_only_off_it_and_only_once_at_a_time() {
+        let root = std::env::temp_dir().join(format!("anyleap-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("big")).unwrap();
+        std::fs::write(root.join("big.dropped"), b"").unwrap();
+        let later = SystemTime::now() + DROPPED_KEEP + std::time::Duration::from_secs(60);
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // The last one is still at it: nothing is touched by this tick.
+        assert!(sweep_off_the_loop(&busy, root.clone(), later).is_none());
+        assert!(root.join("big").exists(), "deleted on the loop");
+        busy.store(false, std::sync::atomic::Ordering::Release);
+        sweep_off_the_loop(&busy, root.clone(), later)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(!root.join("big").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

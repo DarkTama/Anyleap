@@ -774,6 +774,12 @@ mod win_embed {
         data.hwnd
     }
 
+    /// The visible top-level window of a process, as a session's own scrcpy
+    /// window is.
+    pub fn window_of_pid(pid: u32) -> Option<isize> {
+        find_hwnd_by_pid(pid, 0)
+    }
+
     unsafe fn point_click_action(
         tauri_hwnd: HWND,
         scrcpy_hwnd: HWND,
@@ -1462,10 +1468,11 @@ mod win_embed {
         let state = app.state::<AppState>();
         let target_pid = {
             let map = state.sessions.lock().map_err(|e| e.to_string())?;
-            map.values()
-                .find(|s| s.serial == serial && s.mode == "display")
-                .or_else(|| map.values().find(|s| s.serial == serial))
-                .map(|s| s.pid)
+            crate::session_windows::embed_pid(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s.mode.as_str(), s.window, s.pid)),
+            )
         }
         .ok_or_else(|| format!("No active session found for serial '{}'", serial))?;
 
@@ -1661,10 +1668,11 @@ mod win_embed {
         let state = app.state::<AppState>();
         let active_pid = {
             let map = state.sessions.lock().map_err(|e| e.to_string())?;
-            map.values()
-                .find(|s| s.serial == serial && s.mode == "display")
-                .or_else(|| map.values().find(|s| s.serial == serial))
-                .map(|s| s.pid)
+            crate::session_windows::embed_pid(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s.mode.as_str(), s.window, s.pid)),
+            )
         };
 
         let cached = get_embedded_map()
@@ -1784,6 +1792,48 @@ mod win_embed {
             })
             .map_err(|e| e.to_string())
     }
+
+    pub fn focus_embedded_mirror_impl(window: &WebviewWindow) -> Result<(), String> {
+        let tauri_hwnd_raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let state = get_host_states()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&tauri_hwnd_raw).cloned());
+        let Some(state) = state else {
+            return Ok(());
+        };
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = win_clone;
+                let tauri_hwnd = HWND(tauri_hwnd_raw as *mut _);
+                let scrcpy_hwnd = HWND(state.scrcpy_hwnd.load(Ordering::Acquire) as *mut _);
+                if scrcpy_hwnd.0.is_null() {
+                    return;
+                }
+                state.prefer_scrcpy_focus.store(true, Ordering::Release);
+                unsafe {
+                    if !IsWindow(Some(tauri_hwnd)).as_bool() {
+                        return;
+                    }
+                    focus_scrcpy_child(tauri_hwnd, scrcpy_hwnd, &state, true);
+                }
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn focus_embedded_mirror(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_embed::focus_embedded_mirror_impl(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1839,6 +1889,9 @@ pub fn resize_embedded_mirror(
         Err("Embedded mirror is only supported on Windows".to_string())
     }
 }
+
+#[cfg(windows)]
+pub(crate) use win_embed::window_of_pid;
 
 pub fn get_embedded_scrcpy_hwnd(serial: &str) -> Option<isize> {
     #[cfg(windows)]

@@ -15,10 +15,9 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "@/store/useAppStore";
-import { isCompanionSerial, isWifiSerial, resolveDeviceNickname } from "@/lib/deviceStatus";
+import { isCompanionSerial, isLinkOnly, isWifiSerial, phonePath, resolveDeviceNickname } from "@/lib/deviceStatus";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
-  onPhoneAudioState,
   onPhoneLinkMoney,
   onPhoneMessagesUpdated,
   phoneLinkMoneyStatus,
@@ -39,6 +38,7 @@ import { OverviewView } from "./OverviewView";
 import { MessagesView } from "./MessagesView";
 import { IconSerial } from "./useAppIcon";
 import { NotificationsView } from "./NotificationsView";
+import { openBlocked } from "@/lib/openApp";
 import { MoneyView } from "./MoneyView";
 import { GalleryView } from "./GalleryView";
 import { AppsView } from "./AppsView";
@@ -109,7 +109,7 @@ export function PhoneView({
   const nicknames = useAppStore((s) => s.nicknames);
   const notificationStorage = useAppStore((s) => s.notificationStorage);
   // "companion": reached over the phone link while adb is not (SPEC-35).
-  const onlineDevices = devices.filter((d) => d.state === "device" || d.state === "companion");
+  const onlineDevices = devices.filter((d) => phonePath(d) !== null);
 
   const [savedHistorySerials, setSavedHistorySerials] = useState<string[]>([]);
   // Of those, the ones with notifications, readable even with saving off here.
@@ -198,7 +198,7 @@ export function PhoneView({
       isWifiSerial(activeDevice.serial)
     : false;
 
-  const noAdb = Boolean(activeDevice && isCompanionSerial(activeDevice.serial));
+  const noAdb = isLinkOnly(activeDevice?.serial, devices);
   const subTab = NAV_ITEMS.some(({ id }) => id === requestedTab) ? requestedTab : "overview";
 
   const overview = usePhoneHubStore((s) =>
@@ -212,7 +212,6 @@ export function PhoneView({
   );
   const mutedPackages = usePhoneHubStore((s) => s.mutedPackages);
   const applyOverview = usePhoneHubStore((s) => s.applyOverview);
-  const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
   const applyConversations = usePhoneHubStore((s) => s.applyConversations);
 
   const unreadMessages = getTotalUnreadMessages(conversations);
@@ -372,9 +371,6 @@ export function PhoneView({
   // Subscribe to phone hub events while PhoneView is mounted
   useEffect(() => {
     const unlisteners = [
-      onPhoneAudioState((payload) => {
-        applyAudioState(payload.serial, payload.playing);
-      }),
       onPhoneMessagesUpdated((payload) => {
         phoneGetConversations(payload.serial)
           .then((convs) => applyConversations(payload.serial, convs))
@@ -384,7 +380,7 @@ export function PhoneView({
     return () => {
       unlisteners.forEach((p) => p.then((un) => un()).catch(() => {}));
     };
-  }, [applyAudioState, applyConversations]);
+  }, [applyConversations]);
 
   if (!activeSerial || (!activeDevice && !activeOfflineDevice)) {
     return (
@@ -581,7 +577,7 @@ export function PhoneView({
                 offlineNote={
                   savedOnly ? companionNeededLine(Boolean(activeDevice?.companion)) : undefined
                 }
-                noAdb={noAdb}
+                noAdb={openBlocked(activeDevice?.serial, devices) !== null}
                 notifications={notifications}
                 onRefresh={onRefreshNotifications}
                 onOpenSettings={onOpenSettings}

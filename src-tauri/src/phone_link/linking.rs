@@ -1,6 +1,7 @@
 //! One device entry per phone (SPEC-35 Phase 1c): which adb phone a Companion is, how the
 //! two are shown together, and what a phone without adb may be asked to do. Pure except
 //! for `run_linking`, whose adb call is passed in.
+use super::server::PhoneControl;
 use super::store::PairedPhone;
 use crate::device_identity::{
     wireless_endpoint, DeviceInfo, DeviceTransports, MdnsService, ReconnectTarget,
@@ -26,6 +27,11 @@ pub fn companion_serial(device_id: &str) -> String {
 /// Commands that answer for a `companion-` serial without running adb.
 const SERVES_COMPANION: &[&str] = &[
     "phone_get_overview",
+    "phone_flex_support",
+    // The camera takes the link when adb does not reach the phone (SPEC-42).
+    "list_device_cameras",
+    "start_camera_mirror",
+    "send_camera_shortcut",
     "phone_get_conversations",
     "phone_mark_conversation_read",
     "phone_get_notification_history",
@@ -39,6 +45,8 @@ const SERVES_COMPANION: &[&str] = &[
     "phone_get_transactions",
     "phone_link_money_status",
     "phone_link_money_add",
+    "phone_link_money_put",
+    "phone_link_money_remove",
     "phone_link_money_sources",
     "phone_link_set_money_sources",
     "phone_link_copy_money_sources",
@@ -99,8 +107,17 @@ pub struct CompanionInfo {
     pub debug: Option<DebugStateWire>,
     pub foreign_adb: bool,
     pub link_question: Option<LinkQuestion>,
+    /// Connected, and its Companion can stream the camera (SPEC-42).
+    pub camera: bool,
+    /// Connected, and its Companion can show the screen (SPEC-43).
+    pub screen: bool,
+    /// Connected, and its Companion can play PC sound (SPEC-48).
+    pub pc_sound: bool,
     /// What the phone lets this PC have. `None`: offline, or it has not said.
     pub rules: Option<DataRulesWire>,
+    /// Whether this PC may control the phone through its helper (SPEC-45). `None`: offline,
+    /// or a Companion that cannot be controlled that way.
+    pub control: Option<PhoneControl>,
 }
 
 /// A paired phone as the device list sees it.
@@ -275,6 +292,7 @@ pub fn overview_from_wire(ov: &PhoneOverviewWire, updated_at_ms: i64) -> PhoneOv
             ScreenWire::Locked => ScreenState::Locked,
         }),
         uptime_secs: ov.uptime_secs,
+        flex: ov.flex,
         updated_at_ms,
     }
 }
@@ -475,6 +493,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_camera_commands_take_a_companion_serial() {
+        let args = serde_json::json!({"serial": "companion-a"});
+        for command in [
+            "list_device_cameras",
+            "start_camera_mirror",
+            "send_camera_shortcut",
+        ] {
+            assert_eq!(companion_guard(command, &args), Ok(()), "{command}");
+        }
+    }
+
     /// A phone reached only over the Companion has a `companion-` serial: sending files to it
     /// has to get past the guard, or the button is never offered.
     #[test]
@@ -565,6 +595,14 @@ mod tests {
             "phone_link_install_companion",
             "phone_link_open_companion",
             "phone_link_money_covered",
+            // These take a Companion `device_id` (or no serial), not a `companion-` serial.
+            "phone_sound_start",
+            "phone_sound_stop",
+            "phone_sound_state",
+            "phone_mic_start",
+            "phone_mic_stop",
+            "phone_mic_state",
+            "phone_mic_outputs",
         ];
         let registered: Vec<&str> = include_str!("../lib.rs")
             .lines()
@@ -588,6 +626,7 @@ mod tests {
 
     #[test]
     fn overview_wire_maps_to_phone_overview() {
+        use anyleap_proto::phone::FlexWire;
         use anyleap_proto::phone::*;
         let wire = PhoneOverviewWire {
             model: Some("M".repeat(500)),
@@ -618,8 +657,10 @@ mod tests {
             }),
             screen: Some(ScreenWire::Locked),
             uptime_secs: Some(60),
+            flex: Some(FlexWire::Works),
         };
         let ov = overview_from_wire(&wire, 42);
+        assert_eq!(ov.flex, Some(FlexWire::Works));
         assert_eq!(ov.model.as_ref().unwrap().chars().count(), 64);
         assert_eq!(ov.brand.as_deref(), Some("B"));
         assert_eq!(ov.android_version.as_deref(), Some("16"));

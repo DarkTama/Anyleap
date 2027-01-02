@@ -9,6 +9,7 @@ import {
   type ModeSettings,
 } from "./modeSettings";
 import { saveModeDefaults, saveModeDefaultsNotice } from "./persist";
+import { sessionIdFor } from "./sessionChoice";
 import { restartWithAudioBuffer, setScrollFeel, showMainWindow } from "./tauri";
 import type { CoreSettings } from "./types";
 
@@ -53,11 +54,30 @@ export function editMode<M extends MirrorMode>(
         if (s.mode === "camera") continue;
         const sessionMode = state.sessionModes[s.id] ?? launchMode(state.currentMode);
         if (sessionMode === mode) {
-          void restartWithAudioBuffer?.(s.serial, buf)?.catch(() => {});
+          // Named by itself where the phone has several, so that each gets it.
+          const named: [] | [string] = sessionIdFor(state.sessions, s.serial) ? [s.id] : [];
+          void restartWithAudioBuffer?.(s.serial, buf, ...named)?.catch(() => {});
         }
       }
     }
   }
+}
+
+export interface OpenPhoneTabPayload {
+  serial: string;
+  tab: "overview" | "apps";
+}
+
+/** Opens the Phone tab of a phone, bringing the main window to front. */
+export function openPhoneTab(serial: string, tab: OpenPhoneTabPayload["tab"]): void {
+  const payload: OpenPhoneTabPayload = { serial, tab };
+  safeEmit("open-phone-tab", payload);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<OpenPhoneTabPayload>("anyleap:open-phone-tab", { detail: payload }),
+    );
+  }
+  void showMainWindow().catch(() => {});
 }
 
 export interface OpenSettingsPayload {
@@ -83,6 +103,11 @@ export function dismissModeNotice(): void {
 /** Display mode to launch with: the selected mode, Camera falls back to Mirror's object. */
 export function launchMode(mode: MirrorMode): DisplayMode {
   return mode === "camera" ? "mirror" : mode;
+}
+
+/** The preset Rust opens a session's window with (SPEC-38). */
+export function selectedPreset(): DisplayMode {
+  return launchMode(useAppStore.getState().currentMode);
 }
 
 /** Resolved launch settings for the currently selected mode (Devices, palette, Phone Hub). */

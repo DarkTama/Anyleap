@@ -290,13 +290,14 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
         .iter()
         .map(|n| (n.key.as_str(), identity_unix(n)))
         .collect();
+    let records = to_records(&items);
     publish_notifications(
         app,
         &state,
         serial,
         &companion_serial(device_id),
         &identity,
-        &to_records(&items),
+        &records,
         |r| {
             let when = identities
                 .get(r.base.key.as_str())
@@ -309,6 +310,7 @@ pub(crate) fn publish(app: &AppHandle, device_id: &str, serial: &str) {
     );
     // What can be answered may have changed without a new message.
     messages_updated(app, serial, "");
+    super::toasts::announce(app, device_id, &records);
 }
 
 /// A view asked about `serial`. The phone sends only changes, and the entry serial changes
@@ -367,6 +369,12 @@ pub(crate) fn linked(app: &AppHandle, device_id: &str, hw_serial: &str) {
 
 /// An unpaired phone leaves no conversations behind.
 pub(crate) fn forget(app: &AppHandle, device_id: &str) {
+    if let Ok(link) = super::state(app) {
+        link.notif_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(device_id);
+    }
     if let Some(state) = app.try_state::<PhoneHubState>() {
         if let Ok(mut messages) = state.messages.lock() {
             messages.clear(&companion_serial(device_id));

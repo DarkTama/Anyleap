@@ -42,6 +42,11 @@ Equipment: 2 Windows PCs on the same LAN (ideally one with 2 monitors of differe
 - [ ] Send a large file (≥ 500 MB) → arrives intact in the configured receive folder (default `Downloads\AnyLeap`); mouse/keyboard stay smooth during transfer
 - [ ] Turn off file sync on the receiver → incoming file is rejected, no `.part` leftovers
 - [ ] Sending a file whose name already exists → saved as `name (1).ext`
+- [ ] Drag and drop on: right after linking, drag a file from the main PC over the edge → the drag starts (no repeated `show_rejected` in the log)
+- [ ] Press on the linked PC, drag back to the main PC and keep holding → the drop happens, also for a folder that takes more than 2 s to arrive; letting go early still cancels
+- [ ] Drop a folder of a few small files into a file manager other than the system's → all files arrive (the staged copy stays 10 minutes)
+- [ ] After an incoming drag, the cursor still leaps at the next try
+- [ ] Money, Add on PC and phone: `4850000` shows `4,850,000` while typing, editing in the middle and Backspace after a comma keep the cursor in place, `32,50` stays and shows `32.50` after leaving the field
 
 ### Sessions
 - [ ] Unplug network / close app on B while cursor is on B → A gets its cursor back automatically within ~10 s
@@ -170,3 +175,59 @@ Single-PC check that QUIC-injected keys reach a focused Win32 `EDIT` control on 
 - [ ] **USB baseline (`Auto` = 50 ms):** Connect a phone over USB, launch Mirror with **Audio buffer** set to `Auto` (`Currently 50 ms on USB.`), and verify audio plays with crisp lip-sync.
 - [ ] **Wireless (`Auto` = 150 ms) & weak Wi-Fi check:** Connect over wireless ADB (`IP:port`), confirm `Auto` shows `Currently 150 ms on Wi-Fi.`, reproduce crackling at `50 ms` on busy Wi-Fi, then switch to `Auto` or `200 ms` and verify playback stabilizes.
 - [ ] **In-place restart while mirroring:** With an embedded mirror session running and audio on, change **Audio buffer** in **Settings → Phone mirroring** (e.g., `Auto` → `200 ms`); verify the session restarts in place inside the same embedded window (no new window opens) and `No audio` disables the control.
+
+## M. Camera over the Companion (SPEC-42) — needs the real phone and Windows 11
+
+A first test with a real phone led to the preview, taken-camera and lens-log changes (SPEC-42), not tried on one yet. Both sides from the same build. Phone's wireless debugging off unless said.
+
+- [ ] Devices tab shows Camera Studio; the lens list matches the phone, front camera included
+- [ ] Start on the PC → notification on the phone names that PC; **Start camera** → picture in the Windows Camera app as **AnyLeap Camera**
+- [ ] With the phone locked: the request shows on the lock screen and Start asks to unlock
+- [ ] **Decline**, and nobody tapping for 60 s: the PC says which, and nothing stays running on the phone
+- [ ] Lens, size, frame rate and torch changed on the PC: no new tap
+- [ ] Ten minutes with the screen off: pictures go on; note heat and battery
+- [ ] Weak Wi-Fi: the picture gets jerky but the delay stays short; note the delay
+- [ ] Wi-Fi off and on within 60 s: the picture comes back without a tap
+- [ ] Both PCs: the second one is told the camera is busy
+- [ ] During a stream, lock and unlock the phone, or open its camera app for a few seconds: the PC says "The phone is using its camera. The picture comes back by itself." and the picture returns without a tap
+- [ ] The phone's camera app kept open for more than a minute: the PC says the camera is in use, nothing stays on the phone, and the next Start asks for a tap
+- [ ] **Stop** on the phone's "Waiting for NAME" notification: no new question comes up
+- [ ] The preview in Camera Studio moves smoothly at 720p and 1080p; minimising the window and coming back shows the live picture at once
+- [ ] Lens list opened once: note the `unlisted lens` lines of the phone's log (tag `AnyLeapCamera`)
+- [ ] **Stop** on the phone and on the PC; unpair during a stream
+- [ ] Debugging on again: Camera Studio works over `adb` as before, microphone included
+
+## N. View-only mirror over the Companion (SPEC-43) — needs the real phone
+
+Not tested with a real phone. Both sides from the same build. Phone's wireless debugging off unless said.
+
+- [ ] First of all: the PC app and the Companion together. Each was only tested against a stand-in for the other
+- [ ] Devices tab offers **Show screen**, "View only"; with debugging on it offers the normal Mirror instead
+- [ ] **Show screen** on the PC → notification names that PC; tap, then Android's question → the screen appears in its own window; note the delay by eye
+- [ ] With the phone locked: the tap asks to unlock first, and Android's question is not empty
+- [ ] **Decline**, **Cancel** in Android's question, and nobody tapping for 90 s: the PC says which; no sharing sign and no notification stays
+- [ ] **One app**: the window shows that app only; note what the PC shows while another app is in front
+- [ ] Turn the phone: the window follows, without a new question
+- [ ] A screen that does not change for a minute, on weak Wi-Fi: the last picture is the one on the phone
+- [ ] Phone screen off without a lock, then on: the pictures come back. Lock the phone: the PC says it ended
+- [ ] Wi-Fi off and on within 60 s: the picture comes back without a tap; off for longer: nothing stays on the phone
+- [ ] **Stop** on AnyLeap's notification, on Android's sharing sign, on the PC (close the window), and by unpairing
+- [ ] Camera and screen at the same time: both notifications can be read and stopped
+- [ ] Ten minutes: heat and battery
+
+## O. Devices page by what works now (SPEC-44) — needs the real phone
+
+Not tested with a real phone.
+
+- [ ] Both paths on: five cards; **Start Mirror**, **Start Flex**, **Start** (High fidelity), **Start Audio** and **Open Camera** each work, and Stop shows in the header, on the card and in the list
+- [ ] Flex and Mirror **Settings**: size, DPI, taskbar, screen off, touches; a change applies to the next start of that mode only
+- [ ] Wireless debugging off on the phone: the Debugging card says "Off", only **Show screen** and **Camera** remain, **Show how** shows the steps
+- [ ] Companion closed, debugging on: "Needs the Companion"; **Install Companion**, or "Open the Companion on the phone" when it is installed
+- [ ] Phone off: "Offline" in the list, "Last seen", **Try now**; a saved phone comes back by itself
+- [ ] USB and wireless together: the card says "USB and wireless"
+- [ ] **More**: Reconnect, Disconnect, Open link, Call, Troubleshoot, Rescan devices, Forget
+- [ ] Start the camera from the list (Camera chosen) and from Ctrl+K; then select another phone: no camera starts there
+- [ ] **Audio only** started on the Devices page shows as running on the Phone tab, and the other way round
+- [ ] Recent activity shows this phone's entries, also for a phone never paired for debugging
+- [ ] Keyboard only through the list and the page; Windows text size 150 %; narrowest window
+- [ ] After Wireless debugging was off and on again, the phone is back by itself within about a minute (an old address in adb's list does not appear every time; the unit tests cover it)

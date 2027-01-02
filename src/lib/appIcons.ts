@@ -48,4 +48,3 @@ export function createIconLoader(
 /** Opening an app needs adb; a Companion-only phone shows the reason instead (mockup section 7). */
 export const NO_ADB_OPEN = "Open in Flex needs debugging: connect the phone with adb";
 export const COMPANION_NAMES_NOTE = "Names and icons come from the Companion, also without adb.";
-export const isCompanionOnly = (serial: string) => serial.startsWith("companion-");

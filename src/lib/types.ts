@@ -45,6 +45,22 @@ export interface CompanionInfo {
   rttMs: number | null;
   debug: CompanionDebugState | null;
   foreignAdb: boolean;
+  /** Connected, and it can stream the camera (SPEC-42). */
+  camera?: boolean;
+  /** Connected, and it can show the screen (SPEC-43). */
+  screen?: boolean;
+  /** Connected, and it can play PC sound (SPEC-48). */
+  pcSound?: boolean;
+  /** Control through the phone helper (SPEC-45). `null`: offline, or a Companion that cannot
+   * be controlled that way. */
+  control?: {
+    allowed: boolean;
+    helper: boolean;
+    flex?: boolean;
+    sound?: boolean;
+    /** This phone can send its microphone over the Companion (SPEC-51). */
+    mic?: boolean;
+  } | null;
   /** adb could not tell whether this adb device is the same phone: ask once. */
   linkQuestion: { hwSerial: string; model: string } | null;
   /** What the phone lets this PC have; absent while offline or not yet said. */
@@ -56,6 +72,54 @@ export interface CompanionInfo {
   } | null;
 }
 
+/** What the Flex window says about AnyFlex (SPEC-46). */
+export type FlexHomeState = "opening" | "missingCompanion" | "refused" | "failed" | "ready";
+
+export interface FlexHomeStateEvent {
+  sessionId: string;
+  state: FlexHomeState;
+}
+
+/** One open app task standing directly on a Flex display (SPEC-47). */
+export interface FlexTask {
+  task: number;
+  package: string;
+  front: boolean;
+}
+
+/** Result of pressing All apps in the Flex taskbar (SPEC-47). */
+export type AllAppsOutcome = "opened" | "openPhoneApps";
+
+/** Processor and memory cost of one app running in Flex (SPEC-47 §3). */
+export interface FlexAppLoad {
+  package: string;
+  cpuPercent: number | null;
+  memMb: number | null;
+}
+
+/** Snapshot of what a Flex session costs the phone (SPEC-47 §3). */
+export interface FlexLoadSample {
+  cpuAppsPercent: number | null;
+  cpuAnyleapPercent: number | null;
+  cpuRestPercent: number | null;
+  cpuTotalPercent: number | null;
+  memAppsMb: number | null;
+  memAnyleapMb: number | null;
+  memRestMb: number | null;
+  memFreeMb: number | null;
+  memTotalMb: number | null;
+  apps: FlexAppLoad[];
+  anyleapCpuPercent: number | null;
+  anyleapMemMb: number | null;
+  batteryLevel: number | null;
+  batteryStatus: string | null;
+  batteryCurrentMa: number | null;
+  temperatureC: number | null;
+  thermalStatus: string | null;
+  memoryWarning: boolean;
+  topMemoryApp: string | null;
+}
+
 export interface SessionInfo {
   id: string;
   serial: string;
@@ -64,6 +128,10 @@ export interface SessionInfo {
   mode: SessionMode;
   recording_path?: string | null;
   turn_screen_off?: boolean;
+  /** Shown in a mirror window of its phone. */
+  embedded?: boolean;
+  /** An app in its own window that has no window of ours. */
+  windowless?: boolean;
 }
 
 export type OpenAppOutcome = "flex" | "mirror" | "newWindow";
@@ -86,6 +154,9 @@ export type Codec = "h264" | "h265" | "av1";
 
 export type AudioBufferSetting = "auto" | 50 | 100 | 200;
 
+/** The home of the Flex display: AnyLeap's own AnyFlex, or the phone's launcher. */
+export type FlexHome = "anyflex" | "phone";
+
 export interface CoreSettings {
   maxSize: number; // --max-size; 0 = native
   videoBitRate: number; // bits/sec
@@ -103,13 +174,16 @@ export interface CoreSettings {
   noWindowAspectRatioLock: boolean; // --no-window-aspect-ratio-lock
   renderFit: "letterbox" | "unscaled" | "stretched"; // --render-fit
   embedded?: boolean; // Win32 embedded mirror container mode
-  hideVirtualTaskbar?: boolean; // --no-vd-system-decorations
+  hideVirtualTaskbar?: boolean; // --no-vd-system-decorations (phone's own home only)
+  flexHome?: FlexHome; // AnyFlex (default) or the phone's own home on the Flex display
   audioBuffer?: AudioBufferSetting; // --audio-buffer (default "auto")
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `secure_detection`. */
   secureDetection?: boolean;
   /** SPEC-29: not a scrcpy flag. Passed to `start_mirror` as `wake_on_secure`. */
   wakeOnSecure?: boolean;
   restoreLauncherAfterFlex?: boolean; // restore phone home launcher after Flex ends
+  keepFlexOn?: boolean; // Flex display stays on while the phone is locked
+  showTaskbar?: boolean; // Show the Flex taskbar below the picture (SPEC-47)
   keepMirrorOnPowerPress?: boolean; // Mirror mode: wake + screen-off when phone power is pressed
 }
 
@@ -144,10 +218,13 @@ export const DEFAULT_SETTINGS: CoreSettings = {
   renderFit: "letterbox",
   embedded: false,
   hideVirtualTaskbar: false,
+  flexHome: "anyflex",
   audioBuffer: "auto",
   secureDetection: true,
   wakeOnSecure: true,
   restoreLauncherAfterFlex: true,
+  keepFlexOn: true,
+  showTaskbar: true,
   keepMirrorOnPowerPress: true,
 };
 
@@ -210,6 +287,16 @@ export interface BatteryInfo {
   charging: boolean;
 }
 
+export interface PcSoundState {
+  deviceId: string;
+  state: "idle" | "asking" | "live" | "lost" | "ended";
+  alsoPlayOnPc: boolean;
+  pcSpeakers: "muted" | "unmuted" | "unsupported";
+  /** SPEC-49: "virtual" (Windows output device) or "all_pc"; empty when idle. */
+  mode?: "virtual" | "all_pc" | "";
+  why: string | null;
+}
+
 export interface CameraDeviceOption {
   id: string;
   facing: "back" | "front" | "external" | "unknown";
@@ -217,6 +304,12 @@ export interface CameraDeviceOption {
   fps: number[];
   zoomRange?: [number, number];
   sizes?: string[];
+  /** Over the link: the ratio of an ultrawide entry. */
+  zoom?: number;
+  /** Over the link: whether this camera has a torch. */
+  torch?: boolean;
+  /** Over the link: sizes that reach 60 frames a second although `fps` ends below. */
+  highSpeed?: string[];
 }
 
 export interface CameraSettings {
@@ -248,6 +341,8 @@ export interface VcamStatus {
   paused: boolean;
   consumerCount: number;
   state: string;
+  /** Set when the phone records slower than it was asked to. */
+  loweredFps?: number | null;
   lastError: string | null;
   dllPath: string | null;
 }

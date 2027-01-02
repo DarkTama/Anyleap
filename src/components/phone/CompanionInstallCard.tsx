@@ -6,7 +6,8 @@ import {
   type InstallError,
   type InstallState,
 } from "@/lib/tauri";
-import { isCompanionSerial, isWifiSerial, MSG_UNREACHABLE } from "@/lib/deviceStatus";
+import { isLinkOnly, isWifiSerial, MSG_UNREACHABLE } from "@/lib/deviceStatus";
+import { useAppStore } from "@/store/useAppStore";
 
 /** The phone's connection changed: what it has is read again. Never on a timer. */
 /** `phone-link-install` comes from the backend when an install ends, whichever view started it. */
@@ -65,6 +66,8 @@ interface CompanionInstallCardProps {
   onPair?: () => void;
   /** In the pairing panel the card shows only what can be installed or updated. */
   inPairing?: boolean;
+  /** The "Needs the Companion" row of the Devices page (SPEC-44). */
+  row?: boolean;
 }
 
 /**
@@ -76,6 +79,7 @@ export function CompanionInstallCard({
   deviceName,
   onPair,
   inPairing = false,
+  row = false,
 }: CompanionInstallCardProps) {
   const [state, setState] = useState<InstallState | null>(null);
   const [running, setRunning] = useState(false);
@@ -162,7 +166,10 @@ export function CompanionInstallCard({
   }, [serial, state]);
 
   // Without adb there is nothing to press: only the version is worth saying.
-  const noAdb = isCompanionSerial(serial);
+  const noAdb = useAppStore((s) => isLinkOnly(serial, s.devices));
+  const refused = useAppStore((s) =>
+    s.devices.some((d) => d.serial === serial && d.state === "unauthorized"),
+  );
   const upToDate = state?.state === "current" || state?.state === "newer";
   if (noAdb && state?.state !== "outdated" && !upToDate) return null;
 
@@ -224,7 +231,7 @@ export function CompanionInstallCard({
         <p className="mt-0.5 text-xs text-text-muted">
           Notifications, messages, money, gallery and sharing without debugging.
         </p>
-        {button("Install on phone", () => void install())}
+        {button(row ? "Install Companion" : "Install on phone", () => void install())}
       </>
     );
   } else if (state?.state === "outdated") {
@@ -233,11 +240,23 @@ export function CompanionInstallCard({
         {heading("Update AnyLeap Companion")}
         <p className="mt-0.5 text-xs text-text-muted">
           The phone has {state.installed}, this PC brings {state.bundled}.{" "}
-          {noAdb
-            ? "Turn on Wireless debugging on the phone to update from here."
-            : "Your data on the phone stays."}
+          {!noAdb
+            ? "Your data on the phone stays."
+            : refused
+              ? "Allow USB debugging on the phone, or turn on Wireless debugging, to update from here."
+              : "Turn on Wireless debugging on the phone to update from here."}
         </p>
         {!noAdb && button("Update", () => void install())}
+      </>
+    );
+  } else if (upToDate && row) {
+    content = (
+      <>
+        {heading("Open the Companion on the phone")}
+        <p className="mt-0.5 text-xs text-text-muted">
+          It is installed. Open it on the same Wi-Fi as this PC.
+        </p>
+        {onPair && button("Pair this phone", onPair)}
       </>
     );
   } else if (upToDate && !inPairing) {
@@ -262,7 +281,8 @@ export function CompanionInstallCard({
   return (
     <section
       aria-label="AnyLeap Companion install"
-      className="rounded-xl border border-ink-700 bg-ink-900 px-3.5 py-3"
+      // The row of the Devices page is a card already.
+      className={row ? "border-t border-ink-700 pt-2.5" : "rounded-xl border border-ink-700 bg-ink-900 px-3.5 py-3"}
     >
       {content}
     </section>

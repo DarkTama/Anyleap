@@ -514,8 +514,12 @@ pub async fn phone_link_install_state(
     serial: String,
 ) -> Result<InstallState, String> {
     // A phone without adb: what it said over the link. No answer is no card, not a failure.
-    if serial.starts_with(super::linking::SERIAL_PREFIX) {
-        let told = super::state(&app)?.companion_version(&serial);
+    let link = super::state(&app);
+    let over_link = link
+        .as_ref()
+        .ok()
+        .and_then(|link| link.version_without_adb(&serial));
+    if let Some(told) = over_link {
         return linked_state(bundled_of(&app).as_ref(), told)
             .ok_or_else(|| InstallError::Failed.class().into());
     }

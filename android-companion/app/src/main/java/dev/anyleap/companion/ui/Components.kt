@@ -115,6 +115,34 @@ fun SharingSwitches(
 fun ManageSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
     SwitchRow("May manage settings", "Lets this PC change AnyLeap settings on this phone.", on, "$pcName may manage settings", onChange)
 
+@Composable
+fun PlaySoundSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) =
+    SwitchRow("May play sound here", "Lets this PC play its sound on this phone.", on, "$pcName may play sound here", onChange)
+
+/** Only in a build with the phone helper. */
+@Composable
+fun ControlSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May control this phone",
+    "Lets this PC see and use the screen through the phone helper without asking here each time. A notification shows it and has Stop.",
+    on, "$pcName may control this phone", onChange,
+)
+
+/** Only in a build with the phone helper (SPEC-50). */
+@Composable
+fun HearSoundSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May send this phone's sound to this PC",
+    "Lets this PC play this phone's sound on it without asking here each time. A notification shows it and has Stop.",
+    on, "$pcName may receive this phone's sound", onChange,
+)
+
+/** Any build (SPEC-51). */
+@Composable
+fun MicSwitch(pcName: String, on: Boolean, onChange: (Boolean) -> Unit) = SwitchRow(
+    "May use this phone's microphone",
+    "Lets this PC use this phone's microphone. Android may still ask for a tap when the microphone starts. A notification shows it and has Stop.",
+    on, "$pcName may use this phone's microphone", onChange,
+)
+
 /** A card that opens another page. */
 @Composable
 fun NavRow(title: String, summary: String, onOpen: () -> Unit, ink: Color = MaterialTheme.colorScheme.onSurfaceVariant) {

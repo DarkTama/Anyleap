@@ -1,6 +1,6 @@
 # SPEC-35: Android Companion App & Companion-Primary Phone Hub
 
-> **Status:** Implemented, Phases 0–5, shipped in v1.4.0 (v2, camera and view-only mirror without `adb` and Money added by hand, is open)
+> **Status:** Implemented, Phases 0–5, shipped in v1.4.0 (v2: Money added by hand (SPEC-41) and the camera (SPEC-42) and the view-only mirror (SPEC-43) without `adb` are implemented, not in a release)
 > **Scope:** `crates/anyleap-proto/`, `android-companion/`, `src-tauri/src/phone_link/`, `src-tauri/src/phone_hub/`, `src/components/phone/`, `.github/workflows/android-ci.yml`
 > **Design (detail):** [Companion-primary Phone Hub design](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md)
 > **Related:** [ADR-0009](../adr/0009-companion-primary-phone-hub.md), [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md), [ADR-0003](../adr/0003-quic-transport-for-computer-link.md), [ADR-0007](../adr/0007-dpapi-encrypted-notification-store.md), [SPEC-19](SPEC-19-computer-link-pairing.md), [SPEC-31](SPEC-31-default-transfer-folders.md), [SPEC-32](SPEC-32-native-virtual-camera.md), [SPEC-33](SPEC-33-notifications-and-money.md)
@@ -13,10 +13,10 @@ Phone Hub today polls the phone over `adb`. That needs Wireless Debugging, which
 
 ### Design principle: Companion-primary
 - Once **AnyLeap Companion** ships, **Phone Hub runs entirely through it**, and the `adb` Phone Hub path is removed at cutover.
-- `adb`/`scrcpy` stays only for what needs it: **Mirror, Flex, Audio only, Camera Studio**, and installing the Companion from the desktop. It may also end Do Not Disturb the user turned on or a schedule that is running (for that window only; the schedule stays on), and only while it is already connected: Android does not let the Companion do that.
+- `adb`/`scrcpy` stays only for what needs it: **Mirror, Flex, Audio only, Camera Studio** (which since SPEC-42 also works without it; since SPEC-43 the screen can also be looked at without it), and installing the Companion from the desktop. It may also end Do Not Disturb the user turned on or a schedule that is running (for that window only; the schedule stays on), and only while it is already connected: Android does not let the Companion do that.
 - Success: the phone is always there on the PC without Wireless Debugging; one phone is always exactly one device entry; the user can see on the phone and on the PC when a PC is also using `adb` on it.
 
-**Non-goals:** a phone file manager or all-files access; two build flavors; Wi-Fi/Bluetooth toggles; internet relay or cloud; iOS; launching phone apps without `adb`; ADB-free camera or view-only mirror (v2).
+**Non-goals:** a phone file manager or all-files access; two build flavors; Wi-Fi/Bluetooth toggles; internet relay or cloud; iOS; launching phone apps without `adb`; ADB-free camera or view-only mirror (v2: SPEC-42 and SPEC-43); a mirror with control without `adb`.
 
 **Failure even if it works:** one phone shown twice or its history split; Phone Hub data leaving the LAN, logged or printed in tests; a paired phone reaching `anyleap-kvm/1` handlers or the phone link weakening KVM; noticeable battery drain; placeholder UI; a release on `main` where `adb` Phone Hub is gone but a Companion feature is missing.
 
@@ -64,7 +64,7 @@ Anyleap/
 | PC → phone | Send into the phone's Download folder | |
 | Clipboard phone → PC | Share (text) and Quick Settings tile | |
 | Apps | Launcher-app list with icons | Open in Flex/Mirror still uses `scrcpy` over `adb` |
-| Mirror, Flex, Audio only, Camera Studio | Stay on `adb`/`scrcpy` | |
+| Mirror, Flex, Audio only, Camera Studio | Stay on `adb`/`scrcpy` | Without `adb`: Camera Studio over the phone link (SPEC-42) and a view-only mirror (SPEC-43). Mirror with control needs `adb` |
 
 ### 4.1 Money
 - The notification→transaction parser moves into `anyleap-proto`, so phone and PC parse identically.
@@ -87,10 +87,11 @@ Anyleap/
 - On the PC: DPAPI (ADR-0007).
 - **Android auto-backup and device-transfer backup are disabled for Companion data.**
 
-### 4.4 Video framing planned for v2
-- Nothing is reserved in code yet. Each transfer on the phone link is its own stream with a tagged head (`FromPhone` / `FromPc` in `crates/anyleap-proto/src/transfer.rs`), so v2 adds a video head there and raises the protocol version; an older peer is never sent one.
-- Planned packets: `[pts_flags: u64 BE][size: u32 BE][H.264 Annex-B]`, the framing `src-tauri/src/vcam/scrcpy_stream.rs` already reads, so `Camera2`/`MediaCodec` video can feed `mf_decoder.rs` → `anyleap_vcam.dll` (SPEC-32). Still to do on the PC: that reader is tied to a TCP socket opened over `adb`.
-- The Devices tab gives a phone without `adb` no launch controls; v2 adds the ones that no longer need it.
+### 4.4 Video over the phone link (camera: SPEC-42)
+- Protocol 11. Each camera stream is its own transfer stream (`FromPc::Camera`, `crates/anyleap-proto/src/video.rs`); an older peer is never sent one.
+- Packets: `[pts_flags: u64 BE][size: u32 BE][H.264 Annex-B]`, the framing `src-tauri/src/vcam/scrcpy_stream.rs` reads, so the phone's pictures feed `mf_decoder.rs` → `anyleap_vcam.dll` (SPEC-32).
+- The Devices tab gives a phone without `adb` Camera Studio when its Companion speaks protocol 11. Tap, waiting, falling behind and end rules: SPEC-42 §4.
+- Protocol 12: the view-only mirror (`FromPc::Screen`) sends the screen as the same kind of stream with the same packets; each session needs the tap and Android's own question (SPEC-43).
 
 ---
 
@@ -112,6 +113,6 @@ Everything is built on the integration branch; the `adb` Phone Hub paths are rem
 - **Phase 3 — Money:** shared parser, encrypted history, dashboard and sources on the phone, per-PC sync, manage switch enforced for source edits.
 - **Phase 4 — Media & sharing:** Gallery, Share to PC, PC → phone, clipboard, Apps.
 - **Phase 5 — Cutover:** install over `adb`; remove `adb` Phone Hub paths, Files tab and Wi-Fi/Bluetooth toggles; remove integration-branch CI triggers; docs sync; final PR.
-- **v2:** ADB-free camera and view-only mirror; Money transactions added by hand.
+- **v2:** ADB-free camera (SPEC-42) and view-only mirror (SPEC-43); Money transactions added by hand.
 
 Open items left to each phase plan, and what must be proven on the test phone before cutover, are in design §8. Platform limits in design §5.2 still need confirming against official documentation.

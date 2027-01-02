@@ -31,13 +31,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.BuildConfig
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.ForwardingStore
 import dev.anyleap.companion.data.HISTORY_OPTIONS
 import dev.anyleap.companion.data.HistoryStore
+import dev.anyleap.companion.data.WallpaperStore
 import dev.anyleap.companion.data.historyLabel
 import dev.anyleap.companion.data.modeOf
 import dev.anyleap.companion.data.photosSummary
+import dev.anyleap.companion.data.wallpaperSummary
 import dev.anyleap.companion.platform.ClipboardTile
 import dev.anyleap.companion.platform.Link
 import dev.anyleap.companion.ui.InkCard
@@ -58,10 +61,14 @@ fun SettingsScreen(
     forwardingStore: ForwardingStore,
     history: HistoryStore,
     photos: PhotosModel,
+    wallpaperStore: WallpaperStore,
     hasPcs: Boolean,
     onOpenApps: () -> Unit,
     onOpenPhotos: () -> Unit,
+    onOpenAnyFlex: () -> Unit,
     onOpenSources: () -> Unit,
+    onOpenHelper: () -> Unit,
+    onOpenLicences: () -> Unit,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -70,6 +77,7 @@ fun SettingsScreen(
     val choice by photos.choice.collectAsStateWithLifecycle()
     val picked by photos.picked.collectAsStateWithLifecycle()
     val perms by photos.perms.collectAsStateWithLifecycle()
+    val wallpaper by wallpaperStore.state.collectAsStateWithLifecycle()
     var picking by rememberSaveable { mutableStateOf(false) }
     // A shorter history waits here for the user's yes.
     var shorter by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -98,9 +106,18 @@ fun SettingsScreen(
             item(key = "sources") {
                 NavRow("Money sources", "The banking and wallet apps Money reads", onOpenSources)
             }
+            if (BuildConfig.HELPER) {
+                item(key = "helper") { NavRow("Control from a PC", "Set up a helper on this phone", onOpenHelper) }
+            }
+            item(key = "flex") {
+                NavRow("AnyFlex", wallpaperSummary(wallpaper), onOpenAnyFlex)
+            }
             // `requestAddTileService` exists from Android 13; before that the user adds the tile by hand.
             if (hasPcs && Build.VERSION.SDK_INT >= 33) {
                 item(key = "tile") { ClipboardTileCard() }
+            }
+            if (BuildConfig.HELPER) {
+                item(key = "licences") { NavRow("Licences", "Software the phone helper brings with it", onOpenLicences) }
             }
         }
     }

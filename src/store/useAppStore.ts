@@ -27,13 +27,14 @@ import {
   DEFAULT_NOTIFICATION_STORAGE,
   type NotificationStorageSettings,
 } from "@/lib/notificationStorage";
-import type { DefaultTransferFolders } from "@/lib/tauri";
-import type { StudioMode } from "@/components/deck/LaunchMatrix";
+import type { ActiveHelperWindows, DefaultTransferFolders } from "@/lib/tauri";
 
 interface AppStore {
   devices: DeviceInfo[];
   sessions: SessionInfo[];
   savedDevices: SavedDevice[];
+  /** Phones with an open helper Mirror or Flex window, by Companion device id. */
+  helperWindows: ActiveHelperWindows;
   /** Per-mode mirroring defaults (SPEC-28). Launch settings are resolved from these. */
   modeDefaults: ModeDefaultsV2;
   /** One-time "audio is now on" notice from the migration is pending. */
@@ -50,7 +51,9 @@ interface AppStore {
   deviceToggles: Record<string, { screenOff?: boolean; asleep?: boolean; swipeScroll?: boolean }>;
   nicknames: Record<string, string>;
   selectedSerial: string | null;
-  currentMode: StudioMode;
+  currentMode: MirrorMode;
+  /** What the Devices page has open below its cards; kept in memory only (SPEC-44). */
+  openPanel: "mirror" | "flex" | "camera" | null;
   deviceDetailsCache: Record<string, DeviceDetails>;
   batteryMap: Record<string, BatteryInfo>;
   doctorOpen: boolean;
@@ -60,7 +63,9 @@ interface AppStore {
   setNicknames: (n: Record<string, string>) => void;
   setNickname: (serial: string, name: string) => void;
   setSelectedSerial: (serial: string | null) => void;
-  setCurrentMode: (mode: StudioMode) => void;
+  setCurrentMode: (mode: MirrorMode) => void;
+  /** Opening a panel also makes it the chosen mode. */
+  openModePanel: (panel: "mirror" | "flex" | "camera" | null) => void;
   setDeviceDetails: (serial: string, details: DeviceDetails) => void;
   setBatteryInfo: (serial: string, info: BatteryInfo) => void;
   openDoctor: (serial?: string | null) => void;
@@ -74,6 +79,7 @@ interface AppStore {
 
   setDevices: (d: DeviceInfo[]) => void;
   setSessions: (s: SessionInfo[]) => void;
+  setHelperWindows: (w: ActiveHelperWindows) => void;
   upsertSession: (s: SessionInfo, modeOverride?: MirrorMode) => void;
   removeSession: (id: string) => void;
   setSavedDevices: (d: SavedDevice[]) => void;
@@ -99,6 +105,7 @@ export const useAppStore = create<AppStore>((set) => ({
   devices: [],
   sessions: [],
   savedDevices: [],
+  helperWindows: { mirror: [], flex: [] },
   modeDefaults: defaultModeDefaults(),
   modeDefaultsNotice: false,
   sessionModes: {},
@@ -120,6 +127,7 @@ export const useAppStore = create<AppStore>((set) => ({
   nicknames: {},
   selectedSerial: null,
   currentMode: "flex",
+  openPanel: null,
   deviceDetailsCache: {},
   batteryMap: {},
   doctorOpen: false,
@@ -150,6 +158,8 @@ export const useAppStore = create<AppStore>((set) => ({
   setNicknames: (nicknames) => set({ nicknames }),
   setSelectedSerial: (selectedSerial) => set({ selectedSerial }),
   setCurrentMode: (currentMode) => set({ currentMode }),
+  openModePanel: (openPanel) =>
+    set(openPanel ? { openPanel, currentMode: openPanel } : { openPanel }),
   setDeviceDetails: (serial, details) =>
     set((st) => ({
       deviceDetailsCache: { ...st.deviceDetailsCache, [serial]: details },
@@ -179,6 +189,7 @@ export const useAppStore = create<AppStore>((set) => ({
       repairNeeded: repairAfterCompanionConnect(st.devices, devices, st.savedDevices, st.repairNeeded),
     })),
   setSessions: (sessions) => set({ sessions }),
+  setHelperWindows: (helperWindows) => set({ helperWindows }),
   upsertSession: (s, modeOverride) =>
     set((st) => {
       const known = st.sessions.some((x) => x.id === s.id);

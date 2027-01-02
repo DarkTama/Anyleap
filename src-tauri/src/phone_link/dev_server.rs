@@ -19,9 +19,12 @@
 //! It can also ask the phone for things, to try the phone's side by hand: lines written to the
 //! file `ask` in the printed folder are run, one task each, against the first connected phone
 //! (`list|<known>`, `thumb|<id>|<px>`, `orig|<id>`, `icon|<package or first>|<px>`,
-//! `send|<path>|<name>|<mime>|<batch>|<index>|<count>|<cut after n bytes, or 0>`). Only
+//! `send|<path>|<name>|<mime>|<batch>|<index>|<count>|<cut after n bytes, or 0>`,
+//! `cams`, `camend`, `cam|<facing>|<WxH>|<fps>|<torch 0 or 1>|<seconds>|<read delay ms>`,
+//! `screenend`, `screen|<max side>|<fps>|<seconds>|<read delay ms>`).
+//! `cam` and `screen` wait for the tap, save the video as `ask-out/<n>.h264` and counts its packets. Only
 //! counts, sizes and answer names are printed; what came back is saved under `ask-out/`.
-use super::server::ServerEvent;
+use super::server::{ServerEvent, VideoStream};
 use super::streams::PhoneStream;
 use super::PhoneLink;
 use crate::phone_hub::vault::{NotificationStorageConfig, VaultStore};
@@ -30,6 +33,7 @@ use anyleap_proto::money::types::{TransactionRetention, TxClassification};
 use anyleap_proto::transfer::{
     self, Cancel, FromPc, FromPhone, MediaItemWire, TransferAnswer, TransferState,
 };
+use anyleap_proto::video::{read_packet, CameraWant, Receipts, ScreenWant};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -428,6 +432,107 @@ async fn ask(
             }
             drop(permit);
         }
+        "cams" => match server.camera_list(&device).await {
+            // Ids, sizes and rates of a camera say nothing about the user.
+            Ok(cameras) => say(format!(
+                "cameras={} {}",
+                cameras.len(),
+                serde_json::to_string(&cameras).unwrap_or_default()
+            )),
+            Err(e) => say(format!("error={e:?}")),
+        },
+        "camend" => {
+            server.end_camera(&device).await;
+            say("sent".into());
+        }
+        "cam" => {
+            let (width, height) = arg(2).split_once('x').unwrap_or(("1280", "720"));
+            let want = CameraWant {
+                camera_id: None,
+                facing: arg(1).to_string(),
+                width: width.parse().unwrap_or(1280),
+                height: height.parse().unwrap_or(720),
+                fps: num(3) as u32,
+                bit_rate: None,
+                torch: num(4) == 1,
+            };
+            let camera = match server.open_camera(&device, want, false).await {
+                Ok(camera) => camera,
+                Err(e) => return say(format!("error={e:?} ms={}", started.elapsed().as_millis())),
+            };
+            say(format!("tapped ms={}", started.elapsed().as_millis()));
+            film(camera, num(5), num(6), &out.join(format!("{n}.h264")), say).await;
+        }
+        "screenend" => {
+            server.end_screen(&device).await;
+            say("sent".into());
+        }
+        "screen" => {
+            let want = ScreenWant {
+                max_side: num(1) as u32,
+                fps: num(2) as u32,
+                bit_rate: super::screen::WANT.bit_rate,
+            };
+            let screen = match server.open_screen(&device, want, false).await {
+                Ok(screen) => screen,
+                Err(e) => return say(format!("error={e:?} ms={}", started.elapsed().as_millis())),
+            };
+            say(format!("tapped ms={}", started.elapsed().as_millis()));
+            film(screen, num(3), num(4), &out.join(format!("{n}.h264")), say).await;
+        }
         other => say(format!("unknown command {}", other.len())),
     }
+}
+
+/// Reads the camera or the screen for `seconds`, `delay` milliseconds after each packet, and saves it.
+async fn film(
+    camera: VideoStream,
+    seconds: u64,
+    delay: u64,
+    path: &std::path::Path,
+    say: impl Fn(String),
+) {
+    use tokio::io::AsyncWriteExt;
+    let mut receipts = Receipts::new(camera.send);
+    let mut recv = camera.recv;
+    let mut file = tokio::fs::File::create(path).await.unwrap();
+    let (mut configs, mut keys, mut pictures, mut bytes) = (0u32, 0u32, 0u32, 0u64);
+    let (mut first, mut last, mut widest) = (None, 0u64, 0u64);
+    let started = Instant::now();
+    let limit = Duration::from_secs(seconds);
+    let end = loop {
+        let Some(left) = limit.checked_sub(started.elapsed()) else {
+            break "time";
+        };
+        // Not cancel-safe, but a timeout here ends the reading.
+        let packet = match tokio::time::timeout(left, read_packet(&mut recv)).await {
+            Err(_) => break "time",
+            Ok(Ok(None)) => break "clean",
+            Ok(Err(_)) => break "broken",
+            Ok(Ok(Some(packet))) => packet,
+        };
+        file.write_all(&packet.payload).await.unwrap();
+        bytes += packet.payload.len() as u64;
+        if packet.config {
+            configs += 1;
+        } else {
+            keys += u32::from(packet.key);
+            pictures += 1;
+            if first.is_some() {
+                widest = widest.max(packet.pts_us.saturating_sub(last));
+            }
+            first.get_or_insert(packet.pts_us);
+            last = packet.pts_us;
+            receipts.read(packet.pts_us).await;
+        }
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    };
+    file.flush().await.unwrap();
+    say(format!(
+        "end={end} configs={configs} keys={keys} pictures={pictures} bytes={bytes} span_ms={} widest_gap_ms={}",
+        last.saturating_sub(first.unwrap_or(last)) / 1000,
+        widest / 1000
+    ));
 }

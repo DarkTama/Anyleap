@@ -18,7 +18,9 @@ import {
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   captureVcamPhoto,
-  getVcamPreviewFrame,
+  vcamPreviewDrawn,
+  vcamPreviewUnwatch,
+  vcamPreviewWatch,
   getVcamStatus,
   listDeviceCameras,
   registerVcam,
@@ -31,7 +33,8 @@ import {
   stopVcam,
   updateVcamSettings,
 } from "@/lib/tauri";
-import { adbActionMessage } from "@/lib/deviceStatus";
+import { drawPreview } from "@/lib/previewFrame";
+import { adbActionMessage, isLinkOnly } from "@/lib/deviceStatus";
 import type { CameraDeviceOption, VcamStatus } from "@/lib/types";
 import { editMode } from "@/lib/modeActions";
 import { toCameraSettings, type CameraBitrate } from "@/lib/modeSettings";
@@ -42,6 +45,10 @@ interface CameraStudioPanelProps {
   serial: string | null;
   deviceName: string | null;
   autoStartSignal?: number;
+  /** The signal was acted on: the parent drops it, so that a panel mounted anew does not. */
+  onAutoStartHandled?: () => void;
+  /** Written with its activity entries, so the phone's page shows them. */
+  deviceId?: string;
 }
 
 const RESOLUTIONS = [
@@ -83,10 +90,18 @@ function formatResolutionLabel(size: string): string {
   return `${dims[0]}×${dims[1]}`;
 }
 
+function lensLabel(cam: CameraDeviceOption): string {
+  if (!cam.zoom) return `Camera ${cam.id} (${cam.facing.toUpperCase()}) — ${cam.resolution}`;
+  const side = cam.facing === "front" ? "Front" : cam.facing === "external" ? "External" : "Rear";
+  return `${side} ${Math.round(cam.zoom * 100) / 100}x — ${cam.resolution}`;
+}
+
 export function CameraStudioPanel({
   serial,
   deviceName,
   autoStartSignal = 0,
+  onAutoStartHandled,
+  deviceId,
 }: CameraStudioPanelProps) {
   const camera = useAppStore((s) => s.modeDefaults.camera);
   const sessions = useAppStore((s) => s.sessions);
@@ -96,7 +111,8 @@ export function CameraStudioPanel({
   const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
   const [loadingLenses, setLoadingLenses] = useState(false);
   const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
-  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [hasPicture, setHasPicture] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const [busy, setBusy] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [savedPhotoPath, setSavedPhotoPath] = useState<string | null>(null);
@@ -112,11 +128,35 @@ export function CameraStudioPanel({
     h: number;
   } | null>(null);
 
+  // There is one virtual camera, so a session of it is this panel's to stop also after the
+  // phone's serial changed (adb came back, or the link took over).
   const activeCameraSession = serial
-    ? sessions.find((s) => s.serial === serial && s.mode === "camera")
+    ? (sessions.find((s) => s.serial === serial && s.mode === "camera") ??
+      sessions.find((s) => s.mode === "camera" && s.id.startsWith("vcam-")))
     : undefined;
   const isStreaming = Boolean(activeCameraSession || (vcamStatus?.active && vcamStatus.state !== "test"));
   const isTesting = Boolean(vcamStatus?.active && vcamStatus.state === "test");
+  // Only the Companion reaches this phone: no adb, so no microphone either.
+  const overLink = useAppStore((s) => isLinkOnly(serial, s.devices));
+  const waiting = vcamStatus?.state === "waiting_for_phone";
+  // Asking again for a camera that the phone itself is using.
+  const cameraTaken = vcamStatus?.state === "phone_camera_busy";
+  // What a session without a running picture is doing. A scrcpy preview window (no virtual
+  // camera) has no such state: it runs as long as its session does.
+  const trouble = waiting
+    ? { badge: "WAITING", dot: "bg-status-warning" }
+    : cameraTaken
+      ? { badge: "PHONE BUSY", dot: "bg-status-warning" }
+      : vcamStatus?.state === "reconnecting"
+        ? { badge: "RECONNECTING", dot: "bg-status-warning" }
+        : vcamStatus?.state === "connecting"
+          ? { badge: "CONNECTING", dot: "bg-status-warning" }
+          : vcamStatus?.state === "error"
+            ? { badge: "ERROR", dot: "bg-status-danger" }
+            : null;
+  const running = isStreaming && !trouble;
+  // The phone's camera refused 60 frames a second and opened slower.
+  const loweredFps = running ? (vcamStatus?.loweredFps ?? null) : null;
 
   const refreshStatus = useCallback(() => {
     if (typeof getVcamStatus !== "function") return;
@@ -125,6 +165,8 @@ export function CameraStudioPanel({
       .catch(() => {});
   }, []);
 
+  // The Companion names lenses and rates that adb does not.
+  const listKey = `${overLink ? "link" : "adb"}:${serial}`;
   const fetchLenses = useCallback(
     (force = false) => {
       if (!serial || typeof listDeviceCameras !== "function") {
@@ -132,7 +174,7 @@ export function CameraStudioPanel({
         return;
       }
       if (!force) {
-        const cached = cameraListCache.get(serial);
+        const cached = cameraListCache.get(listKey);
         if (cached) {
           setCameras(cached);
           return;
@@ -143,14 +185,14 @@ export function CameraStudioPanel({
         .then((cams) => {
           const list = cams ?? [];
           if (list.length > 0) {
-            cameraListCache.set(serial, list);
+            cameraListCache.set(listKey, list);
           }
           setCameras(list);
         })
         .catch(() => setCameras([]))
         .finally(() => setLoadingLenses(false));
     },
-    [serial],
+    [serial, listKey],
   );
 
   useEffect(() => {
@@ -163,26 +205,37 @@ export function CameraStudioPanel({
     return () => window.clearInterval(id);
   }, [refreshStatus]);
 
+  const active = Boolean(vcamStatus?.active);
+  const previewing = active && vcamStatus?.state !== "test";
+
   useEffect(() => {
-    if (!vcamStatus?.active || vcamStatus.state === "test" || typeof getVcamPreviewFrame !== "function") {
-      if (!vcamStatus?.active) setPreviewSrc(null);
-      return;
-    }
+    if (!active) setHasPicture(false);
+  }, [active]);
+
+  useEffect(() => {
+    if (!previewing || typeof vcamPreviewWatch !== "function") return;
     let alive = true;
-    const tick = () => {
-      getVcamPreviewFrame()
-        .then((b64) => {
-          if (alive && b64) setPreviewSrc(`data:image/jpeg;base64,${b64}`);
-        })
-        .catch(() => {});
-    };
-    tick();
-    const id = window.setInterval(tick, 100);
+    let drawn = 0;
+    const watching = vcamPreviewWatch((message) => {
+      if (!alive) return;
+      const canvas = canvasRef.current;
+      if (canvas) {
+        try {
+          drawPreview(canvas, message);
+          setHasPicture(true);
+        } catch (e) {
+          console.warn("[camera] preview", e);
+        }
+      }
+      // Also for one that could not be drawn, or no other would come.
+      void vcamPreviewDrawn(++drawn).catch(() => {});
+    });
+    watching.catch(() => {});
     return () => {
       alive = false;
-      window.clearInterval(id);
+      void watching.then(vcamPreviewUnwatch).catch(() => {});
     };
-  }, [vcamStatus?.active, vcamStatus?.state]);
+  }, [previewing]);
 
   const pushLiveFraming = useCallback(
     (patch: Partial<typeof camera>) => {
@@ -210,17 +263,24 @@ export function CameraStudioPanel({
       const settings = toCameraSettings(camera);
       const session = await startCameraMirror(serial, settings);
       upsertSession(session);
+      // A refusal can end the session before its id is known here.
+      if (session.id.startsWith("vcam-")) {
+        const status = await getVcamStatus();
+        setVcamStatus(status);
+        if (!status.active && status.lastError) removeSession(session.id);
+      }
       refreshStatus();
       logActivity({
         kind: "camera",
         title: `Started Camera Studio on ${deviceName ?? serial}`,
+        deviceId,
       });
     } catch (e) {
       setError(adbActionMessage(e, serial));
     } finally {
       setBusy(false);
     }
-  }, [serial, busy, camera, upsertSession, refreshStatus, deviceName]);
+  }, [serial, busy, camera, upsertSession, removeSession, refreshStatus, deviceName, deviceId]);
 
   const handleStop = useCallback(async () => {
     if (busy) return;
@@ -233,7 +293,7 @@ export function CameraStudioPanel({
       } else if (typeof stopVcam === "function") {
         await stopVcam();
       }
-      setPreviewSrc(null);
+      setHasPicture(false);
       refreshStatus();
     } catch (e) {
       setError(String(e));
@@ -242,11 +302,16 @@ export function CameraStudioPanel({
     }
   }, [busy, activeCameraSession, removeSession, refreshStatus]);
 
+  // One start for each signal: a session that ends by itself (declined, stopped on the
+  // phone) must not ask the phone again.
+  const handledSignal = useRef(0);
   useEffect(() => {
-    if (autoStartSignal > 0 && serial && !isStreaming) {
-      void handleStart();
-    }
-  }, [autoStartSignal, serial, isStreaming, handleStart]);
+    if (autoStartSignal === 0) handledSignal.current = 0;
+    if (autoStartSignal === 0 || autoStartSignal === handledSignal.current || !serial) return;
+    handledSignal.current = autoStartSignal;
+    onAutoStartHandled?.();
+    if (!isStreaming) void handleStart();
+  }, [autoStartSignal, onAutoStartHandled, serial, isStreaming, handleStart]);
 
   const handleTogglePause = async () => {
     if (!isStreaming || typeof setVcamPaused !== "function") return;
@@ -262,7 +327,8 @@ export function CameraStudioPanel({
     const next = !camera.torch;
     editMode("camera", { torch: next });
     if (serial && isStreaming) {
-      void sendCameraShortcut(serial, next ? "torch_on" : "torch_off").catch((e) =>
+      const target = activeCameraSession?.serial ?? serial;
+      void sendCameraShortcut(target, next ? "torch_on" : "torch_off").catch((e) =>
         setError(String(e)),
       );
     }
@@ -300,6 +366,9 @@ export function CameraStudioPanel({
     cameras.find((c) => c.facing === camera.facing) ??
     null;
 
+  // Only a list that says "no" hides the switch: over `adb` nothing is said.
+  const hasTorch = selectedCamera?.torch !== false;
+
   const resolutionOptions = (() => {
     const rawSizes = selectedCamera?.sizes ?? [];
     const curated = rawSizes.filter((s) => CURATED_WEBCAM_SIZES.has(s));
@@ -321,6 +390,8 @@ export function CameraStudioPanel({
 
   const fpsOptions = (() => {
     const rawFps = (selectedCamera?.fps ?? []).filter((f) => f >= 15);
+    // 60 that only a high-speed session gives is offered for those sizes alone.
+    if (selectedCamera?.highSpeed?.includes(camera.size)) rawFps.push(60);
     if (rawFps.length === 0) return [30, 60];
     return Array.from(new Set(rawFps)).sort((a, b) => a - b);
   })();
@@ -345,10 +416,11 @@ export function CameraStudioPanel({
           ? le30[le30.length - 1]
           : fpsOptions[0];
     }
+    if (!hasTorch && camera.torch) patch.torch = false;
     if (Object.keys(patch).length > 0) {
       editMode("camera", patch);
     }
-  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps]);
+  }, [selectedCamera, resolutionOptions, fpsOptions, camera.size, camera.fps, camera.torch, hasTorch]);
 
   const lensValue =
     cameras.length > 0 && cameras.some((c) => c.id === camera.cameraId)
@@ -379,6 +451,7 @@ export function CameraStudioPanel({
         kind: "camera",
         title: "Captured Camera Studio photo",
         detail: savedPath,
+        deviceId,
       });
     } catch (e) {
       setError(String(e));
@@ -439,14 +512,38 @@ export function CameraStudioPanel({
             canDragPan ? "cursor-grab active:cursor-grabbing" : ""
           }`}
         >
-          {previewSrc ? (
-            <img
-              src={previewSrc}
-              alt="AnyLeap Camera live preview"
-              draggable={false}
-              className="h-full w-full object-contain"
-            />
-          ) : (
+          <canvas
+            ref={canvasRef}
+            role="img"
+            aria-label="AnyLeap Camera live preview"
+            className={`h-full w-full object-contain ${hasPicture && !waiting && !cameraTaken ? "" : "hidden"}`}
+          />
+          {waiting ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-gold-400" aria-hidden="true" />
+              <p role="status" className="text-xs font-medium text-text-strong">
+                Tap <strong>Start camera</strong> in the notification on {deviceName ?? "the phone"}
+              </p>
+              <p className="text-[11px] text-text-muted">The phone waits one minute for the tap.</p>
+              <button
+                type="button"
+                disabled={busy}
+                // The stage drags to pan; this button must not start a drag.
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => void handleStop()}
+                className="btn-tactile min-h-9 cursor-pointer rounded-lg border border-ink-700 bg-ink-900 px-4 text-xs font-medium text-text-strong hover:border-text-muted disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : cameraTaken ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-gold-400" aria-hidden="true" />
+              <p role="status" className="text-xs font-medium text-text-strong">
+                The phone is using its camera. The picture comes back by itself.
+              </p>
+            </div>
+          ) : hasPicture ? null : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center">
               <Camera className="h-8 w-8 text-ink-600" aria-hidden="true" />
               <p className="text-xs font-medium text-text-strong">
@@ -473,7 +570,11 @@ export function CameraStudioPanel({
                 role="status"
                 aria-live="polite"
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                  vcamStatus?.paused
+                  trouble
+                    ? trouble.badge === "ERROR"
+                      ? "border-status-danger/50 bg-ink-950/90 text-status-danger"
+                      : "border-status-warning/50 bg-ink-950/90 text-status-warning"
+                    : vcamStatus?.paused
                     ? "border-gold-400/50 bg-ink-950/90 text-gold-400"
                     : isStreaming
                       ? "border-status-success/50 bg-ink-950/90 text-status-success"
@@ -484,7 +585,9 @@ export function CameraStudioPanel({
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    vcamStatus?.paused
+                    trouble
+                      ? trouble.dot
+                      : vcamStatus?.paused
                       ? "bg-gold-400"
                       : isStreaming
                         ? "bg-status-success"
@@ -493,10 +596,12 @@ export function CameraStudioPanel({
                           : "bg-ink-600"
                   }`}
                 />
-                {vcamStatus?.paused
+                {trouble
+                  ? trouble.badge
+                  : vcamStatus?.paused
                   ? "PAUSED"
                   : isStreaming
-                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${camera.fps}`
+                    ? `LIVE · ${camera.size.split("x")[1] ?? "720"}p${loweredFps ?? camera.fps}`
                     : isTesting
                       ? "TEST CARD"
                       : "STANDBY"}
@@ -522,6 +627,15 @@ export function CameraStudioPanel({
             )}
           </div>
         </div>
+
+        {loweredFps !== null && (
+          <div
+            role="status"
+            className="rounded-lg border border-status-warning/50 bg-ink-900 px-3 py-2 text-xs text-status-warning"
+          >
+            The phone could not record at 60 frames a second, so the picture runs at {loweredFps}.
+          </div>
+        )}
 
         {displayError && (
           <div
@@ -579,7 +693,7 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming || capturing}
+            disabled={!running || capturing}
             onClick={() => void handleCapture()}
             className="btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-950 px-3 text-xs font-medium text-text transition-colors duration-150 hover:text-text-strong disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -589,7 +703,8 @@ export function CameraStudioPanel({
 
           <button
             type="button"
-            disabled={!isStreaming}
+            // Resume stays reachable while the picture is away.
+            disabled={!running && !(isStreaming && vcamStatus?.paused)}
             aria-pressed={!!vcamStatus?.paused}
             onClick={() => void handleTogglePause()}
             className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -602,6 +717,7 @@ export function CameraStudioPanel({
             <span>{vcamStatus?.paused ? "Resume" : "Pause"}</span>
           </button>
 
+          {hasTorch && (
           <button
             type="button"
             aria-pressed={camera.torch}
@@ -615,24 +731,27 @@ export function CameraStudioPanel({
             <Zap className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Torch</span>
           </button>
+          )}
 
-          <button
-            type="button"
-            aria-pressed={camera.playAudio}
-            onClick={() => applyStreamSetting({ playAudio: !camera.playAudio })}
-            className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
-              camera.playAudio
-                ? "border-gold-400 bg-gold-400/15 text-gold-400"
-                : "border-ink-700 bg-ink-950 text-text hover:text-text-strong"
-            }`}
-          >
-            {camera.playAudio ? (
-              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Mic</span>
-          </button>
+          {!overLink && (
+            <button
+              type="button"
+              aria-pressed={camera.playAudio}
+              onClick={() => applyStreamSetting({ playAudio: !camera.playAudio })}
+              className={`btn-tactile inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ${
+                camera.playAudio
+                  ? "border-gold-400 bg-gold-400/15 text-gold-400"
+                  : "border-ink-700 bg-ink-950 text-text hover:text-text-strong"
+              }`}
+            >
+              {camera.playAudio ? (
+                <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>Mic</span>
+            </button>
+          )}
         </div>
 
         {/* Virtual Camera Readiness & Verification Strip */}
@@ -641,7 +760,9 @@ export function CameraStudioPanel({
             <span className="text-text-muted">Checking virtual camera status...</span>
           ) : !vcamStatus.supported ? (
             <span className="text-text-muted">
-              Windows 10 mode: uses preview window + external virtual-camera app.
+              {overLink
+                ? "The camera of a phone without Wireless Debugging needs Windows 11."
+                : "Windows 10 mode: uses preview window + external virtual-camera app."}
             </span>
           ) : vcamStatus.registered ? (
             <>
@@ -723,7 +844,7 @@ export function CameraStudioPanel({
             {cameras.length > 0 ? (
               cameras.map((cam) => (
                 <option key={cam.id} value={`id:${cam.id}`} className={optionClass}>
-                  Camera {cam.id} ({cam.facing.toUpperCase()}) — {cam.resolution}
+                  {lensLabel(cam)}
                 </option>
               ))
             ) : (

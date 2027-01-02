@@ -4,14 +4,16 @@
 //! Three locks, never nested and never held across an `.await`: [`Engine`]'s own, the
 //! settings store (inside [`Host::prefs`]) and `state.kvm` (inside the other `Host` calls).
 
+use super::desk::{convert, rects, to_pixels, Placed, Unit};
 use super::discovery::DiscoveredNode;
 use super::input_logic::{
     compute_seams, monitors_changed, or_full_hd, primary_seam_side, union_rect, Edge,
 };
 use super::layouts::{choose, remember};
+use super::monitors::layout_changed;
 use super::monitors::MonitorDisplay;
 use super::prefs::{KvmPrefs, KvmSettings, Store};
-use super::protocol::{ComputerNode, Point, TopologyConfig, TopologyLink};
+use super::protocol::{ComputerNode, TopologyConfig, TopologyLink};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -251,13 +253,21 @@ fn linked_topology(
     local: &Local,
     mut peer: ComputerNode,
     layout_monitors: &[MonitorDisplay],
-    origin: Point,
+    placed: Placed,
     side: Edge,
     settings: &KvmSettings,
 ) -> TopologyConfig {
     let mut bounds = union_rect(layout_monitors);
-    bounds.x += origin.x;
-    bounds.y += origin.y;
+    let origin = placed.origin;
+    // `bounds` is in pixels whatever the origin is measured in.
+    let pixels = match placed.unit {
+        Unit::Px => Some(origin),
+        Unit::Desk => to_pixels(&local.monitors, layout_monitors, origin, side),
+    };
+    if let Some(pixels) = pixels {
+        bounds.x += pixels.x;
+        bounds.y += pixels.y;
+    }
     peer.bounds = bounds;
     let link = TopologyLink {
         from_id: local.id.clone(),
@@ -273,6 +283,7 @@ fn linked_topology(
         computers: vec![this_pc(local), peer],
         links: vec![link],
         remote_origin: Some(origin),
+        origin_unit: placed.unit,
     }
 }
 
@@ -358,7 +369,7 @@ pub async fn link<H: Host>(
         &local,
         node,
         &layout_monitors,
-        chosen.origin,
+        chosen.placed(),
         chosen.side,
         &prefs.settings,
     );
@@ -388,7 +399,7 @@ pub async fn link<H: Host>(
     Ok(true)
 }
 
-/// A changed monitor layout of this PC under a live link: the saved layout for the new
+/// A changed monitor layout of either PC under a live link: the saved layout for the new
 /// one, or the preset on the side in use.
 fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     let Some((peer_id, peer_monitors)) = host.main_link() else {
@@ -404,11 +415,15 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     let Ok(local) = host.local() else {
         return;
     };
-    if before.monitors.is_empty() || !monitors_changed(&before.monitors, &local.monitors) {
+    let here = !before.monitors.is_empty() && monitors_changed(&before.monitors, &local.monitors);
+    // Geometry only, and an empty report says nothing: Windows renumbers display names.
+    let mut peer = peer.clone();
+    let there = layout_changed(&mut peer.monitors, peer_monitors.clone());
+    if !here && !there {
         return;
     }
     let layout_monitors = if peer_monitors.is_empty() {
-        node_monitors(peer)
+        node_monitors(&peer)
     } else {
         peer_monitors
     };
@@ -426,9 +441,9 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     );
     let next = linked_topology(
         &local,
-        peer.clone(),
+        peer,
         &layout_monitors,
-        chosen.origin,
+        chosen.placed(),
         chosen.side,
         &prefs.settings,
     );
@@ -437,7 +452,8 @@ fn relayout<H: Host>(engine: &Engine, host: &H, prefs: &KvmPrefs) {
     }
     engine.rules().layout_notice = (!chosen.saved).then(|| {
         format!(
-            "Display layout changed on Main PC — reset to {} preset.",
+            "Display layout changed on {} PC — reset to {} preset.",
+            if here { "Main" } else { "Linked" },
             chosen.side.as_str().to_uppercase()
         )
     });
@@ -585,12 +601,20 @@ pub fn set_layout<H: Host>(
         let fallback = from_edge
             .or(prefs.map(|p| p.placement))
             .unwrap_or(Edge::Right);
-        let seams = compute_seams(&node_monitors(local), &node_monitors(peer), origin);
+        let from = Placed {
+            origin,
+            unit: topology.origin_unit,
+        };
+        let (main, linked) = (node_monitors(local), node_monitors(peer));
+        let placed = convert(&main, &linked, from, fallback);
+        let seams = rects(&main, &linked, placed.unit)
+            .map(|(main, linked)| compute_seams(&main, &linked, placed.origin))
+            .unwrap_or_default();
         let side = primary_seam_side(&seams, fallback);
         placement = Some(side);
         if let Some((id, monitors)) = host.main_link() {
             if user_choice && id == peer.id {
-                remembered = Some((id, host.local()?.monitors, monitors, origin, side));
+                remembered = Some((id, host.local()?.monitors, monitors, from, side));
             }
         }
     }
@@ -685,6 +709,7 @@ pub fn snapshot<H: Host>(engine: &Engine, host: &H) -> Snapshot {
     let alone = !topology.computers.iter().any(|c| !c.is_local);
     if alone {
         topology.remote_origin = None;
+        topology.origin_unit = Default::default();
     }
     let prefs = loaded_prefs(host);
     let rules = engine.rules();
@@ -702,6 +727,7 @@ pub fn snapshot<H: Host>(engine: &Engine, host: &H) -> Snapshot {
 mod tests {
     use super::*;
     use crate::kvm::prefs::{AutoLinkPref, RawPrefs};
+    use crate::kvm::protocol::Point;
     use crate::test_dir::TempDir;
     use std::sync::Arc;
     use tokio::sync::Notify;
@@ -717,6 +743,7 @@ mod tests {
             width,
             height: 1080,
             is_primary: x == 0,
+            mm: None,
         }
     }
 
@@ -1172,6 +1199,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pc_linked_elsewhere_is_tried_again_and_not_blocked() {
+        let (engine, host) = setup();
+        host.w().fail = Some(crate::kvm::client::PEER_BUSY.into());
+        tick(&engine, &host).await;
+        host.after(5);
+        tick(&engine, &host).await;
+        assert_eq!(host.dialled().len(), 2);
+        assert!(snapshot(&engine, &host).auto_link_blocked.is_empty());
+    }
+
+    #[tokio::test]
     async fn unlink_here_holds_until_link_is_pressed() {
         let (engine, host) = setup();
         tick(&engine, &host).await;
@@ -1510,6 +1548,53 @@ mod tests {
         assert_eq!(snapshot(&engine, &host).layout_notice, None);
     }
 
+    /// What the Linked PC reports while the link is up.
+    fn linked_pc_reports(host: &Fake, monitors: Vec<MonitorDisplay>) {
+        host.w().main.as_mut().unwrap().1 = monitors;
+    }
+
+    #[tokio::test]
+    async fn a_changed_monitor_on_the_linked_pc_brings_its_saved_layout() {
+        let (engine, host) = (Engine::default(), Fake::new());
+        linked_and_dragged(&engine, &host).await;
+
+        linked_pc_reports(&host, vec![mon(0, 1920), mon(1920, 1920)]);
+        tick(&engine, &host).await;
+        assert_eq!(host.origin(), Some(Point { x: 0, y: 1080 }));
+        assert_eq!(host.topology().links[0].from_edge, "bottom");
+        assert_eq!(host.topology().computers[1].monitors.len(), 2);
+        assert_eq!(host.topology().computers[1].bounds.width, 3840);
+        assert_eq!(
+            snapshot(&engine, &host).layout_notice.as_deref(),
+            Some("Display layout changed on Linked PC — reset to BOTTOM preset.")
+        );
+        let applied = host.w().applied;
+        tick(&engine, &host).await;
+        assert_eq!(host.w().applied, applied, "nothing changed since");
+
+        // Back to the arrangement the dragged layout was saved for.
+        linked_pc_reports(&host, vec![mon(0, 1920)]);
+        tick(&engine, &host).await;
+        assert_eq!(host.origin(), Some(CHOSEN));
+        assert_eq!(snapshot(&engine, &host).layout_notice, None);
+    }
+
+    #[tokio::test]
+    async fn the_same_monitors_again_or_none_at_all_move_nothing() {
+        let (engine, host) = (Engine::default(), Fake::new());
+        linked_and_dragged(&engine, &host).await;
+        let applied = host.w().applied;
+        let mut renamed = mon(0, 1920);
+        renamed.id = "renumbered".into();
+        renamed.device_name = "renumbered".into();
+        for reported in [vec![mon(0, 1920)], vec![renamed], Vec::new()] {
+            linked_pc_reports(&host, reported);
+            tick(&engine, &host).await;
+        }
+        assert_eq!(host.w().applied, applied);
+        assert_eq!(snapshot(&engine, &host).layout_notice, None);
+    }
+
     #[tokio::test]
     async fn nothing_is_dialled_while_a_link_by_hand_is_under_way() {
         let (engine, host) = setup();
@@ -1542,6 +1627,7 @@ mod tests {
     async fn the_snapshot_starts_with_this_pc_and_has_no_origin_without_a_peer() {
         let (engine, host) = (Engine::default(), Fake::new());
         host.w().topology.remote_origin = Some(CHOSEN);
+        host.w().topology.origin_unit = Unit::Desk;
         host.w().topology.links = vec![TopologyLink {
             from_id: "aaa".into(),
             from_edge: "right".into(),
@@ -1557,7 +1643,175 @@ mod tests {
         assert!(shown.topology.computers[0].is_local);
         assert_eq!(shown.topology.computers[0].bounds.width, 1920);
         assert_eq!(shown.topology.remote_origin, None);
+        assert_eq!(shown.topology.origin_unit, Unit::Px);
         assert!(shown.topology.links.is_empty());
         assert!(shown.prefs.is_some());
+    }
+
+    // --- SPEC-40: the unit beside the origin, the whole way ---
+
+    use crate::kvm::commands::prepare_topology_update;
+    use crate::kvm::desk::Unit;
+    use crate::kvm::dragdrop::compute_main_seam_strips;
+    use crate::kvm::input_logic::{compute_linked_seams, crossing};
+
+    /// The entry 1.4.0 kept in the window: the laptop left of the monitor, lower.
+    const OLD: &str = r#"{"bbb":[
+        {"main":"0,0,1920x1080","peer":"0,0,1920x1200","x":-1920,"y":540,"side":"left"}]}"#;
+
+    fn screen(height: i32, mm: Option<[i32; 2]>) -> Vec<MonitorDisplay> {
+        vec![MonitorDisplay {
+            height,
+            mm,
+            ..mon(0, 1920)
+        }]
+    }
+
+    fn upgraded(main_mm: Option<[i32; 2]>, peer_mm: Option<[i32; 2]>) -> (Engine, Fake) {
+        let (engine, host) = (Engine::default(), Fake::without_prefs());
+        let raw = RawPrefs {
+            layouts: Some(OLD.into()),
+            ..RawPrefs::default()
+        };
+        host.store.lock().unwrap().import(raw).unwrap();
+        host.w().monitors = screen(1080, main_mm);
+        host.w().peer_monitors = screen(1200, peer_mm);
+        (engine, host)
+    }
+
+    fn screens(host: &Fake) -> (Vec<MonitorDisplay>, Vec<MonitorDisplay>) {
+        let w = host.w();
+        (w.monitors.clone(), w.peer_monitors.clone())
+    }
+
+    /// What the app does with a topology before it crosses with it.
+    fn applied(host: &Fake) -> TopologyConfig {
+        let (main, peer) = screens(host);
+        prepare_topology_update(
+            &Default::default(),
+            host.topology(),
+            &main,
+            Some(("bbb", &peer)),
+        )
+        .unwrap()
+        .0
+    }
+
+    const MONITOR_MM: Option<[i32; 2]> = Some([530, 290]);
+    const LAPTOP_MM: Option<[i32; 2]> = Some([302, 188]);
+
+    #[tokio::test]
+    async fn an_origin_of_1_4_0_is_desk_all_the_way_when_both_pcs_report_sizes() {
+        let (engine, host) = upgraded(MONITOR_MM, LAPTOP_MM);
+        link(&engine, &host, by_hand("bbb"), How::ByHand)
+            .await
+            .unwrap();
+        let (main, peer) = screens(&host);
+
+        let topology = applied(&host);
+        let desk = Some(Point { x: -3020, y: 1752 });
+        assert_eq!(
+            (topology.remote_origin, topology.origin_unit),
+            (desk, Unit::Desk)
+        );
+        // `bounds` stays pixels.
+        let bounds = &topology.computers[1].bounds;
+        assert!(
+            bounds.x == -1920 && (bounds.y - 540).abs() <= 200,
+            "{bounds:?}"
+        );
+
+        let cross = crossing(&topology, &main, &peer, Some("aaa"));
+        assert_eq!(cross.origin.map(|p| p.unit), Some(Unit::Desk));
+        // The same height on the desk: 750 of 1080 is 270 of 1200.
+        let seam = &cross.seams[0];
+        assert_eq!(seam.open, Some([0, 1080]));
+        assert!(cross.linked[0].main_start.is_some());
+        let strips = compute_main_seam_strips(&main, &cross.seams);
+        assert_eq!((strips[0].y, strips[0].height), (0, 1080));
+
+        let saved = &host.saved().layouts["bbb"];
+        assert_eq!(saved.len(), 2, "the pixel entry stays");
+        assert_eq!(
+            (saved[0].x, saved[0].y, saved[0].unit),
+            (-3020, 1752, Unit::Desk)
+        );
+        assert_eq!(saved[0].peer, "0,0,1920x1200@302x188");
+
+        // The window sends it back, with its unit or, until Task 4, a pixel one without.
+        set_layout(&engine, &host, topology.clone(), true).unwrap();
+        assert_eq!(applied(&host).remote_origin, desk);
+        let mut window = topology;
+        (window.remote_origin, window.origin_unit) = (Some(Point { x: -1920, y: 0 }), Unit::Px);
+        set_layout(&engine, &host, window, true).unwrap();
+        let saved = &host.saved().layouts["bbb"][0];
+        assert_eq!(saved.unit, Unit::Desk);
+        assert_eq!(
+            applied(&host).remote_origin,
+            Some(Point {
+                x: saved.x,
+                y: saved.y
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn with_one_size_missing_everything_is_the_pixels_of_1_4_0() {
+        for (main_mm, peer_mm) in [(MONITOR_MM, None), (None, LAPTOP_MM)] {
+            let (engine, host) = upgraded(main_mm, peer_mm);
+            link(&engine, &host, by_hand("bbb"), How::ByHand)
+                .await
+                .unwrap();
+            let (main, peer) = screens(&host);
+            let old = Point { x: -1920, y: 540 };
+
+            let topology = applied(&host);
+            assert_eq!(
+                (topology.remote_origin, topology.origin_unit),
+                (Some(old), Unit::Px)
+            );
+            let cross = crossing(&topology, &main, &peer, Some("aaa"));
+            assert_eq!(cross.seams, compute_seams(&main, &peer, old));
+            assert_eq!(
+                cross.linked,
+                compute_linked_seams(&main, &peer, old, Unit::Px)
+            );
+            assert_eq!(cross.linked[0].main_start, None);
+            let strips = compute_main_seam_strips(&main, &cross.seams);
+            assert_eq!((strips[0].y, strips[0].height), (540, 540));
+            let saved = &host.saved().layouts["bbb"];
+            assert_eq!(saved.len(), 1);
+            assert_eq!(
+                (saved[0].x, saved[0].y, saved[0].unit),
+                (-1920, 540, Unit::Px)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_size_that_appears_and_disappears_during_a_link_changes_the_unit() {
+        let (engine, host) = upgraded(MONITOR_MM, None);
+        link(&engine, &host, by_hand("bbb"), How::ByHand)
+            .await
+            .unwrap();
+        let shown = |host: &Fake| {
+            let t = host.topology();
+            (t.remote_origin.map(|p| (p.x, p.y)), t.origin_unit)
+        };
+        assert_eq!(shown(&host), (Some((-1920, 540)), Unit::Px));
+        let size = |host: &Fake, mm| {
+            let peer = screen(1200, mm);
+            host.w().peer_monitors = peer.clone();
+            host.w().main = Some(("bbb".into(), peer));
+        };
+
+        size(&host, LAPTOP_MM);
+        tick(&engine, &host).await;
+        assert_eq!(shown(&host), (Some((-3020, 1752)), Unit::Desk));
+        assert_eq!(snapshot(&engine, &host).layout_notice, None);
+
+        size(&host, None);
+        tick(&engine, &host).await;
+        assert_eq!(shown(&host), (Some((-1920, 540)), Unit::Px));
     }
 }

@@ -1,7 +1,7 @@
 use super::debug_log::{self, DebugEvent, HookKind, KeyDecision, KeySnapshot};
 use super::input_logic::{
-    compute_seams, detect_controller_edge, detect_controller_edge_seams, map_controller_return_pos,
-    map_leap_relative_y, resolve_remote_origin, union_rect, Edge, PressedInputTracker, Seam,
+    crossing, detect_controller_edge, detect_controller_edge_seams, map_controller_return_pos,
+    map_leap_relative_y, union_rect, Edge, PressedInputTracker, Seam,
 };
 use super::monitors::{get_local_monitors, MonitorDisplay};
 use super::protocol::{KvmPacket, Point, ScreenRect, TopologyConfig};
@@ -326,6 +326,9 @@ static PEER_SILENT: AtomicBool = AtomicBool::new(false);
 
 static TRAP_STATE_WORD: AtomicU64 = AtomicU64::new(TrapState::new().encode());
 static PENDING_RETURN_POS: AtomicU64 = AtomicU64::new(0);
+/// Armed by a return placement, see `take_stale_return_move`. 0 when unused.
+#[cfg(windows)]
+static STALE_RETURN_MOVE: AtomicU64 = AtomicU64::new(0);
 static RETURN_MAIN_EDGE: AtomicU8 = AtomicU8::new(Edge::Left as u8);
 static POST_RETURN_HYSTERESIS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_RETURN_MS: AtomicU64 = AtomicU64::new(0);
@@ -420,6 +423,9 @@ static LINK_OFFSET_X: AtomicI32 = AtomicI32::new(0);
 static LINK_OFFSET_Y: AtomicI32 = AtomicI32::new(0);
 
 static MOUSE_BUTTONS_DOWN: AtomicU8 = AtomicU8::new(0);
+/// The presses among them that the hook kept from Windows.
+static SWALLOWED_BUTTONS: AtomicU8 = AtomicU8::new(0);
+static RETURNED_AT_MS: AtomicU64 = AtomicU64::new(0);
 // --- SPEC-25a ---
 static DRAG_MODE_ENGAGE: AtomicBool = AtomicBool::new(false);
 static DRAG_MODE_BUTTON: AtomicU8 = AtomicU8::new(1);
@@ -599,6 +605,74 @@ pub fn is_hook_active() -> bool {
     HOOK_ACTIVE.load(Ordering::Acquire)
 }
 
+/// One physical button event the hook saw. Returns the new `(down, swallowed)` masks;
+/// `swallowed` marks presses the hook kept from Windows.
+fn track_button(down: u8, swallowed: u8, bit: u8, is_down: bool, hook_keeps_it: bool) -> (u8, u8) {
+    match (is_down, hook_keeps_it) {
+        (true, true) => (down | bit, swallowed | bit),
+        (true, false) => (down | bit, swallowed & !bit),
+        (false, _) => (down & !bit, swallowed & !bit),
+    }
+}
+
+/// How long after a return Windows' "up" is not believed for a swallowed press.
+const SWALLOWED_HOLD_MS: u64 = 2_000;
+
+/// The watchdog's answer for the held-button mask, given that Windows may report
+/// every button as up. Windows never saw a swallowed press, so it cannot tell
+/// whether that one is still held; a release the hook sees ends it at once. The
+/// limits keep a release that got lost from blocking leaps for good.
+fn reconcile_buttons(down: u8, swallowed: u8, os_down: bool, wait: ReturnWait) -> u8 {
+    let limit_ms = if wait.drag_waiting {
+        super::dragdrop::TARGET_DRAG_MAX_DURATION_MS
+    } else {
+        SWALLOWED_HOLD_MS
+    };
+    if os_down {
+        down
+    } else if wait.since_return_ms < limit_ms {
+        down & swallowed
+    } else {
+        0
+    }
+}
+
+/// What may still need a swallowed press.
+#[derive(Debug, Clone, Copy)]
+struct ReturnWait {
+    since_return_ms: u64,
+    drag_waiting: bool,
+}
+
+fn clear_buttons_down() {
+    MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+    SWALLOWED_BUTTONS.store(0, Ordering::Relaxed);
+}
+
+/// The watchdog's part: forgets buttons whose release never reached the hook.
+#[cfg(windows)]
+unsafe fn reconcile_held_buttons() {
+    let down = MOUSE_BUTTONS_DOWN.load(Ordering::Acquire);
+    if down == 0 {
+        return;
+    }
+    let keep = reconcile_buttons(
+        down,
+        SWALLOWED_BUTTONS.load(Ordering::Acquire),
+        any_async_mouse_button_down(),
+        ReturnWait {
+            since_return_ms: now_millis().saturating_sub(RETURNED_AT_MS.load(Ordering::Acquire)),
+            drag_waiting: super::commands::incoming_drag_waiting(),
+        },
+    );
+    if keep != down {
+        // Not a `store`: a press the hook adds meanwhile stays.
+        MOUSE_BUTTONS_DOWN.fetch_and(keep | !down, Ordering::Relaxed);
+        SWALLOWED_BUTTONS.fetch_and(keep | !down, Ordering::Relaxed);
+        debug_log::note(|| "MOUSE_BUTTONS_RECONCILED cleared=1".to_string());
+    }
+}
+
 pub fn is_physical_button_down(button: u8) -> bool {
     let bit = match button {
         1 => 1u8,
@@ -640,6 +714,44 @@ fn trapped_mouse_delta(
     } else {
         Some((dx, dy))
     }
+}
+
+#[cfg(any(windows, test))]
+fn arm_stale_return_move(placed_tick: u32) -> u64 {
+    (1 << 32) | u64::from(placed_tick)
+}
+
+/// Windows works out a move's point from where the cursor is at that moment,
+/// and waits for the hook before the next one. So one move made at the trap
+/// centre can reach the hook after the return placed the cursor, and letting it
+/// pass would drag the cursor back there. Returns where the cursor belongs for
+/// that move: its movement, applied from the return point.
+///
+/// It is that move only if it is the first one after the placement, is not
+/// stamped later than the placement, and lands nearer the centre than the
+/// cursor. A move that leaves the cursor where it is does not count.
+#[cfg(any(windows, test))]
+fn take_stale_return_move(
+    latch: &AtomicU64,
+    event_tick: u32,
+    pt: (i32, i32),
+    center: (i32, i32),
+    cursor: (i32, i32),
+) -> Option<(i32, i32)> {
+    if pt == cursor {
+        return None;
+    }
+    let armed = latch.swap(0, Ordering::AcqRel);
+    if armed == 0 || ((armed as u32).wrapping_sub(event_tick) as i32) < 0 {
+        return None;
+    }
+    let distance = |from: (i32, i32)| {
+        let dx = i64::from(pt.0) - i64::from(from.0);
+        let dy = i64::from(pt.1) - i64::from(from.1);
+        dx * dx + dy * dy
+    };
+    (distance(center) < distance(cursor))
+        .then(|| (cursor.0 + pt.0 - center.0, cursor.1 + pt.1 - center.1))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,6 +866,7 @@ fn compute_return_position(
         width: TRAP_MON_W.load(Ordering::Relaxed),
         height: TRAP_MON_H.load(Ordering::Relaxed),
         is_primary: true,
+        mm: None,
     };
     let peer_union = ScreenRect {
         x: 0,
@@ -857,6 +970,8 @@ impl HookController {
     ) {
         let (main_leap_edge, (rx, ry)) =
             compute_return_position(edge, relative_y, target_monitor, along_px);
+        // Before the phase changes: the watchdog reconciles in every other phase.
+        RETURNED_AT_MS.store(now_millis(), Ordering::Release);
         PENDING_RETURN_POS.store(pack_pos(rx, ry), Ordering::Release);
         RETURN_MAIN_EDGE.store(main_leap_edge as u8, Ordering::Release);
 
@@ -921,7 +1036,7 @@ impl HookController {
         apply_trap_event(TrapEvent::ForceRelease);
         reset_dwell_and_drag_state();
         clear_post_return_hysteresis();
-        MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+        clear_buttons_down();
         KEY_CTRL_DOWN.store(false, Ordering::Relaxed);
         KEY_ALT_DOWN.store(false, Ordering::Relaxed);
         if let Ok(mut tracker) = controller_tracker().try_lock() {
@@ -976,12 +1091,11 @@ impl HookController {
             let Ok(layout) = controller_layout().lock() else {
                 return false;
             };
-            if let Some(origin) = layout.remote_origin {
+            if layout.remote_origin.is_some() {
                 detect_controller_edge_seams(
                     pt,
                     &layout.main_monitors,
                     &layout.linked_monitors,
-                    origin,
                     &layout.seams,
                     tol,
                 )
@@ -1120,6 +1234,7 @@ impl HookController {
                         width: c.bounds.width,
                         height: c.bounds.height,
                         is_primary: true,
+                        mm: None,
                     }]
                 } else {
                     Vec::new()
@@ -1140,16 +1255,11 @@ impl HookController {
                 })
         };
 
-        let remote_origin = if !linked_monitors.is_empty() {
-            resolve_remote_origin(&topology, &monitors, &linked_monitors, local_id)
+        let (remote_origin, seams) = if linked_monitors.is_empty() {
+            (topology.remote_origin, Vec::new())
         } else {
-            topology.remote_origin
-        };
-        let seams = match remote_origin {
-            Some(origin) if !linked_monitors.is_empty() => {
-                compute_seams(&monitors, &linked_monitors, origin)
-            }
-            _ => Vec::new(),
+            let c = crossing(&topology, &monitors, &linked_monitors, local_id);
+            (c.origin.map(|p| p.origin), c.seams)
         };
 
         if let Ok(mut layout) = controller_layout().lock() {
@@ -1334,14 +1444,7 @@ impl HookController {
                             run_capture_watchdog(our_pid);
                         } else if HAS_ACTIVE_LINK.load(Ordering::Acquire) {
                             refresh_cached_overlay_suppression(our_pid);
-                            if MOUSE_BUTTONS_DOWN.load(Ordering::Acquire) != 0
-                                && !any_async_mouse_button_down()
-                            {
-                                MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
-                                debug_log::note(|| {
-                                    "MOUSE_BUTTONS_RECONCILED cleared=1".to_string()
-                                });
-                            }
+                            reconcile_held_buttons();
                             check_timer_elevated_leap_block(our_pid);
                         }
                         continue;
@@ -1420,7 +1523,7 @@ fn reset_trapped_runtime_state() {
 #[cfg(windows)]
 fn disarm_trapped_in_callback() {
     reset_trapped_runtime_state();
-    MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+    clear_buttons_down();
 }
 
 #[cfg(windows)]
@@ -1530,36 +1633,34 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
     }
 
     if is_physical {
-        match msg {
-            WM_LBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(1, Ordering::Relaxed);
-            }
-            WM_LBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!1, Ordering::Relaxed);
-            }
-            WM_RBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(2, Ordering::Relaxed);
-            }
-            WM_RBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!2, Ordering::Relaxed);
-            }
-            WM_MBUTTONDOWN => {
-                MOUSE_BUTTONS_DOWN.fetch_or(4, Ordering::Relaxed);
-            }
-            WM_MBUTTONUP => {
-                MOUSE_BUTTONS_DOWN.fetch_and(!4, Ordering::Relaxed);
-            }
-            WM_XBUTTONDOWN => {
-                let xbtn = ((hook_struct.mouseData >> 16) & 0xFFFF) as u16;
-                let bit = if xbtn == 2 { 16 } else { 8 };
-                MOUSE_BUTTONS_DOWN.fetch_or(bit, Ordering::Relaxed);
-            }
-            WM_XBUTTONUP => {
-                let xbtn = ((hook_struct.mouseData >> 16) & 0xFFFF) as u16;
-                let bit = if xbtn == 2 { 16 } else { 8 };
-                MOUSE_BUTTONS_DOWN.fetch_and(!bit, Ordering::Relaxed);
-            }
-            _ => {}
+        let xbit = if (hook_struct.mouseData >> 16) & 0xFFFF == 2 {
+            16
+        } else {
+            8
+        };
+        let event = match msg {
+            WM_LBUTTONDOWN => Some((1, true)),
+            WM_LBUTTONUP => Some((1, false)),
+            WM_RBUTTONDOWN => Some((2, true)),
+            WM_RBUTTONUP => Some((2, false)),
+            WM_MBUTTONDOWN => Some((4, true)),
+            WM_MBUTTONUP => Some((4, false)),
+            WM_XBUTTONDOWN => Some((xbit, true)),
+            WM_XBUTTONUP => Some((xbit, false)),
+            _ => None,
+        };
+        if let Some((bit, is_down)) = event {
+            // The trapped branch below returns 1 for every button.
+            let kept = trap_state.phase != TrapPhase::Returning && is_trapped_now;
+            let (down, swallowed) = track_button(
+                MOUSE_BUTTONS_DOWN.load(Ordering::Relaxed),
+                SWALLOWED_BUTTONS.load(Ordering::Relaxed),
+                bit,
+                is_down,
+                kept,
+            );
+            SWALLOWED_BUTTONS.store(swallowed, Ordering::Relaxed);
+            MOUSE_BUTTONS_DOWN.store(down, Ordering::Relaxed);
         }
     }
 
@@ -1644,6 +1745,13 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
         return Some(LRESULT(1));
     }
 
+    if msg == WM_MOUSEMOVE
+        && is_physical
+        && correct_stale_return_move((pt.x, pt.y), hook_struct.time)
+    {
+        return Some(LRESULT(1));
+    }
+
     if msg != WM_MOUSEMOVE || !HAS_ACTIVE_LINK.load(Ordering::Acquire) {
         // --- SPEC-25a ---
         if is_physical {
@@ -1702,12 +1810,11 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
         let Ok(layout) = controller_layout().try_lock() else {
             return None;
         };
-        if let Some(origin) = layout.remote_origin {
+        if layout.remote_origin.is_some() {
             detect_controller_edge_seams(
                 (pt.x, pt.y),
                 &layout.main_monitors,
                 &layout.linked_monitors,
-                origin,
                 &layout.seams,
                 deadzone,
             )
@@ -1846,6 +1953,48 @@ unsafe fn handle_mouse_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> O
     }
 
     None
+}
+
+/// True when the move was a stale one and the cursor has been moved for it.
+/// `SetCursorPos` may re-enter the mouse hook; the latch is already used up.
+#[cfg(windows)]
+unsafe fn correct_stale_return_move(pt: (i32, i32), event_tick: u32) -> bool {
+    if STALE_RETURN_MOVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut cursor = POINT::default();
+    if GetCursorPos(&mut cursor).is_err() {
+        return false;
+    }
+    let center = (
+        CLAMP_CENTER_X.load(Ordering::Relaxed),
+        CLAMP_CENTER_Y.load(Ordering::Relaxed),
+    );
+    let Some((x, y)) = take_stale_return_move(
+        &STALE_RETURN_MOVE,
+        event_tick,
+        pt,
+        center,
+        (cursor.x, cursor.y),
+    ) else {
+        return false;
+    };
+    let set_ok = SetCursorPos(x, y).is_ok();
+    if debug_log::is_enabled() {
+        debug_log::record_event(DebugEvent::Note {
+            ts_us: debug_log::now_us(),
+            hwnd: debug_log::foreground_hwnd_raw(),
+            text: format!(
+                "RETURN_STALE_MOVE pt=({},{}) cursor=({},{}) applied=({x},{y}) set_ok={}",
+                pt.0,
+                pt.1,
+                cursor.x,
+                cursor.y,
+                u8::from(set_ok),
+            ),
+        });
+    }
+    set_ok
 }
 
 fn check_dwell_resistance(resistance_ms: u64) -> bool {
@@ -2606,7 +2755,7 @@ unsafe fn abort_engage_perform(expected_gen: u32) -> bool {
     let accepted = try_apply_trap_event(TrapEvent::AbortEngage { expected_gen });
     if accepted {
         reset_dwell_and_drag_state();
-        MOUSE_BUTTONS_DOWN.store(0, Ordering::Relaxed);
+        clear_buttons_down();
         KEY_CTRL_DOWN.store(false, Ordering::Relaxed);
         KEY_ALT_DOWN.store(false, Ordering::Relaxed);
     }
@@ -2675,12 +2824,11 @@ fn is_point_at_active_leap_edge(pt: (i32, i32)) -> bool {
     let Ok(layout) = controller_layout().try_lock() else {
         return false;
     };
-    if let Some(origin) = layout.remote_origin {
+    if layout.remote_origin.is_some() {
         detect_controller_edge_seams(
             pt,
             &layout.main_monitors,
             &layout.linked_monitors,
-            origin,
             &layout.seams,
             deadzone,
         )
@@ -2927,6 +3075,9 @@ unsafe fn place_return_cursor_and_complete(rx: i32, ry: i32, expected_gen: u32) 
             ),
         });
     }
+
+    // Before the phase turns Idle, the first phase that lets a move pass.
+    STALE_RETURN_MOVE.store(arm_stale_return_move(GetTickCount()), Ordering::Release);
 
     try_apply_trap_event(TrapEvent::CompleteReturn { expected_gen })
 }
@@ -3395,6 +3546,44 @@ unsafe fn handle_keyboard_event(n_code: i32, w_param: WPARAM, l_param: LPARAM) -
 mod tests {
     use super::*;
 
+    fn wait(since_return_ms: u64, drag_waiting: bool) -> ReturnWait {
+        ReturnWait {
+            since_return_ms,
+            drag_waiting,
+        }
+    }
+
+    #[test]
+    fn the_watchdog_keeps_a_swallowed_press_right_after_the_return() {
+        let (down, swallowed) = track_button(0, 0, 1, true, true);
+        // Windows never saw the press, so it reports the button as up.
+        assert_eq!(reconcile_buttons(down, swallowed, false, wait(0, false)), 1);
+        assert_eq!(
+            reconcile_buttons(down, swallowed, false, wait(1_999, false)),
+            1
+        );
+        // A lost release cannot block leaps for good.
+        assert_eq!(
+            reconcile_buttons(down, swallowed, false, wait(2_000, false)),
+            0
+        );
+    }
+
+    #[test]
+    fn a_drag_waiting_for_its_files_holds_the_press_for_up_to_a_minute() {
+        assert_eq!(reconcile_buttons(1, 1, false, wait(30_000, true)), 1);
+        assert_eq!(reconcile_buttons(1, 1, false, wait(60_000, true)), 0);
+    }
+
+    #[test]
+    fn a_seen_release_or_a_press_windows_saw_is_not_held() {
+        let (down, swallowed) = track_button(0, 0, 1, true, true);
+        assert_eq!(track_button(down, swallowed, 1, false, false), (0, 0));
+        // A press that reached Windows and reads as up is stale, as before.
+        let (down, swallowed) = track_button(down, swallowed, 1, true, false);
+        assert_eq!(reconcile_buttons(down, swallowed, false, wait(0, false)), 0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn no_leap_toward_a_peer_that_stopped_answering() {
@@ -3446,6 +3635,88 @@ mod tests {
         assert_eq!(
             trapped_mouse_delta(true, (975, 532), (960, 540)),
             Some((15, -8))
+        );
+    }
+
+    const PLACED: u32 = 5_000;
+
+    fn stale_move(
+        event_tick: u32,
+        pt: (i32, i32),
+        center: (i32, i32),
+        cursor: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let latch = AtomicU64::new(arm_stale_return_move(PLACED));
+        take_stale_return_move(&latch, event_tick, pt, center, cursor)
+    }
+
+    #[test]
+    fn a_move_worked_out_at_the_trap_centre_is_applied_from_the_return_point() {
+        let c = (960, 540);
+        // The two pairs from the log.
+        assert_eq!(
+            stale_move(PLACED, (1366, 540), c, (2, 543)),
+            Some((408, 543))
+        );
+        assert_eq!(
+            stale_move(PLACED - 16, (1221, 540), c, (2, 742)),
+            Some((263, 742))
+        );
+        // Right, top and bottom edges.
+        assert_eq!(
+            stale_move(PLACED, (900, 545), c, (1917, 300)),
+            Some((1857, 305))
+        );
+        assert_eq!(stale_move(PLACED, (955, 600), c, (700, 2)), Some((695, 62)));
+        assert_eq!(
+            stale_move(PLACED, (970, 480), c, (700, 1077)),
+            Some((710, 1017))
+        );
+        // A monitor left of the primary one.
+        assert_eq!(
+            stale_move(PLACED, (-900, 640), (-960, 640), (-1918, 200)),
+            Some((-1858, 200))
+        );
+    }
+
+    #[test]
+    fn a_real_move_from_the_return_point_is_left_alone() {
+        let c = (960, 540);
+        // A small move, and a flick past the centre made after the placement.
+        assert_eq!(stale_move(PLACED, (40, 545), c, (2, 543)), None);
+        assert_eq!(stale_move(PLACED + 16, (900, 543), c, (2, 543)), None);
+        // A game has already put the cursor back to the centre.
+        assert_eq!(stale_move(PLACED, (990, 540), c, c), None);
+        // Nothing armed.
+        let idle = AtomicU64::new(0);
+        assert_eq!(
+            take_stale_return_move(&idle, PLACED, (1366, 540), c, (2, 543)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_first_real_move_after_a_return_can_be_corrected() {
+        let c = (960, 540);
+        let latch = AtomicU64::new(arm_stale_return_move(PLACED));
+        // An echo of the placement moves nothing and does not use up the latch.
+        assert_eq!(
+            take_stale_return_move(&latch, PLACED, (2, 543), c, (2, 543)),
+            None
+        );
+        assert!(take_stale_return_move(&latch, PLACED, (1366, 540), c, (2, 543)).is_some());
+        assert_eq!(
+            take_stale_return_move(&latch, PLACED, (1366, 540), c, (2, 543)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_event_tick_may_wrap() {
+        let latch = AtomicU64::new(arm_stale_return_move(3));
+        assert!(
+            take_stale_return_move(&latch, u32::MAX - 3, (1366, 540), (960, 540), (2, 543))
+                .is_some()
         );
     }
 
@@ -3868,6 +4139,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: true,
+            mm: None,
         };
         let right_mon = MonitorDisplay {
             id: "mon-2".into(),
@@ -3877,6 +4149,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_primary: false,
+            mm: None,
         };
         let bounds = collect_edge_monitor_bounds(
             &[left_mon.clone(), right_mon.clone()],
@@ -3892,6 +4165,9 @@ mod tests {
             linked_monitor_id: "LINKED1".into(),
             start: 0,
             end: 1080,
+            linked_start: 0,
+            linked_end: 1080,
+            open: None,
         };
         let seam_bounds =
             collect_edge_monitor_bounds(&[left_mon.clone(), right_mon], &[seam], true, Edge::Right);

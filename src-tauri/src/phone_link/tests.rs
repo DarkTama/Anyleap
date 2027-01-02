@@ -529,6 +529,26 @@ async fn the_companion_version_is_kept_per_connection() {
     d.conn.close(0u32.into(), b"gone");
 }
 
+/// SPEC-42, SPEC-43: only a connected Companion of protocol 11 is offered the camera, of
+/// protocol 12 the screen.
+#[tokio::test]
+async fn the_camera_and_the_screen_are_offered_by_protocol() {
+    for (proto, camera, screen) in [(10, false, false), (11, true, false), (12, true, true)] {
+        let desk = desk();
+        let (_, t, _) = desk.link.start_pairing().await.unwrap();
+        let id = new_phone();
+        let mut first = hello(&id, token(&t));
+        let PhoneMsg::Hello { proto: said, .. } = &mut first else {
+            panic!("hello")
+        };
+        *said = proto;
+        let (r, _phone) = dial(desk.addr.port(), &id, first).await;
+        assert!(welcomed(r));
+        let info = &desk.link.companion_phones()[0].info;
+        assert_eq!((info.camera, info.screen), (camera, screen), "{proto}");
+    }
+}
+
 #[tokio::test]
 async fn taken_port_is_a_readable_error() {
     let desk = desk();
@@ -764,6 +784,9 @@ impl LinkListener for Recorder {
     fn on_pc_request(&self, _: String, _: u64, _: anyleap_proto::transfer::FromPc) {}
     fn on_file_copied(&self, _: u64, _: bool) {}
     fn on_request_gone(&self, _: u64) {}
+    fn on_video_behind(&self, _: u64) {}
+    fn on_video_lost(&self, _: u64) {}
+    fn on_screen_input(&self, _: u64, _: anyleap_proto::video::ScreenInput) {}
     fn on_add_money(
         &self,
         pc_id: String,
@@ -812,7 +835,9 @@ impl LinkListener for Recorder {
                 return;
             }
             Some(Some(result)) => result,
-            None => match book.map(|b| b.correct(op.clone())) {
+            None => match book
+                .map(|b| b.correct(op.clone(), crate::phone_hub::vault::now_unix_secs()))
+            {
                 Some(Ok(_)) => ActionResult::Ok,
                 Some(Err(_)) => ActionResult::Gone,
                 None => ActionResult::Failed,
@@ -1289,6 +1314,7 @@ async fn overview_debug_state_and_rtt_cross_the_link() {
     // Handed over before there is any connection: it must still arrive.
     let ov = PhoneOverviewWire {
         model: Some("Stand-in".into()),
+        flex: Some(anyleap_proto::phone::FlexWire::Works),
         ..Default::default()
     };
     phone.send_overview(ov.clone());
@@ -1413,6 +1439,7 @@ async fn money_messages_do_not_disturb_the_desktop_yet() {
             items: vec![],
             up_to: 0,
             more: false,
+            removed: Vec::new(),
         },
     );
     phone.send_overview(PhoneOverviewWire {
@@ -2941,6 +2968,7 @@ mod money_link {
     use crate::phone_link::money_sources::CopyReport;
     use anyleap_proto::client::PcSharing;
     use anyleap_proto::money::book::MoneyBook;
+    use anyleap_proto::money::manual::{is_by_hand, put_row, ManualTx};
     use anyleap_proto::money::types::{
         LiabilityEvent, LiabilityEventStatus, StoredTransaction, TransactionsVault, TxDirection,
     };
@@ -3188,6 +3216,7 @@ mod money_link {
                 }],
                 up_to: 1,
                 more: false,
+                removed: Vec::new(),
             };
             let names = crate::phone_link::money::Names {
                 from: &serial,
@@ -3458,10 +3487,13 @@ mod money_link {
             class_of(&vault) == Some(TxClassification::Ignored) && asks >= settled
         })
         .await;
-        book.correct(MoneyOp::Classify {
-            tx: row.clone(),
-            class: Some(TxClassification::Transfer),
-        })
+        book.correct(
+            MoneyOp::Classify {
+                tx: row.clone(),
+                class: Some(TxClassification::Transfer),
+            },
+            0,
+        )
         .unwrap();
         live_update(&heard, &phone, &book, &pc_id);
         until("the change made on the phone", || {
@@ -3787,6 +3819,7 @@ mod money_link {
                 items: Vec::new(),
                 up_to: 0,
                 more,
+                removed: Vec::new(),
             };
             say(&mut phone, batch(true)).await;
             until("the first part", || {
@@ -3848,6 +3881,7 @@ mod money_link {
                 items: Vec::new(),
                 up_to: 0,
                 more: false,
+                removed: Vec::new(),
             },
         )
         .await;
@@ -3857,6 +3891,305 @@ mod money_link {
         .await;
         assert!(desk.link.link_to(&device, "HW1"));
         assert_eq!(desk.link.money_status("HW1").state, "synced");
+    }
+
+    // --- Rows added by hand (SPEC-41) ---
+
+    fn typed(id: &str, amount_minor: i64, note: Option<&str>) -> ManualTx {
+        ManualTx {
+            id: id.into(),
+            direction: TxDirection::Out,
+            amount_minor,
+            currency: "IDR".into(),
+            category: "Food".into(),
+            note: note.map(str::to_string),
+            timestamp_ms: (T0 + 50) * 1000,
+        }
+    }
+
+    /// The phone's rows added by hand: id, amount, note and class.
+    fn by_hand(book: &MoneyBook) -> Vec<(String, i64, Option<String>, TxClassification)> {
+        let (mut rows, mut epoch, mut seq) = (Vec::new(), None, 0);
+        loop {
+            let batch = book.since(epoch, seq);
+            for item in batch.items {
+                if let MoneyRecord::Tx(t) = item.record {
+                    if is_by_hand(&t) {
+                        rows.push((t.id, t.amount_minor, t.note, t.classification));
+                    }
+                }
+            }
+            (epoch, seq) = (Some(batch.epoch), batch.up_to);
+            if !batch.more {
+                return rows;
+            }
+        }
+    }
+
+    fn hand_id(vault: &Vault) -> String {
+        let mut vault = vault.lock().unwrap();
+        vault.ensure_loaded().unwrap();
+        let rows = &vault.transactions_vault().transactions;
+        rows.iter().find(|t| is_by_hand(t)).unwrap().id.clone()
+    }
+
+    fn rows_waiting(vault: &Vault, device: &str) -> usize {
+        vault.lock().unwrap().money_rows_waiting(device).len()
+    }
+
+    /// Bring a phone that was taken off the PC back.
+    fn come_back(desk: &Desk, phone: &Companion) {
+        let t = target(
+            &desk.link.identity.fingerprint(),
+            desk.addr.port(),
+            "127.0.0.1",
+        );
+        set_pcs(phone, vec![t]);
+    }
+
+    async fn go_away(desk: &Desk, phone: &Companion, serial: &str) {
+        phone.set_pcs(Vec::new());
+        until("the phone is away", || {
+            desk.link.money_status(serial).state == "offline"
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_row_added_while_the_phone_is_away_reaches_it_and_both_have_it() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, pc_id, device, book) = linked(&desk, &heard, &vault).await;
+        go_away(&desk, &phone, "HW1").await;
+
+        desk.link
+            .money_put("HW1", typed("", 500, Some("lunch")))
+            .await
+            .unwrap();
+        let id = hand_id(&vault);
+        // It counts at once, and its class waits behind it.
+        vault
+            .lock()
+            .unwrap()
+            .correct_phone_row(&id, |id| MoneyOp::Classify {
+                tx: id.into(),
+                class: Some(TxClassification::Ignored),
+            })
+            .unwrap();
+        let status = desk.link.money_status("HW1");
+        assert_eq!((status.pending, status.can_add), (2, true));
+        assert_eq!(rows(&vault), 3);
+
+        come_back(&desk, &phone);
+        until("nothing waits", || {
+            desk.link.money_status("HW1").pending == 0
+        })
+        .await;
+        // The row first, then its class: in the other order the phone refuses the class.
+        let corrected = heard.money_corrected.lock().unwrap().clone();
+        let results: Vec<_> = corrected.iter().map(|c| c.1).collect();
+        assert_eq!(results, [ActionResult::Ok, ActionResult::Ok]);
+        assert!(matches!(corrected[0].0, MoneyOp::Put { .. }));
+        assert_eq!(
+            by_hand(&book),
+            [(
+                id.clone(),
+                500,
+                Some("lunch".into()),
+                TxClassification::Ignored
+            )]
+        );
+        live_update(&heard, &phone, &book, &pc_id);
+        until("the phone's version", || only_from_phone(&vault, &device)).await;
+        assert_eq!(rows(&vault), 3);
+
+        desk.link.money_remove("HW1", &id).await.unwrap();
+        until("the delete", || {
+            by_hand(&book).is_empty() && rows_waiting(&vault, &device) == 0
+        })
+        .await;
+        assert_eq!(rows(&vault), 2);
+        assert_eq!(desk.link.money_status("HW1").not_accepted, 0);
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_row_deleted_on_the_phone_stays_deleted_and_the_pc_says_so_once() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, pc_id, device, book) = linked(&desk, &heard, &vault).await;
+        desk.link
+            .money_put("HW1", typed("", 500, None))
+            .await
+            .unwrap();
+        let id = hand_id(&vault);
+        until("the phone has it", || by_hand(&book).len() == 1).await;
+        live_update(&heard, &phone, &book, &pc_id);
+        go_away(&desk, &phone, "HW1").await;
+
+        let removed = book.correct(
+            MoneyOp::Remove { tx: id.clone() },
+            crate::phone_hub::vault::now_unix_secs(),
+        );
+        assert!(removed.is_ok());
+        desk.link
+            .money_put("HW1", typed(&id, 900, None))
+            .await
+            .unwrap();
+        come_back(&desk, &phone);
+        until("it is refused", || {
+            desk.link.money_status("HW1").not_accepted == 1
+                && rows(&vault) == 2
+                && rows_waiting(&vault, &device) == 0
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(desk.link.money_status("HW1").not_accepted, 1);
+        assert_eq!(rows(&vault), 2);
+        assert!(by_hand(&book).is_empty());
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn money_off_for_this_pc_sends_no_row_until_it_is_on_again() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, pc_id, device, book) = linked(&desk, &heard, &vault).await;
+        let sharing = |money| {
+            vec![PcSharing {
+                pc_id: pc_id.clone(),
+                notifications: true,
+                money,
+                photos: true,
+            }]
+        };
+        phone.set_sharing(sharing(false));
+        until("the rule", || {
+            desk.link.data_rules(&device).is_some_and(|r| !r.money)
+        })
+        .await;
+        assert!(!desk.link.money_status("HW1").can_add);
+        let said = desk
+            .link
+            .money_put("HW1", typed("", 500, None))
+            .await
+            .unwrap_err();
+        assert!(said.contains("turned off"), "{said}");
+        // One added just before the switch went off.
+        let now = crate::phone_hub::vault::now_unix_secs();
+        vault
+            .lock()
+            .unwrap()
+            .put_manual(&device, "HW1", typed("", 500, None), now)
+            .unwrap();
+        desk.link.send_corrections(&device).await;
+        assert!(heard.money_corrected.lock().unwrap().is_empty());
+        until("no timer", || !desk.link.money_retrying(&device)).await;
+
+        phone.set_sharing(sharing(true));
+        until("it is sent", || {
+            by_hand(&book).len() == 1 && rows_waiting(&vault, &device) == 0
+        })
+        .await;
+        phone.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_version_9_phone_is_sent_no_row_and_offers_no_add() {
+        let desk = desk();
+        desk.link.set_money_retry(Duration::from_millis(100));
+        let vault = vault_for(&desk);
+        let (mut phone, device) = raw_phone(&desk, 9).await;
+        say(&mut phone, rules(true, None)).await;
+        say(&mut phone, PhoneMsg::MoneyConfig(config())).await;
+        say(
+            &mut phone,
+            PhoneMsg::MoneyBatch {
+                epoch: "e1".into(),
+                from: 0,
+                items: Vec::new(),
+                up_to: 0,
+                more: false,
+                removed: Vec::new(),
+            },
+        )
+        .await;
+        until("the batch", || {
+            vault
+                .lock()
+                .unwrap()
+                .money_sync_of(&device)
+                .is_some_and(|s| s.complete)
+        })
+        .await;
+        assert!(desk.link.link_to(&device, "HW1"));
+        assert!(!desk.link.money_status("HW1").can_add);
+        let said = desk
+            .link
+            .money_put("HW1", typed("", 500, None))
+            .await
+            .unwrap_err();
+        assert!(said.contains("Update the Companion"), "{said}");
+        // A row kept from before the Companion was taken back to an older one.
+        let now = crate::phone_hub::vault::now_unix_secs();
+        vault
+            .lock()
+            .unwrap()
+            .put_manual(&device, "HW1", typed("", 500, None), now)
+            .unwrap();
+        let id = hand_id(&vault);
+        vault
+            .lock()
+            .unwrap()
+            .correct_phone_row(&id, |id| MoneyOp::Classify {
+                tx: id.into(),
+                class: Some(TxClassification::Ignored),
+            })
+            .unwrap();
+        desk.link.send_corrections(&device).await;
+        let frames = money_frames(&mut phone).await;
+        assert!(
+            !frames
+                .iter()
+                .any(|m| matches!(m, PhoneMsg::CorrectMoney { .. })),
+            "{frames:?}"
+        );
+        // Nothing to try again for, and both still wait.
+        until("no timer", || !desk.link.money_retrying(&device)).await;
+        assert_eq!(desk.link.money_status("HW1").pending, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rows_by_hand_of_an_earlier_pairing_are_added_to_the_phone_as_they_are() {
+        let desk = desk();
+        let vault = vault_for(&desk);
+        let heard: Arc<Heard> = Arc::default();
+        let (phone, _pc_id, device, book) = linked(&desk, &heard, &vault).await;
+        let id = format!("manual-{:032x}", 7);
+        {
+            let mut vault = vault.lock().unwrap();
+            put_row(
+                vault.transactions_vault_mut(),
+                "HW1",
+                &typed(&id, 500, Some("kept")),
+            );
+            vault.save_transactions_vault().unwrap();
+        }
+        until("the offer", || desk.link.money_status("HW1").older == 1).await;
+        desk.link.add_older_money("HW1").await.unwrap();
+        until("they are the phone's", || {
+            only_from_phone(&vault, &device) && rows(&vault) == 3
+        })
+        .await;
+        assert_eq!(
+            by_hand(&book),
+            [(id, 500, Some("kept".into()), TxClassification::Normal)]
+        );
+        assert_eq!(desk.link.money_status("HW1").older, 0);
+        phone.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4502,4 +4835,56 @@ async fn a_second_sync_starts_no_second_retry() {
     assert_eq!(retry(), first);
     next.close().await;
     assert_eq!(retry(), None);
+}
+
+#[tokio::test]
+async fn a_phone_adb_may_not_control_is_asked_over_the_link() {
+    let desk = desk();
+    let (_, t, _) = desk.link.start_pairing().await.unwrap();
+    let (id, port) = (new_phone(), desk.addr.port());
+    let first = hello_from(&id, token(&t), 10301, "1.3.1");
+    let (r, _a) = dial(port, &id, first).await;
+    assert!(welcomed(r));
+    let pid = phone_id(&id);
+    // The stand-in serial: known by itself, and by the adb phone's key once linked.
+    let stand_in = super::linking::companion_serial(&pid);
+    assert_eq!(
+        desk.link.identity_without_adb(&stand_in),
+        Some(stand_in.clone())
+    );
+    desk.link
+        .store
+        .update(&pid, |p| p.hw_serial = Some("USB1".into()));
+    assert_eq!(
+        desk.link.identity_without_adb(&stand_in).as_deref(),
+        Some("USB1")
+    );
+    let listed = |state: &str| {
+        desk.link.merge_devices(vec![DeviceInfo {
+            serial: "USB1".into(),
+            hw_serial: Some("USB1".into()),
+            state: state.into(),
+            transports: DeviceTransports {
+                usb: Some("USB1".into()),
+                wifi: None,
+            },
+            ..Default::default()
+        }]);
+    };
+    listed("unauthorized");
+    assert_eq!(
+        desk.link.version_without_adb("USB1"),
+        Some(Some((10301, "1.3.1".into())))
+    );
+    assert_eq!(
+        desk.link.identity_without_adb("USB1").as_deref(),
+        Some("USB1")
+    );
+    // Adb reaches it: adb is asked, as before.
+    listed("device");
+    assert_eq!(desk.link.version_without_adb("USB1"), None);
+    assert_eq!(desk.link.identity_without_adb("USB1"), None);
+    // A phone no Companion is paired for is left to adb, whatever its state.
+    assert_eq!(desk.link.version_without_adb("OTHER"), None);
+    assert_eq!(desk.link.identity_without_adb("OTHER"), None);
 }

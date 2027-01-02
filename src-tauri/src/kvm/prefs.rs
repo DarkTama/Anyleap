@@ -1,6 +1,7 @@
 //! SPEC-38: the PC link settings, in one file that only this process writes.
 
 use super::commands::AppHost;
+use super::desk::Unit;
 use super::input_logic::Edge;
 use super::link_engine::{self, Engine, Host};
 use super::{audio, clipboard, commands, debug_log, dragdrop, open_on_linked, session_sync};
@@ -40,6 +41,8 @@ pub struct KvmSettings {
     pub continuity_audio_volume: u8,
     pub continuity_media_keys_follow_audio: bool,
     pub continuity_mute_linked_while_bridging: bool,
+    /// SPEC-49: Linked PC creates the Main PC as a Windows output device.
+    pub continuity_audio_output_device: bool,
     pub continuity_lock_together: bool,
     pub continuity_sleep_together: bool,
     pub continuity_open_on_linked_menu: bool,
@@ -69,6 +72,7 @@ impl Default for KvmSettings {
             continuity_audio_volume: 100,
             continuity_media_keys_follow_audio: true,
             continuity_mute_linked_while_bridging: true,
+            continuity_audio_output_device: false,
             continuity_lock_together: true,
             continuity_sleep_together: false,
             continuity_open_on_linked_menu: true,
@@ -92,6 +96,9 @@ pub struct SavedLayout {
     pub x: i32,
     pub y: i32,
     pub side: Edge,
+    /// What `x` and `y` are measured in; an unknown unit drops the entry.
+    #[serde(default, skip_serializing_if = "Unit::is_px")]
+    pub unit: Unit,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -166,6 +173,7 @@ pub fn groups_of(patch: &Map<String, Value>) -> Groups {
             "continuityAudioVolume",
             "continuityMediaKeysFollowAudio",
             "continuityMuteLinkedWhileBridging",
+            "continuityAudioOutputDevice",
         ]),
         session: any(&[
             "continuityLockTogether",
@@ -442,6 +450,7 @@ fn apply_settings(app: &AppHandle, s: &KvmSettings, groups: Groups) {
         }
     }
     if groups.audio {
+        audio::set_output_device(s.continuity_audio_output_device);
         audio::set_audio_settings(
             s.continuity_audio_bridge,
             s.continuity_audio_volume,
@@ -603,6 +612,7 @@ mod tests {
             continuity_audio_volume: 65,
             continuity_media_keys_follow_audio: false,
             continuity_mute_linked_while_bridging: false,
+            continuity_audio_output_device: false,
             continuity_lock_together: false,
             continuity_sleep_together: true,
             continuity_open_on_linked_menu: false,
@@ -626,7 +636,8 @@ mod tests {
                 peer: "0,0,1920x1080".into(),
                 x: 200,
                 y: 1080,
-                side: Edge::Bottom
+                side: Edge::Bottom,
+                unit: Unit::Px,
             }]
         );
         assert_eq!(p.version, 1);
@@ -928,5 +939,35 @@ mod tests {
                 "{key}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_unit_drops_that_entry_only_and_pixels_write_no_unit() {
+        let raw = RawPrefs {
+            layouts: Some(
+                r#"{"pc":[
+                    {"main":"a","peer":"b","x":1,"y":2,"side":"left"},
+                    {"main":"c","peer":"d","x":1,"y":2,"side":"left","unit":"furlong"},
+                    {"main":"e","peer":"f","x":1,"y":2,"side":"left","unit":"desk"}
+                ]}"#
+                .into(),
+            ),
+            ..RawPrefs::default()
+        };
+        let list = &import(raw).layouts["pc"];
+        assert_eq!(
+            list.iter().map(|e| e.main.as_str()).collect::<Vec<_>>(),
+            ["a", "e"]
+        );
+        assert_eq!(list[1].unit, Unit::Desk);
+        assert_eq!(
+            serde_json::to_string(&list[0]).unwrap(),
+            r#"{"main":"a","peer":"b","x":1,"y":2,"side":"left"}"#
+        );
     }
 }

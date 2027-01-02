@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { LayoutGrid, Monitor, Video } from "lucide-react";
+import { Monitor, Video } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DpiVisualizer } from "@/components/deck/DpiVisualizer";
 import { selectClass, optionClass } from "@/lib/styles";
 import {
   getScrollMultiplier,
@@ -38,7 +39,7 @@ import {
   type ScrollStyle,
 } from "@/lib/modeSettings";
 import { isWifiSerial } from "@/lib/deviceStatus";
-import type { AudioBufferSetting, Codec, CoreSettings } from "@/lib/types";
+import type { AudioBufferSetting, Codec, CoreSettings, FlexHome } from "@/lib/types";
 import { entry } from "./registry";
 import { ModeTabs } from "./ModeTabs";
 import { SegmentedControl } from "./SegmentedControl";
@@ -66,12 +67,6 @@ const FPS_SEGMENTS: { value: 30 | 60; label: string }[] = [
   { value: 60, label: "60 fps" },
 ];
 const CODEC_LABELS: Record<Codec, string> = { h264: "H.264", h265: "H.265", av1: "AV1" };
-const FLEX_SIZE_PRESETS = [
-  { label: "1080p compact (160 dpi)", val: "1920x1080/160" },
-  { label: "1080p balanced (200 dpi)", val: "1920x1080/200" },
-  { label: "1080p standard (240 dpi)", val: "1920x1080/240" },
-  { label: "1440p HiDPI (200 dpi)", val: "2560x1440/200" },
-];
 const FIT_LABELS: Record<CoreSettings["renderFit"], string> = {
   letterbox: "Letterbox",
   unscaled: "Unscaled",
@@ -483,8 +478,9 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
   const raw = s.flexDisplaySize || "";
   const dpiMatch = raw.match(/\/(\d+)/);
   const parsedDpi = dpiMatch ? Number.parseInt(dpiMatch[1], 10) : 240;
-  const iconSize = Math.max(20, Math.min(48, Math.round(28 * (parsedDpi / 200))));
+  const size = raw.split("/")[0] || "1920x1080";
   const setSize = (v: string) => editMode("flex", { flexDisplaySize: v });
+  const setDpi = (next: number) => setSize(`${size}/${next}`);
   const useThisPc = async () => {
     try {
       const [w, h] = await getSystemResolution();
@@ -524,56 +520,39 @@ function FlexDisplayGroup({ s }: { s: ModeSettings }) {
         </p>
       </div>
 
-      <div className="flex items-center gap-3 rounded border border-ink-700 bg-ink-950 p-2.5">
-        <div aria-hidden="true" className="flex shrink-0 flex-col items-center gap-1">
-          <div
-            className="flex items-center justify-center rounded-xl border border-gold-400/50 bg-ink-900 text-gold-400"
-            style={{ width: `${iconSize}px`, height: `${iconSize}px` }}
-          >
-            <LayoutGrid className="h-1/2 w-1/2" />
-          </div>
-          <span className="text-[10px] text-text-muted">App</span>
-        </div>
-        <div className="text-xs text-text">
-          <span className="font-semibold text-text-strong">{parsedDpi} dpi</span> icon size preview
-          <p className="mt-0.5 text-[11px] text-text-muted">
-            {parsedDpi <= 160
-              ? "Compact: small icons, maximum desktop workspace"
-              : parsedDpi <= 200
-                ? "Medium: balanced app and desktop scaling"
-                : parsedDpi <= 240
-                  ? "Standard: tablet default sizing"
-                  : "Large: touch-friendly oversized icons"}
-          </p>
-        </div>
-      </div>
+      <DpiVisualizer dpi={parsedDpi} onChange={setDpi} />
 
-      <div role="group" aria-label="Size presets" className="flex flex-wrap gap-1.5 pt-1">
-        {FLEX_SIZE_PRESETS.map((p) => {
-          const selected = s.flexDisplaySize === p.val;
-          return (
-            <button
-              key={p.val}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => setSize(p.val)}
-              className={`btn-tactile min-h-8 cursor-pointer rounded px-2 text-[11px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-400 ${
-                selected
-                  ? "bg-gold-400 font-medium text-ink-950"
-                  : "border border-ink-700 bg-ink-900 text-text hover:text-text-strong"
-              }`}
-            >
-              {p.label}
-            </button>
-          );
-        })}
-      </div>
-
+      <SegmentedControl<FlexHome>
+        label="Flex home"
+        hint="AnyFlex is AnyLeap's own home for the Flex display. Phone's own home uses the phone's launcher."
+        segments={[
+          { value: "anyflex", label: "AnyFlex" },
+          { value: "phone", label: "Phone's own home" },
+        ]}
+        value={s.flexHome ?? "anyflex"}
+        onChange={(flexHome) => editMode("flex", { flexHome })}
+      />
       <SwitchRow
         label="Hide Android taskbar"
-        hint="Hides the navigation bar on the virtual display."
+        hint={
+          (s.flexHome ?? "anyflex") === "phone"
+            ? "Hides the navigation bar for the phone's own home on the Flex display."
+            : "Used when Flex opens on the phone's own home."
+        }
         checked={s.hideVirtualTaskbar ?? false}
         onChange={(v) => editMode("flex", { hideVirtualTaskbar: v })}
+      />
+      <SwitchRow
+        label="Keep Flex on when the phone is locked"
+        hint="The phone's screen can be off. Anyone at this PC can go on using the open Flex window. Uses more battery."
+        checked={s.keepFlexOn ?? true}
+        onChange={(v) => editMode("flex", { keepFlexOn: v })}
+      />
+      <SwitchRow
+        label="Show taskbar"
+        hint="Lists the apps open in this Flex window and shows what Flex costs the phone."
+        checked={s.showTaskbar ?? true}
+        onChange={(v) => editMode("flex", { showTaskbar: v })}
       />
       <SwitchRow
         label="Restore phone home screen after Flex"
@@ -820,7 +799,7 @@ export function PhoneMirroringSection({
             className="flex items-start justify-between gap-3 rounded-lg border border-gold-400 bg-ink-950 p-3"
           >
             <p className="text-xs text-text-strong">
-              Audio is now on in Mirror, Flex and High fidelity. Turn it off per mode here.
+              Audio is now on in Mirror and Flex. Turn it off per mode here.
             </p>
             <button
               type="button"

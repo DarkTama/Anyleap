@@ -59,15 +59,23 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - **Old photo caches of the removed adb Gallery** (`photos/`, `phone_hub_thumbs/` in the app cache) are no longer used, capped or cleaned: delete them once after the update.
 - **The install card asks over adb every 5 s** while a phone is connected both ways: it re-reads on every `phone-link-status`, which also carries the RTT samples. Re-read only when the connection changes.
 - **Chats without an id from their app** (no shortcut or conversation title), limits left after 78c75c0: two live notifications under one name cannot be answered from the PC (it says so), also when both are the same person's; when an app removes and re-posts its notification after a reply, a second reply waits until the other person writes; a reply can still reach the wrong chat when an app reuses a notification key for another chat whose first notification holds only the user's line.
-- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** camera and view-only mirror without `adb`; Money transactions added by hand. The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
+- ~~**Phases 2–4:** offline Money sync; Gallery and Share Sheet~~ (done). **v2:** ~~camera without `adb`~~ (SPEC-42, implemented), ~~view-only mirror without `adb`~~ (SPEC-43, implemented); ~~Money transactions added by hand~~ (SPEC-41, implemented). The `adb` Phone Hub paths and the Files tab are removed (cutover, 2026-12-24); old `photos/` and `phone_hub_thumbs/` caches stay on disk unused.
+
+- **Camera over the Companion (SPEC-42), left out or open:** ~~no microphone~~ (the phone microphone is its own card over the Companion, SPEC-51); the encoder's bit rate is not lowered while pictures are dropped, so the delay grows on a link slower than about 40% of the bit rate (SPEC-42 §4.3); the silent "Camera in use" notification is not on the lock screen under Android's default, so Stop there needs an unlock; no run on Android 10 to 15 or a real phone.
+- **View-only mirror (SPEC-43), left out or open:** ~~no sound~~ (with the phone helper, Show screen sends the phone's sound too, SPEC-50) and no input; with **one app** shared the PC gets black or no pictures while that app is not visible; no run on Android 10 to 15 or a real phone; the release build was built but not walked.
+- **Devices page by what works now (SPEC-44, implemented), left out or open:** a stored last-seen time, so "Last seen" survives a restart of AnyLeap (needs Rust to store it); ~~the page cannot tell that the view-only screen window is open~~ (open helper Mirror and Flex windows now show as running, SPEC-45); no walk with a real phone.
+
+## Notifications (SPEC-38)
+
+- **An updated notification is not announced again**: an app that posts a chat's next message under the same key shows no new Windows notification; unchanged since 1.4.0.
 
 ## KVM (from the audit, SPEC-37)
 
-- **Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.
-- **Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).
-- **UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.
-- **Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.
-- **Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.
+- ~~**Mutual link: a copied file shows a cancelled transfer before it arrives**: the two clipboard loops on one PC share the previous-offer slot; give each peer its own.~~ (SPEC-38, done: the server's clipboard loop now stands down while this PC holds its own link; the single slot was not the cause).
+- ~~**Clipboard content can bounce back once**: two incoming writes within 600 ms let the first timer clear the second's echo flag; count generations (`kvm/clipboard.rs`).~~ (SPEC-38, done: one echo window per write).
+- ~~**UI stall on Unlink or Allow off with large staged transfers**: staged folders are removed and cursors reloaded while `state.kvm` is held; clean up after releasing it.~~ (SPEC-38, done: disk clean-up runs after the lock).
+- ~~**Dialling while already linked is refused without a clear path**: only pairing is refused with a message, and only on the dialling PC, so a third PC can still pair into a linked one.~~ (SPEC-38, done: the accepting PC refuses a third PC with `busy`).
+- ~~**Monitor changes on the Linked PC during a link are not seen**: its monitors are read only at the handshake; send them again when they change.~~ (SPEC-38, done: new `MonitorsChanged` packet).
 - Flaky test: `allow_control_off_keeps_controller_hooks` shares the static `HOOK_ACTIVE` with other tests and can fail in a full `cargo test` run; it passes alone.
 
 ## KVM: reported by the user (verified 2026-12-26, nothing built yet)
@@ -78,11 +86,11 @@ Items observed during M2 testing, to be sequenced into future milestones.
 - Wi-Fi: 45 s of pings between the two PCs gave a median of 4 ms and p99 of 13 ms, but one burst of about 2 s with delays up to 90 ms.
 - The capture and playback threads ask for no audio priority (MMCSS). An effect is not proven.
 - The user suspects typing into the Linked PC as a trigger. Not proven: nothing records a drop-out today.
-- Direction: a buffer that adapts and recovers at once after a pause, clock correction, audio thread priority, and drop-out counters in the debug log. Cost: more delay on a bad network.
+- Built in SPEC-39 (the lines above describe the state before it). Open: the listening check on the two PCs with the debug log on (`AUDIO_STATS`, `AUDIO_PLAYBACK_SPEED`), which also settles the typing suspicion and whether the Main PC's sound card takes the speed control.
 
-**The cursor comes out at another height than it went in** (queue 16b). The crossing is right in pixels, as in Windows, but pixel sizes differ: a 1920x1200 laptop screen of 302x188 mm beside a 1920x1080 monitor of 530x290 mm puts y = 805 about 126 mm and 216 mm below the top edge. The canvas also draws the smaller laptop larger than the monitor.
-- Direction: each PC reports the physical size of its monitors (an optional field, so an older version ignores it); canvas and crossing work in millimetres, and the user places the screens as they stand on the desk. Where the shorter screen has no counterpart the cursor enters at its nearest end, so there is no wall. Without a known size, pixels as today.
-- Saved layouts are in pixels: the spec has to say how they carry over.
+**The cursor comes out at another height than it went in** (queue 16b): built in SPEC-40. Open: the checks on two PCs.
+
+- **A screen size typed in by hand**, for screens that report none (such as projectors). Until then they work in pixels (SPEC-40 §6.3).
 
 ## Money: teach a new app's format (idea 2026-12-24, own spec after SPEC-35)
 

@@ -1,3 +1,4 @@
+use anyleap_proto::phone::FlexWire;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -54,6 +55,7 @@ pub struct PhoneOverview {
     pub cellular: Option<CellInfo>,
     pub screen: Option<ScreenState>,
     pub uptime_secs: Option<u64>,
+    pub flex: Option<FlexWire>,
     pub updated_at_ms: i64,
 }
 

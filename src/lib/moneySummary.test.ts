@@ -13,6 +13,10 @@ import {
   formatMinorAmount,
   getSubAccountDisplayLabel,
   moneyPendingLine,
+  amountText,
+  parseAmount,
+  groupAmount,
+  tidyAmount,
   moneyStatusLine,
   needsMoneySetup,
   pickPrimaryCurrency,
@@ -20,6 +24,7 @@ import {
 import { DEFAULT_NOTIFICATION_STORAGE, type NotificationStorageSettings } from "./notificationStorage";
 import type { LiabilityEvent, MoneyVaultSnapshot, StoredTransaction } from "@/types/phone";
 import sharedCases from "./testdata/money_summary_cases.json";
+import amountCases from "./amountCases.txt?raw";
 
 function makeTx(overrides: Partial<StoredTransaction> = {}): StoredTransaction {
   return {
@@ -406,5 +411,94 @@ describe("the phone's Money status lines", () => {
     expect(needsMoneySetup(on, 0, false)).toBe(true);
     expect(needsMoneySetup(on, 3, false)).toBe(false);
     expect(needsMoneySetup(on, 0, true)).toBe(false);
+  });
+});
+
+describe("amounts typed by hand (SPEC-41)", () => {
+  it("reads thousands in groups of three and one or two decimals, in minor units", () => {
+    for (const [text, minor] of [
+      ["32000", 3_200_000],
+      ["32.000", 3_200_000],
+      ["32,000", 3_200_000],
+      ["32 000", 3_200_000],
+      ["  32.000\u00a0", 3_200_000],
+      ["1.234.567", 123_456_700],
+      ["1.234,56", 123_456],
+      ["1,234.56", 123_456],
+      ["32.50", 3_250],
+      ["32,5", 3_250],
+      ["0,05", 5],
+      ["1000000000000", 100_000_000_000_000],
+    ] as const) {
+      expect(parseAmount(text), text).toBe(minor);
+    }
+  });
+
+  it("refuses what is empty, negative, zero, too large or unclear, and never guesses", () => {
+    for (const text of [
+      "",
+      "   ",
+      "0",
+      "0,00",
+      "-5",
+      "+5",
+      "Rp 32.000",
+      "32.0000",
+      "3.2000",
+      "0.500",
+      "1.000,000",
+      "1.000.50",
+      "1,000 000",
+      "32 5",
+      "32.",
+      ".5",
+      "1e3",
+      "1000000000000,01",
+    ]) {
+      expect(parseAmount(text), JSON.stringify(text)).toBeNull();
+    }
+  });
+
+  it("writes a stored amount back so that it reads as itself", () => {
+    for (const minor of [5, 3_250, 3_200_000, 123_456]) {
+      expect(parseAmount(amountText(minor))).toBe(minor);
+    }
+  });
+});
+
+describe("the amount field (the cases of MoneyModelsTest.kt)", () => {
+  const cases = amountCases
+    .split(/\r?\n/)
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split(" | "));
+  const split = (marked: string) => ({
+    text: marked.replace("^", ""),
+    cursor: marked.indexOf("^"),
+  });
+  const marked = ({ text, cursor }: { text: string; cursor: number }) =>
+    `${text.slice(0, cursor)}^${text.slice(cursor)}`;
+
+  it("has cases of every kind", () => {
+    expect(new Set(cases.map((c) => c[0]))).toEqual(new Set(["keys", "type", "forward", "leave"]));
+  });
+
+  it.each(cases)("%s %s | %s", (kind, first, second, third) => {
+    if (kind === "leave") {
+      expect(tidyAmount(first)).toBe(second);
+      return;
+    }
+    if (kind === "keys") {
+      let field = { text: "", cursor: 0 };
+      for (const key of first) {
+        const typed = field.text.slice(0, field.cursor) + key + field.text.slice(field.cursor);
+        field = groupAmount(field.text, typed, field.cursor + 1);
+      }
+      expect(marked(field)).toBe(second);
+      return;
+    }
+    const edit = split(second);
+    expect(marked(groupAmount(split(first).text, edit.text, edit.cursor, kind === "forward"))).toBe(
+      third,
+    );
   });
 });

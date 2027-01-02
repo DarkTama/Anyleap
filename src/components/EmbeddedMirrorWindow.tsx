@@ -15,22 +15,34 @@ import {
   onSessionExited,
   onMirrorClipboardImageResult,
   onMirrorScrollStep,
+  flexHomeState,
+  onFlexHomeState,
+  setFlexLoadPanelSize,
+  setFlexTaskbarHeight,
+  focusEmbeddedMirror,
+  startMirror,
 } from "@/lib/tauri";
 import { ControlBar, type ControlBarNotice } from "./ControlBar";
+import { FlexHomeNotice } from "./FlexHomeNotice";
+import { FlexTaskbar, FLEX_TASKBAR_HEIGHT } from "./FlexTaskbar";
+import { FlexLoadMeterButton, FlexLoadPanel } from "./FlexLoadPanel";
+import { useFlexTaskbar } from "./useFlexTaskbar";
+import { onSide } from "@/lib/sessionChoice";
 import { MODE_TAB_LABELS } from "./settings/ModeTabs";
 import { logActivity } from "@/stores/activityStore";
 import { DEFAULT_CONTROL_CONFIG, loadControlConfig, type ControlConfig } from "@/lib/controlConfig";
 import { createEmbedResizeScheduler } from "@/lib/embedResize";
-import { editMode } from "@/lib/modeActions";
+import { editMode, openPhoneTab } from "@/lib/modeActions";
 import {
   formatScrollMultiplier,
+  resolveLaunchSettings,
   stepScrollSpeed,
   type DisplayMode,
   type ModeDefaultsV2,
 } from "@/lib/modeSettings";
 import { loadModeDefaults } from "@/lib/persist";
 import { useAppStore } from "@/store/useAppStore";
-import type { SessionInfo, SessionMode } from "@/lib/types";
+import type { FlexHomeState, SessionInfo, SessionMode } from "@/lib/types";
 
 export function EmbeddedMirrorWindow({
   serial,
@@ -44,25 +56,87 @@ export function EmbeddedMirrorWindow({
   displayMode?: DisplayMode;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [config, setConfig] = useState<ControlConfig>(DEFAULT_CONTROL_CONFIG);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [notice, setNotice] = useState<ControlBarNotice | null>(null);
+  const minimizedRef = useRef(false);
+  const showTaskbarSetting = useAppStore((s) => s.modeDefaults.flex.showTaskbar ?? true);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const sessionRef = useRef<SessionInfo | null>(null);
   sessionRef.current = session;
   const latestSessionIdRef = useRef<string | null>(null);
+  const flexHomeSeqRef = useRef(0);
   const [reconnecting, setReconnecting] = useState(false);
+  const [flexHome, setFlexHome] = useState<FlexHomeState | null>(null);
   const [mode, setMode] = useState<SessionMode>(initialMode);
   const activeDisplayMode: DisplayMode = displayMode ?? (flexDisplay ? "flex" : "mirror");
+  const isFlexWindow = activeDisplayMode === "flex" && mode !== "camera";
+  const showTaskbar = isFlexWindow && showTaskbarSetting;
   const [isLandscape, setIsLandscape] = useState(true);
-  const win = getCurrentWebviewWindow();
+  // Kept: every call makes a new object, and effects that depend on it would run again
+  // with every render, without end.
+  const [win] = useState(getCurrentWebviewWindow);
 
   const showToast = useCallback((msg: string, durationMs = 3000) => {
     setToast(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
   }, []);
+
+  const loadFlexHome = useCallback(async (sessionId: string) => {
+    const seq = ++flexHomeSeqRef.current;
+    const state = await flexHomeState(sessionId).catch(() => null);
+    const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+    if (seq !== flexHomeSeqRef.current || sessionId !== currentId) return;
+    setFlexHome(state ?? null);
+  }, []);
+
+  // Keep the backend informed of the taskbar height for orientation calculations.
+  useEffect(() => {
+    if (typeof setFlexTaskbarHeight !== "function") return;
+    void setFlexTaskbarHeight(win.label, showTaskbar ? FLEX_TASKBAR_HEIGHT : 0).catch(() => {});
+  }, [win.label, showTaskbar]);
+
+  const reportPanelSize = useCallback(
+    (widthPx: number, heightPx: number) => {
+      if (typeof setFlexLoadPanelSize !== "function") return;
+      void setFlexLoadPanelSize(win.label, widthPx, heightPx).catch(() => {});
+    },
+    [win.label],
+  );
+
+  const focusPictureIfMouse = useCallback((fromMouse: boolean) => {
+    if (!fromMouse || typeof focusEmbeddedMirror !== "function") return;
+    void focusEmbeddedMirror().catch(() => {});
+  }, []);
+
+  const taskbar = useFlexTaskbar({
+    sessionId: session?.id,
+    currentId: () => latestSessionIdRef.current ?? sessionRef.current?.id,
+    serial,
+    isFlex: isFlexWindow,
+    shown: showTaskbar,
+    label: win.label,
+    rootRef,
+    minimizedRef,
+    focusPicture: focusPictureIfMouse,
+  });
+
+  const useMirrorInstead = useCallback(() => {
+    const store = useAppStore.getState();
+    store.setCurrentMode("mirror");
+    const settings = resolveLaunchSettings("mirror", store.modeDefaults);
+    void startMirror(serial, settings).catch((err) => showToast(String(err), 4000));
+  }, [serial, showToast]);
+
+  // A session of this phone that lives elsewhere, as an app in its own window, is not this
+  // window's to show or stop.
+  const shownHere = useCallback(
+    (s: SessionInfo) => s.serial === serial && onSide(s, "embedded"),
+    [serial],
+  );
 
   useEffect(() => {
     return () => {
@@ -100,7 +174,7 @@ export function EmbeddedMirrorWindow({
         try {
           const sessions = await listSessions();
           if (!active) return;
-          const found = sessions.find((s) => s.serial === serial);
+          const found = sessions.find(shownHere);
           if (found) {
             setSession(found);
             latestSessionIdRef.current = found.id;
@@ -109,6 +183,7 @@ export function EmbeddedMirrorWindow({
             st.setCurrentMode(activeDisplayMode);
             st.upsertSession(found, found.mode === "camera" ? "camera" : activeDisplayMode);
             if (found.mode) setMode(found.mode as SessionMode);
+            void loadFlexHome(found.id);
             return;
           }
         } catch (_) {}
@@ -124,7 +199,7 @@ export function EmbeddedMirrorWindow({
     return () => {
       active = false;
     };
-  }, [serial, win]);
+  }, [serial, win, shownHere, loadFlexHome]);
 
   useEffect(() => {
     let mounted = true;
@@ -136,30 +211,34 @@ export function EmbeddedMirrorWindow({
       }
       const activeSessions = await listSessions().catch(() => []);
       if (!mounted) return;
-      if (activeSessions.some((s) => s.serial === serial && s.id !== e.payload.id)) {
+      if (activeSessions.some((s) => shownHere(s) && s.id !== e.payload.id)) {
         return;
       }
       setReconnecting(false);
       if (e.payload.serial === serial || currentId === e.payload.id) {
         await win.destroy().catch(() => win.close().catch(() => {}));
-      } else if (!activeSessions.some((s) => s.serial === serial)) {
+      } else if (!activeSessions.some(shownHere)) {
         await win.destroy().catch(() => win.close().catch(() => {}));
       }
     });
 
     const unlistenRestartingPromise = onSessionRestarting((e) => {
       if (e.payload.serial !== serial || !mounted) return;
+      // An app's own window restarting is none of this one's business.
+      if (e.payload.embedded === false) return;
+      if (latestSessionIdRef.current && e.payload.id !== latestSessionIdRef.current) return;
       setReconnecting(true);
     });
 
     const unlistenStartedPromise = onSessionStarted(async (e) => {
-      if (e.payload.serial !== serial || !mounted) return;
+      if (!shownHere(e.payload) || !mounted) return;
       latestSessionIdRef.current = e.payload.id;
       setSession(e.payload);
       useAppStore
         .getState()
         .upsertSession(e.payload, e.payload.mode === "camera" ? "camera" : activeDisplayMode);
       if (e.payload.mode) setMode(e.payload.mode as SessionMode);
+      void loadFlexHome(e.payload.id);
       // Re-embed when the session restarts in-place (e.g. Flex idle recovery or recording toggle).
       for (let attempt = 0; attempt < 12; attempt++) {
         if (!mounted || latestSessionIdRef.current !== e.payload.id) return;
@@ -194,7 +273,7 @@ export function EmbeddedMirrorWindow({
     const unlistenClosePromise = win.onCloseRequested(async (e) => {
       e.preventDefault();
       const activeSessions = await listSessions().catch(() => []);
-      const active = activeSessions.find((s) => s.serial === serial);
+      const active = activeSessions.find(shownHere);
       if (active) {
         await stopMirror(active.id).catch(() => {});
       }
@@ -208,7 +287,19 @@ export function EmbeddedMirrorWindow({
       unlistenReplacedPromise.then((un) => un()).catch(() => {});
       unlistenClosePromise.then((un) => un()).catch(() => {});
     };
-  }, [serial, win, activeDisplayMode]);
+  }, [serial, win, activeDisplayMode, shownHere, loadFlexHome]);
+
+  useEffect(() => {
+    const unlisten = onFlexHomeState((e) => {
+      const currentId = latestSessionIdRef.current ?? sessionRef.current?.id;
+      if (e.payload.sessionId !== currentId) return;
+      flexHomeSeqRef.current += 1;
+      setFlexHome(e.payload.state);
+    });
+    return () => {
+      unlisten.then((un) => un()).catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     const label = win.label;
@@ -260,6 +351,7 @@ export function EmbeddedMirrorWindow({
         .isMinimized()
         .then((m) => {
           minimized = m;
+          minimizedRef.current = m;
         })
         .catch(() => {});
       updateSize();
@@ -361,7 +453,10 @@ export function EmbeddedMirrorWindow({
   }, [serial, handleScrollStep]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none">
+    <div
+      ref={rootRef}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-ink-950 text-text select-none"
+    >
       {/* Custom Title Bar */}
       <div
         onPointerDown={(e) => {
@@ -374,7 +469,7 @@ export function EmbeddedMirrorWindow({
         }}
         className="flex h-9 cursor-grab items-center justify-between border-b border-ink-700 bg-ink-900 px-3 shrink-0 select-none active:cursor-grabbing"
       >
-        <div className="flex items-center gap-2 pointer-events-none">
+        <div className="flex min-w-0 items-center gap-2 pointer-events-none">
           {mode === "camera" ? (
             <>
               <Camera className="h-3.5 w-3.5 text-status-success" />
@@ -386,7 +481,17 @@ export function EmbeddedMirrorWindow({
           ) : (
             <>
               <GripHorizontal className="h-3.5 w-3.5 text-text-muted" />
-              <span className="text-xs font-medium text-text-strong">AnyLeap — {serial}</span>
+              <span className="truncate text-xs font-medium text-text-strong">
+                AnyLeap — {serial}
+              </span>
+              {flexHome === "opening" && (
+                <FlexHomeNotice
+                  state={flexHome}
+                  onChooseApp={() => openPhoneTab(serial, "apps")}
+                  onGetCompanion={() => openPhoneTab(serial, "overview")}
+                  onUseMirror={useMirrorInstead}
+                />
+              )}
             </>
           )}
         </div>
@@ -422,7 +527,7 @@ export function EmbeddedMirrorWindow({
                 await stopMirror(sessionRef.current.id).catch(() => {});
               } else {
                 const activeSessions = await listSessions().catch(() => []);
-                const active = activeSessions.find((s) => s.serial === serial);
+                const active = activeSessions.find(shownHere);
                 if (active) await stopMirror(active.id).catch(() => {});
               }
               await win.destroy().catch(() => win.close().catch(() => {}));
@@ -435,13 +540,27 @@ export function EmbeddedMirrorWindow({
         </div>
       </div>
 
+      {flexHome && flexHome !== "ready" && flexHome !== "opening" && (
+        <FlexHomeNotice
+          key={flexHome}
+          state={flexHome}
+          onChooseApp={() => openPhoneTab(serial, "apps")}
+          onGetCompanion={() => openPhoneTab(serial, "overview")}
+          onUseMirror={useMirrorInstead}
+        />
+      )}
+
       {/* Main Viewport & Integrated Sidebar */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden flex-wrap">
         {/* Scrcpy Viewport Container */}
         <div
           ref={containerRef}
           id="mirror-viewport"
-          className="flex-1 h-full bg-black relative"
+          className={
+            showTaskbar && taskbar.panelOpen && taskbar.narrow
+              ? "flex-1 basis-[calc(100%-60px)] h-[45%] bg-black relative min-w-0"
+              : "flex-1 h-full bg-black relative min-w-0"
+          }
         >
           {reconnecting && (
             <div
@@ -455,10 +574,30 @@ export function EmbeddedMirrorWindow({
           )}
         </div>
 
+        {showTaskbar && taskbar.panelOpen && (
+          <FlexLoadPanel
+            sample={taskbar.sample}
+            tasks={taskbar.tasks}
+            labels={taskbar.labels}
+            icons={taskbar.icons}
+            narrow={taskbar.narrow}
+            onClosePanel={taskbar.closePanel}
+            onCloseApp={(task) => void taskbar.close(task)}
+            onSize={reportPanelSize}
+          />
+        )}
+
         {/* Flush Right Toolbar Sidebar */}
-        <div className="w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden">
+        <div
+          className={
+            showTaskbar && taskbar.panelOpen && taskbar.narrow
+              ? "w-[60px] h-[45%] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
+              : "w-[60px] shrink-0 border-l border-ink-700 bg-ink-900 flex flex-col items-stretch overflow-y-auto overflow-x-hidden"
+          }
+        >
           <ControlBar
             serial={serial}
+            sessionId={session?.id}
             config={config}
             orientation="vertical"
             showOrientToggle={mode !== "camera"}
@@ -471,6 +610,42 @@ export function EmbeddedMirrorWindow({
           />
         </div>
       </div>
+      {showTaskbar && taskbar.error && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-t border-ink-700 bg-status-warning-bg px-3 py-1.5 text-xs text-status-warning"
+        >
+          <span className="min-w-0 truncate">{taskbar.error}</span>
+          <button
+            type="button"
+            aria-label="Dismiss taskbar message"
+            onClick={taskbar.dismissError}
+            className="btn-tactile shrink-0 cursor-pointer rounded border border-status-warning/40 px-2 py-0.5 text-[11px] font-medium text-status-warning hover:bg-ink-800"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      {showTaskbar && (
+        <FlexTaskbar
+          tasks={taskbar.tasks}
+          labels={taskbar.labels}
+          icons={taskbar.icons}
+          narrow={taskbar.narrow}
+          onHome={(fromMouse) => void taskbar.home(fromMouse)}
+          onAllApps={(fromMouse) => void taskbar.allApps(fromMouse)}
+          onSwitch={(task, fromMouse) => void taskbar.switchTo(task, fromMouse)}
+          onClose={(task) => void taskbar.close(task)}
+          rightSlot={
+            <FlexLoadMeterButton
+              sample={taskbar.sample}
+              open={taskbar.panelOpen}
+              narrow={taskbar.narrow}
+              onToggle={() => void taskbar.togglePanel()}
+            />
+          }
+        />
+      )}
       {notice && (
         <div
           role="status"

@@ -7,17 +7,25 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 
+use crate::activity::End;
 #[cfg(test)]
 pub use crate::device_identity::SVC_PAIRING;
 pub use crate::device_identity::{
-    decide_reconnect, finalize_reconnect_result, find_mdns_connect_match, is_auth_connect_error,
+    connect_candidates, decide_reconnect, finalize_reconnect_result, is_auth_connect_error,
     is_wifi_serial, mdns_connect_instance, merge_devices, parse_adb_devices,
-    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, wireless_endpoint,
-    DeviceInfo, MdnsService, ReconnectDecision, ReconnectResult, ReconnectTarget,
-    HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
+    parse_hw_serial_shell_output, parse_mdns_services, split_wifi_serial, stale_address,
+    wireless_endpoint, ConnectCandidate, DeviceInfo, MdnsService, ReconnectDecision,
+    ReconnectResult, ReconnectTarget, HW_SERIAL_PROP_SEP, MSG_UNREACHABLE,
 };
+use crate::flex_home::{AnyFlexPlan, ComponentProbe, FlexHome};
+use crate::phone_link::server::VideoRefusal;
 use crate::secure_watch::{SessionWake, WakeOpts};
+use crate::session_windows::{Preset, WindowSpec};
 use crate::state::{poison_error, AppState, Session};
+#[cfg(windows)]
+use crate::vcam::CameraSource;
+use crate::vcam::{choose_camera_road, CameraRoad};
+use anyleap_proto::video::CameraWire;
 
 /// Filename of the bundled adb sidecar (target-triple suffixed by Tauri).
 /// Kept Windows-only for M1; extend per-platform when we add macOS/Linux.
@@ -35,6 +43,10 @@ pub struct SessionInfo {
     pub mode: String,
     pub recording_path: Option<String>,
     pub turn_screen_off: bool,
+    /// Shown in a mirror window of its phone, which may then stop it.
+    pub embedded: bool,
+    /// An app in its own window that has no window of ours.
+    pub windowless: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -85,6 +97,21 @@ pub struct CameraDeviceOption {
     pub zoom_range: Option<(f32, f32)>,
     #[serde(default)]
     pub sizes: Vec<String>,
+    /// Over the link only: the ratio of an ultrawide entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+    /// Over the link only; `None` over `adb`, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torch: Option<bool>,
+    /// Over the link only: the sizes that reach 60 frames a second although `fps` ends below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_speed: Vec<String>,
+}
+
+/// An id `adb` knows: one with `@` is an entry of the Companion's list (SPEC-42), kept in the
+/// settings from a session over the link.
+pub(crate) fn adb_camera_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.contains('@'))
 }
 
 #[derive(Serialize, Clone)]
@@ -102,6 +129,8 @@ struct SessionRestarting {
     id: String,
     serial: String,
     reason: String,
+    /// Shown in a mirror window of its phone.
+    embedded: bool,
 }
 
 pub(crate) fn mirror_label_for_serial(serial: &str) -> String {
@@ -118,7 +147,7 @@ pub(crate) fn mirror_label_for_serial(serial: &str) -> String {
     )
 }
 
-fn has_active_or_restarting_session_for_serial(app: &AppHandle, serial: &str) -> bool {
+pub(crate) fn has_active_or_restarting_session_for_serial(app: &AppHandle, serial: &str) -> bool {
     app.try_state::<AppState>()
         .map(|st| {
             let active = st
@@ -256,14 +285,18 @@ pub struct CoreSettings {
     #[serde(default)]
     pub hide_virtual_taskbar: bool,
     #[serde(default)]
+    pub flex_home: FlexHome,
+    #[serde(default)]
     pub audio_buffer: AudioBufferSetting,
     #[serde(default = "default_true")]
     pub restore_launcher_after_flex: bool,
     #[serde(default = "default_true")]
     pub keep_mirror_on_power_press: bool,
+    #[serde(default = "default_true")]
+    pub keep_flex_on: bool,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -552,13 +585,40 @@ fn build_scrcpy_args(serial: &str, s: &CoreSettings) -> Vec<String> {
     a
 }
 
+/// Scrcpy arguments for a session that is actually launched: AnyFlex on a Flex
+/// display is made without system decorations, once. Everything else is today's
+/// arguments (`--new-display`, `--flex-display`, `--no-vd-system-decorations`
+/// only from `hide_virtual_taskbar`).
+fn build_scrcpy_args_for_home(
+    serial: &str,
+    s: &CoreSettings,
+    probe: Option<ComponentProbe>,
+) -> Vec<String> {
+    let mut a = build_scrcpy_args(serial, s);
+    // Flex sessions only: the display stays on while the phone is locked.
+    if s.flex_display && s.keep_flex_on {
+        a.push("--keep-active".into());
+    }
+    let anyflex = s.flex_display
+        && s.flex_home == FlexHome::Anyflex
+        && probe == Some(ComponentProbe::Present);
+    if anyflex && !a.iter().any(|x| x == "--no-vd-system-decorations") {
+        if let Some(pos) = a.iter().position(|x| x == "--print-fps") {
+            a.insert(pos + 1, "--no-vd-system-decorations".into());
+        } else {
+            a.push("--no-vd-system-decorations".into());
+        }
+    }
+    a
+}
+
 pub fn build_scrcpy_camera_args(serial: &str, s: &CameraSettings) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--serial".into(),
         serial.into(),
         "--video-source=camera".into(),
     ];
-    if let Some(ref id) = s.camera_id {
+    if let Some(id) = adb_camera_id(s.camera_id.as_deref()) {
         if !id.is_empty() {
             a.push(format!("--camera-id={}", id));
         }
@@ -701,6 +761,9 @@ pub fn parse_list_cameras_output(stdout: &str) -> Vec<CameraDeviceOption> {
             fps,
             zoom_range,
             sizes: Vec::new(),
+            zoom: None,
+            torch: None,
+            high_speed: Vec::new(),
         });
     }
     results
@@ -1142,11 +1205,18 @@ pub(crate) fn update_new_display_args(
         .collect()
 }
 
-fn resolve_flex_restart_args(app: &AppHandle, serial: &str, args: &[String]) -> Vec<String> {
+fn resolve_flex_restart_args(
+    app: &AppHandle,
+    serial: &str,
+    args: &[String],
+    window: Option<crate::flex_orientation::FlexWindow>,
+) -> Vec<String> {
     if !args_is_flex(args) {
         return args.to_vec();
     }
-    let live_size = crate::flex_orientation::get_flex_window_viewport_size(app, serial);
+    let live_size = window.and_then(|window| {
+        crate::flex_orientation::get_flex_window_viewport_size(app, serial, window)
+    });
     update_new_display_args(args, live_size)
 }
 
@@ -1180,6 +1250,7 @@ async fn stop_stale_sessions_for_serial(app: &AppHandle, serial: &str, new_is_fl
     had_recording
 }
 
+#[allow(clippy::too_many_arguments)] // What one spawn needs; the retry and restart paths pass it on as it is.
 async fn spawn_session(
     app: &AppHandle,
     serial: String,
@@ -1187,6 +1258,8 @@ async fn spawn_session(
     retried: bool,
     mode: &str,
     opts: WakeOpts,
+    window: WindowSpec,
+    flex_home: Option<AnyFlexPlan>,
 ) -> Result<SessionInfo, String> {
     let new_is_flex = args_is_flex(&args);
     if stop_stale_sessions_for_serial(app, &serial, new_is_flex).await {
@@ -1200,7 +1273,10 @@ async fn spawn_session(
         crate::phone_hub::audio_only::stop_for_serial(app, &serial);
     }
     // --- end SPEC-27a ---
-    spawn_session_inner(app, serial, args, retried, mode, true, opts).await
+    spawn_session_inner(
+        app, serial, args, retried, mode, true, opts, window, flex_home,
+    )
+    .await
 }
 
 fn recording_path_from_args(args: &[String]) -> Option<String> {
@@ -1212,6 +1288,7 @@ pub(crate) fn turn_screen_off_from_args(args: &[String]) -> bool {
     args.iter().any(|a| a == "--turn-screen-off")
 }
 
+#[allow(clippy::too_many_arguments)] // What one spawn needs; the retry and restart paths pass it on as it is.
 pub(crate) fn spawn_session_inner<'a>(
     app: &'a AppHandle,
     serial: String,
@@ -1220,8 +1297,17 @@ pub(crate) fn spawn_session_inner<'a>(
     mode: &'a str,
     destroy_mirror_window: bool,
     opts: WakeOpts,
+    window: WindowSpec,
+    flex_home: Option<AnyFlexPlan>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionInfo, String>> + Send + 'a>> {
     Box::pin(async move {
+        check_session_args_vs_pc_sound(
+            mode,
+            &args,
+            window.preset.conflict_label(),
+            crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+            crate::phone_link::phone_sound::active_for_serial(app, &serial),
+        )?;
         if destroy_mirror_window {
             crate::embed::remove_embedded_scrcpy_hwnd(&serial);
             let mirror_label = mirror_label_for_serial(&serial);
@@ -1255,6 +1341,8 @@ pub(crate) fn spawn_session_inner<'a>(
             mode: mode.to_string(),
             recording_path: recording_path_from_args(&args),
             turn_screen_off,
+            embedded: window.embedded,
+            windowless: window.windowless,
         };
 
         let is_flex_session = args_is_flex(&args);
@@ -1266,6 +1354,9 @@ pub(crate) fn spawn_session_inner<'a>(
             app_state.register_flex_cleanup(&id);
         }
 
+        let flex_home_runtime =
+            flex_home.map(|plan| std::sync::Arc::new(crate::flex_home::FlexHomeRuntime::new(plan)));
+        let flex_home_initial = flex_home_runtime.as_ref().map(|runtime| runtime.notice());
         app_state.sessions.lock().map_err(poison_error)?.insert(
             id.clone(),
             Session {
@@ -1278,6 +1369,8 @@ pub(crate) fn spawn_session_inner<'a>(
                 display_id: None,
                 virtual_size: None,
                 mode: mode.to_string(),
+                window,
+                flex_home: flex_home_runtime,
                 display_lookup_done: false,
                 input_block_notified: false,
                 wake: SessionWake::new(
@@ -1321,6 +1414,10 @@ pub(crate) fn spawn_session_inner<'a>(
         }
 
         let _ = app.emit("session-started", info.clone());
+        if let Some(state) = flex_home_initial {
+            crate::flex_home::emit_state(app, &id, state);
+        }
+        let started = info.clone();
 
         // Drain the child's event stream; accumulate stderr, clean up + notify on exit.
         let app2 = app.clone();
@@ -1339,6 +1436,7 @@ pub(crate) fn spawn_session_inner<'a>(
                         let text = String::from_utf8_lossy(&bytes);
                         if let Some((did, size)) = parse_new_display_line(&text) {
                             let _ = note_virtual_display(&app2, &id2, did, size);
+                            crate::flex_home::on_display_announced(&app2, &id2, did);
                         }
                         if let Some(tx) = &flex_watch_tx {
                             if crate::flex_watch::is_fps_counter_started(&text) {
@@ -1355,6 +1453,7 @@ pub(crate) fn spawn_session_inner<'a>(
                         // scrcpy logs may land on either stream depending on build.
                         if let Some((did, size)) = parse_new_display_line(&text) {
                             let _ = note_virtual_display(&app2, &id2, did, size);
+                            crate::flex_home::on_display_announced(&app2, &id2, did);
                         }
                         if let Some(tx) = &flex_watch_tx {
                             if crate::flex_watch::is_fps_counter_started(&text) {
@@ -1394,6 +1493,7 @@ pub(crate) fn spawn_session_inner<'a>(
                             }
                             crate::embed::remove_embedded_scrcpy_hwnd_for_pid(&serial2, pid);
                             let _ = app2.emit("session-replaced", &id2);
+                            crate::activity::session_ended(&app2, &started, End::Replaced);
                             break;
                         }
                         let user_stopped = app2
@@ -1487,6 +1587,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                     id: id2.clone(),
                                     serial: serial2.clone(),
                                     reason: "auto-retry".into(),
+                                    embedded: window.embedded,
                                 },
                             );
                             let _ = app2.emit("session-replaced", &id2);
@@ -1498,18 +1599,23 @@ pub(crate) fn spawn_session_inner<'a>(
                                 &mode2,
                                 false,
                                 opts,
+                                window,
+                                flex_home,
                             )
                             .await
                             {
                                 drop(_retry_guard);
-                                let err_lines =
-                                    vec![crate::state::strip_notification_text_from_stderr_line(
-                                        &err,
-                                    )];
+                                let clean_err =
+                                    crate::state::strip_notification_text_from_stderr_line(&err);
+                                let last_error = if clean_err.is_empty() {
+                                    UNEXPECTED_EXIT_BANNER.to_string()
+                                } else {
+                                    clean_err.clone()
+                                };
                                 let tech = format_scrcpy_technical_log(
                                     payload.code,
                                     payload.signal,
-                                    &err_lines,
+                                    &[clean_err],
                                     Some(&err),
                                 );
                                 let _ = app2.emit(
@@ -1519,10 +1625,12 @@ pub(crate) fn spawn_session_inner<'a>(
                                         serial: serial2.clone(),
                                         code: payload.code,
                                         signal: payload.signal,
-                                        last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                                        last_error,
                                         stderr: tech,
                                     },
                                 );
+                                let end = End::RestartFailed;
+                                crate::activity::session_ended(&app2, &started, end);
                             }
                             break;
                         }
@@ -1538,6 +1646,7 @@ pub(crate) fn spawn_session_inner<'a>(
                                     stderr: String::new(),
                                 },
                             );
+                            crate::activity::session_ended(&app2, &started, End::Stopped);
                             break;
                         }
                         let (lines_50, last_5) = stderr_tail2
@@ -1567,6 +1676,7 @@ pub(crate) fn spawn_session_inner<'a>(
                             command_error.as_deref(),
                         );
                         let summary = unexpected_exit_summary(&lines_50, command_error.as_deref());
+                        crate::activity::session_ended(&app2, &started, End::Died(&summary));
                         let _ = app2.emit(
                             "session-exited",
                             SessionExited {
@@ -1597,6 +1707,41 @@ async fn ensure_phone_upload_dir_on_device(app: &AppHandle, serial: &str, dir: &
     }
 }
 
+pub fn check_mirror_vs_pc_sound(
+    no_audio: bool,
+    pc_sound_active: bool,
+    phone_sound_active: bool,
+    label: &str,
+) -> Result<(), String> {
+    if !no_audio && pc_sound_active {
+        return Err(format!(
+            "Stop PC sound on this phone first before starting {label} with sound."
+        ));
+    }
+    if !no_audio && phone_sound_active {
+        return Err(format!(
+            "Stop the phone's sound on this PC first before starting {label} with sound."
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_session_args_vs_pc_sound(
+    mode: &str,
+    args: &[String],
+    label: &str,
+    pc_sound_active: bool,
+    phone_sound_active: bool,
+) -> Result<(), String> {
+    if mode == "camera" {
+        return Ok(());
+    }
+    let no_audio = args
+        .iter()
+        .any(|a| a == "--no-audio" || a == "--no-audio-playback");
+    check_mirror_vs_pc_sound(no_audio, pc_sound_active, phone_sound_active, label)
+}
+
 /// Launch scrcpy for a device and track the session.
 #[tauri::command]
 pub async fn start_mirror(
@@ -1605,18 +1750,102 @@ pub async fn start_mirror(
     settings: CoreSettings,
     wake_on_secure: Option<bool>,
     secure_detection: Option<bool>,
+    preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    let preset_kind = Preset::of(preset.as_deref(), settings.flex_display);
+    check_mirror_vs_pc_sound(
+        settings.no_audio,
+        crate::phone_link::sound::is_pc_sound_active_for_serial(&app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(&app, &serial),
+        preset_kind.conflict_label(),
+    )?;
     let app_state = app.state::<AppState>();
     app_state.set_restore_launcher_for_serial(&serial, settings.restore_launcher_after_flex);
     app_state.set_keep_mirror_on_power_for_serial(&serial, settings.keep_mirror_on_power_press);
     let upload_dir = crate::transfer_paths::phone_upload_dir();
     ensure_phone_upload_dir_on_device(&app, &serial, &upload_dir).await;
-    let args = build_scrcpy_args(&serial, &settings);
+    let flex_home_plan = if settings.flex_display && settings.flex_home == FlexHome::Anyflex {
+        let probe = crate::flex_home::probe_component(&app, &serial).await;
+        Some(AnyFlexPlan {
+            enabled: true,
+            probe,
+        })
+    } else {
+        None
+    };
+    let args =
+        build_scrcpy_args_for_home(&serial, &settings, flex_home_plan.map(|plan| plan.probe));
     let opts = WakeOpts {
         wake_on_secure: wake_on_secure.unwrap_or(true),
         secure_detection: secure_detection.unwrap_or(true),
     };
-    spawn_session(&app, serial, args, false, "display", opts).await
+    let window = WindowSpec {
+        preset: Preset::of(preset.as_deref(), settings.flex_display),
+        embedded: settings.embedded,
+        windowless: false,
+    };
+    spawn_session(
+        &app,
+        serial,
+        args,
+        false,
+        "display",
+        opts,
+        window,
+        flex_home_plan,
+    )
+    .await
+}
+
+/// Where this serial's camera is reached right now.
+fn camera_road(app: &AppHandle, serial: &str) -> CameraRoad {
+    let devices = crate::phone_link::known_devices(app).unwrap_or_default();
+    choose_camera_road(serial, &devices)
+}
+
+fn no_camera_road(old_companion: bool) -> String {
+    let why = if old_companion {
+        VideoRefusal::TooOld
+    } else {
+        VideoRefusal::Offline
+    };
+    why.message().to_string()
+}
+
+async fn link_cameras(app: &AppHandle, device_id: &str) -> Result<Vec<CameraDeviceOption>, String> {
+    let server = crate::phone_link::state(app)
+        .ok()
+        .and_then(|link| link.server())
+        .ok_or_else(|| no_camera_road(false))?;
+    let cameras = server
+        .camera_list(device_id)
+        .await
+        .map_err(|why| why.message().to_string())?;
+    Ok(cameras.into_iter().map(camera_option).collect())
+}
+
+fn camera_option(camera: CameraWire) -> CameraDeviceOption {
+    let area = |size: &&String| {
+        size.split_once('x')
+            .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?))
+            .unwrap_or(0)
+    };
+    CameraDeviceOption {
+        resolution: camera
+            .sizes
+            .iter()
+            .max_by_key(area)
+            .cloned()
+            .unwrap_or_default(),
+        id: camera.id,
+        facing: camera.facing,
+        fps: camera.fps,
+        zoom_range: None,
+        sizes: camera.sizes,
+        zoom: camera.zoom,
+        torch: Some(camera.torch),
+        high_speed: camera.high_speed,
+    }
 }
 
 /// Query cameras and supported sizes available on a device via scrcpy --list-camera-sizes.
@@ -1625,6 +1854,11 @@ pub async fn list_device_cameras(
     app: AppHandle,
     serial: String,
 ) -> Result<Vec<CameraDeviceOption>, String> {
+    let serial = match camera_road(&app, &serial) {
+        CameraRoad::Adb { serial } => serial,
+        CameraRoad::Link { device_id } => return link_cameras(&app, &device_id).await,
+        CameraRoad::Nothing { old_companion } => return Err(no_camera_road(old_companion)),
+    };
     let sizes_out = scrcpy_cmd(&app)
         .await?
         .args(["--serial", &serial, "--list-camera-sizes"])
@@ -1660,14 +1894,58 @@ pub async fn start_camera_mirror(
     serial: String,
     settings: CameraSettings,
 ) -> Result<SessionInfo, String> {
+    let serial = match camera_road(&app, &serial) {
+        CameraRoad::Adb { serial } => serial,
+        // The link has no window to fall back to: the virtual camera or nothing.
+        CameraRoad::Link { device_id } => {
+            return start_link_camera(&app, device_id, &serial, &settings)
+        }
+        CameraRoad::Nothing { old_companion } => return Err(no_camera_road(old_companion)),
+    };
     #[cfg(windows)]
     if crate::vcam::should_use_native_vcam(&settings) {
-        return app
-            .state::<crate::vcam::VcamState>()
-            .start_live_camera(&app, &serial, &settings);
+        return app.state::<crate::vcam::VcamState>().start_live_camera(
+            &app,
+            CameraSource::Adb,
+            &serial,
+            &settings,
+        );
     }
     let args = build_scrcpy_camera_args(&serial, &settings);
-    spawn_session(&app, serial, args, false, "camera", WakeOpts::default()).await
+    let window = WindowSpec {
+        preset: Preset::Mirror,
+        embedded: settings.embedded,
+        windowless: false,
+    };
+    let opts = WakeOpts::default();
+    spawn_session(&app, serial, args, false, "camera", opts, window, None).await
+}
+
+#[cfg(windows)]
+fn start_link_camera(
+    app: &AppHandle,
+    device_id: String,
+    serial: &str,
+    settings: &CameraSettings,
+) -> Result<SessionInfo, String> {
+    let camera = app.state::<crate::vcam::VcamState>();
+    if !camera.status().supported {
+        return Err("Using the camera without Wireless Debugging needs Windows 11. Turn Wireless Debugging on on the phone instead.".to_string());
+    }
+    if settings.virtual_camera == Some(false) {
+        return Err("Turn on the virtual camera in Settings > Phone mirroring > Camera to use the camera without Wireless Debugging.".to_string());
+    }
+    camera.start_live_camera(app, CameraSource::Link { device_id }, serial, settings)
+}
+
+#[cfg(not(windows))]
+fn start_link_camera(
+    _app: &AppHandle,
+    _device_id: String,
+    _serial: &str,
+    _settings: &CameraSettings,
+) -> Result<SessionInfo, String> {
+    Err("Using the camera without Wireless Debugging needs Windows 11. Turn Wireless Debugging on on the phone instead.".to_string())
 }
 
 #[cfg(windows)]
@@ -1760,12 +2038,29 @@ unsafe fn inject_scrcpy_mod_chord(vk: u8, scan: u8, key_flags: u32, shift: bool)
 }
 
 #[tauri::command]
-pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> Result<(), String> {
-    if let Some(res) = app
-        .state::<crate::vcam::VcamState>()
-        .handle_shortcut(&serial, &action)
-    {
+pub fn send_camera_shortcut(
+    app: AppHandle,
+    serial: String,
+    action: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    // The session keeps the serial it started under; adb may name the phone since then.
+    let vcam = app.state::<crate::vcam::VcamState>();
+    let camera = crate::vcam::shortcut_camera(
+        vcam.active_session_info().map(|s| s.serial),
+        &serial,
+        |serial| crate::phone_link::state(&app).ok()?.device_of(serial),
+    );
+    if let Some(res) = camera.and_then(|camera| vcam.handle_shortcut(&camera, &action)) {
         return res;
+    }
+    // No window and no adb behind a phone only the link reaches.
+    let link = app.try_state::<std::sync::Arc<crate::phone_link::PhoneLink>>();
+    if link.map_or_else(
+        || serial.starts_with(crate::phone_link::linking::SERIAL_PREFIX),
+        |link| link.no_adb(&serial),
+    ) {
+        return Err("Start the camera first.".to_string());
     }
     #[cfg(windows)]
     {
@@ -1793,8 +2088,19 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             BOOL(1)
         }
 
-        let embedded_hwnd =
-            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _));
+        let embedded_hwnd = if let Some(sid) = session_id.as_deref() {
+            let pid = {
+                let state = app.state::<AppState>();
+                let map = state.sessions.lock().map_err(poison_error)?;
+                map.get(sid)
+                    .filter(|s| s.serial == serial)
+                    .map(|s| s.pid)
+                    .ok_or_else(|| "Session is no longer running".to_string())?
+            };
+            crate::embed::get_embedded_scrcpy_hwnd_for_pid(&serial, pid).map(|h| HWND(h as *mut _))
+        } else {
+            crate::embed::get_embedded_scrcpy_hwnd(&serial).map(|h| HWND(h as *mut _))
+        };
 
         let hwnd = if let Some(h) = embedded_hwnd {
             Some(h)
@@ -1802,7 +2108,14 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
             let target_pid = {
                 let state = app.state::<AppState>();
                 let map = state.sessions.lock().map_err(poison_error)?;
-                map.values().find(|s| s.serial == serial).map(|s| s.pid)
+                if let Some(sid) = session_id.as_deref() {
+                    map.get(sid).filter(|s| s.serial == serial).map(|s| s.pid)
+                } else {
+                    map.values()
+                        .find(|s| s.serial == serial && s.mode == "camera")
+                        .or_else(|| map.values().find(|s| s.serial == serial))
+                        .map(|s| s.pid)
+                }
             };
 
             let mut by_pid = None;
@@ -1847,7 +2160,7 @@ pub fn send_camera_shortcut(app: AppHandle, serial: String, action: String) -> R
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, serial, action);
+        let _ = (app, serial, action, session_id);
     }
     Ok(())
 }
@@ -2004,6 +2317,8 @@ impl Drop for SerialRestartGuard {
         if let Some(st) = self.app.try_state::<AppState>() {
             st.finish_serial_restart(&self.serial);
         }
+        // A restart that failed leaves no session, and its windows have to go.
+        crate::session_windows::changed(&self.app);
     }
 }
 
@@ -2041,6 +2356,41 @@ where
         let _ = wake_phone_default_display(app, serial).await;
     }
 
+    let pc_sound_active = crate::phone_link::sound::is_pc_sound_active_for_serial(app, serial);
+    let phone_sound_active = crate::phone_link::phone_sound::active_for_serial(app, serial);
+    if pc_sound_active || phone_sound_active {
+        let conflict = {
+            let state = app.state::<AppState>();
+            let map = state.sessions.lock().map_err(crate::state::poison_error)?;
+            let target = if let Some(sid) = expected_session_id {
+                map.get(sid).filter(|s| s.serial == serial)
+            } else {
+                crate::session_windows::default_session(
+                    map.iter()
+                        .filter(|(_, s)| s.serial == serial)
+                        .map(|(k, s)| (k.clone(), s.mode.as_str(), s.window, s.started_at)),
+                )
+                .and_then(|id| map.get(&id))
+            };
+            target.map(|s| {
+                (
+                    s.mode.clone(),
+                    s.args.clone(),
+                    s.window.preset.conflict_label(),
+                )
+            })
+        };
+        if let Some((mode, args, label)) = conflict {
+            check_session_args_vs_pc_sound(
+                &mode,
+                &args,
+                label,
+                pc_sound_active,
+                phone_sound_active,
+            )?;
+        }
+    }
+
     let ended = {
         let state = app.state::<AppState>();
         state.begin_in_place_restart(serial, expected_session_id, pred)?
@@ -2053,6 +2403,8 @@ where
     let old_id = old.id.clone();
     let old_pid = old.pid;
     let old_mode = old.mode.clone();
+    let old_window = old.window;
+    let old_flex_home = old.flex_home.as_ref().map(|runtime| runtime.plan());
     let opts = WakeOpts {
         wake_on_secure: old.wake.wake_on_secure,
         secure_detection: old.wake.secure_detection,
@@ -2069,7 +2421,10 @@ where
     };
 
     let base_args = transform_args(&old.args)?;
-    let flex_args = resolve_flex_restart_args(app, serial, &base_args);
+    // The restarting session's own window: its process still runs here.
+    let flex_window =
+        crate::flex_orientation::flex_window_of(&old.args, old_window.embedded, old_pid);
+    let flex_args = resolve_flex_restart_args(app, serial, &base_args, flex_window);
     let new_args = apply_window_geometry_args(&flex_args, live_rect.as_ref());
 
     let _ = app.emit(
@@ -2078,6 +2433,7 @@ where
             id: old_id.clone(),
             serial: serial.to_string(),
             reason: reason.to_string(),
+            embedded: old_window.embedded,
         },
     );
 
@@ -2095,16 +2451,24 @@ where
         &old_mode,
         false,
         opts,
+        old_window,
+        old_flex_home,
     )
     .await
     {
         Ok(info) => Ok(info),
         Err(err) => {
             let clean_err = crate::state::strip_notification_text_from_stderr_line(&err);
+            let last_error = if clean_err.is_empty() {
+                UNEXPECTED_EXIT_BANNER.to_string()
+            } else {
+                clean_err.clone()
+            };
             crate::kvm::debug_log::note(|| {
                 format!("SCRCPY_RESTART_FAILED serial={serial} id={old_id} reason={reason} err={clean_err}")
             });
             let tech = format_scrcpy_technical_log(None, None, &[clean_err], Some(&err));
+            // Nothing is logged for it: the session was being replaced.
             let _ = app.emit(
                 "session-exited",
                 SessionExited {
@@ -2112,7 +2476,7 @@ where
                     serial: serial.to_string(),
                     code: None,
                     signal: None,
-                    last_error: UNEXPECTED_EXIT_BANNER.to_string(),
+                    last_error,
                     stderr: tech,
                 },
             );
@@ -2168,8 +2532,9 @@ pub async fn restart_with_screen_off(
     app: AppHandle,
     serial: String,
     off: bool,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
-    restart_with_screen_off_for_session(app, serial, None, off).await
+    restart_with_screen_off_for_session(app, serial, session_id.as_deref(), off).await
 }
 
 async fn wait_for_pid_exit(pid: u32, timeout_ms: u32) -> bool {
@@ -2661,6 +3026,8 @@ pub fn list_sessions(
             mode: s.mode.clone(),
             recording_path: recording_path_from_args(&s.args),
             turn_screen_off: turn_screen_off_from_args(&s.args),
+            embedded: s.window.embedded,
+            windowless: s.window.windowless,
         })
         .collect();
     if let Some(vcam_session) = app.state::<crate::vcam::VcamState>().active_session_info() {
@@ -2823,6 +3190,95 @@ pub async fn reconnect_wireless(
     app: AppHandle,
     target: ReconnectTarget,
 ) -> Result<ReconnectResult, String> {
+    let _one = crate::phone_reconnect::ONE_AT_A_TIME.lock().await;
+    // An adb that never answers must not keep the lock.
+    tokio::time::timeout(RECONNECT_LIMIT, reconnect_wireless_now(app, target))
+        .await
+        .unwrap_or_else(|_| Err("adb did not answer".to_string()))
+}
+
+/// Longer than every wait inside a reconnect that works.
+const RECONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// No further address is tried this close to `RECONNECT_LIMIT`: running into it would lose
+/// what the earlier ones answered.
+const LAST_ATTEMPT_ROOM: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Tries the candidates until one works. `connect` is one attempt, `Ok` only when the address
+/// is connected and authorized. `rediscover` is asked once, when nothing was advertised.
+async fn connect_phone<C, CF, D, DF, R, RF>(
+    target: &ReconnectTarget,
+    candidates: Vec<ConnectCandidate>,
+    until: tokio::time::Instant,
+    connect: C,
+    disconnect: D,
+    rediscover: R,
+) -> ReconnectResult
+where
+    C: Fn(String, u16) -> CF,
+    CF: std::future::Future<Output = Result<(), String>>,
+    D: Fn(String) -> DF,
+    DF: std::future::Future<Output = ()>,
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = Vec<MdnsService>>,
+{
+    let mut queue = candidates;
+    let mut rediscover = (!queue.iter().any(|c| c.listed)).then_some(rediscover);
+    let mut tried: Vec<String> = Vec::new();
+    let mut disconnected = false;
+    // What to report when none works: a refusal before anything else.
+    let mut failed: Option<(ConnectCandidate, String)> = None;
+    loop {
+        let stale = stale_address(target, &queue);
+        for c in queue {
+            let address = c.address();
+            if tried.contains(&address) {
+                continue;
+            }
+            if !tried.is_empty() && tokio::time::Instant::now() >= until {
+                break;
+            }
+            if let Some(stale) = stale.as_ref().filter(|s| **s != address && !disconnected) {
+                disconnect(stale.clone()).await;
+                disconnected = true;
+            }
+            tried.push(address);
+            match connect(c.host.clone(), c.port).await {
+                Ok(()) => {
+                    return finalize_reconnect_result(Ok(()), c.host, c.port, c.hw_serial);
+                }
+                Err(err) => {
+                    let refused_before = failed
+                        .as_ref()
+                        .is_some_and(|(_, e)| is_auth_connect_error(e));
+                    if failed.is_none() || (!refused_before && is_auth_connect_error(&err)) {
+                        failed = Some((c, err));
+                    }
+                }
+            }
+        }
+        match rediscover.take() {
+            Some(ask) => queue = connect_candidates(target, &ask().await),
+            None => break,
+        }
+    }
+    match failed {
+        Some((c, err)) => finalize_reconnect_result(Err(err), c.host, c.port, c.hw_serial),
+        // Not reached: a decision to connect always has a candidate.
+        None => finalize_reconnect_result(
+            Err(String::new()),
+            target.host.clone(),
+            target.port,
+            target.hw_serial.clone(),
+        ),
+    }
+}
+
+async fn reconnect_wireless_now(
+    app: AppHandle,
+    target: ReconnectTarget,
+) -> Result<ReconnectResult, String> {
+    let started = tokio::time::Instant::now();
     let (live_devices, mdns) = list_devices_with_mdns(&app).await?;
     match decide_reconnect(&target, &live_devices, &mdns) {
         ReconnectDecision::AlreadyConnected {
@@ -2838,106 +3294,48 @@ pub async fn reconnect_wireless(
             port,
             message: None,
         }),
-        ReconnectDecision::ConnectMdns {
-            host,
-            port,
-            mut hw_serial,
-            stale_serial,
-        } => {
-            if let Some(stale) = stale_serial {
-                if let Ok(cmd) = adb_cmd(&app).await {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        cmd.args(["disconnect", &stale]).output(),
-                    )
-                    .await;
-                }
-            }
-            let outcome = try_adb_connect(&app, &host, port).await.map(|_| ());
-            if outcome.is_ok() {
-                let endpoint = format!("{host}:{port}");
-                if is_endpoint_unauthorized(&app, &endpoint).await {
-                    return Ok(finalize_reconnect_result(
-                        Err("unauthorized".to_string()),
-                        host,
-                        port,
-                        hw_serial,
-                    ));
-                }
-                if hw_serial.is_none() {
-                    hw_serial = query_hw_serial_for_device(&app, &endpoint).await;
-                }
-            }
-            Ok(finalize_reconnect_result(outcome, host, port, hw_serial))
-        }
-        ReconnectDecision::TryStored { host, port } => {
-            let outcome = try_adb_connect(&app, &host, port).await.map(|_| ());
-            match outcome {
-                Ok(()) => {
-                    let endpoint = format!("{host}:{port}");
-                    if is_endpoint_unauthorized(&app, &endpoint).await {
-                        return Ok(finalize_reconnect_result(
-                            Err("unauthorized".to_string()),
-                            host,
-                            port,
-                            target.hw_serial,
-                        ));
+        ReconnectDecision::Connect { candidates } => {
+            let connect = |host: String, port: u16| {
+                let app = app.clone();
+                async move {
+                    try_adb_connect(&app, &host, port).await?;
+                    if is_endpoint_unauthorized(&app, &format!("{host}:{port}")).await {
+                        return Err("unauthorized".to_string());
                     }
-                    let hw = match target.hw_serial {
-                        Some(h) => Some(h),
-                        None => query_hw_serial_for_device(&app, &endpoint).await,
-                    };
-                    Ok(finalize_reconnect_result(Ok(()), host, port, hw))
+                    Ok(())
                 }
-                Err(err) => {
-                    if !is_auth_connect_error(&err) {
-                        if let Ok(fresh_mdns) = discover_wireless(app.clone()).await {
-                            if let Some(svc) = find_mdns_connect_match(&target, &fresh_mdns) {
-                                if svc.host != host || svc.port != port {
-                                    let stale = format!("{host}:{port}");
-                                    if let Ok(cmd) = adb_cmd(&app).await {
-                                        let _ = tokio::time::timeout(
-                                            std::time::Duration::from_secs(1),
-                                            cmd.args(["disconnect", &stale]).output(),
-                                        )
-                                        .await;
-                                    }
-                                    let retry = try_adb_connect(&app, &svc.host, svc.port)
-                                        .await
-                                        .map(|_| ());
-                                    let mut hw = svc.hw_serial.clone().or(target.hw_serial);
-                                    if retry.is_ok() {
-                                        let ep = format!("{}:{}", svc.host, svc.port);
-                                        if is_endpoint_unauthorized(&app, &ep).await {
-                                            return Ok(finalize_reconnect_result(
-                                                Err("unauthorized".to_string()),
-                                                svc.host.clone(),
-                                                svc.port,
-                                                hw,
-                                            ));
-                                        }
-                                        if hw.is_none() {
-                                            hw = query_hw_serial_for_device(&app, &ep).await;
-                                        }
-                                    }
-                                    return Ok(finalize_reconnect_result(
-                                        retry,
-                                        svc.host.clone(),
-                                        svc.port,
-                                        hw,
-                                    ));
-                                }
-                            }
-                        }
+            };
+            let disconnect = |stale: String| {
+                let app = app.clone();
+                async move {
+                    if let Ok(cmd) = adb_cmd(&app).await {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            cmd.args(["disconnect", &stale]).output(),
+                        )
+                        .await;
                     }
-                    Ok(finalize_reconnect_result(
-                        Err(err),
-                        host,
-                        port,
-                        target.hw_serial,
-                    ))
+                }
+            };
+            let rediscover = || async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    discover_wireless(app.clone()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+            };
+            let until = started + RECONNECT_LIMIT - LAST_ATTEMPT_ROOM;
+            let mut result =
+                connect_phone(&target, candidates, until, connect, disconnect, rediscover).await;
+            if result.hw_serial.is_none() {
+                if let Some(ref serial) = result.serial {
+                    result.hw_serial = query_hw_serial_for_device(&app, serial).await;
                 }
             }
+            Ok(result)
         }
         decision @ (ReconnectDecision::NeedsRepair { .. } | ReconnectDecision::Unreachable) => {
             let (status, message) = match decision {
@@ -3103,22 +3501,108 @@ pub(crate) fn keyevent_args(serial: &str, keycode: u32, display_id: Option<u32>)
     args
 }
 
+/// Selects the exact session targeted by a control command. When `session_id`
+/// is named it must belong to `serial` (never falls back to another session);
+/// otherwise the default display session is chosen.
+pub(crate) fn resolve_control_session_id<'a>(
+    sessions: impl Iterator<Item = (&'a str, &'a str, &'a str, WindowSpec, i64)>,
+    serial: &str,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    let own: Vec<(&'a str, &'a str, WindowSpec, i64)> = sessions
+        .filter(|(_, s_serial, ..)| *s_serial == serial)
+        .map(|(id, _, mode, spec, started_at)| (id, mode, spec, started_at))
+        .collect();
+    if let Some(sid) = session_id {
+        return own
+            .iter()
+            .find(|(id, ..)| *id == sid)
+            .map(|(id, ..)| (*id).to_string())
+            .ok_or_else(|| "Session is no longer running".to_string());
+    }
+    crate::session_windows::default_session(own.into_iter())
+        .map(str::to_string)
+        .ok_or_else(|| "No running session for device".to_string())
+}
+
 /// Send an Android key event to a device (`adb shell input keyevent`).
 /// Only Flex (virtual display) sessions get `input -d <id>`; Mirror sessions
 /// send the key to the default display. Power (26) while asleep/dozing wakes
 /// the default display via `KEYCODE_WAKEUP` (224).
 #[tauri::command]
-pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Result<(), String> {
+pub async fn send_keyevent(
+    app: AppHandle,
+    serial: String,
+    keycode: u32,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    // A named session has to be this phone's and running, whatever the key.
+    if let Some(sid) = session_id.as_deref() {
+        let state = app.state::<AppState>();
+        let sessions = state.sessions.lock().map_err(poison_error)?;
+        resolve_control_session_id(
+            sessions.values().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.serial.as_str(),
+                    s.mode.as_str(),
+                    s.window,
+                    s.started_at,
+                )
+            }),
+            &serial,
+            Some(sid),
+        )?;
+    }
+    let mut resolved_session_id = session_id.clone();
     let args = if keycode == 26 && query_phone_wakefulness_asleep(&app, &serial).await {
         resolve_power_key_args(&serial, "mWakefulness=Asleep")
     } else if keycode == 224 {
         keyevent_args(&serial, 224, Some(0))
     } else {
         let targeted = DISPLAY_TARGETED_KEYCODES.contains(&keycode);
+        let mut anyflex = false;
         let target = if targeted {
             let state = app.state::<AppState>();
             let sessions = state.sessions.lock().map_err(poison_error)?;
-            match sessions.values().find(|s| s.serial == serial) {
+            let chosen_id = match session_id.as_deref() {
+                Some(sid) => Some(resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    Some(sid),
+                )?),
+                None => resolve_control_session_id(
+                    sessions.values().map(|s| {
+                        (
+                            s.id.as_str(),
+                            s.serial.as_str(),
+                            s.mode.as_str(),
+                            s.window,
+                            s.started_at,
+                        )
+                    }),
+                    &serial,
+                    None,
+                )
+                .ok(),
+            };
+            resolved_session_id = chosen_id.clone();
+            let session = chosen_id.as_deref().and_then(|id| sessions.get(id));
+            // Home on a Flex display whose home is AnyFlex goes to its task.
+            anyflex = keycode == 3
+                && session
+                    .and_then(|s| s.flex_home.as_ref())
+                    .map(|runtime| runtime.plan())
+                    .is_some_and(|plan| plan.enabled && plan.probe != ComponentProbe::Absent);
+            match session {
                 Some(s) => nav_target(
                     true,
                     s.display_id,
@@ -3143,18 +3627,44 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
                     }
                     None => None,
                 };
-                if let Ok(mut sessions) = app.state::<AppState>().sessions.lock() {
-                    if let Some(s) = sessions.values_mut().find(|s| s.serial == serial) {
-                        s.display_lookup_done = true;
-                        if let Some((id, size)) = found {
-                            s.display_id = Some(id);
-                            s.virtual_size = Some(size);
+                if let (Some(sid), Ok(mut sessions)) = (
+                    resolved_session_id.as_deref(),
+                    app.state::<AppState>().sessions.lock(),
+                ) {
+                    let virtual_sessions = sessions
+                        .values()
+                        .filter(|s| {
+                            s.serial == serial && s.mode != "camera" && args_is_flex(&s.args)
+                        })
+                        .count();
+                    if let Some(s) = sessions.get_mut(sid) {
+                        match found {
+                            // Whose display this is cannot be told: keep
+                            // nothing, so that it is asked for again.
+                            Some((id, _))
+                                if !crate::flex_orientation::owns_display_reading(
+                                    s.display_id,
+                                    id,
+                                    virtual_sessions,
+                                ) => {}
+                            _ => {
+                                s.display_lookup_done = true;
+                                if let Some((id, size)) = found {
+                                    s.display_id = Some(id);
+                                    s.virtual_size = Some(size);
+                                }
+                            }
                         }
                     }
                 }
                 found.map(|(d, _)| d)
             }
         };
+        if let Some(id) = display_id.filter(|_| anyflex) {
+            if crate::flex_home::go_home(&app, &serial, id).await {
+                return Ok(());
+            }
+        }
         keyevent_args(&serial, keycode, display_id)
     };
 
@@ -3169,18 +3679,15 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
     if output.status.success() {
         if woke_from_power {
             crate::mirror_keep_alive::on_user_woke_phone(&serial);
-            let had_screen_off = app
-                .try_state::<AppState>()
-                .and_then(|st| {
-                    st.sessions.lock().ok().map(|map| {
-                        map.values().any(|s| {
-                            s.serial == serial && s.args.iter().any(|a| a == "--turn-screen-off")
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if had_screen_off {
-                let _ = restart_with_screen_off(app.clone(), serial.clone(), false).await;
+            // The session that turned the screen off, not just any of this phone.
+            let screen_off = app.try_state::<AppState>().and_then(|st| {
+                let map = st.sessions.lock().ok()?;
+                map.values()
+                    .find(|s| s.serial == serial && s.args.iter().any(|a| a == "--turn-screen-off"))
+                    .map(|s| s.id.clone())
+            });
+            if let Some(id) = screen_off {
+                let _ = restart_with_screen_off(app.clone(), serial.clone(), false, Some(id)).await;
             }
             let _ = app.emit(
                 "screen-power",
@@ -3201,7 +3708,12 @@ pub async fn send_keyevent(app: AppHandle, serial: String, keycode: u32) -> Resu
             .lock()
             .ok()
             .and_then(|mut ss| {
-                ss.values_mut().find(|s| s.serial == serial).map(|s| {
+                let target = if let Some(sid) = resolved_session_id.as_deref() {
+                    ss.get_mut(sid)
+                } else {
+                    ss.values_mut().find(|s| s.serial == serial)
+                };
+                target.map(|s| {
                     let first = !s.input_block_notified;
                     s.input_block_notified = true;
                     first
@@ -3562,6 +4074,14 @@ async fn capture_screenshot_bytes(app: &AppHandle, serial: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
+/// The largest payloads the frame capture commands accept.
+const FRAME_PNG_MAX_BYTES: usize = 32 * 1024 * 1024;
+const FRAME_WEBM_MAX_BYTES: usize = 512 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const EBML_MAGIC: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+/// The longest label taken for a file name.
+const MAX_LABEL_CHARS: usize = 64;
+
 fn sanitize_screenshot_serial(serial: &str) -> String {
     let s: String = serial
         .chars()
@@ -3574,10 +4094,11 @@ fn sanitize_screenshot_serial(serial: &str) -> String {
         })
         .collect();
     let trimmed = s.trim_matches('_');
-    if trimmed.is_empty() {
+    let capped: String = trimmed.chars().take(MAX_LABEL_CHARS).collect();
+    if capped.is_empty() {
         "device".to_string()
     } else {
-        trimmed.to_string()
+        capped
     }
 }
 
@@ -3604,7 +4125,7 @@ pub(crate) fn save_screenshot_to_dir(
                 .filter(|n| !n.is_empty())
                 .unwrap_or("Screenshot.png");
             (
-                crate::transfer_paths::unique_dest_path(&resolved.path, fname),
+                resolved.path.join(fname),
                 resolved
                     .fallback_from
                     .map(|p| p.to_string_lossy().into_owned()),
@@ -3618,19 +4139,56 @@ pub(crate) fn save_screenshot_to_dir(
             sanitize_screenshot_serial(serial),
             ts
         );
-        let target = crate::transfer_paths::unique_dest_path(&resolved.path, &filename);
         (
-            target,
+            resolved.path.join(filename),
             resolved
                 .fallback_from
                 .map(|p| p.to_string_lossy().into_owned()),
         )
     };
 
-    std::fs::write(&target_path, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))?;
+    let dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let filename = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Screenshot.png")
+        .to_string();
+    let name_path = std::path::Path::new(&filename);
+    let stem = name_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&filename)
+        .to_string();
+    let ext = name_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut saved_path = target_path;
+    let mut n = 0u32;
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&saved_path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                saved_path = dir.join(format!("{stem} ({n}){ext}"));
+            }
+            Err(e) => return Err(format!("Failed to save screenshot: {e}")),
+        }
+    };
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("Failed to save screenshot: {e}"))?;
 
     Ok(crate::phone_files::PullResult {
-        saved_path: target_path.to_string_lossy().into_owned(),
+        saved_path: saved_path.to_string_lossy().into_owned(),
         fallback_from,
     })
 }
@@ -3654,6 +4212,126 @@ pub async fn save_screenshot(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     save_screenshot_to_dir(&bytes, &serial, dest_file.as_deref(), now_secs)
+}
+
+/// The raw body and `x-screen-label` header of a frame saved from a mirror or Flex window
+/// that uses the phone helper, held to [max_bytes] and [magic]. No path, no serial and no adb
+/// takes part.
+fn frame_payload<'a>(
+    bytes: &'a [u8],
+    label: Option<&'a str>,
+    what: &str,
+    max_bytes: usize,
+    magic: &[u8],
+) -> Result<(&'a [u8], &'a str), String> {
+    if bytes.is_empty() {
+        return Err(format!("{what} captured 0 bytes"));
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!("{what} is too large"));
+    }
+    if !bytes.starts_with(magic) {
+        return Err(format!("{what} is not the expected file type"));
+    }
+    let label = label.filter(|value| !value.is_empty()).unwrap_or("device");
+    Ok((bytes, label))
+}
+
+/// Saves a PNG frame captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub async fn save_frame_screenshot(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Screenshot bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || save_screenshot_to_dir(&bytes, &label, None, now_secs))
+        .await
+        .map_err(|e| format!("Screenshot save task failed: {e}"))?
+}
+
+/// Saves a WebM recording captured on this PC by a mirror or Flex window (SPEC-45 follow-up).
+#[tauri::command]
+pub async fn save_frame_recording(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::phone_files::PullResult, String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        _ => return Err("Expected raw Recording bytes".to_string()),
+    };
+    let header = request
+        .headers()
+        .get("x-screen-label")
+        .and_then(|value| value.to_str().ok());
+    let (bytes, label) = frame_payload(raw, header, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC)?;
+    let bytes = bytes.to_vec();
+    let label = label.to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || -> Result<crate::phone_files::PullResult, String> {
+        let mut path = build_recording_path(&label, now_secs)?;
+        path.set_extension("webm");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let dir = path
+            .parent()
+            .ok_or_else(|| "Could not determine the recording folder".to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("recording.webm")
+            .to_string();
+        let name_path = std::path::Path::new(&name);
+        let stem = name_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name)
+            .to_string();
+        let ext = name_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut target = dir.join(&name);
+        let mut n = 0u32;
+        let mut file = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => break file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    target = dir.join(format!("{stem} ({n}){ext}"));
+                }
+                Err(e) => return Err(format!("Failed to save recording: {e}")),
+            }
+        };
+        std::io::Write::write_all(&mut file, &bytes)
+            .map_err(|e| format!("Failed to save recording: {e}"))?;
+        Ok(crate::phone_files::PullResult {
+            saved_path: target.to_string_lossy().into_owned(),
+            fallback_from: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("Recording save task failed: {e}"))?
 }
 /// Get primary monitor resolution (width, height)
 #[tauri::command]
@@ -3697,6 +4375,54 @@ mod tests {
         assert_eq!(nav_target(true, None, true, false), NavTarget::Lookup);
         assert_eq!(nav_target(true, None, true, true), NavTarget::Default);
         assert_eq!(nav_target(false, Some(7), true, false), NavTarget::Default);
+    }
+
+    #[test]
+    fn control_session_targets_the_named_flex_or_camera_session() {
+        let embedded_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: true,
+            windowless: false,
+        };
+        let floating_flex = WindowSpec {
+            preset: Preset::Flex,
+            embedded: false,
+            windowless: false,
+        };
+        let camera = WindowSpec {
+            preset: Preset::Mirror,
+            embedded: true,
+            windowless: false,
+        };
+        let sessions = [
+            ("cam-1", "SER1", "camera", camera, 30),
+            ("flex-1", "SER1", "display", embedded_flex, 10),
+            ("flex-2", "SER1", "display", floating_flex, 20),
+            ("other-flex", "SER2", "display", embedded_flex, 40),
+        ];
+
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-1")),
+            Ok("flex-1".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("flex-2")),
+            Ok("flex-2".to_string())
+        );
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("cam-1")),
+            Ok("cam-1".to_string())
+        );
+        // Never falls back to another session or another phone when explicitly named.
+        assert!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", Some("other-flex")).is_err()
+        );
+        assert!(resolve_control_session_id(sessions.into_iter(), "SER1", Some("missing")).is_err());
+        // Without a name, display beats camera and newest wins.
+        assert_eq!(
+            resolve_control_session_id(sessions.into_iter(), "SER1", None),
+            Ok("flex-2".to_string())
+        );
     }
 
     #[test]
@@ -3795,9 +4521,11 @@ other _weird._tcp 10.0.0.6:1234\n";
             render_fit: String::new(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         }
     }
 
@@ -3848,6 +4576,92 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
     }
 
     #[test]
+    fn anyflex_arguments_need_the_component_and_keep_today_otherwise() {
+        let mut flex = base_settings();
+        flex.flex_display = true;
+        flex.keep_flex_on = false; // covered by its own test
+        flex.flex_home = FlexHome::Anyflex;
+
+        let present = build_scrcpy_args_for_home("SER", &flex, Some(ComponentProbe::Present));
+        assert_eq!(
+            present
+                .iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+
+        // Absent, unknown, or no answer: exactly today's arguments.
+        for probe in [
+            Some(ComponentProbe::Absent),
+            Some(ComponentProbe::Unknown),
+            None,
+        ] {
+            let args = build_scrcpy_args_for_home("SER", &flex, probe);
+            assert_eq!(args, build_scrcpy_args("SER", &flex));
+            assert!(!args.iter().any(|a| a == "--no-vd-system-decorations"));
+        }
+
+        // Phone's own home: exactly today's arguments, also with the taskbar flag.
+        let mut phone = base_settings();
+        phone.flex_display = true;
+        phone.keep_flex_on = false; // covered by its own test
+        phone.flex_home = FlexHome::Phone;
+        assert_eq!(
+            build_scrcpy_args_for_home("SER", &phone, Some(ComponentProbe::Present)),
+            build_scrcpy_args("SER", &phone)
+        );
+        phone.hide_virtual_taskbar = true;
+        let phone_hidden = build_scrcpy_args_for_home("SER", &phone, Some(ComponentProbe::Present));
+        assert_eq!(phone_hidden, build_scrcpy_args("SER", &phone));
+        assert_eq!(
+            phone_hidden
+                .iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+
+        // Present and the old taskbar flag both set: still once.
+        let mut flex_hidden = base_settings();
+        flex_hidden.flex_display = true;
+        flex_hidden.flex_home = FlexHome::Anyflex;
+        flex_hidden.hide_virtual_taskbar = true;
+        let once = build_scrcpy_args_for_home("SER", &flex_hidden, Some(ComponentProbe::Present));
+        assert_eq!(
+            once.iter()
+                .filter(|a| *a == "--no-vd-system-decorations")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn old_settings_without_flex_home_load_as_anyflex() {
+        let old = r#"{
+            "maxSize": 0, "videoBitRate": 0, "maxFps": 0, "videoCodec": "",
+            "stayAwake": false, "turnScreenOff": false, "fullscreen": false,
+            "showTouches": false, "noAudio": false, "noControl": false,
+            "noKeyboardIme": false, "flexDisplay": true, "flexDisplaySize": "",
+            "noWindowAspectRatioLock": false, "renderFit": ""
+        }"#;
+        let parsed: CoreSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
+        let unknown = old.trim_end_matches('}');
+        let with_unknown = format!(r#"{unknown}, "flexHome": "something-else"}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_unknown).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
+        let with_phone = format!(r#"{unknown}, "flexHome": "phone"}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_phone).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Phone);
+        // A retired High fidelity key in an old settings file is ignored.
+        let with_legacy =
+            format!(r#"{unknown}, "high_fidelity": true, "hifi": {{"maxFps": 60}}}}"#);
+        let parsed: CoreSettings = serde_json::from_str(&with_legacy).unwrap();
+        assert_eq!(parsed.flex_home, FlexHome::Anyflex);
+    }
+
+    #[test]
     fn flex_display_emits_new_display_and_flex_flags() {
         let mut s = base_settings();
         s.flex_display = true;
@@ -3867,7 +4681,7 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
 
     #[test]
     fn flex_uses_sdk_keyboard_without_ime_policy_while_mirror_keeps_uhid() {
-        // Mirror / High fidelity (`flex_display = false`) keep today's behaviour.
+        // Mirror (`flex_display = false`) keeps today's behaviour.
         let mut mirror_off = base_settings();
         mirror_off.flex_display = false;
         mirror_off.no_keyboard_ime = false;
@@ -3971,6 +4785,46 @@ FLAG_PRESENTATION, FLAG_TRUSTED, real 1080 x 2436, largest app 1080 x 2436, dens
         assert_eq!(cameras[0].fps, vec![15, 24, 30]);
         assert_eq!(cameras[1].sizes, vec!["1280x720", "640x480"]);
         assert_eq!(cameras[1].fps, vec![15, 30]);
+    }
+
+    #[test]
+    fn link_camera_option_carries_zoom_ratio_and_torch() {
+        let wide = camera_option(CameraWire {
+            id: "0@0.6".into(),
+            facing: "back".into(),
+            sizes: vec!["1280x720".into(), "1920x1080".into()],
+            fps: vec![15, 30],
+            torch: true,
+            zoom: Some(0.6),
+            high_speed: Vec::new(),
+        });
+        assert_eq!(wide.id, "0@0.6");
+        assert_eq!(wide.resolution, "1920x1080");
+        assert_eq!(wide.zoom, Some(0.6));
+        assert_eq!(wide.torch, Some(true));
+
+        let front = camera_option(CameraWire {
+            id: "1".into(),
+            facing: "front".into(),
+            sizes: vec!["1280x720".into()],
+            fps: vec![30],
+            torch: false,
+            zoom: None,
+            high_speed: vec!["1280x720".into()],
+        });
+        assert_eq!(front.zoom, None);
+        assert_eq!(front.high_speed, ["1280x720"]);
+        assert_eq!(front.fps, [30]);
+        assert_eq!(front.torch, Some(false));
+    }
+
+    #[test]
+    fn an_entry_id_of_the_companion_never_reaches_adb() {
+        let s: CameraSettings =
+            serde_json::from_str(r#"{"facing":"back","cameraId":"0@0.6"}"#).unwrap();
+        let args = build_scrcpy_camera_args("SER123", &s);
+        assert!(!args.iter().any(|a| a.starts_with("--camera-id")));
+        assert!(args.contains(&"--camera-facing=back".to_string()));
     }
 
     #[test]
@@ -4305,6 +5159,23 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
         assert!(r2.saved_path.contains(" (1).png"));
         assert_eq!(std::fs::read(&r2.saved_path).unwrap(), b"png2");
 
+        // An existing explicit file is never overwritten: the write creates a new name.
+        let explicit = custom.join("fixed.png");
+        std::fs::write(&explicit, b"old").unwrap();
+        let r4 = save_screenshot_to_dir(
+            b"new",
+            "SER1",
+            Some(explicit.to_str().unwrap()),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            r4.saved_path,
+            custom.join("fixed (1).png").to_string_lossy().into_owned()
+        );
+        assert_eq!(std::fs::read(&explicit).unwrap(), b"old");
+        assert_eq!(std::fs::read(&r4.saved_path).unwrap(), b"new");
+
         // Regular file as configured dir triggers fallback notice data
         let bad_file = base.join("not_a_dir");
         std::fs::write(&bad_file, b"x").unwrap();
@@ -4325,6 +5196,53 @@ emulator-5554          device product:sdk_gphone64 model:Pixel_7 device:emulator
             crate::transfer_paths::DEFAULT_PHONE_UPLOAD_DIR,
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn frame_payload_holds_its_size_and_magic() {
+        assert_eq!(FRAME_PNG_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(FRAME_WEBM_MAX_BYTES, 512 * 1024 * 1024);
+        let png = [&b"\x89PNG\r\n\x1a\n"[..], &[1u8, 2, 3, 4][..]].concat();
+        assert!(
+            frame_payload(&[], Some("x"), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err()
+        );
+        let (bytes, label) = frame_payload(
+            &png,
+            Some("phone"),
+            "Screenshot",
+            FRAME_PNG_MAX_BYTES,
+            PNG_MAGIC,
+        )
+        .unwrap();
+        assert_eq!(bytes, png.as_slice());
+        assert_eq!(label, "phone");
+        assert_eq!(
+            frame_payload(&png, Some(""), "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC)
+                .unwrap()
+                .1,
+            "device"
+        );
+        assert!(frame_payload(&png, None, "Screenshot", png.len() - 1, PNG_MAGIC).is_err());
+        assert!(frame_payload(&png, None, "Screenshot", png.len(), PNG_MAGIC).is_ok());
+        let webm = [&[0x1A, 0x45, 0xDF, 0xA3][..], &[0u8, 1, 2][..]].concat();
+        assert!(frame_payload(&webm, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_ok());
+        assert!(frame_payload(&png, None, "Recording", FRAME_WEBM_MAX_BYTES, EBML_MAGIC).is_err());
+        assert!(frame_payload(&webm, None, "Screenshot", FRAME_PNG_MAX_BYTES, PNG_MAGIC).is_err());
+    }
+
+    #[test]
+    fn labels_used_as_file_names_are_capped_and_sanitized() {
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_screenshot_serial(&long).len(), 64);
+        assert_eq!(sanitize_screenshot_serial("SER:5555"), "SER_5555");
+        assert_eq!(sanitize_screenshot_serial("___"), "device");
+        if let Ok(path) = build_recording_path(&long, 1_700_000_000) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let kept = "a".repeat(64);
+            let too_long = "a".repeat(65);
+            assert!(name.starts_with(kept.as_str()));
+            assert!(!name.starts_with(too_long.as_str()));
+        }
     }
 }
 
@@ -5394,9 +6312,10 @@ pub async fn launch_app_window(
     serial: String,
     package: String,
     settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<crate::phone_hub::apps::OpenAppResult, String> {
     validate_package_name(&package)?;
-    crate::phone_hub::apps::open_app(&app, serial, package, settings).await
+    crate::phone_hub::apps::open_app(&app, serial, package, settings, preset).await
 }
 
 pub(crate) async fn spawn_app_window(
@@ -5404,11 +6323,23 @@ pub(crate) async fn spawn_app_window(
     serial: String,
     package: &str,
     mut settings: CoreSettings,
+    preset: Option<String>,
 ) -> Result<SessionInfo, String> {
+    let window = WindowSpec::of_app_window(
+        Preset::of(preset.as_deref(), settings.flex_display),
+        settings.embedded,
+    );
     // A per-app window is never an embedded host pane.
     settings.embedded = false;
     let device_label = query_device_model(app, &serial).await;
     let args = build_app_window_args(&serial, &settings, package, &device_label);
+    check_session_args_vs_pc_sound(
+        "display",
+        &args,
+        window.preset.conflict_label(),
+        crate::phone_link::sound::is_pc_sound_active_for_serial(app, &serial),
+        crate::phone_link::phone_sound::active_for_serial(app, &serial),
+    )?;
     if !args
         .iter()
         .any(|a| a == "--no-audio" || a == "--no-audio-playback")
@@ -5423,6 +6354,8 @@ pub(crate) async fn spawn_app_window(
         "display",
         false,
         WakeOpts::default(),
+        window,
+        None,
     )
     .await
 }
@@ -5481,7 +6414,12 @@ fn build_recording_path(
         })
         .collect();
     let model = sanitized.trim_matches('_');
-    let prefix = if model.is_empty() { "device" } else { model };
+    let capped: String = model.chars().take(MAX_LABEL_CHARS).collect();
+    let prefix = if capped.is_empty() {
+        "device"
+    } else {
+        capped.as_str()
+    };
     let ts = format_timestamp_yyyymmdd_hhmmss(now_secs);
     Ok(dir.join(format!("{}-{}.mp4", prefix, ts)))
 }
@@ -5491,13 +6429,18 @@ pub async fn start_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     serial: String,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
     {
         let map = state.sessions.lock().map_err(poison_error)?;
-        let target = map
-            .values()
-            .find(|s| s.serial == serial && s.mode == "display")
-            .or_else(|| map.values().find(|s| s.serial == serial));
+        let target = match &session_id {
+            Some(id) => map.get(id).filter(|s| s.serial == serial),
+            None => crate::session_windows::default_session(
+                map.values()
+                    .filter(|s| s.serial == serial)
+                    .map(|s| (s, s.mode.as_str(), s.window, s.started_at)),
+            ),
+        };
         let Some(s) = target else {
             return Err("No active mirror session to record".into());
         };
@@ -5510,6 +6453,8 @@ pub async fn start_recording(
                 mode: s.mode.clone(),
                 recording_path: Some(rec),
                 turn_screen_off: turn_screen_off_from_args(&s.args),
+                embedded: s.window.embedded,
+                windowless: s.window.windowless,
             });
         }
     }
@@ -5529,7 +6474,7 @@ pub async fn start_recording(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "recording",
             missing_err: "No active mirror session to record",
             wake_display_first: false,
@@ -5545,12 +6490,13 @@ pub async fn stop_recording(
     app: AppHandle,
     _state: State<'_, AppState>,
     serial: String,
+    session_id: Option<String>,
 ) -> Result<SessionInfo, String> {
     restart_session_in_place(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "recording",
             missing_err: "No active recording session",
             wake_display_first: false,
@@ -5584,11 +6530,13 @@ pub async fn restart_with_audio_buffer(
     state: State<'_, AppState>,
     serial: String,
     audio_buffer: AudioBufferSetting,
+    session_id: Option<String>,
 ) -> Result<Option<SessionInfo>, String> {
     let target_ms = resolve_audio_buffer_ms(&serial, audio_buffer);
     let target_arg = format!("--audio-buffer={}", target_ms);
     let needs_restart = |s: &Session| {
         s.serial == serial
+            && session_id.as_ref().is_none_or(|id| *id == s.id)
             && s.mode == "display"
             && !s
                 .args
@@ -5607,7 +6555,7 @@ pub async fn restart_with_audio_buffer(
         &app,
         InPlaceRestartOptions {
             serial: &serial,
-            expected_session_id: None,
+            expected_session_id: session_id.as_deref(),
             reason: "audio-buffer",
             missing_err: "No active mirror session to restart",
             wake_display_first: false,
@@ -5742,8 +6690,12 @@ pub async fn place_call(app: AppHandle, serial: String, number: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn end_call(app: AppHandle, serial: String) -> Result<(), String> {
-    send_keyevent(app, serial, 6).await
+pub async fn end_call(
+    app: AppHandle,
+    serial: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    send_keyevent(app, serial, 6, session_id).await
 }
 
 /// True when any telephony call-state field in a `dumpsys telephony.registry`
@@ -5882,9 +6834,11 @@ mod spec20_tests {
             render_fit: "letterbox".into(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args = build_app_window_args("SER123", &s, "com.example.app", "Pixel 9");
         assert!(app_args.contains(&"--new-display".to_string()));
@@ -5915,9 +6869,11 @@ mod spec20_tests {
             render_fit: "letterbox".into(),
             embedded: false,
             hide_virtual_taskbar: false,
+            flex_home: FlexHome::Anyflex,
             audio_buffer: AudioBufferSetting::Auto,
             restore_launcher_after_flex: true,
             keep_mirror_on_power_press: true,
+            keep_flex_on: true,
         };
         let app_args_uhid = build_app_window_args("SER123", &s_uhid, "com.example.app", "Pixel 9");
         assert!(app_args_uhid.contains(&"--new-display".to_string()));
@@ -6439,5 +7395,202 @@ com.example.launcher/com.example.launcher.HomeActivity
             unexpected_exit_summary(&blocked, None),
             INPUT_BLOCKED_GUIDANCE
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_loop_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const REFUSED: &str = "failed to authenticate";
+    const DEAD: &str = "cannot connect";
+
+    fn saved(port: u16) -> ReconnectTarget {
+        ReconnectTarget {
+            hw_serial: Some("HW1".into()),
+            host: "192.0.2.10".into(),
+            port,
+        }
+    }
+
+    fn listed(ports: &[u16]) -> Vec<MdnsService> {
+        let lines: String = ports
+            .iter()
+            .enumerate()
+            .map(|(i, port)| {
+                format!("adb-HW1-abc12{i}\t_adb-tls-connect._tcp\t192.0.2.10:{port}\n")
+            })
+            .collect();
+        parse_mdns_services(&lines)
+    }
+
+    /// The result, and every adb step taken. Ports not in `answers` are dead.
+    async fn run(
+        saved_port: u16,
+        first: &[u16],
+        later: &[u16],
+        answers: &[(u16, Result<(), &str>)],
+        room: Duration,
+    ) -> (ReconnectResult, Vec<String>) {
+        let target = saved(saved_port);
+        let steps = Mutex::new(Vec::new());
+        let note = |step: String| steps.lock().unwrap().push(step);
+        let result = connect_phone(
+            &target,
+            connect_candidates(&target, &listed(first)),
+            tokio::time::Instant::now() + room,
+            |_, port| {
+                note(format!("connect {port}"));
+                let answer = answers
+                    .iter()
+                    .find(|(p, _)| *p == port)
+                    .map_or(Err(DEAD), |(_, a)| *a);
+                std::future::ready(answer.map_err(String::from))
+            },
+            |stale| {
+                note(format!("disconnect {stale}"));
+                std::future::ready(())
+            },
+            || std::future::ready(listed(later)),
+        )
+        .await;
+        (result, steps.into_inner().unwrap())
+    }
+
+    const ROOM: Duration = Duration::from_secs(30);
+
+    #[tokio::test]
+    async fn a_dead_entry_first_does_not_hide_the_working_one() {
+        // Saved is the working one.
+        let (result, steps) = run(2, &[1, 2], &[], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.status, "reconnected");
+        assert_eq!(result.serial.as_deref(), Some("192.0.2.10:2"));
+        assert_eq!(steps, ["connect 2"]);
+        // Saved is neither.
+        let (result, steps) = run(7, &[1, 2], &[], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("reconnected", Some(2))
+        );
+        assert_eq!(result.hw_serial.as_deref(), Some("HW1"));
+        assert_eq!(steps, ["disconnect 192.0.2.10:7", "connect 1", "connect 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_dead_entry_second_is_never_tried() {
+        let (result, steps) = run(7, &[1, 2], &[], &[(1, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(1));
+        assert_eq!(steps, ["disconnect 192.0.2.10:7", "connect 1"]);
+    }
+
+    #[tokio::test]
+    async fn all_dead_is_unreachable_after_trying_the_saved_address_too() {
+        let (result, steps) = run(7, &[1, 2], &[], &[], ROOM).await;
+        assert_eq!(result.status, "unreachable");
+        assert_eq!(result.serial, None);
+        assert_eq!(
+            steps,
+            [
+                "disconnect 192.0.2.10:7",
+                "connect 1",
+                "connect 2",
+                "connect 7"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_saved_address_is_never_disconnected() {
+        let (_, steps) = run(2, &[1, 2], &[], &[], ROOM).await;
+        assert_eq!(steps, ["connect 2", "connect 1"]);
+    }
+
+    #[tokio::test]
+    async fn one_refused_and_one_working_reconnects() {
+        let answers = [(1, Err(REFUSED)), (2, Ok(()))];
+        let (result, _) = run(1, &[1, 2], &[], &answers, ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("reconnected", Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn one_refused_and_one_dead_needs_repair() {
+        for (port, other) in [(1, 2), (2, 1)] {
+            let (result, steps) = run(other, &[1, 2], &[], &[(port, Err(REFUSED))], ROOM).await;
+            assert_eq!(result.status, "needs_repair");
+            assert_eq!(result.port, Some(port));
+            assert_eq!(steps.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_saved_address_is_looked_up_again() {
+        let (result, steps) = run(7, &[], &[7, 2], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(2));
+        // The saved address is listed by now: tried once, and not disconnected.
+        assert_eq!(steps, ["connect 7", "connect 2"]);
+
+        let (result, steps) = run(7, &[], &[1, 2], &[(2, Ok(()))], ROOM).await;
+        assert_eq!(result.port, Some(2));
+        assert_eq!(
+            steps,
+            [
+                "connect 7",
+                "disconnect 192.0.2.10:7",
+                "connect 1",
+                "connect 2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stands_after_the_second_discovery() {
+        let (result, _) = run(7, &[], &[2], &[(7, Err(REFUSED))], ROOM).await;
+        assert_eq!(
+            (result.status.as_str(), result.port),
+            ("needs_repair", Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_new_address_is_tried_when_time_is_up() {
+        let answers = [(1, Err(REFUSED)), (2, Ok(()))];
+        let (result, steps) = run(1, &[1, 2], &[], &answers, Duration::ZERO).await;
+        assert_eq!(result.status, "needs_repair");
+        assert_eq!(steps, ["connect 1"]);
+    }
+
+    #[test]
+    fn keep_flex_on_adds_keep_active_to_flex_sessions_only() {
+        let json = r#"{"maxSize":0,"videoBitRate":0,"maxFps":0,"videoCodec":"h264",
+            "stayAwake":false,"turnScreenOff":false,"fullscreen":false,"showTouches":false,
+            "noAudio":true,"noControl":false,"noKeyboardIme":false,"flexDisplay":true,
+            "flexDisplaySize":"","noWindowAspectRatioLock":false,"renderFit":""}"#;
+        let mut s: CoreSettings = serde_json::from_str(json).unwrap();
+        assert!(s.keep_flex_on, "old settings files default to on");
+        let launched = |s: &CoreSettings| build_scrcpy_args_for_home("S1", s, None);
+        let count = |a: &[String]| a.iter().filter(|x| *x == "--keep-active").count();
+
+        assert_eq!(count(&launched(&s)), 1);
+        // App windows keep today's arguments.
+        assert_eq!(count(&build_app_window_args("S1", &s, "a.b", "P")), 0);
+        let on = launched(&s);
+        s.keep_flex_on = false;
+        let off = launched(&s);
+        assert_eq!(off, build_scrcpy_args("S1", &s));
+        assert_eq!(
+            off,
+            on.into_iter()
+                .filter(|a| a != "--keep-active")
+                .collect::<Vec<_>>()
+        );
+        // Mirror sessions never get it.
+        s.keep_flex_on = true;
+        s.flex_display = false;
+        assert_eq!(count(&launched(&s)), 0);
     }
 }

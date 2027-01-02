@@ -18,6 +18,8 @@ export interface MonitorDisplay {
   width: number;
   height: number;
   is_primary: boolean;
+  /** Width and height of the panel in millimetres; missing when unknown. */
+  mm?: [number, number];
 }
 
 export interface Seam {
@@ -63,6 +65,8 @@ export interface TopologyConfig {
   computers: ComputerNode[];
   links: TopologyLink[];
   remote_origin?: Point | null;
+  /** What `remote_origin` is measured in; pixels when missing. */
+  origin_unit?: "px" | "desk";
 }
 
 export interface LinkedPeerInfo {
@@ -144,6 +148,8 @@ export interface KvmSettingsConfig {
   continuityAudioVolume: number;
   continuityMediaKeysFollowAudio: boolean;
   continuityMuteLinkedWhileBridging: boolean;
+  // SPEC-49: Main PC virtual output device on the Linked PC
+  continuityAudioOutputDevice: boolean;
   // SPEC-25c: Session & Open on Linked PC
   continuityLockTogether: boolean;
   continuitySleepTogether: boolean;
@@ -242,14 +248,4 @@ export interface KvmContinuityNoticePayload {
   text: string;
   minDurationMs?: number;
   condition?: ContinuityNoticeCondition | null;
-}
-
-export interface ContinuityNotice {
-  id: string;
-  text: string;
-  timestamp: number;
-  minDurationMs?: number;
-  expiresAt?: number;
-  condition?: ContinuityNoticeCondition | null;
-  conditionCleared?: boolean;
 }

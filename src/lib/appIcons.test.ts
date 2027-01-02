@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createIconLoader, isCompanionOnly } from "./appIcons";
+import { createIconLoader } from "./appIcons";
 
 const gate = () => {
   let open!: () => void;
@@ -63,8 +63,4 @@ describe("app icons", () => {
     expect(await load.load("s", "p")).toBeNull();
   });
 
-  it("only a Companion serial has no adb", () => {
-    expect(isCompanionOnly("companion-abc")).toBe(true);
-    expect(isCompanionOnly("R58M123")).toBe(false);
-  });
 });

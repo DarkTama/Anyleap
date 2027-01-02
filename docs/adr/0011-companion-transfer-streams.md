@@ -17,10 +17,13 @@ Files, shared text, the photo list, thumbnails and app icons have to pass betwee
 5. **The phone tells its PCs when the allowed set changes,** also when the mode stays the same. A PC then asks for the list again and drops what is gone from its cache too.
 6. **Android opens files, Rust copies them.** The app passes a file descriptor; ownership goes with it.
 
+7. **A camera stream is such a stream without an end** (protocol 11, SPEC-42): the phone's answer is a `Bytes` body with no size, holding packets `[pts_flags u64][size u32][H.264]`, at priority 0. The PC keeps its half open and writes back the time stamp of the newest picture it has read; the phone drops pictures, never the codec configuration, while the PC is too far behind. It counts as one of the 8 streams.
+8. **A screen stream is the same** (protocol 12, SPEC-43), from `FromPc::Screen`. It has no time limit on silence: a phone with its screen off sends nothing. The PC writes its receipt when the window's decoder has taken a picture, not when Rust has read it.
+
 Rejected: file bytes on the control stream (a video would hold up notifications), a separate connection for transfers (a second handshake and trust check), and paths in requests (the phone would have to judge paths).
 
 ## Consequences
 
 - **Positive:** A stalled or cancelled transfer does not touch the others. Android blanks the camera's location (Exif GPS, the MP4 location atom) because originals are read through the media store without the extra permission; measured on emulators: Android 11, 14 and 16 with all photos allowed, Android 14 and 16 with picked photos.
-- **Negative:** Location stored as XMP, as some editing programs and drones do, is not blanked by Android and reaches the PC. On Android 11 (and probably 10, not measured) photos picked one by one come from the system file picker, which does not blank Exif GPS either; an MP4 picked there arrived without it. A transfer that is cut starts again from the beginning. Nothing is queued for a PC that is away. The whole photo list is sent when it changed.
+- **Negative:** Location stored as XMP, as some editing programs and drones do, is not blanked by Android and reaches the PC. On Android 11 (and probably 10, not measured) photos picked one by one come from the system file picker, which does not blank Exif GPS either; an MP4 picked there arrived without it. A transfer that is cut starts again from the beginning. Nothing is queued for a PC that is away. The camera's pictures are on a reliable stream, so lost packets delay what follows; dropping at the phone limits the pictures that wait, not the time (SPEC-42 §4.3). The whole photo list is sent when it changed.
 - **Reversibility:** The stream format is part of protocol 7; changing it needs a new version once a release carries it.

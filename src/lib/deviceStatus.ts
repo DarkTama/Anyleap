@@ -106,6 +106,18 @@ function isUsbSerial(serial: string): boolean {
   return !isWifiSerial(serial) && !isCompanionSerial(serial);
 }
 
+/** How this PC reaches the phone now: adb, else only its Companion; `null`: not at all. */
+export function phonePath(device: DeviceInfo | null | undefined): "adb" | "link" | null {
+  if (device?.state === "device") return "adb";
+  return device?.state === "companion" || device?.companion?.connected ? "link" : null;
+}
+
+/** Only the Companion answers for this serial: no adb control, no microphone. */
+export function isLinkOnly(serial: string | null | undefined, devices: DeviceInfo[]): boolean {
+  if (!serial) return false;
+  return isCompanionSerial(serial) || phonePath(devices.find((d) => d.serial === serial)) === "link";
+}
+
 export function isLoopbackHost(host: string): boolean {
   const h = host.trim().toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
@@ -616,7 +628,7 @@ export function resolveDeviceTarget(
       saved: firstSaved,
       activeSerial,
       hwSerial: firstDev?.hw_serial ?? firstSaved?.hw_serial ?? null,
-      isLive: firstDev?.state === "device",
+      isLive: phonePath(firstDev) === "adb",
       isWireless: Boolean(
         (activeSerial && isWifiSerial(activeSerial)) || (!firstDev && firstSaved),
       ),
@@ -661,6 +673,9 @@ export function resolveDeviceTarget(
     }
   }
 
+  // The key may be the address of a dead adb entry: take the one the phone list shows.
+  if (matchedSaved) matchedDev = matchConnected(matchedSaved, mergedLive) ?? matchedDev;
+
   const device = matchedDev ?? null;
   const saved = matchedSaved ?? null;
   // A saved phone reached only over the Companion keeps its adb address for adb actions.
@@ -681,7 +696,7 @@ export function resolveDeviceTarget(
     saved,
     activeSerial,
     hwSerial,
-    isLive: device?.state === "device",
+    isLive: phonePath(device) === "adb",
     isWireless: Boolean(
       (activeSerial && isWifiSerial(activeSerial)) || (!device && saved),
     ),

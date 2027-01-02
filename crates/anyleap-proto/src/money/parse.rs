@@ -533,6 +533,7 @@ pub fn parse_notice(
                         statement_due_unix: Some(timestamp_secs),
                         timestamp_ms,
                         rule_id: cand.rule.def.id.clone(),
+                        note: None,
                     }));
                 }
 
@@ -611,6 +612,7 @@ pub fn parse_notice(
                     statement_due_unix: bill_due_minor.map(|_| timestamp_secs),
                     timestamp_ms,
                     rule_id: cand.rule.def.id.clone(),
+                    note: None,
                 }));
             }
         }

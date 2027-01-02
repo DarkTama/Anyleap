@@ -1,4 +1,6 @@
 //! Phone link primitives shared by AnyLeap Desktop and AnyLeap Companion (SPEC-35 Phase 0).
+pub mod adb;
+pub mod audio;
 pub mod beacon;
 pub mod client;
 #[cfg(test)]
@@ -12,6 +14,7 @@ pub mod pin;
 pub mod settings;
 pub mod tls;
 pub mod transfer;
+pub mod video;
 
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();

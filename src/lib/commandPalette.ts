@@ -1,7 +1,8 @@
+import { deviceOffers, type PhoneOffers } from "./deviceOffers";
 import { resolveDeviceTarget } from "./deviceStatus";
 import type { DeviceInfo, SavedDevice } from "./types";
 import type { ShellTab } from "@/components/shell/AppHeader";
-import type { StudioMode } from "@/components/deck/LaunchMatrix";
+import type { MirrorMode } from "./modeSettings";
 
 export interface PaletteCommandPrompt {
   placeholder: string;
@@ -75,12 +76,16 @@ export function normalizeOpenableUrl(query: string): string | null {
 export interface CommandPaletteContext {
   selectedSerial: string | null;
   hasOnlineDevice: boolean;
+  /** What the Devices page offers for the selected phone. */
+  modes: PhoneOffers["ready"];
   hasActiveSession: boolean;
   isRecording: boolean;
   kvmRunning: boolean;
   kvmHasPeers: boolean;
   switchTab: (tab: ShellTab) => void;
-  startMode: (mode: StudioMode) => void;
+  startMode: (mode: MirrorMode) => void;
+  /** Audio only through the phone helper for the selected phone (SPEC-50). */
+  startAudioOnly: () => void;
   stopMirroring: () => void;
   toggleRecording: () => void;
   openLinkOnPhone: (url?: string) => void | Promise<void>;
@@ -108,6 +113,17 @@ export function dndSerial(
   return device?.companion?.connected ? device.serial : null;
 }
 
+/** The starts the Devices page offers for the selected phone, running or not. */
+export function paletteModes(
+  selected: string | null,
+  devices: DeviceInfo[],
+  savedDevices: SavedDevice[],
+): PhoneOffers["ready"] {
+  if (!selected) return [];
+  const { device, saved } = resolveDeviceTarget(selected, devices, savedDevices);
+  return deviceOffers({ device, saved, running: [] }).ready;
+}
+
 export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
   const noDeviceReason = !ctx.selectedSerial
     ? "No device selected"
@@ -116,6 +132,14 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
         ? "Needs debugging: connect the phone with adb"
         : "Selected device is offline"
       : undefined;
+
+  const modeReason = (mode: MirrorMode) => {
+    const card = ctx.modes?.find((c) => c.id === mode);
+    if (card?.state === "update") return "Update the Companion on the phone";
+    if (card?.state === "missing") return card.note;
+    if (card) return undefined;
+    return noDeviceReason ?? "Selected device is offline";
+  };
 
   return [
     // Navigation
@@ -154,7 +178,7 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       label: "Start Desktop Flex mode",
       group: "Stream",
       keywords: ["desktop", "mirror", "launch", "virtual display"],
-      disabled: noDeviceReason,
+      disabled: modeReason("flex"),
       run: () => ctx.startMode("flex"),
     },
     {
@@ -162,7 +186,7 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       label: "Start Phone Mirror mode",
       group: "Stream",
       keywords: ["portrait", "screen", "launch"],
-      disabled: noDeviceReason,
+      disabled: modeReason("mirror"),
       run: () => ctx.startMode("mirror"),
     },
     {
@@ -170,16 +194,22 @@ export function buildCommands(ctx: CommandPaletteContext): PaletteCommand[] {
       label: "Start Camera Studio mode",
       group: "Stream",
       keywords: ["webcam", "lens", "video", "launch"],
-      disabled: noDeviceReason,
+      disabled: modeReason("camera"),
       run: () => ctx.startMode("camera"),
     },
     {
-      id: "mode-hifi",
-      label: "Start High Fidelity mode",
+      id: "mode-audio",
+      label: "Start Audio only",
       group: "Stream",
-      keywords: ["av1", "hevc", "60fps", "gaming", "launch"],
-      disabled: noDeviceReason,
-      run: () => ctx.startMode("hifi"),
+      keywords: ["sound", "phone", "audio", "listen"],
+      disabled: (() => {
+        const card = ctx.modes?.find((c) => c.id === "audio");
+        if (card?.state === "update") return "Update the Companion on the phone";
+        if (card?.state === "missing") return card.note;
+        if (card) return undefined;
+        return noDeviceReason ?? "Audio only needs the phone helper";
+      })(),
+      run: () => ctx.startAudioOnly(),
     },
     {
       id: "stop-mirror",

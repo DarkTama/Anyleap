@@ -39,8 +39,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.BuildConfig
+import dev.anyleap.companion.CompanionApp
 import dev.anyleap.companion.R
 import dev.anyleap.companion.data.DebugVerdict
+import dev.anyleap.companion.data.HelperState
 import dev.anyleap.companion.data.Latency
 import dev.anyleap.companion.data.PairedPc
 import dev.anyleap.companion.data.PairedPcStore
@@ -79,6 +82,13 @@ fun HomeScreen(
     // Hides this occurrence only: the next unknown connection shows again.
     var dismissed by rememberSaveable { mutableStateOf<Long?>(null) }
     val context = LocalContext.current
+    val helperState: HelperState? = if (BuildConfig.HELPER) {
+        val helper by (context.applicationContext as CompanionApp).helper.setup.state.collectAsStateWithLifecycle()
+        helper
+    } else {
+        null
+    }
+    val helperReady = helperState == HelperState.Ready
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("Your PCs") }) },
@@ -112,7 +122,7 @@ fun HomeScreen(
                         online = states[pc.pcId] is LinkState.Online,
                         rttMs = signals.rttMs[pc.pcId],
                         presence = presence,
-                        debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence),
+                        debuggingOff = debug.known && debuggingOffHint(pc, debug.wifiEnabled, presence, helperReady = helperReady),
                         onOpenSettings = { AccessGrants.openDeveloperOptions(context) },
                     )
                     if (!pc.chosen) {

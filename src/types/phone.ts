@@ -25,6 +25,9 @@ export interface PhoneCellularInfo {
 
 export type PhoneScreenState = "on" | "off" | "locked";
 
+/** Whether the phone can show apps on a second screen, which Flex needs. */
+export type FlexSupport = "works" | "supported" | "unsupported";
+
 export interface PhoneOverview {
   model: string | null;
   brand: string | null;
@@ -37,6 +40,7 @@ export interface PhoneOverview {
   cellular: PhoneCellularInfo | null;
   screen: PhoneScreenState | null;
   uptimeSecs: number | null;
+  flex?: FlexSupport | null;
   updatedAtMs: number;
 }
 
@@ -201,6 +205,20 @@ export interface StoredTransaction {
   statementDueUnix: number | null;
   timestampMs: number;
   ruleId: string;
+  /** Rows added by hand only; missing when this PC does not know it. */
+  note?: string | null;
+}
+
+/** A transaction as typed by hand (SPEC-41). An empty id adds a new one. */
+export interface ManualTx {
+  id: string;
+  direction: TxDirection;
+  amountMinor: number;
+  currency: string;
+  category: string;
+  /** `null` leaves the stored note as it is; empty clears it. */
+  note: string | null;
+  timestampMs: number;
 }
 
 export interface LiabilityEvent {

@@ -5,7 +5,8 @@
 //! * Every change of a record (new, paired, corrected) gets the next `seq`, so a PC only needs
 //!   the newest version of each record and ordering never depends on a clock.
 //! * `epoch` is random per book: a PC that knows another one starts again from 0.
-//! * Rows removed by retention are simply gone; they are not sent as deletions.
+//! * Rows removed by retention are simply gone; they are not sent as deletions. A row added by
+//!   hand that the user deletes is: its id stays in `removed`, sent with the last batch.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hex_encode;
 use super::import::importable;
+use super::manual::{check_manual, is_by_hand, put_row, unlink_bills};
 use super::matching::{
     apply_matching_correction_rule, correct_transaction, recompute_matches, resolve_liability,
 };
@@ -28,7 +30,7 @@ use super::types::{LiabilityEvent, MoneySourceConfig, StoredTransaction, Transac
 use super::wire::{
     cap_money_config, cap_op, cap_sources, MoneyAppSources, MoneyBatch, MoneyConfigWire,
     MoneyError, MoneyFilter, MoneyItem, MoneyNoticeWire, MoneyOp, MoneyPeriod, MoneyRecord,
-    MoneyRow, MoneySummary, SubAccountNickname, MAX_BATCH_BYTES, MAX_BATCH_ITEMS,
+    MoneyRow, MoneySummary, SubAccountNickname, MAX_BATCH_BYTES, MAX_BATCH_ITEMS, MAX_REMOVED,
 };
 use crate::notif::{MAX_BODY_CHARS, MAX_KEY_BYTES, MAX_TITLE_CHARS};
 
@@ -48,6 +50,9 @@ struct BookFile {
     /// Rows a PC sent (`add_older`), so they can be told apart later.
     #[serde(default)]
     imported: BTreeSet<String>,
+    /// Ids of deleted rows added by hand, oldest first, at most `MAX_REMOVED`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
     config: MoneyConfigWire,
     vault: TransactionsVault,
 }
@@ -386,12 +391,103 @@ impl MoneyBook {
         } else {
             st.file.last_seq
         };
+        // Always the whole list: repeating it does no harm, so it needs no cursor of its own.
+        let removed = if more {
+            Vec::new()
+        } else {
+            st.file.removed.clone()
+        };
         MoneyBatch {
             epoch: st.file.epoch.clone(),
             from,
             items,
             up_to,
             more,
+            removed,
+        }
+    }
+
+    /// `correct` with the capacity as a parameter, so the limit can be tested.
+    pub(crate) fn correct_limited(
+        &self,
+        op: MoneyOp,
+        now_unix: i64,
+        capacity: usize,
+    ) -> Result<bool, MoneyError> {
+        let rejected = |detail: &str| MoneyError::Rejected {
+            detail: detail.into(),
+        };
+        let op = cap_op(op).ok_or_else(|| rejected("invalid change"))?;
+        let mut st = self.lock();
+        let window = st.window();
+        match op {
+            MoneyOp::Classify { tx, class } => {
+                let before = st.before();
+                correct_transaction(&mut st.file.vault, &tx, class, window)
+                    .map_err(|_| rejected("cannot classify"))?;
+                Ok(st.commit(before))
+            }
+            MoneyOp::Resolve { event, tx, ignore } => {
+                let before = st.before();
+                resolve_liability(&mut st.file.vault, &event, tx.as_deref(), ignore, window)
+                    .map_err(|_| rejected("cannot resolve"))?;
+                Ok(st.commit(before))
+            }
+            MoneyOp::Nickname { sub_account, name } => {
+                if !st.sub_account_known(&sub_account) {
+                    return Err(rejected("unknown sub-account"));
+                }
+                let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                let nicks = &mut st.file.vault.sub_account_nicknames;
+                let changed = match name {
+                    Some(n) => nicks.insert(sub_account, n.clone()).as_deref() != Some(&n),
+                    None => nicks.remove(&sub_account).is_some(),
+                };
+                if changed {
+                    st.file.config.revision += 1;
+                }
+                Ok(changed)
+            }
+            MoneyOp::Put { tx } => {
+                if !check_manual(&tx, st.file.config.retention, now_unix)
+                    || st.file.removed.contains(&tx.id)
+                {
+                    return Err(rejected("invalid row"));
+                }
+                let new = !st.loc.contains_key(&tx.id);
+                // A new row never pushes an old one out.
+                if new && st.file.vault.transactions.len() >= capacity {
+                    return Err(rejected("the book is full"));
+                }
+                let before = st.before();
+                let device = st.device.clone();
+                if !put_row(&mut st.file.vault, &device, &tx) {
+                    return Err(rejected("not a row added by hand"));
+                }
+                if new {
+                    // The phone always knows the note of such a row: empty when there is none.
+                    if let Some(row) = st.file.vault.transactions.last_mut() {
+                        row.note.get_or_insert_default();
+                    }
+                }
+                Ok(st.settle(before))
+            }
+            MoneyOp::Remove { tx } => {
+                let by_hand = |t: &StoredTransaction| t.id == tx && is_by_hand(t);
+                if !st.file.vault.transactions.iter().any(by_hand) {
+                    return Err(rejected("not a row added by hand"));
+                }
+                let before = st.before();
+                unlink_bills(&mut st.file.vault, &tx);
+                st.file.vault.transactions.retain(|t| t.id != tx);
+                st.file.removed.push(tx);
+                let extra = st.file.removed.len().saturating_sub(MAX_REMOVED);
+                st.file.removed.drain(..extra);
+                // A PC that has everything must still see that something happened.
+                st.file.last_seq += 1;
+                st.settle(before);
+                Ok(true)
+            }
         }
     }
 
@@ -419,6 +515,13 @@ impl MoneyBook {
         let before = st.before();
         let dup_base = st.file.dup_base.clone();
         for outcome in outcomes {
+            // A row added by hand is its id, whatever figures the PC holds for it.
+            if let ParsedMoneyOutcome::Transaction(t) = &outcome {
+                if is_by_hand(t) && (st.loc.contains_key(&t.id) || st.file.removed.contains(&t.id))
+                {
+                    continue;
+                }
+            }
             st.add(outcome);
         }
         // An import never pushes out a row the phone has: all of the message, or none of it.
@@ -473,6 +576,7 @@ impl MoneyBook {
                 seqs: HashMap::new(),
                 dup_base: HashMap::new(),
                 imported: BTreeSet::new(),
+                removed: Vec::new(),
                 config: MoneyConfigWire::default(),
                 vault: TransactionsVault::default(),
             },
@@ -628,44 +732,27 @@ impl MoneyBook {
         list_rows(&st.file.vault, &cfg, &filter, offset, limit)
     }
 
-    /// A correction the user made here or a PC asked for. `true`: save now. Refused if it
-    /// names something the book does not have.
-    pub fn correct(&self, op: MoneyOp) -> Result<bool, MoneyError> {
-        let rejected = |detail: &str| MoneyError::Rejected {
-            detail: detail.into(),
-        };
-        let op = cap_op(op).ok_or_else(|| rejected("invalid change"))?;
-        let mut st = self.lock();
-        let window = st.window();
-        match op {
-            MoneyOp::Classify { tx, class } => {
-                let before = st.before();
-                correct_transaction(&mut st.file.vault, &tx, class, window)
-                    .map_err(|_| rejected("cannot classify"))?;
-                Ok(st.commit(before))
-            }
-            MoneyOp::Resolve { event, tx, ignore } => {
-                let before = st.before();
-                resolve_liability(&mut st.file.vault, &event, tx.as_deref(), ignore, window)
-                    .map_err(|_| rejected("cannot resolve"))?;
-                Ok(st.commit(before))
-            }
-            MoneyOp::Nickname { sub_account, name } => {
-                if !st.sub_account_known(&sub_account) {
-                    return Err(rejected("unknown sub-account"));
-                }
-                let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-                let nicks = &mut st.file.vault.sub_account_nicknames;
-                let changed = match name {
-                    Some(n) => nicks.insert(sub_account, n.clone()).as_deref() != Some(&n),
-                    None => nicks.remove(&sub_account).is_some(),
-                };
-                if changed {
-                    st.file.config.revision += 1;
-                }
-                Ok(changed)
+    /// The book's own categories, most used first, at most eight: what the phone suggests.
+    pub fn categories(&self) -> Vec<String> {
+        let st = self.lock();
+        let mut used: HashMap<&str, usize> = HashMap::new();
+        for tx in &st.file.vault.transactions {
+            let category = tx.manual_category.as_deref().filter(|c| !c.is_empty());
+            let category = category.unwrap_or(&tx.category).trim();
+            if !category.is_empty() {
+                *used.entry(category).or_default() += 1;
             }
         }
+        let mut used: Vec<(&str, usize)> = used.into_iter().collect();
+        used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        used.truncate(8);
+        used.into_iter().map(|(c, _)| c.to_string()).collect()
+    }
+
+    /// A correction the user made here or a PC asked for. `true`: save now. Refused if it
+    /// names something the book does not have.
+    pub fn correct(&self, op: MoneyOp, now_unix: i64) -> Result<bool, MoneyError> {
+        self.correct_limited(op, now_unix, TRANSACTIONS_CAPACITY)
     }
 
     /// Rows a PC read before this book did. `true`: save now.
@@ -764,6 +851,7 @@ mod bench {
             statement_due_unix: None,
             timestamp_ms: 1_700_000_000_000 + i as i64 * 1000,
             rule_id: "bank-out-generic".into(),
+            note: None,
         }
     }
 

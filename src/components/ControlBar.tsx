@@ -47,6 +47,7 @@ import {
   getVcamStatus,
   setVcamMirror,
 } from "@/lib/tauri";
+import { onSide, sessionFor, sessionIdFor } from "@/lib/sessionChoice";
 import type { SessionMode } from "@/lib/types";
 import type { DisplayMode } from "@/lib/modeSettings";
 import { editMode } from "@/lib/modeActions";
@@ -110,6 +111,7 @@ export function ControlBar({
   surface = "embedded",
   onNotice,
   onOpenSettings,
+  sessionId,
 }: {
   serial: string;
   config: ControlConfig;
@@ -123,7 +125,7 @@ export function ControlBar({
   /** Scroll quick-settings popover; hidden in Camera automatically. */
   showScroll?: boolean;
   sessionMode?: SessionMode;
-  /** Active display mode preset ("mirror" | "flex" | "hifi") whose scroll settings are edited. */
+  /** Active display mode preset ("mirror" | "flex") whose scroll settings are edited. */
   displayMode?: DisplayMode;
   /** `collapsed` only applies on the floating control window. */
   surface?: ControlSurface;
@@ -131,6 +133,8 @@ export function ControlBar({
   onNotice?: (notice: ControlBarNotice) => void;
   /** Optional override for the Scroll popover "All settings" link. */
   onOpenSettings?: (mode: DisplayMode) => void;
+  /** Exact session shown in this window so keys never hit another session on the phone. */
+  sessionId?: string;
 }) {
   const setError = useAppStore((s) => s.setError);
   const sessions = useAppStore((s) => s.sessions);
@@ -152,8 +156,12 @@ export function ControlBar({
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
 
-  const recordingSession = sessions.find((s) => s.serial === serial && !!s.recording_path);
-  const activeSession = sessions.find((s) => s.serial === serial && s.mode !== "camera");
+  const side = surface === "floating" ? "floating" : "embedded";
+  const chosen =
+    (sessionId ? sessions.find((s) => s.id === sessionId) : undefined) ??
+    sessionFor(sessions, serial, side);
+  const recordingSession = chosen?.recording_path ? chosen : undefined;
+  const activeSession = chosen?.mode !== "camera" ? chosen : undefined;
   const isRecording = !!recordingSession;
   const recordingPath = recordingSession?.recording_path ?? null;
   const camera = sessionMode === "camera";
@@ -170,8 +178,8 @@ export function ControlBar({
       listSessions()
         .then((list) => {
           if (cancelled || !Array.isArray(list)) return;
-          const active = list.find((s) => s.serial === serial && s.mode !== "camera");
-          if (active && typeof active.turn_screen_off === "boolean") {
+          const active = sessionFor(list, serial, side);
+          if (active && active.mode !== "camera" && typeof active.turn_screen_off === "boolean") {
             setDeviceToggle(serial, "screenOff", active.turn_screen_off);
           }
         })
@@ -193,6 +201,7 @@ export function ControlBar({
           if (
             e.payload.serial === serial &&
             e.payload.mode !== "camera" &&
+            onSide(e.payload, side) &&
             typeof e.payload.turn_screen_off === "boolean"
           ) {
             setDeviceToggle(serial, "screenOff", e.payload.turn_screen_off);
@@ -217,7 +226,7 @@ export function ControlBar({
       void unlistenStarted.then((fn) => fn()).catch(() => {});
       void unlistenMirrorNotice.then((fn) => fn()).catch(() => {});
     };
-  }, [serial, camera, setDeviceToggle]);
+  }, [serial, camera, side, setDeviceToggle]);
 
   // End call is only offered during a call: poll the call state while enabled.
   useEffect(() => {
@@ -252,15 +261,32 @@ export function ControlBar({
 
   const notify = (n: ControlBarNotice) => (onNotice ? onNotice(n) : setLocalNotice(n));
   const err = (e: unknown) => setError(String(e));
-  const key = (code: number) => sendKeyevent(serial, code).catch(err);
+  // Which session the backend is to take: prefer the explicit window session id.
+  const named = async (): Promise<[] | [string]> => {
+    if (sessionId) return [sessionId];
+    const list = await listSessions().catch(() => sessions);
+    const id = sessionIdFor(list ?? sessions, serial, side);
+    return id ? [id] : [];
+  };
+  const key = (code: number) => {
+    if (sessionId) {
+      return sendKeyevent(serial, code, sessionId).catch(err);
+    }
+    return named()
+      .then((id) => sendKeyevent(serial, code, ...id))
+      .catch(err);
+  };
 
   const toggleRecord = () => {
     if (recBusy) return;
     setRecBusy(true);
     const wasRecording = isRecording;
     const savedPath = recordingPath;
-    const op = wasRecording ? stopRecording(serial) : startRecording(serial);
-    op.then((next) => {
+    named()
+      .then((id) =>
+        wasRecording ? stopRecording(serial, ...id) : startRecording(serial, ...id),
+      )
+      .then((next) => {
       upsertSession(next);
       if (wasRecording) {
         notify({
@@ -286,11 +312,13 @@ export function ControlBar({
   const toggleScreenOff = () => {
     const next = !screenOff;
     if (camera) {
-      sendKeyevent(serial, KEYCODE.POWER)
+      void named()
+        .then((id) => sendKeyevent(serial, KEYCODE.POWER, ...id))
         .then(() => setDeviceToggle(serial, "screenOff", next))
         .catch(err);
     } else {
-      restartWithScreenOff(serial, next)
+      named()
+        .then((id) => restartWithScreenOff(serial, next, ...id))
         .then((session) => {
           if (session) {
             upsertSession(session);
@@ -301,9 +329,13 @@ export function ControlBar({
     }
   };
   const rotate = () => {
-    if (camera) sendCameraShortcut(serial, "rotate_cw").catch(err);
-    else if (flexDisplay) toggleFlexOrientation(serial).catch(err);
-    else toggleDeviceOrientation(serial).catch(err);
+    if (camera) {
+      void named().then((id) => sendCameraShortcut(serial, "rotate_cw", ...id)).catch(err);
+    } else if (flexDisplay) {
+      void named().then((id) => toggleFlexOrientation(serial, ...id)).catch(err);
+    } else {
+      toggleDeviceOrientation(serial).catch(err);
+    }
   };
   const mirrorHorizontal = useAppStore((s) => s.modeDefaults.camera.mirrorHorizontal);
   const [vcamInUse, setVcamInUse] = useState(false);
@@ -339,13 +371,18 @@ export function ControlBar({
 
   const toggleTorch = () => {
     const next = !torchOn;
-    sendCameraShortcut(serial, next ? "torch_on" : "torch_off")
+    void named()
+      .then((id) => sendCameraShortcut(serial, next ? "torch_on" : "torch_off", ...id))
       .then(() => setTorchOn(next))
       .catch(err);
   };
   const stopCameraStream = async () => {
+    if (sessionId) {
+      stopMirror(sessionId).catch(err);
+      return;
+    }
     const list = await listSessions().catch(() => []);
-    const current = list.find((s) => s.serial === serial);
+    const current = list.find((s) => s.serial === serial && s.mode === "camera");
     if (current) stopMirror(current.id).catch(err);
   };
 
@@ -364,12 +401,12 @@ export function ControlBar({
         logActivity({ kind: "screenshot", title: "Screenshot taken", detail: serial });
         break;
       case "record": toggleRecord(); break;
-      case "endCall": endCall(serial).catch(err); break;
+      case "endCall": void named().then((id) => endCall(serial, ...id)).catch(err); break;
       case "notifications": openNotifications(serial).catch(err); break;
       case "dnd": toggleDnd(); break;
       case "torch": toggleTorch(); break;
-      case "zoomIn": sendCameraShortcut(serial, "zoom_in").catch(err); break;
-      case "zoomOut": sendCameraShortcut(serial, "zoom_out").catch(err); break;
+      case "zoomIn": void named().then((id) => sendCameraShortcut(serial, "zoom_in", ...id)).catch(err); break;
+      case "zoomOut": void named().then((id) => sendCameraShortcut(serial, "zoom_out", ...id)).catch(err); break;
       case "flipHorizontal": toggleFlipHorizontal(); break;
       case "cameraHelp": setShowGuide((v) => !v); break;
       case "stopCamera": void stopCameraStream(); break;

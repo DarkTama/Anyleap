@@ -14,5 +14,4 @@ export {
   getNicknames,
   saveNickname,
   loadActivities,
-  saveActivities,
 } from "./settingsStore";

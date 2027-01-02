@@ -4,7 +4,7 @@
 - **ADR:** [ADR-0008](../adr/0008-android-companion-shared-rust-proto.md)
 - **Design:** [Companion-primary Phone Hub](../superpowers/specs/2026-12-04-spec35-companion-primary-design.md), [ADR-0009](../adr/0009-companion-primary-phone-hub.md)
 - **Integration branch:** `feat/spec35-companion`
-- **Last updated:** 2026-12-25
+- **Last updated:** 2026-12-27
 
 **Status legend:** `queued` · `spec-draft` · `spec-approved` · `in-progress` · `review` · `merged` · `shipped` · `blocked`
 
@@ -29,7 +29,7 @@
 | 3 | Money on the phone and per-PC sync | shipped | v1.4.0 (#154) | Tried on an emulator with made-up rows, not on a real phone; see the Phase 3 checklist, which starts with steps before a desktop build is installed. ADR-0010. Plan `docs/superpowers/plans/2026-12-23-spec35-phase3-money.md`; its decisions were taken by the coordinator and are open to change. |
 | 4 | Media and sharing | shipped | v1.4.0 (#154) | Walked on emulators (Android 11, 14, 16) with made-up files, debug and release build; not on a real phone, see the Phase 4 checklist. ADR-0011. Plan `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`. |
 | 5 | Cutover and final PR | shipped | v1.4.0 (#154) | Install from the PC, removal of the `adb` Phone Hub paths and signed release build done; the open manual checks below were skipped, not proven (maintainer decision). |
-| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | queued | — | Order in `docs/QUEUE.md`, items 15–19 |
+| v2 | Less memory in the tray; background work into Rust; ADB-free camera and view-only mirror; Money added by hand | in-progress | — | Order in `docs/QUEUE.md`, items 15–19. Money by hand (SPEC-41), the camera (SPEC-42) and the view-only mirror (SPEC-43) implemented, not in a release |
 
 ## Checklists
 
@@ -302,10 +302,15 @@ Plan: `docs/superpowers/plans/2026-12-23-spec35-phase4-media-sharing.md`.
 - [ ] Do Not Disturb: the card, the control bar and the command palette switch it through the Companion
 
 ### v2
-- [ ] `Camera2` / `MediaCodec` H.264 stream feeding `anyleap_vcam.dll` (SPEC-35 §4.4; nothing is reserved in code yet)
-- [ ] `in_use_by` lock so one PC consumes the sensor at a time
-- [ ] Optional view-only `MediaProjection` mirror
-- [ ] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25): cash, missed notifications, dates before the Companion was installed. Date, in or out, amount, category, note; marked as added by hand, editable and removable; a warning when a similar one exists. Kept in the phone's book. Needs a design for removals first: the sync has no message for a removed row (ADR-0010)
+- [x] `Camera2` / `MediaCodec` H.264 stream to the PC's virtual camera pipeline (SPEC-42, 2026-12-27, not yet released): protocol 11, the PC end, the Companion's camera. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
+  - [x] After the first test with a real phone (2026-12-27): the preview is pushed at up to 30 a second, a camera the phone takes for a moment is waited for, unlisted lenses are logged
+  - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section M
+- [x] One PC at a time: the phone holds one camera session and answers another PC `Busy` (unit tests; two PCs not walked)
+- [x] View-only `MediaProjection` mirror (SPEC-43, 2026-12-27, not yet released): protocol 12, the PC window, the Companion's screen session. Walked on an Android 16 emulator against the stand-in PC, saved streams decoded by the Media Foundation decoder
+  - [ ] (unverified) Real phone and both PCs: `docs/MANUAL-TEST-CHECKLIST.md`, section N
+- [x] Add a transaction by hand, on the phone or a PC (asked for by the maintainer, 2026-12-25), as SPEC-41 (2026-12-27, not yet released): add, edit and delete with a note, rows marked as added by hand, deletions reach the PCs. No warning about a similar row (SPEC-41 §7.3). The typed amount is grouped on both (2026-12-27)
+- [x] The Devices page by what works now (asked for by the maintainer), as SPEC-44 (2026-12-27, not yet released): desktop UI only. Walked with made-up data in a browser; not tried with a real phone.
+  - [ ] (unverified) Real phone and PC on a backed-up book; the PC page walked in the app; the screen reader on the phone's sheet
 - [ ] Free the main window's WebView2 memory while AnyLeap sits in the tray (asked for by the maintainer, 2026-12-25). One idle measurement: the WebView2 processes held 215 MB private, the Rust process 35 MB
   - [x] Step 1: set the WebView2 memory target to low while the window is hidden and back to normal when it is shown. Scripts must keep running, so no suspend. Measured 2026-12-26 on one PC, one run each, WebView2 processes together:
 

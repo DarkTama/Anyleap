@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls: Array<[string, Record<string, unknown> | undefined]> = [];
 const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
-const sent = vi.fn();
 const saved = vi.fn<(key: string, name: string) => void>();
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -27,11 +26,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
 }));
-vi.mock("@tauri-apps/plugin-notification", () => ({
-  isPermissionGranted: vi.fn(async () => true),
-  requestPermission: vi.fn(async () => "granted"),
-  sendNotification: (n: unknown) => sent(n),
-}));
 vi.mock("@/lib/settingsStore", async (orig) => ({
   ...(await orig<typeof import("@/lib/settingsStore")>()),
   saveNickname: vi.fn(async (key: string, name: string) => saved(key, name)),
@@ -46,7 +40,6 @@ import { PhoneView, type PhoneSubTab } from "@/components/phone/PhoneView";
 import { GeneralSection } from "@/components/settings/GeneralSection";
 import { StudioDeck } from "@/components/deck/StudioDeck";
 import { DeviceRack } from "@/components/deck/DeviceRack";
-import { usePhoneOverviewListener } from "@/components/deck/phoneOverviewStore";
 import type { DeviceInfo, SavedDevice } from "@/lib/types";
 
 const ID = "0123456789abcdef";
@@ -107,7 +100,6 @@ beforeEach(() => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   calls.length = 0;
   listeners.clear();
-  sent.mockClear();
   saved.mockClear();
   useAppStore.setState({
     devices: [],
@@ -115,6 +107,7 @@ beforeEach(() => {
     sessions: [],
     nicknames: {},
     selectedSerial: null,
+    openPanel: null,
     notificationStorage: DEFAULT_NOTIFICATION_STORAGE,
   });
   usePhoneHubStore.setState({ overviewsBySerial: {}, notificationsBySerial: {} });
@@ -180,60 +173,6 @@ describe.each([
   });
 });
 
-describe("battery alerts from pushed Overviews", () => {
-  function Listener() {
-    usePhoneOverviewListener();
-    return null;
-  }
-  const push = async (serial: string, level: number, charging = false) => {
-    await act(async () => {
-      listeners.get("phone-overview")?.forEach((cb) =>
-        cb({ payload: { serial, overview: { battery: { level, charging }, updatedAtMs: 1 } } }),
-      );
-    });
-  };
-
-  it("alerts once per transition and not again after a reconnect", async () => {
-    const id = "aaaaaaaaaaaaaaaa";
-    useAppStore.setState({ devices: [phone(null, {}, id)] });
-    await render(<Listener />);
-    await push(`companion-${id}`, 15);
-    await push(`companion-${id}`, 14);
-    expect(sent).toHaveBeenCalledTimes(1);
-    await render(null);
-    await render(<Listener />);
-    await push(`companion-${id}`, 13);
-    expect(sent).toHaveBeenCalledTimes(1);
-    expect(usePhoneHubStore.getState().overviewsBySerial[`companion-${id}`]?.battery?.level).toBe(13);
-    await push(`companion-${id}`, 100, true);
-    expect(sent).toHaveBeenCalledTimes(2);
-  });
-
-  it.each([
-    ["is on adb too", "device", "bbbbbbbbbbbbbbbb"],
-    ["is still listed as offline after a reconnect", "offline", "cccccccccccccccc"],
-  ])("alerts for a phone that %s", async (_name, state, id) => {
-    useAppStore.setState({ devices: [phone(`HW-${id}`, { state, serial: `USB-${id}` }, id)] });
-    await render(<Listener />);
-    await push(`USB-${id}`, 10);
-    expect(sent).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves a phone with a connected Companion out of the adb alerts", async () => {
-    const { invoke } = await import("@tauri-apps/api/core");
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd === "get_battery_info") return { level: 10, charging: false };
-      throw new Error(`no answer for ${cmd}`);
-    });
-    const id = "dddddddddddddddd";
-    const onAdb = phone("HW4", { state: "device", serial: "USB4" }, id);
-    useAppStore.setState({ devices: [onAdb], appPrefs: { ...useAppStore.getState().appPrefs, batteryAlerts: true } });
-    await render(<DeviceRack selectedSerial="USB4" onSelectDevice={() => {}} />);
-    expect(useAppStore.getState().batteryMap.USB4?.level).toBe(10);
-    expect(sent).not.toHaveBeenCalled();
-  });
-});
-
 describe("nicknames", () => {
   it("keeps a name given before the phone got a hardware serial", () => {
     const onAdb = phone("HW1", { state: "device", serial: "USB1" });
@@ -245,7 +184,7 @@ describe("nicknames", () => {
     useAppStore.setState({ devices: [onAdb], nicknames: { [SERIAL]: "Desk" } });
     await render(<DeviceRack selectedSerial="USB1" onSelectDevice={() => {}} />);
     await act(async () =>
-      container.querySelector<HTMLButtonElement>('[aria-label="Edit nickname"]')!.click(),
+      container.querySelector<HTMLButtonElement>('[aria-label^="Rename "]')!.click(),
     );
     const input = container.querySelector("input")!;
     await act(async () => {
@@ -267,7 +206,10 @@ describe("nicknames", () => {
 
   it("never shows the raw stand-in serial for a disconnected phone", async () => {
     useAppStore.setState({
-      devices: [phone(null, { state: "offline" })],
+      // As Rust lists a phone that nothing reaches.
+      devices: [
+        phone(null, { state: "offline", companion: { ...phone(null).companion!, connected: false } }),
+      ],
       notificationStorage: { ...DEFAULT_NOTIFICATION_STORAGE, historyEnabled: true },
     });
     const { invoke } = await import("@tauri-apps/api/core");
@@ -286,13 +228,61 @@ describe("wording with no phone", () => {
 });
 
 describe("Devices tab, phone never seen over adb", () => {
-  it("says how to get the adb features and lists the activity", async () => {
+  it("says how to get the adb features and shows its activity", async () => {
     useAppStore.setState({ devices: [phone(null)] });
     await render(<StudioDeck />);
     expect(container.textContent).toContain("Not connected");
-    expect(container.textContent).toContain(
-      "Mirror, Flex and Camera need this PC to connect to the phone over Wireless Debugging. Connect the saved phone under Devices, or use Pair Device.",
-    );
+    expect(container.textContent).toContain("Needs debugging");
     expect(container.textContent).toContain("No activity yet");
+  });
+});
+
+describe("the camera of a phone without adb (SPEC-42)", () => {
+  const withCamera = (camera: boolean, over: Partial<DeviceInfo> = {}) => {
+    const d = phone(null, over);
+    return { ...d, companion: { ...d.companion!, camera } };
+  };
+
+  it("offers Camera Studio when the Companion can stream it", async () => {
+    useAppStore.setState({ devices: [withCamera(true)], openPanel: "camera" });
+    await render(<StudioDeck />);
+    expect(container.querySelector("#vcam-lens")).toBeTruthy();
+  });
+
+  it("asks an older Companion to be updated", async () => {
+    useAppStore.setState({ devices: [withCamera(false)], openPanel: "camera" });
+    await render(<StudioDeck />);
+    expect(container.querySelector("#vcam-lens")).toBeNull();
+    expect(container.textContent).toContain("Update the Companion on the phone");
+  });
+
+  it("uses the link for a saved phone whose debugging is off", async () => {
+    useAppStore.setState({
+      devices: [withCamera(true, { hw_serial: "HW1" })],
+      savedDevices: [savedPhone],
+      selectedSerial: savedPhone.lastSerial,
+      currentMode: "camera",
+      openPanel: "camera",
+    });
+    await render(<StudioDeck />);
+    expect(calls).toContainEqual(["list_device_cameras", { serial: SERIAL }]);
+    expect(calls.filter(([c]) => c === "list_device_cameras")).toHaveLength(1);
+  });
+});
+
+describe("Companion connected while USB says unauthorized", () => {
+  it("shows that phone in the Phone tab, as one without adb", async () => {
+    useAppStore.setState({
+      devices: [
+        phone("HW1", {
+          serial: "USB1",
+          state: "unauthorized",
+          transports: { usb: "USB1", wifi: null },
+        }),
+      ],
+    });
+    await render(phoneView("apps", "USB1"));
+    expect(options()).toHaveLength(1);
+    expect(container.textContent).not.toContain("Companion not connected");
   });
 });

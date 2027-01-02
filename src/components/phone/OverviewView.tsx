@@ -16,19 +16,23 @@ import {
   Volume2,
 } from "lucide-react";
 import { startMirror, stopMirror } from "@/lib/tauri";
-import {
-  phoneAudioStart,
-  phoneAudioStop,
-} from "@/services/phoneHubService";
 import { useAppStore } from "@/store/useAppStore";
 import { usePhoneHubStore } from "@/stores/phoneHubStore";
 import { companionNeededLine } from "./CompanionNeeded";
 import { CompanionDndCard } from "./CompanionDndCard";
 import { CompanionInstallCard } from "./CompanionInstallCard";
+import { useAudioOnly } from "./useAudioOnly";
+import { useFlexSupport } from "./useFlexSupport";
 import { CompanionMoneySourcesCard } from "./CompanionMoneySourcesCard";
 import { CompanionSettingsCard } from "./CompanionSettingsCard";
-import { isCompanionSerial } from "@/lib/deviceStatus";
-import type { PhoneOverview, PhoneScreenState } from "@/types/phone";
+import { isLinkOnly } from "@/lib/deviceStatus";
+import type { FlexSupport, PhoneOverview, PhoneScreenState } from "@/types/phone";
+
+const FLEX_LABEL: Record<FlexSupport, string> = {
+  works: "Works",
+  supported: "Should work",
+  unsupported: "Not supported",
+};
 
 interface OverviewViewProps {
   serial: string;
@@ -136,20 +140,17 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
     (s) => s.overviewsBySerial[serial],
   );
   const isStale = usePhoneHubStore((s) => Boolean(s.staleBySerial[serial]));
-  const audioPlaying = usePhoneHubStore((s) =>
-    Boolean(s.audioPlayingBySerial[serial]),
-  );
-  const applyAudioState = usePhoneHubStore((s) => s.applyAudioState);
 
   // SPEC-35: without adb there is nothing to mirror.
-  const noAdb = isCompanionSerial(serial);
+  const noAdb = useAppStore((s) => isLinkOnly(serial, s.devices));
 
   const sessions = useAppStore((s) => s.sessions);
   const companion = useAppStore((s) => s.devices.find((d) => d.serial === serial)?.companion);
   const activeSession = sessions.find((s) => s.serial === serial);
 
-  const [audioBusy, setAudioBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const audio = useAudioOnly(serial, setActionError);
+  const { playing: audioPlaying, busy: audioBusy } = audio;
 
   useEffect(() => {
     setActionError(null);
@@ -168,26 +169,9 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
     }
   }, [activeSession, serial]);
 
-  const handleAudioToggle = useCallback(async () => {
-    setAudioBusy(true);
-    setActionError(null);
-    try {
-      if (audioPlaying) {
-        await phoneAudioStop(serial);
-        applyAudioState(serial, false);
-      } else {
-        await phoneAudioStart(serial);
-        applyAudioState(serial, true);
-      }
-    } catch (e) {
-      setActionError(String(e));
-    } finally {
-      setAudioBusy(false);
-    }
-  }, [audioPlaying, serial, applyAudioState]);
-
   // On adb without a connected Companion and nothing sent before: no empty cards.
   const waiting = !noAdb && !overview && !companion?.connected;
+  const flex = useFlexSupport(waiting ? null : serial);
   const battery = overview?.battery ?? null;
   const storage = overview?.storage ?? null;
   const ram = overview?.ram ?? null;
@@ -259,7 +243,7 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
               type="button"
               disabled={audioBusy}
               aria-pressed={audioPlaying}
-              onClick={() => void handleAudioToggle()}
+              onClick={() => void audio.toggle()}
               className={`btn-tactile inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
                 audioPlaying
                   ? "border-gold-400 bg-ink-800 text-gold-400"
@@ -498,6 +482,12 @@ export function OverviewView({ serial, onOpenPair }: OverviewViewProps) {
                   <dt className="text-text-muted">Screen</dt>
                   <dd className="text-right text-text-strong">
                     <ScreenChip screen={overview?.screen ?? null} />
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-2">
+                  <dt className="text-text-muted">Flex</dt>
+                  <dd className="text-right text-text-strong">
+                    {flex ? FLEX_LABEL[flex] : <Nil />}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-4 py-2 last:pb-0">

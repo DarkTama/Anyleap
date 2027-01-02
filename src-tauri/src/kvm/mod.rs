@@ -3,6 +3,7 @@ pub mod client;
 pub mod clipboard;
 pub mod commands;
 pub mod debug_log;
+pub mod desk;
 pub mod discovery;
 pub mod files;
 pub mod hooks;
@@ -22,6 +23,7 @@ pub mod session_sync;
 // --- end SPEC-25c ---
 // --- SPEC-25b ---
 pub mod audio;
+pub mod jitter;
 pub mod media_keys;
 // --- /SPEC-25b ---
 // --- SPEC-25a ---

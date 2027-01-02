@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BatteryChip, StatusChip, TransportChip } from "../DeviceConditionChips";
+import { BatteryChip } from "../DeviceConditionChips";
 import type { PhoneOverview } from "@/types/phone";
 import { resolveBatteryChipData } from "../../phoneOverviewStore";
 
@@ -48,22 +48,16 @@ describe("DeviceConditionChips & resolveBatteryChipData", () => {
     expect(resolveBatteryChipData({ ...SAMPLE_OVERVIEW, battery: null }, null)).toBeNull();
   });
 
-  it("renders USB, Wireless, battery %, unknown —, and status chips", () => {
+  it("renders battery % and unknown —", () => {
     act(() => {
       root.render(
         <div>
-          <TransportChip transport="usb" />
-          <TransportChip transport="wifi" />
           <BatteryChip battery={{ level: 18, charging: false }} showUnknown={true} />
           <BatteryChip battery={null} showUnknown={true} />
-          <StatusChip status="connected" />
         </div>,
       );
     });
-    expect(container.textContent).toContain("USB");
-    expect(container.textContent).toContain("Wireless");
     expect(container.textContent).toContain("18%");
     expect(container.textContent).toContain("—");
-    expect(container.textContent).toContain("Connected");
   });
 });

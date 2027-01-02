@@ -3,137 +3,85 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/brand/anyleap-horizontal-reversed.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/brand/anyleap-horizontal.svg" />
-  <img alt="AnyLeap" src="assets/brand/anyleap-horizontal-reversed.svg" height="56" />
+  <img alt="AnyLeap" src="assets/brand/anyleap-horizontal-reversed.svg" height="64" />
 </picture>
 
-<p><strong>Local-first Android mirroring, phone companion tools, and Shared Mouse &amp; Keyboard for Windows PCs.</strong></p>
+<h3>One desk. Every screen. Zero cloud.</h3>
 
-[![Latest Release](https://img.shields.io/github/v/release/DarkTama/Anyleap?color=D8B46A&labelColor=1B1E2E)](https://github.com/DarkTama/Anyleap/releases/latest)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-A9822F?labelColor=1B1E2E)](LICENSE)
+<p>Control your Android phone, stream its screen, camera and audio, and glide one mouse &amp; keyboard across Windows PCs — directly over your own local network.</p>
+
+[![Latest Release](https://img.shields.io/github/v/release/DarkTama/Anyleap?color=D8B46A&labelColor=1B1E2E&style=flat-square)](https://github.com/DarkTama/Anyleap/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-D8B46A?labelColor=1B1E2E&style=flat-square)](https://github.com/DarkTama/Anyleap/releases/latest)
+[![Android](https://img.shields.io/badge/Android-10%2B-A9822F?labelColor=1B1E2E&style=flat-square)](https://github.com/DarkTama/Anyleap/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-A9822F?labelColor=1B1E2E&style=flat-square)](LICENSE)
+
+[**Download Latest Release**](https://github.com/DarkTama/Anyleap/releases/latest) · **English** · [Bahasa Indonesia](README.id.md)
 
 </div>
 
-AnyLeap connects your Android phone and Windows PCs over USB or local Wi-Fi in a single desktop workstation. Mirror and control your phone, see its notifications, messages, photos and apps through the optional Android Companion app, and glide one physical mouse and keyboard across multiple Windows PCs. Everything runs directly between your devices—local-first, encrypted, and with no cloud accounts or relays.
+---
 
-> **Mirroring needs nothing installed on your phone**: it uses Android's built-in USB/Wireless debugging. Phone data (the **Phone** tab) comes through the Companion app.
+## What AnyLeap Does
 
-> **Status & safety:** AnyLeap is in **beta** and is currently **Windows-first**. An Apple Silicon macOS build is planned ([SPEC-36](docs/specs/SPEC-36-macos-apple-silicon-kvm.md), draft); Linux is not supported. The Windows installer is not Authenticode-signed yet, so Windows SmartScreen may warn on first run. Because **Shared Mouse & Keyboard** uses low-level keyboard/mouse hooks and input injection, some antivirus tools may also flag it—the source code is open, and official builds come directly from GitHub Actions. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for details.
+### Your Phone, On Your Desk
+- **Phone Mirror & Desktop Flex** — Mirror your phone at low latency or open **Desktop Flex**, a resizable second display powered by **AnyFlex** (our built-in launcher with custom wallpaper, taskbar app switching, and live **Phone load** stats). Works wirelessly without PC `adb` once the Companion & Phone Helper are set up.
+- **Two-Way Audio & Mic** — Play your phone's sound on your PC (**Mirror**, **Show screen**, or **Audio only**), use your phone as a **PC microphone**, or route **PC sound to your phone** (with optional dedicated Windows output devices via Synchronous Audio Router).
+- **Camera Studio** — Turn your phone into a native Windows 11 virtual webcam (**AnyLeap Camera**) with zoom, torch, rotation, and framing controls.
 
-## Features
+### Private Phone Hub
+- **Notifications & Quick Replies** — Read, filter, dismiss, and reply to phone chats right from your desktop.
+- **Money** — Track spending and income from bank/wallet notifications you choose, plus manual entries — encrypted on your devices and synced locally.
+- **Gallery, Clipboard & Files** — Browse and save photos/videos, drag-and-drop files onto Mirror/Flex, share from Android's Share Sheet, and sync clipboard automatically.
 
-### Phone
-- **Mirroring Modes (Launch Matrix)** — Choose from **Phone Mirror** (1:1 low-latency portrait feed with wheel-to-swipe scrolling), **Desktop Flex** (secondary virtual display with custom DPI scaling and multi-window apps; uses the SDK keyboard so PC typing and the phone's own keyboard keep working), **Camera Studio** (native Windows 11 Media Foundation `"AnyLeap Camera"` virtual webcam with 16:9 live preview, Capture Photo, Pause/freeze-frame, live Fill/Fit + drag-to-pan framing, horizontal mirror, rotation, zoom, torch, per-device resolution/FPS curation, seamless hot-apply settings, and Windows 10 preview-window fallback), and **High Fidelity** (60 FPS, 20 Mbps AV1/HEVC).
-- **Phone Hub (`Phone` tab)** — Everything here comes from the Companion app; a phone without a connected Companion shows how to connect it, and the history and Money already saved on the PC stay readable. Labelled sidebar with **Overview** (battery, storage, RAM, Wi-Fi/cellular signal, screen state, uptime, and quick actions including **Mirror**, **Audio only**, and a Do Not Disturb switch through the Companion; Wi-Fi and Bluetooth are shown as status only), **Messages** (conversation threads grouped by app, with replies from the PC through the phone's own chat app; kept in memory only and cleared on disconnect), **Notifications** (tidy cards grouped by Today/Yesterday/Earlier and app with 2-line clamp + Show more, same-title stacking, filter chips, search, deterministic colored letter avatars, click-to-reveal sensitive-app masking, local-only Hide, **Dismiss on phone**, per-app mute filtering for both the list and desktop toasts, and optional opt-in DPAPI-encrypted local retention & offline saved history via **Settings → General → Phone notifications & Money**), **Money** (opt-in local spending & income estimator built from configured Bank, E-wallet, Paylater, and Credit card notifications with salted `sub_account` keys, two-pass cross-account transfer and amount-less `bill_paid` matching, multi-currency switcher, large-income highlight, 7-day chart, category breakdown, and review actions; a paired Companion with Money sources syncs its transactions to the PC with nothing to set up there, shown as "Synced from the phone", and corrections made here are sent back to the phone, each one retried until the phone takes it; on the Overview tab a Money sources card lists the phone's sources, changes them when the phone allows it, and copies this PC's sources to a phone that has none; transactions only one PC has are added to the phone with **Add to the phone**, so every PC shows the same Money), **Gallery** (infinite-scroll photo and video grid across all albums with an in-app photo viewer, direct video playback, and single/batch downloads), and **Apps** (searchable user/system app launcher; **Open** reuses a running Flex window or Phone Mirror, otherwise opens a new window using the preset selected in Devices; per-device pinned apps stay at the top, keyed by hardware serial so pins survive wireless IP/port changes).
-- **What each PC receives (Android Companion app)** — Set once on the phone, in three tabs (PCs, Money, Settings): every PC has its own page with switches for Notifications, Money and Photos, and a new pairing asks before anything of that is sent. How long PCs keep notification history can be set there for all PCs; a PC needs no setup of its own.
-- **Money on the phone (Android Companion app)** — The Companion keeps an encrypted history of spending and income read from the notifications of the bank and wallet apps you choose, and shows it on the phone without any PC: period and currency totals, daily bars, categories, a filterable list where one tap fixes how a transaction counts, and a **Money sources** screen for apps, types, retention, the transfer window and large-income limits. An optional lock (fingerprint or screen lock) guards the Money screens; capture and sync to paired PCs carry on while it is locked.
-- **Install the Companion from the PC** — When a phone is already connected through debugging, AnyLeap offers to install or update the bundled Companion on it and opens it, ready to pair. It never uninstalls the app and never replaces a newer version or one from another source.
-- **Photos and sharing (Android Companion app)** — Once the phone allows it (all photos, or only the ones you pick; off by default), the PC shows the phone's gallery without debugging, opens originals and saves them; pictures are never changed or deleted from the PC. **Send to PC** in the phone's share menu sends files and text to a connected PC, a Quick Settings tile sends the clipboard, and files sent from the PC land in the phone's Download folder. Android blanks the location a camera wrote before the PC gets the picture; location that an editing program added as XMP can remain, and so can the camera's location in photos picked one by one on Android 11 and older.
-- **Per-Mode Mirroring Defaults (`Settings` tab, SPEC-28 / SPEC-30 / SPEC-34)** — A **Phone mirroring** card with **Mirror / Flex / Camera / High fidelity** tabs. Each mode keeps its own quality (Smooth / Balanced / Sharp / Maximum), audio and adaptive **Audio buffer** (**Auto**: 50 ms on USB / 150 ms on Wi-Fi, or manual 50 / 100 / 200 ms, applied in place to running sessions; headless **Audio only** also uses the adaptive buffer), control, window, **Scrolling** (Smooth reading with density-independent **Auto** or **1x–5x** mouse wheel speed, separate **0.5x–3x** **Touchpad speed**, and optional **Smooth scrolling** vs. **Paged** short-video swipes), and Flex display settings, so picking Camera can never mute Mirror. Devices, the Command Palette and the control window always launch with the selected mode's settings; upgrades migrate existing settings once and never silently turn audio off.
-- **Secure Screens While Mirroring (SPEC-29)** — AnyLeap checks the phone now and then (adaptive, about 10% of adb time at most, off when the window is minimized) for a lock screen or a protected screen such as a private browser tab. In Mirror and High fidelity with the phone screen off it turns the phone screen on, tells you why, and turns it off again afterwards. In Flex it tells you that protected content cannot be shown there, wakes the phone for a lock screen, and warns once about view-once media. Two per-mode switches: **Detect secure screens** and **Turn the phone screen on for secure screens**. Protected content is never captured or bypassed.
-- **Sectioned Settings (`Settings` tab, SPEC-28)** — A left rail with eight sections (General, Phone mirroring, Control bar, Shared mouse & keyboard, Clipboard & files, Audio, media & power, Advanced, About) and a **Filter settings** box that matches labels, helper text and keywords. Labels are positive and sentence-case. Crossing delay and corner dead zone are read-only here with an **Edit in Computers** link; the Computers tab is their single editor and shows a **Custom** chip for other stored values. Large-file limits, the diagnostics log, and **Delete logs** live in Advanced; **About → Privacy** holds the privacy summary, policy link, **Open data folder**, and **Delete logs**. Rail, tabs, switches and filter are fully keyboard accessible.
-- **Default Transfer Folders (`Settings → Clipboard & files`, SPEC-31)** — Zero-prompt downloads across Phone Hub Gallery, Command Palette screenshots, and multi-PC transfers saved to one configurable receive folder (default `Downloads\AnyLeap`), with an optional **Ask where to save each time** switch, a configurable phone upload folder (default `/sdcard/Download`) for mirror drops and pasted images, automatic collision renaming (`name (1).ext`), automatic fallback with notice if a folder is unavailable, and **Show in folder** actions on completed transfers.
-- **Quick Actions & Adaptive Controls** — Embedded or floating control bar (60 px grouped icon sidebar with tooltips, keyboard access, a **Scroll** quick-settings popover for live per-mode scroll style/speed/smoothing/touchpad tuning and `Ctrl+Alt+=` / `Ctrl+Alt+-` speed stepping, and a **More** popover) for navigation, volume, screen-off mirroring, screenshots, and MP4 screen recording (`Videos\AnyLeap`, with a "Show in folder" action when it stops), plus URL handoff from PC clipboard, per-app virtual display windows, Do Not Disturb (with the Companion), Windows battery alerts, and call placement/hangup.
-- **USB & Wireless Pairing** — Plug in over USB or pair wirelessly via QR code or 6-digit mDNS pairing code with saved devices and live battery telemetry.
+### One Mouse & Keyboard Across PCs
+- **Seamless Multi-PC KVM** — Arrange your Windows PCs in a real-size 2D monitor layout and glide your cursor across screen edges (`Scroll Lock`, `Pause`, or `Ctrl+Alt+Esc` to release).
+- **Continuity Built In** — Cross-PC text & image clipboard, file transfers, Audio Bridge with media keys, synchronized lock/sleep, and **Open on Linked PC**.
 
-### Shared Mouse & Keyboard
-- **Main PC & Linked PC Roles (`Computers` tab)** — Clear role model: the **Main PC** shares its physical mouse and keyboard; a **Linked PC** opts in via **Allow other PCs to control this PC**.
-- **Encrypted QUIC Link** — Mutually authenticated QUIC transport (UDP 4177) with unreliable datagrams for low-latency pointer motion and audio, plus separate unidirectional streams for clipboard text/images and file transfers.
-- **One-Time Pairing Code & Fingerprint Trust** — First link verifies a 6-digit **Pairing code**; subsequent links authenticate automatically by pinned SHA-256 certificate fingerprint (revoke anytime with **Forget**).
-- **Offset-Aware 2D Layout** — Multi-monitor canvas to position the Linked PC along any screen edge (`left`, `right`, `top`, `bottom`) with pixel-offset alignment, edge deadzone/dwell tuning, and instant cursor release (`Scroll Lock`, `Pause`, `Ctrl+Alt+Esc`, or **Bring cursor back**).
-- **Saved Screen Layout & Automatic Link (SPEC-37)** — The position you give the Linked PC's screens (drag or preset) is remembered per PC and per monitor arrangement, so it comes back after a restart. Tick **Link automatically** on a paired PC and the Main PC links by itself whenever it sees that PC on the network; **Unlink** stays unlinked until you click **Link** or restart AnyLeap.
-- **Cursor Never Stranded** — If the Linked PC quits, crashes or drops off the network while your cursor is there, the cursor is back on the Main PC within about two seconds, and the PCs link again by themselves when automatic link is on.
-- **Continuity — Cross-PC File Copy-Paste & Drag & Drop** — Copy and paste files between Main PC and Linked PC (auto-prefetched up to 100 MB by default; larger transfers wait for the **Fetch** button above, with **Cancel** on both PCs and a live **transfer bar**). Cross-PC drag & drop is available as **(Experimental, off by default)**.
-- **Continuity — Audio Bridge & Media Keys** — Stream Linked PC audio to the Main PC with a volume slider and optional Linked-speaker mute (using Windows process loopback so bridged audio doesn't echo), while media and volume keys automatically follow whichever PC produced active audio.
-- **Continuity — Session Sync, Open on Linked PC & Pointer Sync** — Optionally lock or sleep both PCs together (unlock is never automated), right-click files in Explorer (**Open on Linked PC**, under *Show more options* on Windows 11) or run **Open URL on Linked PC** from the Command Palette (including typing a URL directly), and optionally sync the Main PC's pointer scheme to the Linked PC.
+---
 
-### Desk
-- **Device Hero Card** — At-a-glance phone name, Android version, USB/Wi-Fi badge, battery level, live status, and primary actions.
-- **Activity Timeline** — Local history ring buffer (up to 200 entries) logging mirroring sessions, screenshots, transfers, app launches, and computer links.
-- **Command Palette (`Ctrl+K`)** — Zero-latency keyboard launcher for switching tabs, starting profiles, running diagnostics, and toggling Shared Mouse & Keyboard.
-- **Connection Doctor** — Step-by-step diagnostics for `adb`, `scrcpy`, device authorization, wireless TCP reachability, shell responsiveness, and Android version, with fix hints and report copy.
+## Why AnyLeap?
 
-### App
+| | |
+|---|---|
+| **100% Local-First** | Runs directly over USB or your local Wi-Fi — zero accounts, zero cloud servers, zero relays. |
+| **Encrypted End-to-End** | Certificate-pinned TLS 1.3 & QUIC between every paired device, with one-time QR/PIN pairing. |
+| **Your Phone Decides** | Notifications, Money, Photos, screen control, sound, and mic are opt-in per PC and enforced on the phone. |
+| **Open & Transparent** | Apache-2.0 licensed, built in the open via GitHub Actions, zero analytics or telemetry. |
 
-- **Start with Windows** (**Settings → General**, off by default): AnyLeap starts in the tray when you sign in, with no administrator rights. Windows' own Startup apps switch is respected and shown.
-- **In-App Updater** — Background update checks and downloads verified with Minisign Ed25519 signatures, commit changelog viewer, and one-click relaunch.
-- **Ink & Gold Theme** — Flat, high-contrast dark surface hierarchy (`#12141F` / `#1B1E2E` / `#2A2D40`) with restrained gold accents, tactile press physics, keyboard focus rings, and `prefers-reduced-motion` support.
-
-## Requirements
-
-- **PC:** Windows 10 or Windows 11 (x64) with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and most Windows 10 systems).
-- **Android, for mirroring (Mirror, Flex, Audio only, Camera Studio):** Phone with **USB debugging** enabled (Android 11+ recommended for wireless QR/pairing-code setup and audio forwarding).
-- **Android, for the Phone tab:** The **AnyLeap Companion** app on Android 10 or newer (64-bit ARM), on the same local network as the PC (UDP 4181 for the link, UDP 4179 for finding the PC). It needs no debugging.
-- **Shared Mouse & Keyboard:** Two Windows PCs running AnyLeap on the same local network (UDP 4177 for QUIC, UDP 4179 for LAN discovery).
-
-## Install
-
-Download the latest build from [**GitHub Releases**](https://github.com/DarkTama/Anyleap/releases):
-
-- **`AnyLeap_<version>_x64-setup.exe`** — Windows installer.
-- **`AnyLeap-<version>-portable-win64.zip`** — Portable archive (unzip and run `anyleap.exe`).
-- **`AnyLeap-Companion-<version>.apk`** — The Android Companion for the phone. The Windows builds already contain it and can install it for you.
-
-> Builds are currently unsigned for Authenticode, so Windows SmartScreen may warn on first run (*More info → Run anyway*).
+---
 
 ## Quick Start
 
-### Mirror a phone
-1. Enable **USB debugging** under *Developer options* on your Android phone.
-2. Connect via USB (or enable **Wireless debugging**, click **Pair Device** in AnyLeap, and scan the QR code or enter the 6-digit pairing code).
-3. Select your phone in **Devices**, choose a profile in the Launch Matrix, and click **Mirror**.
+1. **Install AnyLeap** — Download **`AnyLeap_<version>_x64-setup.exe`** (or the portable ZIP) from [**GitHub Releases**](https://github.com/DarkTama/Anyleap/releases/latest).
+2. **Connect Your Phone** — Plug in via USB (or pair over Wi-Fi), then click **Install on phone** to set up the **Android Companion** and pair by QR code or PIN.
+3. **Link Another PC *(optional)*** — On the second PC, turn on **Allow other PCs to control this PC** under **Computers**, click **Link** on your Main PC, and enter the 6-digit code.
 
-> **Automatic wireless reconnect & single device identity:** Once paired, AnyLeap identifies your phone by hardware serial. If Android rotates your Wireless debugging port after toggling Wi-Fi or rebooting, AnyLeap discovers the updated port via mDNS and reconnects automatically without re-pairing; plugging in USB while on Wi-Fi keeps everything grouped as one device (preferring USB). Every 15 s a background health check compares saved wireless phones with the live adb list; a phone the OS silently dropped shows "Reconnecting…" and is re-attached via mDNS (with 15/30/60 s backoff), and Phone Hub "device not found/offline" errors trigger the same reconnect. AnyLeap prompts to pair again only if ADB authentication is revoked or the device is unreachable via mDNS.
+> **Beta note:** AnyLeap is currently Windows-first (macOS Apple Silicon planned in [SPEC-36](docs/specs/SPEC-36-macos-apple-silicon-kvm.md)). The Windows installer is not Authenticode-signed yet, so SmartScreen may prompt (*More info → Run anyway*).
 
-### Connect the Companion (Phone tab)
-1. Install the Companion: with the phone connected through debugging, click **Install on phone** on the Companion card in AnyLeap, or open `AnyLeap-Companion-<version>.apk` on the phone.
-2. Open it on the phone and grant what it lists as required. If Android blocks **Notification access** because the APK was installed by hand, allow restricted settings on the app's info page first.
-3. On the PC, open **Pair Device → Phone**. On the phone, scan the QR code or enter the PIN.
-4. Choose what this PC receives: Notifications, Money and Photos. Nothing of these is sent before you save, and you can change it later on the PC's page.
+---
 
-To use Money, pick your bank and wallet apps under **Money → Money sources** on the phone. Debugging can stay off; only mirroring needs it.
+<details>
+<summary><strong>Requirements, Security &amp; Development</strong></summary>
 
-### Link two PCs (Shared Mouse & Keyboard)
-1. On the **Linked PC**, open the **Computers** tab and turn on **Allow other PCs to control this PC**.
-2. On the **Main PC**, open **Computers**, select the discovered PC (or enter its IP), and click **Link**.
-3. Enter the 6-digit **Pairing code** displayed on the Linked PC (required on first link only; future links recognize its certificate fingerprint).
-4. Arrange the Linked PC in the 2D layout canvas and move your cursor across the shared edge. Press `Scroll Lock`, `Pause`, or `Ctrl+Alt+Esc` (or click **Bring cursor back**) anytime to return control to the Main PC.
+### Requirements
+- **PC:** Windows 10 or Windows 11 (x64) with Microsoft Edge WebView2 Runtime.
+- **Phone:** Android 10+ (`arm64-v8a`); **Android 11+** for the Phone Helper and phone sound on PC.
+- **Local Network:** Devices on the same LAN (QUIC UDP 4177 / 4181, discovery UDP 4179, direct helper TLS 1.3 TCP).
 
-## Privacy & Security
+### Privacy & Security
+- Full details in [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), and [docs/PRIVACY-AUDIT.md](docs/PRIVACY-AUDIT.md).
+- Saved PC history and Money are protected with Windows DPAPI; phone secrets use Android Keystore and are excluded from Android backups.
 
-- **No accounts, cloud, or tracking:** AnyLeap runs directly on your devices with zero analytics, telemetry, or crash uploads. The only external internet requests are optional update checks to GitHub. See [PRIVACY.md](PRIVACY.md) for the full plain-language privacy policy and [docs/PRIVACY-AUDIT.md](docs/PRIVACY-AUDIT.md) for the audited data inventory.
-- **Local network only:** Phone mirroring runs over USB or local ADB; the Companion connects straight to your paired PCs; Shared Mouse & Keyboard communicates strictly over your LAN with no cloud servers or relays.
-- **Encrypted transport:** PC-to-PC input, clipboard, and file transfers run over mutually authenticated TLS 1.3 / QUIC (`anyleap-kvm/1`); the Companion uses its own link of the same kind (`anyleap-phone/1`).
-- **The phone decides:** Notifications, Money and Photos are switched on or off per PC in the Companion, and the phone enforces it. Its Money history is encrypted on the phone and left out of Android backups.
-- **Pairing code & trust list:** Unknown peers can only send a pairing request with the one-time 6-digit pairing code (regenerated automatically after repeated failures). Trusted certificate fingerprints are stored locally in `kvm_trusted_peers.json` and can be removed anytime via **Forget**.
-- **Opt-in local notification store & sanitized transfers:** Notification history is **off by default**. When enabled per app in **Settings → General**, or for all PCs in the Companion, it is stored locally in `%LOCALAPPDATA%`, like the Money a paired phone sends, using Windows DPAPI (`CryptProtectData` scoped to the current Windows user, never synced over KVM or roaming profiles), and incoming PC file transfers sanitize filenames to prevent path traversal. Opt-in diagnostics logs redact window titles, filenames, and user paths (with a 7-day retention cap and **Delete logs** control under **Settings → About → Privacy** and **Settings → Advanced**).
-
-## Development
-
-### Prerequisites (Windows)
-- **Rust** (`stable-msvc` toolchain)
-- **Visual Studio Build Tools** with *Desktop development with C++*
-- **Node.js** LTS
-- **WebView2 Runtime**
-
-### Run locally
+### Build from Source (Windows)
+Requires **Rust** (`stable-msvc`), **Visual Studio Build Tools** (*Desktop development with C++*), **Node.js** LTS, and **WebView2 Runtime**:
 ```bash
-npm install          # installs dependencies and fetches pinned adb + scrcpy v5.0.1 binaries
+npm install          # installs dependencies and fetches pinned adb + scrcpy binaries
 npm run tauri dev    # starts Vite + Tauri in development mode
 ```
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for architecture, PR workflow, and quality gates (`npm test`, `cargo fmt`, `cargo clippy -D warnings`, `cargo check`, `npm run build`).
 
-### Quality gates
-All checks must pass before committing:
-```bash
-npm test
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
-npm run build
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, architecture, and how to contribute, and [AGENTS.md](AGENTS.md) for the pull-request workflow, commit formatting, documentation sync rules, and quality gates.
+</details>
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Bundled third-party components (`scrcpy`, Android platform-tools, and the Plus Jakarta Sans font in `assets/brand/fonts/`) are attributed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [assets/brand/fonts/OFL.txt](assets/brand/fonts/OFL.txt).
+Apache-2.0 — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

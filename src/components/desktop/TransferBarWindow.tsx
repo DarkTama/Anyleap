@@ -1,101 +1,29 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Download, FolderOpen, Laptop, X } from "lucide-react";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
-import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   kvmCancelTransfer,
   kvmFetchClip,
-  listenKvmContinuityNotice,
-  listenKvmTransferProgress,
+  listenOverlayBar,
+  overlayBarDismissNotice,
+  overlayBarDismissTransfer,
+  overlayBarState,
 } from "@/services/kvmService";
-import type {
-  ContinuityNoticeCondition,
-  KvmTransferProgressPayload,
-} from "@/types/kvm";
 import {
   TRANSFER_CANCEL_FALLBACK_MS,
-  clearTransferNoticeCondition,
-  dismissTransferItem,
-  dismissTransferNotice,
-  doesSecureStateClearNotice,
-  expireTransferBar,
   formatTransferBytes,
   getTransferKindLabel,
   getVisibleTransfers,
-  initialTransferBarState,
-  setTransferNotice,
-  upsertTransferProgress,
-  type SecureStateSnapshot,
   type TransferBarState,
 } from "./transferBarReducer";
 
 const MAX_BAR_WIDTH = 340;
 const MARGIN_BOTTOM = 24;
 
-type InitNoticePayload =
-  | string
-  | {
-      text: string;
-      remainingMs?: number;
-      condition?: ContinuityNoticeCondition | null;
-      conditionCleared?: boolean;
-    };
-
-function parseInitialState(): TransferBarState {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get("init");
-    if (!raw) return initialTransferBarState;
-    const parsed = JSON.parse(raw) as {
-      transfers?: KvmTransferProgressPayload[];
-      notice?: InitNoticePayload | null;
-    };
-    const now = Date.now();
-    let state = initialTransferBarState;
-    if (Array.isArray(parsed.transfers)) {
-      for (const t of parsed.transfers) {
-        if (t && typeof t.id === "string") {
-          state = upsertTransferProgress(state, t, now);
-        }
-      }
-    }
-    if (typeof parsed.notice === "string" && parsed.notice.trim()) {
-      state = setTransferNotice(state, { text: parsed.notice }, now);
-    } else if (
-      parsed.notice &&
-      typeof parsed.notice === "object" &&
-      typeof parsed.notice.text === "string" &&
-      parsed.notice.text.trim()
-    ) {
-      state = setTransferNotice(
-        state,
-        {
-          text: parsed.notice.text,
-          minDurationMs: parsed.notice.remainingMs,
-          condition: parsed.notice.condition ?? null,
-        },
-        now,
-      );
-      if (parsed.notice.conditionCleared && state.notice) {
-        state = {
-          ...state,
-          notice: { ...state.notice, conditionCleared: true },
-        };
-      }
-    }
-    return state;
-  } catch {
-    return initialTransferBarState;
-  }
-}
-
 export function TransferBarWindow() {
-  const [state, setState] = useState<TransferBarState>(parseInitialState);
-  const hadContentRef = useRef(
-    state.transfers.length > 0 || state.notice !== null,
-  );
+  const [state, setState] = useState<TransferBarState>({ transfers: [], notice: null });
   const contentRef = useRef<HTMLDivElement>(null);
   const lastSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const cancelTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -104,82 +32,47 @@ export function TransferBarWindow() {
     const existing = cancelTimersRef.current.get(id);
     if (existing) clearTimeout(existing);
 
-    const removeLocally = () => {
+    const dismiss = () => {
       const timer = cancelTimersRef.current.get(id);
       if (timer) {
         clearTimeout(timer);
         cancelTimersRef.current.delete(id);
       }
-      setState((cur) => dismissTransferItem(cur, id));
+      void overlayBarDismissTransfer(id).catch(() => {});
     };
 
-    const fallbackTimer = setTimeout(removeLocally, TRANSFER_CANCEL_FALLBACK_MS);
+    const fallbackTimer = setTimeout(dismiss, TRANSFER_CANCEL_FALLBACK_MS);
     cancelTimersRef.current.set(id, fallbackTimer);
 
-    void kvmCancelTransfer(id).then(removeLocally, () => {});
+    void kvmCancelTransfer(id).then(dismiss, () => {});
   };
 
   useEffect(() => {
-    const unlistenTransfer = listenKvmTransferProgress((payload) => {
-      hadContentRef.current = true;
-      setState((cur) => upsertTransferProgress(cur, payload, Date.now()));
+    // Rust sends the list after every change, and closes this window when it is empty.
+    let sent = false;
+    let gone = false;
+    const unlisten = listenOverlayBar((bar) => {
+      sent = true;
+      setState(bar);
     });
+    void unlisten
+      .then(overlayBarState)
+      .then((bar) => {
+        // A list sent meanwhile is at least as new.
+        if (!sent && !gone) setState(bar);
+      })
+      .catch(() => {});
 
-    const unlistenNotice = listenKvmContinuityNotice((payload) => {
-      if (!payload.text.trim()) return;
-      hadContentRef.current = true;
-      setState((cur) => setTransferNotice(cur, payload, Date.now()));
-    });
-
-    const safeListen = <T,>(event: string, handler: (payload: T) => void) => {
-      try {
-        return listen<T>(event, (e) => handler(e.payload)).catch(() => () => {});
-      } catch {
-        return Promise.resolve(() => {});
-      }
-    };
-
-    const unlistenSecure = safeListen<SecureStateSnapshot>("secure-state", (payload) => {
-      setState((cur) =>
-        clearTransferNoticeCondition(cur, (c) => doesSecureStateClearNotice(c, payload)),
-      );
-    });
-
-    const unlistenExited = safeListen<{ serial: string }>("session-exited", (payload) => {
-      setState((cur) =>
-        clearTransferNoticeCondition(cur, (c) => c.serial === payload.serial),
-      );
-    });
-
-    const timer = setInterval(() => {
-      setState((cur) => expireTransferBar(cur, Date.now()));
-    }, 250);
-
+    const cancelTimers = cancelTimersRef.current;
     return () => {
-      clearInterval(timer);
-      for (const cancelTimer of cancelTimersRef.current.values()) {
+      gone = true;
+      for (const cancelTimer of cancelTimers.values()) {
         clearTimeout(cancelTimer);
       }
-      cancelTimersRef.current.clear();
-      void unlistenTransfer.then((f) => f());
-      void unlistenNotice.then((f) => f());
-      void unlistenSecure.then((f) => f());
-      void unlistenExited.then((f) => f());
+      cancelTimers.clear();
+      void unlisten.then((f) => f()).catch(() => {});
     };
   }, []);
-
-  useEffect(() => {
-    const hasContent = state.transfers.length > 0 || state.notice !== null;
-    if (hasContent) {
-      hadContentRef.current = true;
-      return;
-    }
-    if (hadContentRef.current) {
-      void getCurrentWebviewWindow()
-        .close()
-        .catch(() => {});
-    }
-  }, [state.transfers.length, state.notice]);
 
   const { visible, overflowCount } = getVisibleTransfers(state.transfers);
   const { notice } = state;
@@ -202,8 +95,13 @@ export function TransferBarWindow() {
 
       const screenW = window.screen.availWidth || 1920;
       const screenH = window.screen.availHeight || 1080;
-      const x = Math.max(0, Math.round((screenW - width) / 2));
-      const y = Math.max(0, Math.round(screenH - height - MARGIN_BOTTOM));
+      // The work area does not start at 0,0 with a taskbar on the left or on top.
+      const { availLeft = 0, availTop = 0 } = window.screen as Screen & {
+        availLeft?: number;
+        availTop?: number;
+      };
+      const x = availLeft + Math.max(0, Math.round((screenW - width) / 2));
+      const y = availTop + Math.max(0, Math.round(screenH - height - MARGIN_BOTTOM));
       const win = getCurrentWebviewWindow();
       void win.setSize(new LogicalSize(width, height)).catch(() => {});
       void win.setPosition(new LogicalPosition(x, y)).catch(() => {});
@@ -236,15 +134,7 @@ export function TransferBarWindow() {
           <button
             type="button"
             aria-label="Dismiss notice"
-            onClick={() => {
-              const dismissedId = notice.id;
-              setState((cur) => dismissTransferNotice(cur));
-              try {
-                void emit("kvm-continuity-notice-dismissed", { id: dismissedId }).catch(() => {});
-              } catch {
-                // Ignore outside Tauri runtime.
-              }
-            }}
+            onClick={() => void overlayBarDismissNotice(notice.id).catch(() => {})}
             className="btn-tactile shrink-0 rounded-full p-0.5 text-status-warning/80 hover:bg-ink-800 hover:text-status-warning cursor-pointer"
           >
             <X className="h-3 w-3" />

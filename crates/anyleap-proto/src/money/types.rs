@@ -187,6 +187,11 @@ pub struct StoredTransaction {
     pub timestamp_ms: i64,
     #[serde(default)]
     pub rule_id: String,
+    /// Rows added by hand only (SPEC-41). `None` on one of them means "not known here": a
+    /// store written by 1.4.0 has dropped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

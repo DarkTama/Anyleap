@@ -2,6 +2,7 @@ package dev.anyleap.companion.data
 
 import uniffi.anyleap_proto.BatteryWire
 import uniffi.anyleap_proto.CellWire
+import uniffi.anyleap_proto.FlexWire
 import uniffi.anyleap_proto.PhoneOverviewWire
 import uniffi.anyleap_proto.ScreenWire
 import uniffi.anyleap_proto.UsageWire
@@ -28,6 +29,7 @@ data class RawOverview(
     val interactive: Boolean? = null,
     val locked: Boolean? = null,
     val uptimeMs: Long? = null,
+    val flex: FlexWire? = null,
 )
 
 /** Same value names and signal scale as the desktop's own reading, so it maps them 1:1. */
@@ -46,6 +48,7 @@ fun overviewWire(raw: RawOverview): PhoneOverviewWire = PhoneOverviewWire(
         if (!it) ScreenWire.OFF else if (raw.locked == true) ScreenWire.LOCKED else ScreenWire.ON
     },
     uptimeSecs = raw.uptimeMs?.let { (it / 1000).toULong() },
+    flex = raw.flex,
 )
 
 private fun String?.orNull() = this?.takeIf { it.isNotBlank() }

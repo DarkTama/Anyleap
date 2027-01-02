@@ -32,7 +32,8 @@ interface MoneyLedger {
     fun ingest(notices: List<MoneyNoticeWire>, nowUnix: Long): Boolean
     fun toBytes(): ByteArray
     fun since(epoch: String?, seq: ULong): MoneyBatch
-    fun correct(op: MoneyOp): Boolean
+    fun correct(op: MoneyOp, nowUnix: Long): Boolean
+    fun categories(): List<String>
     fun addOlder(records: List<MoneyRecord>, nowUnix: Long): Boolean
     fun config(): MoneyConfigWire
     fun setSources(pkg: String, sources: List<MoneySourceConfig>): Boolean
@@ -45,7 +46,8 @@ class BookLedger(val book: MoneyBook) : MoneyLedger {
     override fun ingest(notices: List<MoneyNoticeWire>, nowUnix: Long) = book.ingest(notices, nowUnix)
     override fun toBytes() = book.toBytes()
     override fun since(epoch: String?, seq: ULong) = book.since(epoch, seq)
-    override fun correct(op: MoneyOp) = book.correct(op)
+    override fun correct(op: MoneyOp, nowUnix: Long) = book.correct(op, nowUnix)
+    override fun categories() = book.categories()
     override fun addOlder(records: List<MoneyRecord>, nowUnix: Long) = book.addOlder(records, nowUnix)
     override fun config() = book.config()
     override fun setSources(pkg: String, sources: List<MoneySourceConfig>) = book.setSources(pkg, sources)
@@ -93,6 +95,13 @@ fun <T> moneyNotices(
 /** Reads one notification for Money, with the same reading the PC's copy comes from. */
 fun readMoneyNotice(sbn: StatusBarNotification, labelOf: (String) -> String?): MoneyNoticeWire? =
     moneyNoticeFrom(readNotification(sbn, labelOf))
+
+/** What became of a row the phone's own user added, edited or deleted: they are told why. */
+enum class HandResult { Saved, Unsaved, Gone, Full, Refused, NoBook }
+
+/** The book's fixed words (`correct` in `book.rs`); no value is ever in them. */
+private const val BOOK_FULL = "the book is full"
+private const val BAD_CHANGE = "invalid change"
 
 private class Cursor(val epoch: String?, val seq: ULong)
 
@@ -224,6 +233,8 @@ class MoneyHub(
     suspend fun rows(filter: MoneyFilter, offset: UInt, limit: UInt): List<MoneyRow>? =
         read { it.rows(filter, offset, limit) }
 
+    suspend fun categories(): List<String> = read { it.categories() }.orEmpty()
+
     /** The phone's own user changes sources: no right to manage is needed for one's own phone. */
     suspend fun setSourcesHere(pkg: String, sources: List<MoneySourceConfig>): ActionResult = setSources(true, pkg, sources)
 
@@ -266,20 +277,31 @@ class MoneyHub(
     }
 
     /** `OK`: applied or already so. `GONE`: the book does not have it. `FAILED`: no book, or the save failed. */
-    suspend fun correct(op: MoneyOp): ActionResult = run {
-        val b = ledger(force = true) ?: return@run ActionResult.FAILED
+    suspend fun correct(op: MoneyOp): ActionResult = when (byHand(op)) {
+        HandResult.Saved -> ActionResult.OK
+        HandResult.Gone, HandResult.Full, HandResult.Refused -> ActionResult.GONE
+        HandResult.Unsaved, HandResult.NoBook -> ActionResult.FAILED
+    }
+
+    /** The same change, with the reason it was not taken: a PC only hears `GONE`. */
+    suspend fun byHand(op: MoneyOp): HandResult = run {
+        val b = ledger(force = true) ?: return@run HandResult.NoBook
         val changed = try {
-            b.correct(op)
+            b.correct(op, now() / 1000)
         } catch (e: MoneyException.Rejected) {
-            return@run ActionResult.GONE
+            return@run when (e.detail) {
+                BOOK_FULL -> HandResult.Full
+                BAD_CHANGE -> HandResult.Refused
+                else -> HandResult.Gone
+            }
         } catch (e: Exception) {
-            return@run ActionResult.FAILED
+            return@run HandResult.NoBook
         }
         if (changed) {
             dirty = true
             touched(b)
         }
-        if (settle()) ActionResult.OK else ActionResult.FAILED
+        if (settle()) HandResult.Saved else HandResult.Unsaved
     }
 
     /** Rows a PC read before this book did. `OK`: they are all in and saved. `FAILED`: no book, no room, or the save failed. */

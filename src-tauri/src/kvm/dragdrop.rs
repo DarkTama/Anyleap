@@ -136,7 +136,8 @@ pub fn compute_main_seam_strips(
             let mon = main_monitors
                 .iter()
                 .find(|m| m.effective_id() == s.main_monitor_id)?;
-            compute_seam_strip(mon, s.side, s.start, s.end, 2)
+            let [start, end] = s.open.unwrap_or([s.start, s.end]);
+            compute_seam_strip(mon, s.side, start, end, 2)
         })
         .collect()
 }
@@ -152,7 +153,8 @@ pub fn compute_linked_seam_strips(
             let mon = linked_monitors
                 .iter()
                 .find(|m| m.effective_id() == s.linked_monitor_id)?;
-            compute_seam_strip(mon, side, s.start, s.end, 2)
+            let [start, end] = s.open.unwrap_or([s.start, s.end]);
+            compute_seam_strip(mon, side, start, end, 2)
         })
         .collect()
 }
@@ -180,6 +182,43 @@ pub fn should_show_edge_catcher(
         && mouse_buttons_down != 0
         && !drag_leap_in_progress
         && !local_drag_source_active
+}
+
+/// What the edge-catcher thread knows: its copy of the seam strips and whether
+/// its windows are up. `wanted` is the flag the drag probe asks through.
+#[derive(Debug, Default)]
+struct CatcherState {
+    strips: Vec<SeamStrip>,
+    shown: bool,
+}
+
+impl CatcherState {
+    fn reload(&mut self, config: &[SeamStrip], enabled: bool, wanted: &AtomicBool) {
+        self.strips = config.to_vec();
+        if enabled && !self.strips.is_empty() {
+            self.shown |= wanted.load(Ordering::Acquire);
+        } else if self.shown {
+            self.shown = false;
+            wanted.store(false, Ordering::Release);
+        }
+    }
+
+    /// A request to show. `false` means it was refused. The request then stays
+    /// standing, so the probe does not ask again on every mouse move; the next
+    /// reload serves it, or the probe withdraws it.
+    fn show(&mut self, config: &[SeamStrip], enabled: bool) -> bool {
+        self.strips = config.to_vec();
+        self.shown = enabled && !self.strips.is_empty();
+        self.shown
+    }
+}
+
+/// Publishes the new thread's message queue to the threads that post to it. A
+/// reload asked for before this was dropped, so the thread queues one for itself,
+/// ahead of anything another thread can post.
+fn publish_catcher_queue(post_self: impl FnOnce(u32), publish: impl FnOnce()) {
+    post_self(WM_EC_RELOAD_STRIPS);
+    publish();
 }
 
 pub fn button_from_grf_key_state(grf_key_state: u32) -> u8 {
@@ -220,6 +259,8 @@ pub fn should_use_forwarded_drag_button_inject(was_trapped_or_receiver: bool) ->
 pub const TARGET_DRAG_NEITHER_BTN_CANCEL_MS: u64 = 300;
 pub const TARGET_DRAG_MAX_DURATION_MS: u64 = 60_000;
 pub const TARGET_DRAG_QUERY_STALL_MS: u64 = 1_000;
+/// How long the injected button-down may take to reach the helper window.
+pub const TARGET_DRAG_CLICK_WAIT_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetDragDecision {
@@ -341,6 +382,13 @@ pub fn decide_target_drag_continue(input: TargetDragQueryInput) -> TargetDragDec
     TargetDragDecision::Continue
 }
 
+/// Client button-down messages (left, right, middle, X). Any of them counts:
+/// swapped buttons deliver the other one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_button_down_message(msg: u32) -> bool {
+    matches!(msg, 0x0201 | 0x0204 | 0x0207 | 0x020B)
+}
+
 /// Pure decision: whether `run_target_drag_drop` must emit a matching synthetic
 /// button-up when exiting `DoDragDrop` (whenever we injected a synthetic down).
 pub fn should_release_target_drag_on_exit(
@@ -424,6 +472,10 @@ pub fn classify_target_drag_outcome(
         "hittest_blocked" => (
             DragOutcome::Failed,
             Some("Drag could not start because another window covered the cursor".to_string()),
+        ),
+        "click_not_received" => (
+            DragOutcome::Failed,
+            Some("Drag could not start because the click did not reach AnyLeap".to_string()),
         ),
         "remote_button_up_timeout" | "no_buttons_down_timeout" => (
             DragOutcome::Failed,
@@ -714,11 +766,19 @@ struct TargetDragControl {
     decision_reason: Mutex<Option<&'static str>>,
     done_lock: Mutex<bool>,
     done_cv: Condvar,
+    /// Window under the cursor when `QueryContinueDrag` ended the drag (0 = not seen).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drop_window: AtomicIsize,
+    /// Last effect seen in `GiveFeedback` (`u32::MAX` = never called).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    feedback_effect: AtomicU32,
 }
 
 impl TargetDragControl {
     fn new(seq: u64, drag_id: String, button: u8, track_remote_button: bool) -> Self {
         Self {
+            drop_window: AtomicIsize::new(0),
+            feedback_effect: AtomicU32::new(u32::MAX),
             seq,
             drag_id,
             button,
@@ -1100,6 +1160,7 @@ pub fn clear_edge_catcher() {
     }
     EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
     post_edge_catcher_msg(WM_EC_HIDE);
+    post_edge_catcher_msg(WM_EC_RELOAD_STRIPS);
 }
 
 pub fn set_edge_catcher_poll_state(poll: bool, receiver_entered: bool) {
@@ -1161,7 +1222,14 @@ const WM_EC_SHOW: u32 = 0x8000 + 11;
 const WM_EC_HIDE: u32 = 0x8000 + 12;
 const WM_EC_RELOAD_STRIPS: u32 = 0x8000 + 13;
 
+#[cfg(test)]
+thread_local! {
+    static POSTED_CATCHER_MSGS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn post_edge_catcher_msg(msg: u32) {
+    #[cfg(test)]
+    POSTED_CATCHER_MSGS.with(|p| p.borrow_mut().push(msg));
     #[cfg(windows)]
     unsafe {
         let tid = EDGE_CATCHER_TID.load(Ordering::Acquire);
@@ -1402,7 +1470,19 @@ mod win_ole {
             let _ = OleInitialize(None);
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-            EDGE_CATCHER_TID.store(GetCurrentThreadId(), Ordering::Release);
+            let tid = GetCurrentThreadId();
+            publish_catcher_queue(
+                |m| {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        m,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
+                || EDGE_CATCHER_TID.store(tid, Ordering::Release),
+            );
 
             let class_name = w!("AnyLeapEdgeCatcher");
             register_catcher_class(class_name);
@@ -1417,8 +1497,13 @@ mod win_ole {
             let mut registered = vec![false; windows_pool.len()];
             let mut visible = vec![false; windows_pool.len()];
 
-            let mut active_strips: Vec<SeamStrip> = Vec::new();
-            let mut shown = false;
+            let mut state = CatcherState::default();
+            let config_strips = || {
+                edge_config()
+                    .lock()
+                    .map(|g| g.strips.clone())
+                    .unwrap_or_default()
+            };
             let mut poll_timer_armed = false;
 
             let apply_visibility = |strips: &[SeamStrip],
@@ -1505,12 +1590,10 @@ mod win_ole {
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match msg.message {
                     WM_EC_RELOAD_STRIPS => {
-                        if let Ok(g) = edge_config().lock() {
-                            active_strips = g.strips.clone();
-                        }
                         let enabled = drag_drop_enabled();
+                        state.reload(&config_strips(), enabled, &EDGE_CATCHER_VISIBLE);
                         let want_timer = enabled
-                            && !active_strips.is_empty()
+                            && !state.strips.is_empty()
                             && EDGE_POLL_ENABLED.load(Ordering::Acquire);
                         if want_timer && !poll_timer_armed {
                             let _ = SetTimer(None, 1, 24, None);
@@ -1519,13 +1602,9 @@ mod win_ole {
                             let _ = KillTimer(None, 1);
                             poll_timer_armed = false;
                         }
-                        if (!enabled || active_strips.is_empty()) && shown {
-                            shown = false;
-                            EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
-                        }
                         apply_visibility(
-                            &active_strips,
-                            shown,
+                            &state.strips,
+                            state.shown,
                             &windows_pool,
                             &mut registered,
                             &mut visible,
@@ -1535,7 +1614,7 @@ mod win_ole {
                         if EDGE_POLL_ENABLED.load(Ordering::Acquire)
                             && !EDGE_POLL_RECEIVER_ENTERED.load(Ordering::Acquire)
                             && drag_drop_enabled()
-                            && !active_strips.is_empty()
+                            && !state.strips.is_empty()
                         {
                             use windows::Win32::UI::Input::KeyboardAndMouse::{
                                 GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -1559,11 +1638,11 @@ mod win_ole {
                             if mask == 0 {
                                 DRAG_LEAP_IN_PROGRESS.store(false, Ordering::Release);
                             }
-                        } else if shown && (!drag_drop_enabled() || active_strips.is_empty()) {
-                            shown = false;
+                        } else if state.shown && (!drag_drop_enabled() || state.strips.is_empty()) {
+                            state.shown = false;
                             EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
                             apply_visibility(
-                                &active_strips,
+                                &state.strips,
                                 false,
                                 &windows_pool,
                                 &mut registered,
@@ -1572,48 +1651,38 @@ mod win_ole {
                         }
                     }
                     WM_EC_SHOW => {
-                        if active_strips.is_empty() || !drag_drop_enabled() {
-                            crate::kvm::debug_log::note(|| {
-                                format!(
-                                    "DRAG_CATCHER_ANOMALY op=show_rejected strips={} enabled={}",
-                                    active_strips.len(),
-                                    drag_drop_enabled()
-                                )
-                            });
-                            shown = false;
-                            EDGE_CATCHER_VISIBLE.store(false, Ordering::Release);
-                            apply_visibility(
-                                &active_strips,
-                                false,
-                                &windows_pool,
-                                &mut registered,
-                                &mut visible,
-                            );
-                        } else {
-                            shown = true;
+                        let enabled = drag_drop_enabled();
+                        if state.show(&config_strips(), enabled) {
                             crate::kvm::debug_log::note(|| {
                                 format!(
                                     "DRAG_CATCHER_SHOW strips={} first={:?}",
-                                    active_strips.len(),
-                                    active_strips.first()
+                                    state.strips.len(),
+                                    state.strips.first()
                                 )
                             });
-                            apply_visibility(
-                                &active_strips,
-                                true,
-                                &windows_pool,
-                                &mut registered,
-                                &mut visible,
-                            );
+                        } else {
+                            crate::kvm::debug_log::note(|| {
+                                format!(
+                                    "DRAG_CATCHER_ANOMALY op=show_rejected strips={} enabled={enabled}",
+                                    state.strips.len(),
+                                )
+                            });
                         }
+                        apply_visibility(
+                            &state.strips,
+                            state.shown,
+                            &windows_pool,
+                            &mut registered,
+                            &mut visible,
+                        );
                     }
                     WM_EC_HIDE => {
-                        if shown {
+                        if state.shown {
                             crate::kvm::debug_log::note(|| "DRAG_CATCHER_HIDE".to_string());
                         }
-                        shown = false;
+                        state.shown = false;
                         apply_visibility(
-                            &active_strips,
+                            &state.strips,
                             false,
                             &windows_pool,
                             &mut registered,
@@ -1840,6 +1909,10 @@ mod win_ole {
         ctrl: Arc<TargetDragControl>,
     }
 
+    thread_local! {
+        static BUTTON_DOWN_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     unsafe extern "system" fn drag_source_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1848,6 +1921,9 @@ mod win_ole {
     ) -> LRESULT {
         if msg == WM_NCHITTEST_MSG {
             return LRESULT(HTCLIENT_CODE);
+        }
+        if is_button_down_message(msg) {
+            BUTTON_DOWN_SEEN.set(true);
         }
         if msg == WM_TIMER || msg == WM_APP_WAKE_DRAG {
             use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -1950,6 +2026,32 @@ mod win_ole {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    /// Pumps this thread until the helper window has received a button-down.
+    unsafe fn wait_for_button_down(limit: Duration) -> bool {
+        let start = std::time::Instant::now();
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if BUTTON_DOWN_SEEN.get() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    unsafe fn window_under_cursor() -> isize {
+        let Some((x, y)) = super::super::injector::get_cursor_pos() else {
+            return 0;
+        };
+        WindowFromPoint(windows::Win32::Foundation::POINT { x, y }).0 as isize
+    }
+
     fn register_drag_source_class(class_name: PCWSTR) {
         unsafe {
             let hinst =
@@ -2024,6 +2126,10 @@ mod win_ole {
                 max_duration_ms: TARGET_DRAG_MAX_DURATION_MS,
                 neither_down_timeout_ms: TARGET_DRAG_NEITHER_BTN_CANCEL_MS,
             });
+            if decision != TargetDragDecision::Continue {
+                let under = unsafe { window_under_cursor() };
+                self.ctrl.drop_window.store(under, Ordering::Release);
+            }
             match decision {
                 TargetDragDecision::Continue => S_OK,
                 TargetDragDecision::Drop => {
@@ -2037,7 +2143,10 @@ mod win_ole {
             }
         }
 
-        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> windows::core::HRESULT {
+        fn GiveFeedback(&self, dweffect: DROPEFFECT) -> windows::core::HRESULT {
+            self.ctrl
+                .feedback_effect
+                .store(dweffect.0, Ordering::Release);
             DRAGDROP_S_USEDEFAULTCURSORS
         }
     }
@@ -2072,8 +2181,32 @@ mod win_ole {
                 CURRENT_DRAG_CTRL.with(|cell| {
                     *cell.borrow_mut() = None;
                 });
+                // Hidden first: no covering window outlives the drag, and it must
+                // not be what the cursor lookup finds.
+                if let Some(h) = self.hwnd {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
                 if !self.done_logged {
                     self.done_logged = true;
+                    let seen = self.ctrl.drop_window.load(Ordering::Acquire);
+                    let under = if seen != 0 {
+                        seen
+                    } else {
+                        window_under_cursor()
+                    };
+                    let feedback = self.ctrl.feedback_effect.load(Ordering::Acquire);
+                    crate::kvm::debug_log::note(|| {
+                        format!(
+                            "TARGET_DND_END_WINDOW id={} {} feedback_effect={}",
+                            self.ctrl.drag_id,
+                            crate::kvm::debug_log::window_summary(under),
+                            if feedback == u32::MAX {
+                                "none".to_string()
+                            } else {
+                                feedback.to_string()
+                            },
+                        )
+                    });
                     crate::kvm::debug_log::note(|| {
                         format!(
                             "TARGET_DND_DONE id={} hr=0x{:08X} effect={} dropped={} outcome={} reason={}",
@@ -2109,7 +2242,6 @@ mod win_ole {
                         let _ = KillTimer(Some(h), DRAG_WATCHDOG_TIMER_ID);
                         self.timer_armed = false;
                     }
-                    let _ = ShowWindow(h, SW_HIDE);
                     let _ = DestroyWindow(h);
                 }
 
@@ -2133,9 +2265,10 @@ mod win_ole {
                 }
                 self.ctrl.mark_finished();
 
-                super::super::staging::cleanup_staging_entry(
+                super::super::staging::finish_drag_staging(
                     &self.staging_root,
                     &self.ctrl.drag_id,
+                    self.dropped,
                 );
                 crate::kvm::debug_log::note(|| {
                     format!(
@@ -2434,17 +2567,28 @@ mod win_ole {
                 let raw = h.0 as isize;
                 ctrl.hwnd.store(raw, Ordering::Release);
                 TARGET_DRAG_HWND.store(raw, Ordering::Release);
+                // A moving cursor leaves a small window before the injected click
+                // lands, so cover every screen until the click has arrived.
+                let cover = forwarded_button_inject.then(|| {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                });
                 for attempt in 0..2 {
                     let (px, py) = super::super::injector::get_cursor_pos().unwrap_or((cx, cy));
                     cx = px;
                     cy = py;
+                    let (x, y, w, height) = cover.unwrap_or((cx - 32, cy - 32, 64, 64));
                     let _ = SetWindowPos(
                         h,
                         Some(HWND_TOPMOST),
-                        cx - 32,
-                        cy - 32,
-                        64,
-                        64,
+                        x,
+                        y,
+                        w,
+                        height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     );
                     pump_drag_window_messages();
@@ -2493,28 +2637,27 @@ mod win_ole {
 
                 REMOTE_DRAG_BUTTON.store(button, Ordering::Relaxed);
                 REMOTE_DRAG_BUTTON_DOWN.store(true, Ordering::Release);
+                BUTTON_DOWN_SEEN.set(false); // only the injected click counts
                 let (sent, err) = super::super::injector::inject_mouse_button(button, true);
                 guard.injected_down = sent > 0;
+                // Nothing sent means no click to wait for under the covering window.
+                let received = sent > 0
+                    && wait_for_button_down(Duration::from_millis(TARGET_DRAG_CLICK_WAIT_MS));
                 let vk = vk_for_mouse_button(button) as i32;
-                let mut msg = MSG::default();
-                let mut thread_key_down = false;
-                for _ in 0..20 {
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if (GetKeyState(vk) as u16 & 0x8000) != 0 {
-                        thread_key_down = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
+                let thread_key_down = (GetKeyState(vk) as u16 & 0x8000) != 0;
                 crate::kvm::debug_log::note(|| {
                     format!(
-                        "TARGET_DND_BTN_DOWN id={} button={} sent={sent} err={err} cx={cx} cy={cy} hit_ok={hit_ok} thread_key_down={thread_key_down}",
+                        "TARGET_DND_BTN_DOWN id={} button={} sent={sent} err={err} cx={cx} cy={cy} hit_ok={hit_ok} received={received} thread_key_down={thread_key_down}",
                         ctrl.drag_id, button,
                     )
                 });
+                if !received {
+                    // The click went elsewhere: OLE would get no input. The guard
+                    // releases the button and removes the covering window.
+                    guard.reason = "click_not_received";
+                    guard.run_cleanup();
+                    return;
+                }
             }
 
             // Take explicit capture on our drag window before DoDragDrop, logging if another
@@ -2541,16 +2684,33 @@ mod win_ole {
                 });
 
                 let ex = GetWindowLongW(h, GWL_EXSTYLE);
-                let _ = SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32);
-                let _ = SetWindowPos(
+                // 0 is a failure only when the old style was not 0.
+                let styled =
+                    SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as i32) != 0 || ex == 0;
+                // Click-through now, and back to the small size at the cursor.
+                let (x, y) = super::super::injector::get_cursor_pos().unwrap_or((cx, cy));
+                let shrunk = SetWindowPos(
                     h,
                     None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    x - 32,
+                    y - 32,
+                    64,
+                    64,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
+                if !styled || shrunk.is_err() {
+                    // Never drag with a window that still covers or catches the drop.
+                    crate::kvm::debug_log::note(|| {
+                        format!(
+                            "TARGET_DND_SHRINK_FAIL id={} click_through={styled} shrunk={}",
+                            ctrl.drag_id,
+                            shrunk.is_ok(),
+                        )
+                    });
+                    guard.reason = "click_not_received";
+                    guard.run_cleanup();
+                    return;
+                }
                 guard.timer_armed = SetTimer(Some(h), DRAG_WATCHDOG_TIMER_ID, 50, None) != 0;
             }
 
@@ -2594,6 +2754,43 @@ mod win_ole {
             guard.run_cleanup();
         });
     }
+
+    #[cfg(test)]
+    mod window_tests {
+        use super::*;
+
+        fn hidden_helper() -> HWND {
+            let class_name = w!("AnyLeapDragSourceTest");
+            register_drag_source_class(class_name);
+            create_drag_source_window(class_name, 0, 0, 1, 1).expect("helper window")
+        }
+
+        #[test]
+        fn button_down_counts_only_when_our_window_received_it() {
+            unsafe {
+                let hwnd = hidden_helper();
+                assert!(!wait_for_button_down(Duration::from_millis(30)));
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)).unwrap();
+                assert!(wait_for_button_down(Duration::from_millis(500)));
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+
+        #[test]
+        fn window_summary_names_class_and_process_without_titles_or_paths() {
+            unsafe {
+                let hwnd = hidden_helper();
+                let line = crate::kvm::debug_log::window_summary(hwnd.0 as isize);
+                assert!(
+                    line.starts_with("class=AnyLeapDragSourceTest proc="),
+                    "{line}"
+                );
+                assert!(line.contains(" ours=true elevated="), "{line}");
+                assert!(!line.contains('\\'), "{line}");
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2636,6 +2833,49 @@ pub fn start_target_drag_drop(
 mod tests {
     use super::*;
 
+    const STRIP: SeamStrip = SeamStrip {
+        x: 1919,
+        y: 0,
+        width: 2,
+        height: 1080,
+        side: Edge::Right,
+    };
+
+    #[test]
+    fn a_thread_starting_after_configure_still_gets_the_strips() {
+        // Configure found no thread id, so its reload was dropped.
+        let config = [STRIP];
+        let mut queue = Vec::new();
+        publish_catcher_queue(|msg| queue.push(msg), || {});
+        let wanted = AtomicBool::new(false);
+        let mut state = CatcherState::default();
+        for msg in queue {
+            if msg == WM_EC_RELOAD_STRIPS {
+                state.reload(&config, true, &wanted);
+            }
+        }
+        assert_eq!(state.strips, config);
+    }
+
+    #[test]
+    fn clearing_the_catcher_reloads_the_thread() {
+        POSTED_CATCHER_MSGS.with(|p| p.borrow_mut().clear());
+        clear_edge_catcher();
+        assert!(POSTED_CATCHER_MSGS.with(|p| p.borrow().contains(&WM_EC_RELOAD_STRIPS)));
+    }
+
+    #[test]
+    fn a_refused_show_is_not_asked_again() {
+        // The probe swapped the flag to true and posted the request.
+        let wanted = AtomicBool::new(true);
+        let mut state = CatcherState::default();
+        assert!(!state.show(&[], true));
+        // The probe posts again only when the flag differs from what it wants.
+        assert!(wanted.load(Ordering::Acquire));
+        state.reload(&[STRIP], true, &wanted);
+        assert!(state.shown, "the standing request is served by the reload");
+    }
+
     #[test]
     fn edge_catcher_trigger_decision_respects_all_guards() {
         assert!(should_show_edge_catcher(true, true, false, 1, false, false));
@@ -2654,6 +2894,45 @@ mod tests {
     }
 
     #[test]
+    fn strips_cover_the_open_part_of_an_edge() {
+        let mon = |id: &str| MonitorDisplay {
+            id: id.into(),
+            device_name: id.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+            mm: None,
+        };
+        let main = Seam {
+            main_monitor_id: "M".into(),
+            linked_monitor_id: "L".into(),
+            side: Edge::Left,
+            start: 380,
+            end: 1080,
+            linked_start: 0,
+            linked_end: 1200,
+            open: Some([0, 1080]),
+        };
+        let strips = compute_main_seam_strips(&[mon("M")], &[main]);
+        assert_eq!((strips[0].y, strips[0].height), (0, 1080));
+        let linked = LinkedSeam {
+            linked_monitor_id: "L".into(),
+            side: "right".into(),
+            start: 100,
+            end: 500,
+            main_monitor_id: "M".into(),
+            main_offset: 0,
+            main_start: Some(0),
+            main_end: Some(10),
+            open: Some([0, 700]),
+        };
+        let strips = compute_linked_seam_strips(&[mon("L")], &[linked]);
+        assert_eq!((strips[0].y, strips[0].height), (0, 700));
+    }
+
+    #[test]
     fn compute_seam_strip_builds_2px_edge_windows() {
         let mon = MonitorDisplay {
             id: "m1".into(),
@@ -2663,6 +2942,7 @@ mod tests {
             width: 1080,
             height: 1920,
             is_primary: false,
+            mm: None,
         };
         assert_eq!(
             compute_seam_strip(&mon, Edge::Left, 0, 1080, 2),
@@ -3081,6 +3361,15 @@ mod tests {
                 (DragOutcome::Cancelled, None)
             );
         }
+    }
+
+    #[test]
+    fn a_click_that_missed_our_window_is_reported_as_a_failed_drag() {
+        const DRAGDROP_S_CANCEL_U32: u32 = 0x0004_0101;
+        let (outcome, notice) =
+            classify_target_drag_outcome(DRAGDROP_S_CANCEL_U32, 0, "click_not_received");
+        assert_eq!(outcome, DragOutcome::Failed);
+        assert!(notice.is_some_and(|n| n.contains("could not start")));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "anyleap"
-version = "1.4.0"
+version = "2.0.0"
 description = "AnyLeap — effortless Android-to-PC mirroring (scrcpy GUI)"
 authors = ["DarkTama"]
 edition = "2021"
@@ -51,6 +51,8 @@ anyleap-vcam-ipc = { path = "../crates/anyleap-vcam-ipc" }
 anyleap-proto = { path = "../crates/anyleap-proto" }
 
 [dev-dependencies]
+# The screen's retry times are tested on a paused clock (SPEC-43).
+tokio = { version = "1", features = ["test-util"] }
 anyleap-proto = { path = "../crates/anyleap-proto", features = ["loopback"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -61,6 +63,9 @@ windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Devices_Properties",
+    # Render output names for the phone microphone (SPEC-51).
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -99,4 +104,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Environment",
     "Win32_System_Diagnostics_ToolHelp",
     # --- end SPEC-25a ---
+    # --- SPEC-49 ---
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+    # --- end SPEC-49 ---
 ] }

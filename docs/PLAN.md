@@ -82,9 +82,17 @@ Proposed: Apple Silicon support lands in five phases — **0** build / packaging
 
 ## Optional Android Companion (SPEC-35)
 
-Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection.
+Cutover (2026-12-24, v1.4.0): the Phone tab takes its data from the Companion only; `adb`/`scrcpy` stays for Mirror, Flex, Audio only, Camera Studio, installing the Companion, ending Do Not Disturb and device connection. Since SPEC-42 (not yet released) Camera Studio also takes the camera from the Companion when `adb` does not reach the phone.
 
-Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented; v2 (camera and view-only mirror without `adb`) is open.
+Settled: mirroring needs nothing installed; phone data comes from the optional **AnyLeap Companion** app, which shares one Rust protocol crate (`crates/anyleap-proto`, UniFFI) over its own ALPN `anyleap-phone/1` (ADR-0008, ADR-0009). Phases 0–5 are implemented. The camera without `adb` (SPEC-42, v2) and the view-only mirror without `adb` (SPEC-43, v2) are implemented, not yet released and not tried on a real phone; a mirror with control without `adb` is not planned here (QUEUE item 19 is research). Money added by hand, on the phone and on a PC (SPEC-41, v2), is implemented and not yet released.
+
+### Background work in Rust (SPEC-38)
+
+Settled: work that must go on without a window belongs to the Rust process, `kvm_prefs.json` holds the PC link settings, and a PC has one link at a time (ADR-0014). The link engine, the notifications for a phone, battery alerts, the small and session windows, the activity log and phone reconnect are implemented; walks through the running app are open, and the main window is not yet destroyed in the tray (SPEC-38 §6.3).
+
+### Screens at their real size (SPEC-40)
+
+Settled: when every monitor of both PCs reports its size, the layout and the crossing work in millimetres; else in pixels as before (ADR-0015). Implemented; the checks on two PCs are open.
 
 ## Milestones
 

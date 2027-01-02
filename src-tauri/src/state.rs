@@ -260,6 +260,10 @@ pub struct Session {
     /// window; refreshed from `dumpsys display`).
     pub virtual_size: Option<(u32, u32)>,
     pub mode: String, // "display" or "camera"
+    /// What its window is opened with; a restart in place keeps it.
+    pub(crate) window: crate::session_windows::WindowSpec,
+    /// SPEC-46: AnyFlex home state for this Flex session.
+    pub flex_home: Option<Arc<crate::flex_home::FlexHomeRuntime>>,
     /// A Flex session without a known display id already ran its one `dumpsys` lookup.
     pub display_lookup_done: bool,
     /// The "phone blocks input from the PC" guidance was already shown for this session.
@@ -600,10 +604,11 @@ impl AppState {
                 .filter(|s| s.serial == serial && pred(s))
                 .map(|s| s.id.clone())
         } else {
-            map.iter()
-                .find(|(_, s)| s.serial == serial && s.mode == "display" && pred(s))
-                .or_else(|| map.iter().find(|(_, s)| s.serial == serial && pred(s)))
-                .map(|(k, _)| k.clone())
+            crate::session_windows::default_session(
+                map.iter()
+                    .filter(|(_, s)| s.serial == serial && pred(s))
+                    .map(|(k, s)| (k.clone(), s.mode.as_str(), s.window, s.started_at)),
+            )
         };
         let Some(id) = target_id else {
             return Ok(None);

@@ -205,6 +205,15 @@ mod imp {
         REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
     }
 
+    /// Forget the scroll settings of phones that have no session.
+    /// A restart in place counts as running: between the old session and the new one
+    /// nothing else would give the phone its settings back without the main window.
+    fn forget_ended(reg: &mut Registry, running: &[&str], restarting: &[String]) {
+        let stays = |s: &String| running.contains(&s.as_str()) || restarting.contains(s);
+        reg.configs.retain(|s, _| stays(s));
+        reg.paged_override.retain(|s, _| stays(s));
+    }
+
     fn lock_registry() -> Result<std::sync::MutexGuard<'static, Registry>, String> {
         registry().lock().map_err(poison_error)
     }
@@ -518,24 +527,33 @@ mod imp {
 
             // Snapshot display sessions (tiny lock scope — see state.rs).
             type SessionSnapshot = (String, String, Option<u32>, Option<(u32, u32)>, bool);
-            let sessions: Vec<SessionSnapshot> = {
+            let (sessions, restarting): (Vec<SessionSnapshot>, Vec<String>) = {
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
                 };
                 let list = match state.sessions.lock() {
-                    Ok(map) => map
-                        .values()
-                        .filter(|s| s.mode != "camera")
-                        .map(|s| {
-                            (
-                                s.id.clone(),
-                                s.serial.clone(),
-                                s.display_id,
-                                s.virtual_size,
-                                s.args.iter().any(|a| a.starts_with("--new-display")),
-                            )
-                        })
-                        .collect(),
+                    Ok(map) => {
+                        // Read under the sessions lock, the order a restart takes them in.
+                        let restarting = state
+                            .restarting_serials
+                            .lock()
+                            .map(|r| r.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let list = map
+                            .values()
+                            .filter(|s| s.mode != "camera")
+                            .map(|s| {
+                                (
+                                    s.id.clone(),
+                                    s.serial.clone(),
+                                    s.display_id,
+                                    s.virtual_size,
+                                    s.args.iter().any(|a| a.starts_with("--new-display")),
+                                )
+                            })
+                            .collect();
+                        (list, restarting)
+                    }
                     Err(e) => {
                         eprintln!("Sessions mutex poisoned in refresher: {e}");
                         continue;
@@ -547,14 +565,14 @@ mod imp {
             if sessions.is_empty() {
                 if let Ok(mut reg) = lock_registry() {
                     reg.targets.clear();
-                    reg.configs.clear();
-                    reg.paged_override.clear();
+                    forget_ended(&mut reg, &[], &restarting);
                     reg.densities.clear();
                     reg.multipliers.clear();
                     ANY_ENABLED.store(false, Ordering::Relaxed);
                 }
                 size_cache.clear();
                 crate::flex_orientation::retain_trackers(&[]);
+                crate::flex_adb::retain_sessions(&[]);
                 continue;
             }
 
@@ -594,13 +612,46 @@ mod imp {
                     // Flex sessions: query `dumpsys display` at start and every VD_REFRESH_TICKS
                     // for live virtual display id, size, rotation, and density.
                     if *is_flex && (is_new || tick.is_multiple_of(VD_REFRESH_TICKS)) {
-                        if let Some(dump) = adb_shell_output(adb, serial, &["dumpsys", "display"]) {
+                        let virtual_sessions = sessions
+                            .iter()
+                            .filter(|(_, s, .., flex)| s == serial && *flex)
+                            .count();
+                        // Never take another session's display.
+                        let own = |read: u32| {
+                            crate::flex_orientation::owns_display_reading(
+                                *display_id,
+                                read,
+                                virtual_sessions,
+                            )
+                        };
+                        let dump = adb_shell_output(adb, serial, &["dumpsys", "display"]);
+                        // Only the Flex window's own display says whether it is dark.
+                        let watched = app.try_state::<AppState>().is_some_and(|state| {
+                            state.sessions.lock().is_ok_and(|map| {
+                                map.get(session_id)
+                                    .is_some_and(|s| crate::flex_watch::is_flex_session(&s.args))
+                            })
+                        });
+                        if watched {
+                            let on = dump.as_deref().zip(*display_id).and_then(|(dump, id)| {
+                                crate::flex_orientation::parse_virtual_display_on(dump, id)
+                            });
+                            crate::flex_watch::note_display_state(
+                                serial,
+                                session_id,
+                                on,
+                                crate::commands::now_ms() as u64,
+                            );
+                        }
+                        if let Some(dump) = dump {
                             if let Some(info) = crate::flex_orientation::parse_virtual_display_info(
                                 &dump,
                                 *display_id,
-                            ) {
+                            )
+                            .filter(|info| own(info.display_id))
+                            {
                                 updated_vd.insert(
-                                    serial.clone(),
+                                    session_id.clone(),
                                     (info.display_id, (info.width, info.height)),
                                 );
                                 if let Some(dpi) = parse_virtual_display_density_for_id(
@@ -611,8 +662,10 @@ mod imp {
                                 }
                                 flex_orient_obs.push((serial.clone(), session_id.clone(), info));
                                 changed = true;
-                            } else if let Some((did, size)) = parse_virtual_display(&dump) {
-                                updated_vd.insert(serial.clone(), (did, size));
+                            } else if let Some((did, size)) =
+                                parse_virtual_display(&dump).filter(|(did, _)| own(*did))
+                            {
+                                updated_vd.insert(session_id.clone(), (did, size));
                                 if let Some(dpi) =
                                     parse_virtual_display_density_for_id(&dump, Some(did))
                                 {
@@ -656,13 +709,14 @@ mod imp {
                 }
             }
 
-            // Apply updated Flex virtual display metadata to AppState.
+            // Apply updated Flex virtual display metadata to AppState by session id
+            // so a camera or second Flex session on the same phone is never overwritten.
             if !updated_vd.is_empty() {
                 if let Some(state) = app.try_state::<AppState>() {
                     match state.sessions.lock() {
                         Ok(mut map) => {
-                            for (serial, (did, size)) in &updated_vd {
-                                if let Some(s) = map.values_mut().find(|s| &s.serial == serial) {
+                            for (sid, (did, size)) in &updated_vd {
+                                if let Some(s) = map.get_mut(sid) {
                                     s.display_id = Some(*did);
                                     s.virtual_size = Some(*size);
                                 }
@@ -678,12 +732,13 @@ mod imp {
             for (serial, session_id, info) in flex_orient_obs {
                 crate::flex_orientation::handle_flex_poll(&app, &serial, &session_id, info);
             }
-            let active_flex_serials: Vec<String> = sessions
+            let active_flex_sessions: Vec<String> = sessions
                 .iter()
                 .filter(|(_, _, _, _, is_flex)| *is_flex)
-                .map(|(_, s, ..)| s.clone())
+                .map(|(sid, ..)| sid.clone())
                 .collect();
-            crate::flex_orientation::retain_trackers(&active_flex_serials);
+            crate::flex_orientation::retain_trackers(&active_flex_sessions);
+            crate::flex_adb::retain_sessions(&active_flex_sessions);
 
             // Resolve HWNDs outside the registry lock as well.
             let resolved_hwnds: HashMap<String, isize> = sessions
@@ -702,7 +757,7 @@ mod imp {
             }
 
             let mut targets: HashMap<isize, SwipeTarget> = HashMap::new();
-            for (_, serial, display_id, virtual_size, is_flex) in &sessions {
+            for (sid, serial, display_id, virtual_size, is_flex) in &sessions {
                 let cfg = effective_config_for(&reg, serial);
                 let mult = compute_multiplier_for(&reg, serial, *is_flex, &cfg);
                 let touchpad_speed = effective_touchpad_speed(&cfg);
@@ -712,7 +767,7 @@ mod imp {
                     continue;
                 };
                 let (did, vsize) = updated_vd
-                    .get(serial)
+                    .get(sid)
                     .map(|(d, sz)| (Some(*d), Some(*sz)))
                     .unwrap_or((*display_id, *virtual_size));
                 let (w, h) = vsize
@@ -735,10 +790,8 @@ mod imp {
             }
 
             reg.targets = targets;
-            reg.configs
-                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
-            reg.paged_override
-                .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
+            let running: Vec<&str> = sessions.iter().map(|(_, s, ..)| s.as_str()).collect();
+            forget_ended(&mut reg, &running, &restarting);
             reg.densities
                 .retain(|serial, _| sessions.iter().any(|(_, s, ..)| s == serial));
             reg.multipliers
@@ -1076,7 +1129,21 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::parse_wm_size;
+        use super::{forget_ended, parse_wm_size, Registry};
+
+        #[test]
+        fn a_restart_in_place_keeps_the_scroll_settings_of_the_phone() {
+            let mut reg = Registry::default();
+            reg.configs.insert("SER1".into(), Default::default());
+            reg.paged_override.insert("SER1".into(), true);
+            // The old session is gone and the new one is not there yet.
+            forget_ended(&mut reg, &[], &["SER1".to_string()]);
+            assert!(reg.configs.contains_key("SER1"));
+            assert!(reg.paged_override.contains_key("SER1"));
+            forget_ended(&mut reg, &[], &[]);
+            assert!(reg.configs.is_empty());
+            assert!(reg.paged_override.is_empty());
+        }
 
         #[test]
         fn wm_size_physical_only() {

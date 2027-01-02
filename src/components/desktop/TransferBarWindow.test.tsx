@@ -3,7 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TransferBarWindow } from "./TransferBarWindow";
 import * as kvmService from "@/services/kvmService";
-import { TRANSFER_CANCEL_FALLBACK_MS } from "./transferBarReducer";
+import {
+  TRANSFER_CANCEL_FALLBACK_MS,
+  type TransferBarState,
+} from "./transferBarReducer";
 
 const mockSetSize = vi.fn(() => Promise.resolve());
 const mockSetPosition = vi.fn(() => Promise.resolve());
@@ -41,12 +44,26 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: (...args: unknown[]) => mockRevealItemInDir(...(args as [])),
 }));
 
+let sendBar: (bar: TransferBarState) => void = () => {};
+let firstBar: TransferBarState = { transfers: [], notice: null };
 vi.mock("@/services/kvmService", () => ({
   kvmCancelTransfer: vi.fn(() => Promise.resolve()),
   kvmFetchClip: vi.fn(() => Promise.resolve()),
-  listenKvmContinuityNotice: vi.fn(() => Promise.resolve(() => {})),
-  listenKvmTransferProgress: vi.fn(() => Promise.resolve(() => {})),
+  listenOverlayBar: vi.fn((cb: (bar: TransferBarState) => void) => {
+    sendBar = cb;
+    return Promise.resolve(() => {});
+  }),
+  overlayBarState: vi.fn(() => Promise.resolve(firstBar)),
+  overlayBarDismissNotice: vi.fn(() => Promise.resolve()),
+  overlayBarDismissTransfer: vi.fn(() => Promise.resolve()),
 }));
+
+async function show(bar: TransferBarState, root: Root) {
+  firstBar = bar;
+  await act(async () => {
+    root.render(<TransferBarWindow />);
+  });
+}
 
 describe("TransferBarWindow hit area & sizing (SPEC-25)", () => {
   let container: HTMLDivElement;
@@ -60,6 +77,8 @@ describe("TransferBarWindow hit area & sizing (SPEC-25)", () => {
     mockSetPosition.mockClear();
     mockClose.mockClear();
     mockRevealItemInDir.mockClear();
+    vi.mocked(kvmService.overlayBarDismissNotice).mockClear();
+    vi.mocked(kvmService.overlayBarDismissTransfer).mockClear();
     resizeCallbacks = [];
     mockRect = { width: 220.4, height: 32.2 };
 
@@ -106,29 +125,22 @@ describe("TransferBarWindow hit area & sizing (SPEC-25)", () => {
     container.remove();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
-    window.history.replaceState({}, "", "/");
   });
 
-  it("sizes window to ceiled content bounding box without outer padding or external shadow, and bottom-centers", () => {
-    const init = JSON.stringify({
-      transfers: [
-        {
-          id: "t-1",
-          kind: "clip",
-          name: "screenshot.png",
-          status: "awaiting_fetch",
-          bytesDone: 0,
-          sizeBytes: 2048,
-          pct: 0,
-        },
-      ],
-      notice: "Clipboard ready",
-    });
-    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
+  const row = (id: string, over: Partial<TransferBarState["transfers"][number]> = {}) => ({
+    id,
+    kind: "clip" as const,
+    name: `${id}.bin`,
+    pct: 0,
+    status: "awaiting_fetch" as const,
+    ...over,
+  });
 
-    act(() => {
-      root.render(<TransferBarWindow />);
-    });
+  const button = (text: string) =>
+    Array.from(container.querySelectorAll("button")).find((b) => b.textContent === text)!;
+
+  it("sizes window to ceiled content bounding box without outer padding or external shadow, and bottom-centers", async () => {
+    await show({ transfers: [row("t-1")], notice: { id: "n1", text: "Clipboard ready" } }, root);
 
     const wrapper = container.firstElementChild as HTMLElement;
     expect(wrapper).not.toBeNull();
@@ -154,153 +166,108 @@ describe("TransferBarWindow hit area & sizing (SPEC-25)", () => {
     expect(mockSetPosition).toHaveBeenLastCalledWith(expect.objectContaining({ x: 790, y: 987 }));
   });
 
-  it("cancelling a row calls kvmCancelTransfer and removes it locally once confirmed", async () => {
-    let resolveCancel!: () => void;
-    const cancelSpy = vi.spyOn(kvmService, "kvmCancelTransfer").mockImplementation(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveCancel = resolve;
-        }),
-    );
-
-    const init = JSON.stringify({
-      transfers: [
-        { id: "drag-1", kind: "drag", name: "video.mp4", pct: 40, state: "active" },
-      ],
+  it("stays inside a work area that does not start at 0,0", async () => {
+    Object.defineProperty(window, "screen", {
+      configurable: true,
+      value: { availWidth: 1872, availHeight: 1040, availLeft: 48, availTop: 40 },
     });
-    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
-
-    act(() => {
-      root.render(<TransferBarWindow />);
-    });
-
-    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent === "Cancel",
-    );
-    expect(cancelBtn).toBeDefined();
-
-    await act(async () => {
-      cancelBtn!.click();
-    });
-    expect(cancelSpy).toHaveBeenCalledWith("drag-1");
-    expect(container.textContent).toContain("video.mp4");
-
-    await act(async () => {
-      resolveCancel();
-      await Promise.resolve();
-    });
-    expect(container.textContent).not.toContain("video.mp4");
+    await show({ transfers: [row("t-1")], notice: null }, root);
+    // x = 48 + round((1872 - 221)/2) = 874, y = 40 + 1040 - 33 - 24 = 1023
+    expect(mockSetPosition).toHaveBeenCalledWith(expect.objectContaining({ x: 874, y: 1023 }));
   });
 
-  it("removes a cancelled row locally after 3s if kvmCancelTransfer has not confirmed", () => {
-    vi.useFakeTimers();
-    const cancelSpy = vi
-      .spyOn(kvmService, "kvmCancelTransfer")
-      .mockImplementation(() => new Promise<void>(() => {}));
+  it("shows what Rust sends and never closes itself", async () => {
+    await show({ transfers: [], notice: null }, root);
+    expect(container.textContent).toBe("");
 
-    const init = JSON.stringify({
-      transfers: [
-        { id: "clip-1", kind: "clip", name: "dataset.zip", pct: 0, state: "awaiting_fetch" },
-      ],
-    });
-    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
+    act(() => sendBar({ transfers: [row("a")], notice: null }));
+    expect(container.textContent).toContain("a.bin");
 
-    act(() => {
-      root.render(<TransferBarWindow />);
-    });
+    act(() => sendBar({ transfers: [], notice: null }));
+    expect(container.textContent).toBe("");
+    expect(mockClose).not.toHaveBeenCalled();
+  });
 
-    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent === "Cancel",
+  it("a first read that answers late does not undo a newer list", async () => {
+    let answer!: (bar: TransferBarState) => void;
+    vi.mocked(kvmService.overlayBarState).mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
     );
-    expect(cancelBtn).toBeDefined();
+    await act(async () => root.render(<TransferBarWindow />));
+    act(() => sendBar({ transfers: [row("new")], notice: null }));
+    await act(async () => answer({ transfers: [row("old")], notice: null }));
+    expect(container.textContent).toContain("new.bin");
+    expect(container.textContent).not.toContain("old.bin");
+  });
 
-    act(() => {
-      cancelBtn!.click();
-    });
-    expect(cancelSpy).toHaveBeenCalledWith("clip-1");
-    expect(container.textContent).toContain("dataset.zip");
+  it("cancelling a row calls kvmCancelTransfer and dismisses it once confirmed", async () => {
+    let resolveCancel!: () => void;
+    const cancel = vi.mocked(kvmService.kvmCancelTransfer).mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveCancel = resolve)),
+    );
+    await show({ transfers: [row("drag-1", { status: "active", pct: 40 })], notice: null }, root);
 
+    await act(async () => button("Cancel").click());
+    expect(cancel).toHaveBeenCalledWith("drag-1");
+    expect(kvmService.overlayBarDismissTransfer).not.toHaveBeenCalled();
+
+    await act(async () => resolveCancel());
+    expect(kvmService.overlayBarDismissTransfer).toHaveBeenCalledWith("drag-1");
+  });
+
+  it("dismisses a cancelled row after 3s if kvmCancelTransfer has not confirmed", async () => {
+    vi.mocked(kvmService.kvmCancelTransfer).mockImplementationOnce(
+      () => new Promise<void>(() => {}),
+    );
+    await show({ transfers: [row("clip-1")], notice: null }, root);
+    vi.useFakeTimers();
+
+    act(() => button("Cancel").click());
     act(() => {
-      vi.advanceTimersByTime(TRANSFER_CANCEL_FALLBACK_MS);
+      vi.advanceTimersByTime(TRANSFER_CANCEL_FALLBACK_MS - 1);
     });
-    expect(container.textContent).not.toContain("dataset.zip");
+    expect(kvmService.overlayBarDismissTransfer).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(kvmService.overlayBarDismissTransfer).toHaveBeenCalledWith("clip-1");
     vi.useRealTimers();
   });
 
   it("renders Show in folder only for done rows with savedPath", async () => {
-    const init = JSON.stringify({
-      transfers: [
-        {
-          id: "f-saved",
-          kind: "file",
-          name: "bundle.zip",
-          pct: 100,
-          state: "done",
-          savedPath: "C:\\Downloads\\AnyLeap\\bundle.zip",
-        },
-        {
-          id: "c-staged",
-          kind: "clip",
-          name: "note.txt",
-          pct: 100,
-          state: "done",
-        },
-      ],
-    });
-    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
-
-    act(() => {
-      root.render(<TransferBarWindow />);
-    });
+    const saved = "C:\\Downloads\\AnyLeap\\bundle.zip";
+    await show(
+      {
+        transfers: [
+          row("f", { kind: "file", pct: 100, status: "done", savedPath: saved }),
+          row("c", { pct: 100, status: "done" }),
+        ],
+        notice: null,
+      },
+      root,
+    );
 
     const showButtons = Array.from(container.querySelectorAll("button")).filter((b) =>
       b.textContent?.includes("Show in folder"),
     );
     expect(showButtons).toHaveLength(1);
-
-    await act(async () => {
-      showButtons[0].click();
-    });
-    expect(mockRevealItemInDir).toHaveBeenCalledWith("C:\\Downloads\\AnyLeap\\bundle.zip");
+    await act(async () => showButtons[0].click());
+    expect(mockRevealItemInDir).toHaveBeenCalledWith(saved);
   });
 
-  it("wraps secure notices without ellipsis and stays visible at least 6s or until dismissed", () => {
-    vi.useFakeTimers();
-    const init = JSON.stringify({
-      notice: {
-        text: "Secure content can't show in Flex — use your phone",
-        remainingMs: 6000,
-        condition: { serial: "DEV1", kind: "flex-secure" },
-        conditionCleared: false,
-      },
-    });
-    window.history.replaceState({}, "", `/?kvm_transfer_bar=1&init=${encodeURIComponent(init)}`);
+  it("wraps notices without ellipsis and dismisses the one the user saw", async () => {
+    const text = "Secure content can't show in Flex — use your phone";
+    await show({ transfers: [], notice: { id: "notice-7", text } }, root);
+
+    const span = Array.from(container.querySelectorAll("span")).find((s) =>
+      s.textContent?.includes(text),
+    )!;
+    expect(span.className).not.toContain("truncate");
+    expect(span.className).toContain("whitespace-normal");
 
     act(() => {
-      root.render(<TransferBarWindow />);
+      container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notice"]')!.click();
     });
-
-    const noticeSpan = Array.from(container.querySelectorAll("span")).find((s) =>
-      s.textContent?.includes("Secure content can't show in Flex"),
-    );
-    expect(noticeSpan).toBeDefined();
-    expect(noticeSpan!.className).not.toContain("truncate");
-    expect(noticeSpan!.className).toContain("whitespace-normal");
-
-    // Still visible after 8s because condition has not cleared
-    act(() => {
-      vi.advanceTimersByTime(8000);
-    });
-    expect(container.textContent).toContain("Secure content can't show in Flex");
-
-    // Manual close button dismisses and closes the bar window
-    const dismissBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notice"]')!;
-    expect(dismissBtn).not.toBeNull();
-    act(() => {
-      dismissBtn.click();
-    });
-    expect(container.textContent).not.toContain("Secure content can't show in Flex");
-    expect(mockClose).toHaveBeenCalled();
-    vi.useRealTimers();
+    expect(kvmService.overlayBarDismissNotice).toHaveBeenCalledWith("notice-7");
   });
 });

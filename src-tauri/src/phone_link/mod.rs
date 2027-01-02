@@ -2,9 +2,14 @@
 //! trust store, port and ALPN. The endpoint listens only while at least one phone is
 //! paired or a pairing window is open.
 #[cfg(test)]
+pub(crate) mod camera_tests;
+#[cfg(test)]
 mod dev_server;
+pub mod direct;
 pub mod dnd;
 pub mod end_dnd;
+pub mod flex;
+pub(crate) mod flex_apps;
 pub mod install;
 pub mod linking;
 pub mod media;
@@ -14,14 +19,23 @@ pub mod money;
 pub mod money_sources;
 pub mod notifs;
 pub mod pairing;
+pub mod phone_mic;
+pub mod phone_sound;
+pub mod screen;
+#[cfg(test)]
+mod screen_tests;
 pub mod server;
 pub mod settings;
+pub mod sound;
+#[cfg(test)]
+mod sound_tests;
 pub mod store;
 pub mod streams;
 #[cfg(test)]
 mod streams_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod toasts;
 mod transfer_names;
 pub mod transfers;
 #[cfg(test)]
@@ -31,6 +45,7 @@ use crate::device_identity::{DeviceInfo, MdnsService, ReconnectTarget};
 use crate::kvm::discovery::broadcast_addr;
 use crate::phone_hub::feed::PhoneOverviewEvent;
 use crate::phone_hub::overview::PhoneOverview;
+use anyleap_proto::audio::PC_SOUND_PROTO;
 use anyleap_proto::beacon::{PcBeacon, BEACON_PORT};
 use anyleap_proto::client::short_code;
 use anyleap_proto::dnd::DndWire;
@@ -39,6 +54,7 @@ use anyleap_proto::phone::{
     AdbTransport, DataRulesWire, DebugStateWire, PhoneMsg, PhoneOverviewWire, QrPayload,
     PHONE_LINK_PORT, PHONE_PROTO_VERSION,
 };
+use anyleap_proto::video::{CAMERA_PROTO, SCREEN_PROTO};
 use linking::{companion_serial, CompanionInfo, CompanionPhone, LinkQuestion};
 use pairing::PairingWindow;
 use serde::Serialize;
@@ -243,6 +259,8 @@ pub struct PhoneLink {
     notify: Notify,
     live: Mutex<Live>,
     next_action: AtomicU32,
+    /// Which notifications were already there, per phone, for the app's run.
+    notif_seen: Mutex<toasts::Seen>,
     /// Unset (no beacon) unless the app, or a test, provides it.
     beacon_routes: Mutex<Option<BeaconRoutes>>,
     /// Where phones' Money is kept; unset until the app, or a test, provides it.
@@ -275,6 +293,7 @@ impl PhoneLink {
             notify: Arc::new(notify),
             live: Mutex::default(),
             next_action: AtomicU32::new(1),
+            notif_seen: Mutex::default(),
             beacon_routes: Mutex::default(),
             money: money::MoneyLink::default(),
             streams: streams::StreamHook::default(),
@@ -334,7 +353,7 @@ impl PhoneLink {
         )
     }
 
-    fn server(&self) -> Option<Arc<LinkServer>> {
+    pub(crate) fn server(&self) -> Option<Arc<LinkServer>> {
         self.server.lock().unwrap().clone()
     }
 
@@ -639,6 +658,7 @@ impl PhoneLink {
             | ServerEvent::MoneyConfig { .. }
             | ServerEvent::MoneyStored { .. }
             | ServerEvent::MediaAccess { .. }
+            | ServerEvent::Control { .. }
             | ServerEvent::Forgotten => {}
         }
         None
@@ -673,6 +693,13 @@ impl PhoneLink {
 
     pub(crate) fn companion_phones(&self) -> Vec<CompanionPhone> {
         let listed = self.phones();
+        let server = self.server();
+        let speaks = |id: &str, since: u32| {
+            server
+                .as_ref()
+                .and_then(|s| s.peer_proto(id))
+                .is_some_and(|proto| proto >= since)
+        };
         let live = self.live.lock().unwrap();
         listed
             .into_iter()
@@ -691,7 +718,11 @@ impl PhoneLink {
                         debug,
                         foreign_adb: debug.is_some_and(|d| d.foreign),
                         link_question: live.questions.get(&phone.device_id).cloned(),
+                        camera: connected && speaks(&phone.device_id, CAMERA_PROTO),
+                        screen: connected && speaks(&phone.device_id, SCREEN_PROTO),
+                        pc_sound: connected && speaks(&phone.device_id, PC_SOUND_PROTO),
                         rules: state.and_then(|s| s.rules),
+                        control: server.as_ref().and_then(|s| s.control(&phone.device_id)),
                     },
                     record: phone,
                 }
@@ -850,6 +881,11 @@ impl PhoneLink {
 
     /// The device list entry a paired phone currently belongs to.
     pub(crate) fn entry_serial(&self, device_id: &str) -> Option<String> {
+        self.entry(device_id).map(|d| d.serial)
+    }
+
+    /// The device list's entry for this Companion.
+    pub(crate) fn entry(&self, device_id: &str) -> Option<DeviceInfo> {
         let adb = self.live.lock().unwrap().adb.clone();
         linking::merge_companions(adb, &self.companion_phones())
             .into_iter()
@@ -858,7 +894,6 @@ impl PhoneLink {
                     .as_ref()
                     .is_some_and(|c| c.device_id == device_id)
             })
-            .map(|d| d.serial)
     }
 
     /// The Companion's Overview for the phone known by `serial` (an entry, adb or hardware
@@ -883,16 +918,56 @@ impl PhoneLink {
         self.server()?.app_version(&device_id)
     }
 
+    /// The device id of the paired Companion behind such a serial.
+    pub(crate) fn device_of(&self, serial: &str) -> Option<String> {
+        match serial.strip_prefix(linking::SERIAL_PREFIX) {
+            Some(id) => Some(id.to_string()),
+            None => self.companion_for(serial).map(|c| c.device_id),
+        }
+    }
+
+    /// What a Companion says its version is, for a serial adb cannot reach. `None`: adb is
+    /// to be asked. `Some(None)`: the phone has not said.
+    pub(crate) fn version_without_adb(&self, serial: &str) -> Option<Option<(u32, String)>> {
+        self.no_adb(serial).then(|| self.companion_version(serial))
+    }
+
+    /// The key of a phone adb cannot be asked about. `None`: ask adb for its hardware serial.
+    pub(crate) fn identity_without_adb(&self, serial: &str) -> Option<String> {
+        if !self.no_adb(serial) {
+            return None;
+        }
+        Some(match self.device_of(serial) {
+            Some(device_id) => self.identity_for(&device_id),
+            None => serial.to_string(),
+        })
+    }
+
+    /// The one answer to "can adb not reach the phone behind `serial`?", the rule of the
+    /// window's `isLinkOnly`: a stand-in serial, or an entry adb does not have as `device`
+    /// (`unauthorized`, say) whose Companion is connected.
+    pub(crate) fn no_adb(&self, serial: &str) -> bool {
+        serial.starts_with(linking::SERIAL_PREFIX)
+            || self
+                .listed(serial)
+                .is_some_and(|d| d.state != "device" && d.companion.is_some_and(|c| c.connected))
+    }
+
     /// The paired Companion behind such a serial, connected or not.
     fn companion_for(&self, serial: &str) -> Option<CompanionInfo> {
+        self.listed(serial)?.companion
+    }
+
+    /// The device list's entry with a Companion that goes by this serial.
+    fn listed(&self, serial: &str) -> Option<DeviceInfo> {
         let phones = self.companion_phones();
         let merged = linking::merge_companions(self.live.lock().unwrap().adb.clone(), &phones);
-        merged.into_iter().find_map(|d| {
-            let known = [Some(&d.serial), d.hw_serial.as_ref()]
-                .into_iter()
-                .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
-                .any(|s| s.is_some_and(|s| s == serial));
-            d.companion.filter(|_| known)
+        merged.into_iter().find(|d| {
+            d.companion.is_some()
+                && [Some(&d.serial), d.hw_serial.as_ref()]
+                    .into_iter()
+                    .chain([d.transports.usb.as_ref(), d.transports.wifi.as_ref()])
+                    .any(|s| s.is_some_and(|s| s == serial))
         })
     }
 
@@ -1046,8 +1121,18 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
             hw_serial,
         } => notifs::linked(app, &device_id, &hw_serial),
         ServerEvent::Overview { device_id, ov } => {
-            if let Some(serial) = state(app).ok().and_then(|l| l.entry_serial(&device_id)) {
+            if let Some(entry) = state(app).ok().and_then(|l| l.entry(&device_id)) {
                 let overview = linking::overview_from_wire(&ov, now_ms());
+                if let Some(battery) = &overview.battery {
+                    if let Some(level) = battery.level {
+                        let info = crate::commands::BatteryInfo {
+                            level: Some(level),
+                            charging: battery.charging == Some(true),
+                        };
+                        crate::battery_alert::reading(app, &entry, info);
+                    }
+                }
+                let serial = entry.serial;
                 let _ = app.emit("phone-overview", PhoneOverviewEvent { serial, overview });
             }
         }
@@ -1061,6 +1146,10 @@ fn on_event(app: &AppHandle, event: ServerEvent) {
         ServerEvent::DataRules { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
             let _ = app.emit(MONEY_EVENT, settings::SettingsChanged { device_id });
+        }
+        // The device list offers Mirror by what the phone says of it.
+        ServerEvent::Control { .. } => {
+            let _ = app.emit(CHANGED_EVENT, ());
         }
         ServerEvent::Debug { device_id, .. } => {
             let _ = app.emit(CHANGED_EVENT, ());
@@ -1114,6 +1203,14 @@ pub(crate) fn message_key_for(app: &AppHandle, serial: &str) -> Option<String> {
     state(app).ok()?.message_key_for(serial)
 }
 
+/// False for a phone only its Companion reaches.
+pub(crate) fn has_adb(app: &AppHandle, serial: &str) -> bool {
+    match state(app) {
+        Ok(link) => !link.no_adb(serial),
+        Err(_) => !serial.starts_with(linking::SERIAL_PREFIX),
+    }
+}
+
 /// Keep adb presence current while any phone is linked.
 async fn watch_adb(app: AppHandle) {
     let mut ticks = tokio::time::interval(PRESENCE_INTERVAL);
@@ -1147,6 +1244,13 @@ pub(crate) fn with_companions(
         }
     });
     merged
+}
+
+/// The device list as adb last gave it, with the Companions as they are now.
+pub(crate) fn known_devices(app: &AppHandle) -> Option<Vec<DeviceInfo>> {
+    let link = state(app).ok()?;
+    let adb = link.live.lock().unwrap().adb.clone();
+    Some(linking::merge_companions(adb, &link.companion_phones()))
 }
 
 /// Called once when the app exits.
@@ -1193,7 +1297,7 @@ pub fn init(app: &AppHandle) {
     });
 }
 
-fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
+pub(crate) fn state(app: &AppHandle) -> Result<Arc<PhoneLink>, String> {
     app.try_state::<Arc<PhoneLink>>()
         .map(|s| s.inner().clone())
         .ok_or_else(|| "Phone link is unavailable".to_string())

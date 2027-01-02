@@ -18,11 +18,10 @@ import {
 } from "@/services/phoneHubService";
 import {
   COMPANION_NAMES_NOTE,
-  NO_ADB_OPEN,
-  isCompanionOnly,
 } from "@/lib/appIcons";
 import { useAppIcon } from "./useAppIcon";
-import { describeOpenApp } from "@/lib/openApp";
+import { useAppStore } from "@/store/useAppStore";
+import { describeOpenApp, openBlocked } from "@/lib/openApp";
 import { logActivity } from "@/stores/activityStore";
 import type { PhoneApp } from "@/types/phone";
 
@@ -59,7 +58,8 @@ interface AppsViewProps {
 }
 
 export function AppsView({ serial }: AppsViewProps) {
-  const noAdb = isCompanionOnly(serial);
+  /** Why Open does not work for this phone now. */
+  const blocked = useAppStore((s) => openBlocked(serial, s.devices));
   // The Companion connecting (or its photo mode changing) is told by this event: icons that
   // were missed are asked for again.
   const [iconRetry, setIconRetry] = useState(0);
@@ -305,9 +305,9 @@ export function AppsView({ serial }: AppsViewProps) {
                 : ""}
           </span>
           {statusMsg && <span className="text-gold-400">{statusMsg}</span>}
-          {noAdb && (
+          {blocked && (
             <span data-testid="apps-companion-note">
-              {NO_ADB_OPEN}. {COMPANION_NAMES_NOTE}
+              {blocked.replace(/\.$/, "")}. {COMPANION_NAMES_NOTE}
             </span>
           )}
         </div>
@@ -324,7 +324,7 @@ export function AppsView({ serial }: AppsViewProps) {
               pinnedSet={pinnedSet}
               openingPkg={openingPkg}
               serial={serial}
-              noAdb={noAdb}
+              blocked={blocked}
               iconRetry={iconRetry}
               onOpen={(a) => void handleOpen(a)}
               onTogglePin={(a) => void handleTogglePin(a)}
@@ -368,7 +368,7 @@ export function AppsView({ serial }: AppsViewProps) {
             pinnedSet={pinnedSet}
             openingPkg={openingPkg}
             serial={serial}
-            noAdb={noAdb}
+            blocked={blocked}
             iconRetry={iconRetry}
             onOpen={(a) => void handleOpen(a)}
             onTogglePin={(a) => void handleTogglePin(a)}
@@ -385,7 +385,7 @@ interface AppCollectionProps {
   pinnedSet: Set<string>;
   openingPkg: string | null;
   serial: string;
-  noAdb: boolean;
+  blocked: string | null;
   iconRetry: number;
   onOpen: (app: PhoneApp) => void;
   onTogglePin: (app: PhoneApp) => void;
@@ -440,7 +440,7 @@ function AppCollection({
   pinnedSet,
   openingPkg,
   serial,
-  noAdb,
+  blocked,
   iconRetry,
   onOpen,
   onTogglePin,
@@ -474,8 +474,8 @@ function AppCollection({
               />
               <button
                 type="button"
-                disabled={isOpening || noAdb}
-                title={noAdb ? NO_ADB_OPEN : undefined}
+                disabled={isOpening || Boolean(blocked)}
+                title={blocked ?? undefined}
                 aria-label={`Open ${name}`}
                 onClick={() => onOpen(app)}
                 className="btn-tactile inline-flex shrink-0 items-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"
@@ -521,8 +521,8 @@ function AppCollection({
             </span>
             <button
               type="button"
-              disabled={isOpening || noAdb}
-              title={noAdb ? NO_ADB_OPEN : undefined}
+              disabled={isOpening || Boolean(blocked)}
+              title={blocked ?? undefined}
               aria-label={`Open ${name}`}
               onClick={() => onOpen(app)}
               className="btn-tactile inline-flex w-full items-center justify-center gap-1 rounded-md border border-ink-700 bg-ink-800 px-2 py-1 text-[11px] font-medium text-text hover:border-text-muted hover:text-text-strong disabled:opacity-50 cursor-pointer"

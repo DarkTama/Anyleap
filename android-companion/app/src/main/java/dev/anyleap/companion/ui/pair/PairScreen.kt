@@ -1,6 +1,9 @@
 package dev.anyleap.companion.ui.pair
 
 import android.Manifest
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.anyleap.companion.data.SessionState
+import dev.anyleap.companion.CompanionApp
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -212,7 +215,12 @@ private fun ColumnScope.QrPairingView(busy: Boolean, error: String?, onText: (St
             request.launch(Manifest.permission.CAMERA)
         }
     }
-    if (allowed) {
+    // A PC's camera session has the camera: two users of it would take it from each other.
+    val camera by (context.applicationContext as CompanionApp).camera.state.collectAsStateWithLifecycle()
+    if (camera is SessionState.Running) {
+        Text("A PC is using the camera, so it can't scan now.")
+        FilledTonalButton(onUsePin) { Text("Enter PIN instead") }
+    } else if (allowed) {
         Box(
             Modifier
                 .fillMaxWidth()

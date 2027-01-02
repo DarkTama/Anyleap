@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
+  unionRect,
   computeCanvasLayout,
+  deadzoneMarks,
+  screenLabel,
   computePresetOrigin,
   computeSeamCanvasRects,
   computeSeams,
@@ -524,5 +527,57 @@ describe("seams beside a portrait monitor that starts above the primary", () => 
       { main_monitor_id: "A", linked_monitor_id: "L", side: "top", start: 0, end: 1920 },
       { main_monitor_id: "B", linked_monitor_id: "L", side: "left", start: -500, end: 0 },
     ]);
+  });
+});
+
+describe("real size (SPEC-40)", () => {
+  const screen = (id: string, x: number, y: number, width: number, height: number) => ({
+    id,
+    x,
+    y,
+    width,
+    height,
+    is_primary: x === 0 && y === 0,
+  });
+
+  it("names the diagonal to the half inch, without .0", () => {
+    const m = screen("A", 0, 0, 1920, 1080);
+    expect(screenLabel({ ...m, mm: [345, 194] })).toBe('1920×1080 · 15.5"');
+    expect(screenLabel({ ...m, mm: [531, 299] })).toBe('1920×1080 · 24"');
+    expect(screenLabel({ ...m, mm: [160, 160] })).toBe("1920×1080");
+    expect(screenLabel(m)).toBe("1920×1080");
+  });
+
+  /** Dead zone marks of a desk layout as `[from, to]` down the right edge, in layout units. */
+  const marks = (main: ReturnType<typeof screen>[], linked: ReturnType<typeof screen>[]) => {
+    const layout = computeCanvasLayout({
+      localNode: { bounds: unionRect(main), monitors: main },
+      peerNode: { bounds: unionRect(linked), monitors: linked },
+      remoteOrigin: { x: 5300, y: 0 },
+      canvasWidth: 760,
+      canvasHeight: 320,
+    });
+    const { scale, originY, minY } = layout.viewport;
+    return deadzoneMarks({ layout, pixels: main, unit: "desk", deadzonePx: 48 }).map((m) => [
+      Math.round((m.top - originY) / scale + minY),
+      Math.round((m.top + m.height - originY) / scale + minY),
+    ]);
+  };
+
+  it("has no mark where the open edge ends inside the monitor's edge", () => {
+    const main = [screen("A", 0, 0, 5300, 2900)];
+    // Two Linked screens: the edge is shared out halfway, and marked at its corners only.
+    const two = marks(main, [screen("P", 0, 200, 3020, 800), screen("Q", 0, 1800, 3020, 800)]);
+    expect(two.map(([from, to]) => [from === 0, to === 2900])).toEqual([
+      [true, false],
+      [false, true],
+    ]);
+    // A Main screen beside the upper half closes that part.
+    const closed = marks(
+      [...main, screen("B", 5300, -1500, 2000, 2500)],
+      [screen("P", 0, 1200, 3020, 1880)]
+    );
+    expect(closed).toHaveLength(1);
+    expect(closed[0][1]).toBe(2900);
   });
 });

@@ -82,6 +82,7 @@ import dev.anyleap.companion.data.MoneyPrefs
 import dev.anyleap.companion.data.MoneyState
 import dev.anyleap.companion.data.MoneyStore
 import dev.anyleap.companion.platform.AccessGrants
+import dev.anyleap.companion.platform.HandResult
 import dev.anyleap.companion.platform.MoneyHub
 import dev.anyleap.companion.ui.InkCard
 import dev.anyleap.companion.ui.LineIcon
@@ -95,11 +96,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.anyleap_proto.ActionResult
 import uniffi.anyleap_proto.MoneyDirectionFilter
+import uniffi.anyleap_proto.MoneyOp
 import uniffi.anyleap_proto.MoneyPeriod
 import uniffi.anyleap_proto.MoneyRow
 import uniffi.anyleap_proto.MoneyRowKind
 import uniffi.anyleap_proto.MoneySummary
 import uniffi.anyleap_proto.TxClassification
+import uniffi.anyleap_proto.newManualId
 
 private class MoneyData(val summary: MoneySummary, val rows: List<MoneyRow>, val more: Boolean)
 
@@ -135,6 +138,14 @@ fun MoneyScreen(
     var shown by rememberSaveable { mutableIntStateOf(PAGE) }
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var data by remember { mutableStateOf<MoneyData?>(null) }
+    // What is typed, and what the sheet opened with. Saved: it outlives a rotation, the lock and the process.
+    var typed by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    var opened by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    var tried by rememberSaveable { mutableStateOf(false) }
+    var problem by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var categories by remember { mutableStateOf(emptyList<String>()) }
+    var handRows by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val query = MoneyQuery(PERIODS[periodIx].value, currency, DIRECTION_FILTERS[directionIx].value, source)
@@ -145,22 +156,48 @@ fun MoneyScreen(
         val offset = TimeZone.getDefault().getOffset(now) / 60_000
         val summary = hub.summary(query.period, query.currency, now, offset) ?: return@LaunchedEffect
         val rows = hub.rows(query.copy(currency = summary.currency).filter(now, offset), 0u, rowsToAsk(shown)) ?: return@LaunchedEffect
+        categories = hub.categories()
         data = MoneyData(summary, rows.take(shown), hasMore(rows.size, shown))
+        handRows = hub.rows(MoneyQuery(query.period, source = MANUAL_SOURCE).filter(now, offset), 0u, 1u)?.isNotEmpty() == true
+    }
+
+    fun openSheet(draft: ManualDraft) {
+        typed = draft.toList()
+        opened = draft.toList()
+        tried = false
+        problem = null
+    }
+    fun closeSheet() {
+        typed = null
+        opened = null
     }
 
     val sources = config?.apps?.sumOf { it.sources.size } ?: 0
     // Not "empty" before the first read is back.
     val view = if (state is MoneyState.Ready && data == null) MoneyView.Loading
-    else moneyView(state, access, sources, data?.summary?.currencies?.isNotEmpty() == true)
+    // The summary names no currency when every row is left out; they must stay in reach.
+    else moneyView(state, access, sources, data?.summary?.currencies?.isNotEmpty() == true || categories.isNotEmpty())
     // Listing the folder is disk work: off the main thread.
     val names by produceState(emptyList<String>(), state, changes) { value = withContext(Dispatchers.IO) { store.setAsideNames() } }
     val unseen = unseenSetAside(names, dismissed)
 
+    // At a very large font the bar has no room for two buttons beside the title.
+    val largeText = LocalDensity.current.fontScale >= 1.5f
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Money") },
-                actions = { TextButton(onSources) { Text("Money sources") } },
+                actions = {
+                    if (!largeText) TextButton(onSources) { Text("Money sources") }
+                    // Also without a source: a row by hand needs none.
+                    if (state is MoneyState.Ready) {
+                        Button(
+                            { openSheet(newDraft(newManualId(), data?.summary?.currency, System.currentTimeMillis())) },
+                            Modifier.padding(start = 4.dp, end = 8.dp).heightIn(min = 48.dp)
+                                .semantics { contentDescription = "Add transaction" },
+                        ) { Text("Add") }
+                    }
+                },
             )
         },
         snackbarHost = { SnackbarHost(snackbar) },
@@ -170,6 +207,9 @@ fun MoneyScreen(
             contentPadding = padding,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (largeText) item(key = "sources") {
+                OutlinedButton(onSources, Modifier.heightIn(min = 48.dp)) { Text("Money sources") }
+            }
             if (lockBroken) item(key = "lock") {
                 NoticeCard(LOCK_BROKEN_TEXT, "Turn off the lock", onTurnOffLock)
             }
@@ -207,7 +247,7 @@ fun MoneyScreen(
                 MoneyView.NoSources -> item(key = "state") {
                     StateCard(
                         "No Money sources yet",
-                        "Choose the banking and wallet apps AnyLeap should read. Only those apps are used, and messages that are not transactions are never saved.",
+                        "Choose the banking and wallet apps AnyLeap should read, or tap Add to type a transaction yourself. Only the apps you choose are read, and messages that are not transactions are never saved.",
                         "Add a Money source", onSources,
                     )
                 }
@@ -221,7 +261,7 @@ fun MoneyScreen(
                 MoneyView.NoTransactions -> item(key = "state") {
                     StateCard(
                         "Nothing recorded yet",
-                        "New transactions from your Money apps show up here as they arrive. Notifications from before are not included.",
+                        "New transactions from your Money apps show up here as they arrive. Notifications from before are not included. You can also tap Add to type one yourself.",
                         "Money sources", onSources,
                     )
                 }
@@ -230,14 +270,15 @@ fun MoneyScreen(
                     if (d != null) content(
                         d, config, periodIx, { periodIx = it; shown = PAGE }, directionIx,
                         { directionIx = it; shown = PAGE }, currency, { currency = it; shown = PAGE }, source,
-                        { source = it; shown = PAGE }, { shown = nextShown(shown) }, { openId = it.id },
+                        { source = it; shown = PAGE }, { shown = nextShown(shown) }, { if (it.byHand) openSheet(editDraft(it)) else openId = it.id },
+                        handRows || source == MANUAL_SOURCE,
                         { row -> scope.launch { dismissBill(hub, row, snackbar) } },
                     )
                 }
             }
             item(key = "disclaimer") {
                 Muted(
-                    "Estimate only, from the notifications of the apps you chose. Cash and messages AnyLeap does not recognise are not included.",
+                    "Estimate only, from your apps' notifications and what you add by hand.",
                     Modifier.padding(bottom = 16.dp),
                 )
             }
@@ -260,12 +301,93 @@ fun MoneyScreen(
             },
         )
     }
+
+    val draft = remember(typed) { typed?.let(::draftOf) }
+    if (draft != null) {
+        val stored = data?.rows?.firstOrNull { it.id == draft.id && it.byHand }
+        val retention = config?.retention
+        ManualMoneySheet(
+            draft, dirty = typed != opened, tried, problem, retention, categories,
+            row = stored.takeIf { !draft.isNew }, pcCount,
+            onChange = { typed = it.toList(); problem = null },
+            onSave = {
+                tried = true
+                val op = putOp(draft)
+                if (!busy && op != null && draftErrors(draft, retention, System.currentTimeMillis()).isEmpty()) {
+                    busy = true
+                    scope.launch {
+                        val result = hub.byHand(op)
+                        busy = false
+                        when {
+                            result == HandResult.Saved -> closeSheet()
+                            // Kept in memory: the notice on the page says so and offers to try again.
+                            result == HandResult.Unsaved -> {
+                                closeSheet()
+                                snackbar.showSnackbar(handProblem(result))
+                            }
+                            result == HandResult.Gone && !draft.isNew -> {
+                                closeSheet()
+                                snackbar.showSnackbar(GONE_TEXT)
+                            }
+                            else -> problem = handProblem(result)
+                        }
+                    }
+                }
+            },
+            onDelete = {
+                val was = opened?.let(::draftOf)
+                if (!busy && was != null) {
+                    busy = true
+                    scope.launch {
+                        // The row as it is now: its values or choice may have changed while the sheet was open.
+                        val row = stored?.let(::editDraft) ?: was
+                        val result = hub.byHand(MoneyOp.Remove(was.id))
+                        busy = false
+                        if (result == HandResult.Saved || result == HandResult.Unsaved) {
+                            closeSheet()
+                            val asked = snackbar.showSnackbar("Deleted.", "Undo", duration = SnackbarDuration.Long)
+                            if (asked == SnackbarResult.ActionPerformed) {
+                                val back = applyUndo(undoDeleteOps(row, newManualId()), hub::byHand)
+                                if (back != HandResult.Saved) snackbar.showSnackbar(handProblem(back))
+                            }
+                        } else if (result == HandResult.Gone) {
+                            closeSheet()
+                            snackbar.showSnackbar(GONE_TEXT)
+                        } else {
+                            problem = handProblem(result)
+                        }
+                    }
+                }
+            },
+            onChoose = { choice ->
+                val row = stored ?: return@ManualMoneySheet
+                if (typed == opened) {
+                    closeSheet()
+                    scope.launch { choose(hub, row, choice, snackbar) }
+                } else {
+                    // Applied at once; what is typed stays until "Save". The choice is noted on both
+                    // drafts, so an undo of a delete knows it when the row has left the list.
+                    scope.launch {
+                        val result = hub.correct(classifyOp(row, choice))
+                        if (result == ActionResult.OK) {
+                            typed = typed?.let { draftOf(it).copy(manualClass = choice).toList() }
+                            opened = opened?.let { draftOf(it).copy(manualClass = choice).toList() }
+                        }
+                        report(result, snackbar)
+                    }
+                }
+            },
+            onClose = ::closeSheet,
+        )
+    }
 }
+
+private const val GONE_TEXT = "That item is no longer here."
 
 private suspend fun report(result: ActionResult, snackbar: SnackbarHostState) {
     when (result) {
         ActionResult.OK -> Unit
-        ActionResult.GONE -> snackbar.showSnackbar("That item is no longer here.")
+        ActionResult.GONE -> snackbar.showSnackbar(GONE_TEXT)
         else -> snackbar.showSnackbar("Your change could not be saved. It is kept for now.")
     }
 }
@@ -312,6 +434,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.content(
     onSource: (String?) -> Unit,
     onMore: () -> Unit,
     onOpen: (MoneyRow) -> Unit,
+    hasHandRows: Boolean,
     onDismissBill: (MoneyRow) -> Unit,
 ) {
     val s = d.summary
@@ -337,7 +460,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.content(
             Muted("Currencies are never added together.")
         }
     }
-    item(key = "totals") {
+    // No currency: every row is left out, so there is nothing to add up.
+    if (s.currency != null) item(key = "totals") {
         InkCard {
             Muted("Net")
             Text(
@@ -418,7 +542,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.content(
                     FilterChip(i == directionIx, { onDirection(i) }, { Text(f.label) }, Modifier.heightIn(min = 48.dp))
                 }
             }
-            SourceFilter(config, source, onSource)
+            SourceFilter(config, hasHandRows, source, onSource)
         }
     }
     if (d.rows.isEmpty()) item(key = "none") {
@@ -440,8 +564,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.content(
 private fun Modifier.horizontalScrollRow(): Modifier = this.fillMaxWidth().horizontalScroll(rememberScrollState())
 
 @Composable
-private fun SourceFilter(config: uniffi.anyleap_proto.MoneyConfigWire?, source: String?, onSource: (String?) -> Unit) {
-    val options = config?.apps.orEmpty().flatMap { app -> app.sources.map { sourceKey(app.`package`, it.id) to (it.label ?: kindOf(it.sourceType).label) } }
+private fun SourceFilter(config: uniffi.anyleap_proto.MoneyConfigWire?, hasHandRows: Boolean, source: String?, onSource: (String?) -> Unit) {
+    val apps = config?.apps.orEmpty().flatMap { app -> app.sources.map { sourceKey(app.`package`, it.id) to (it.label ?: kindOf(it.sourceType).label) } }
+    val options = if (hasHandRows) apps + (MANUAL_SOURCE to MANUAL_LABEL) else apps
     if (options.isEmpty()) return
     var open by remember { mutableStateOf(false) }
     val current = options.firstOrNull { it.first == source }?.second ?: "All sources"
@@ -507,7 +632,7 @@ private fun TransactionRow(v: RowView, row: MoneyRow, onOpen: (MoneyRow) -> Unit
     val base = Modifier.fillMaxWidth().heightIn(min = 56.dp)
     Column {
         Row(
-            (if (v.isBill) base else base.clickable(onClickLabel = "Change how this is counted", role = Role.Button) { onOpen(row) })
+            (if (v.isBill) base else base.clickable(onClickLabel = if (row.byHand) "Edit" else "Change how this is counted", role = Role.Button) { onOpen(row) })
                 .padding(vertical = 8.dp)
                 .semantics(mergeDescendants = true) { contentDescription = v.description },
             Arrangement.spacedBy(10.dp), Alignment.CenterVertically,

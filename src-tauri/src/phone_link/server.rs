@@ -1,9 +1,15 @@
 //! QUIC endpoint for paired phones. A connection is either welcomed (paired certificate,
 //! or a valid pairing proof) or gets exactly one `Refused` and is closed.
+use super::direct::{AsyncTlsStream, DirectMediaServer};
 use super::install;
 use super::pairing::PairingWindow;
 use super::store::{now_ms, LinkIdentity, PairedPhone, PhoneTrustStore};
 use super::streams::{accept_streams, StreamHook};
+use anyleap_proto::audio::{
+    decode_phone_sound_datagram, decode_ping_datagram, encode_pong_datagram, PingWaiter,
+    AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE, PC_SOUND_PROTO, PHONE_MIC_PROTO,
+    PING_DATAGRAM_KIND, PONG_DATAGRAM_KIND, RTT_PING_TIMEOUT,
+};
 use anyleap_proto::dnd::DndWire;
 use anyleap_proto::framing::{read_frame_capped, read_frame_skip_unknown, write_frame};
 use anyleap_proto::money::wire::{cap_batch, cap_money_config, MoneyBatch, MoneyConfigWire};
@@ -14,13 +20,20 @@ use anyleap_proto::phone::{
 };
 use anyleap_proto::settings::{cap_apps, ForwardingAppWire};
 use anyleap_proto::tls::{peer_fingerprint, server_endpoint};
-use anyleap_proto::transfer::{self, may_open, FromPc, MediaMode, Slots, TransferAnswer};
+use anyleap_proto::transfer::{
+    self, may_open, DirectTarget, FromPc, MediaMode, Slots, TransferAnswer,
+};
+use anyleap_proto::video::{
+    cap_cameras, CameraWant, CameraWire, FlexAct, FlexWant, MirrorCodec, MirrorSettings,
+    ScreenWant, CAMERA_PROTO, CONTROL_MIME, DIRECT_CONTROL_MIME, DIRECT_VIDEO_MIME, MIRROR_PROTO,
+    SCREEN_PROTO,
+};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,12 +130,280 @@ pub enum ServerEvent {
         device_id: String,
         rules: DataRulesWire,
     },
+    /// What the phone says of being controlled changed; read it with `LinkServer::control`.
+    Control {
+        device_id: String,
+    },
+}
+
+/// What a phone with a phone helper in it says of this PC controlling it (SPEC-45).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhoneControl {
+    /// **May control this phone** is on for this PC.
+    pub allowed: bool,
+    /// The phone helper is running.
+    pub helper: bool,
+    /// This phone can do Flex through the helper; an older one says nothing of it.
+    pub flex: bool,
+    /// This phone can send its sound through the helper (SPEC-50).
+    pub sound: bool,
+    /// This phone can send its microphone over the Companion (SPEC-51).
+    pub mic: bool,
 }
 
 /// How long a request waits for a free transfer slot, for the stream to open, for the answer.
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the user has to tap "Start camera" on the phone.
+pub const CAMERA_TAP_WAIT: Duration = Duration::from_secs(60);
+/// How long the user has for the tap and then Android's own question (SPEC-43).
+pub const SCREEN_TAP_WAIT: Duration = Duration::from_secs(90);
+/// How long the user has to tap Allow on the phone for PC sound (SPEC-48).
+pub const SOUND_ASK_WAIT: Duration = Duration::from_secs(60);
+/// The waits before a lost camera or screen stream is asked for again.
+pub const RETRY_SECS: [u64; 4] = [2, 5, 10, 20];
+/// How long telling the phone that the camera or the screen was stopped may hold things up.
+const VIDEO_END_WAIT: Duration = Duration::from_secs(1);
+const MAX_CAMERA_LIST: usize = 256 * 1024;
+/// A command of the Flex taskbar or load panel: the phone takes 8 s at most, its helper's
+/// caller 10 s. And the longest answer, as the helper's caller takes it.
+const FLEX_WAIT: Duration = Duration::from_secs(15);
+const MAX_FLEX_REPLY: usize = 32 * 1024;
+
+/// The PC sound stream after the phone accepted. PC writes audio frames on `send`;
+/// phone keeps `send` open until Stop, then closes it cleanly.
+pub struct SoundStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
+    Failed,
+}
+
+/// The phone's sound stream after the phone accepted (SPEC-50). The phone's server audio bytes
+/// come on `recv`; the PC's half is finished after the head.
+pub struct PhoneSoundStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+    /// Sound datagrams of the same connection.
+    pub dgrams: SoundDatagramHub,
+    /// The direct TLS media stream registered on this head (SPEC-52), when the phone answers it.
+    pub direct: Option<oneshot::Receiver<AsyncTlsStream>>,
+}
+
+/// Routes the phone's QUIC datagrams for one connected phone: RTT Ping/Pong and Phone Sound
+/// frames (SPEC-50). Datagrams never wait behind a stream and never block the reader loop.
+#[derive(Clone)]
+pub struct SoundDatagramHub {
+    inner: Arc<SoundDatagramInner>,
+}
+
+type SoundDatagramMap = HashMap<u32, mpsc::Sender<(u32, Vec<u8>)>>;
+
+struct SoundDatagramInner {
+    conn: quinn::Connection,
+    /// Active Phone Sound datagram sessions, keyed by their random session id.
+    sound: Mutex<SoundDatagramMap>,
+    pings: Arc<PingWaiter>,
+    /// The spawned datagram reader task, kept so it can be aborted on shutdown. A live clone of
+    /// `conn` inside a detached task would keep the endpoint's UDP socket bound.
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl SoundDatagramHub {
+    pub fn new(conn: quinn::Connection) -> Self {
+        Self {
+            inner: Arc::new(SoundDatagramInner {
+                conn,
+                sound: Mutex::default(),
+                pings: Arc::new(PingWaiter::new()),
+                reader: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Spawns the connection's datagram reader: echoes Ping, resolves Pong waiters and routes
+    /// Phone Sound frames to the matching subscriber.
+    pub fn spawn_reader(&self) {
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            loop {
+                let bytes = tokio::select! {
+                    biased;
+                    _ = inner.conn.closed() => break,
+                    res = inner.conn.read_datagram() => match res {
+                        Ok(bytes) => bytes,
+                        Err(_) => break,
+                    },
+                };
+                match decode_ping_datagram(&bytes) {
+                    Some((PING_DATAGRAM_KIND, seq)) => {
+                        let _ = inner
+                            .conn
+                            .send_datagram(Vec::from(encode_pong_datagram(seq)).into());
+                    }
+                    Some((PONG_DATAGRAM_KIND, seq)) => inner.pings.resolve_pong(seq),
+                    _ => {
+                        let Some((session_id, seq, pcm)) = decode_phone_sound_datagram(&bytes)
+                        else {
+                            continue;
+                        };
+                        let sender = inner.sound.lock().unwrap().get(&session_id).cloned();
+                        if let Some(tx) = sender {
+                            // Full queue drops the frame; the jitter buffer conceals it.
+                            let _ = tx.try_send((seq, pcm));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(old) = self.inner.reader.lock().unwrap().replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Stops the datagram reader task and releases its connection handle right away.
+    pub fn shutdown(&self) {
+        if let Some(handle) = self.inner.reader.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+
+    /// Subscribes to sound datagrams of `session_id`. Dropping the guard unsubscribes.
+    pub fn subscribe(
+        &self,
+        session_id: u32,
+    ) -> (SoundDatagramGuard, mpsc::Receiver<(u32, Vec<u8>)>) {
+        let (tx, rx) = mpsc::channel(64);
+        self.inner.sound.lock().unwrap().insert(session_id, tx);
+        (
+            SoundDatagramGuard {
+                hub: self.clone(),
+                session_id,
+            },
+            rx,
+        )
+    }
+
+    /// Fresh instant RTT measured with a Ping/Pong datagram pair; `None` when datagrams are
+    /// unavailable or no Pong arrives in time.
+    pub async fn measure_rtt(&self, wait: Duration) -> Option<u32> {
+        tokio::select! {
+            biased;
+            _ = self.inner.conn.closed() => None,
+            rtt = self.inner.pings.measure(&self.inner.conn, wait) => rtt,
+        }
+    }
+}
+
+/// Removes a sound datagram subscription when its stream ends.
+pub struct SoundDatagramGuard {
+    hub: SoundDatagramHub,
+    session_id: u32,
+}
+
+impl Drop for SoundDatagramGuard {
+    fn drop(&mut self) {
+        self.hub
+            .inner
+            .sound
+            .lock()
+            .unwrap()
+            .remove(&self.session_id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneSoundRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
+    NoHelper,
+    Failed,
+}
+
+/// The phone's microphone stream after the phone accepted (SPEC-51). Raw PCM comes on `recv`;
+/// the PC's half is finished after the head.
+pub struct PhoneMicStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneMicRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyAnswered,
+    Busy,
+    Failed,
+}
+
+/// The camera's or the screen's stream after the phone said yes. The video comes on `recv`; receipts go on
+/// `send`, which stays open. The permit is the stream's slot.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+pub struct VideoStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub permit: OwnedSemaphorePermit,
+    /// Set when the phone records slower than it was asked to.
+    pub lowered_fps: Option<u32>,
+    /// The phone takes this PC's input on this stream (SPEC-45).
+    pub control: bool,
+    /// The direct TLS media stream registered on this head (SPEC-52), when the phone answers it.
+    pub direct: Option<oneshot::Receiver<AsyncTlsStream>>,
+}
+
+/// The phone names the rate in its answer (`video/h264;fps=30`) when its camera refused the
+/// high-speed session (SPEC-42).
+fn lowered_rate(mime: &str) -> Option<u32> {
+    let rate = mime.split_once(";fps=")?.1.parse().ok()?;
+    (1..60).contains(&rate).then_some(rate)
+}
+
+/// Why the phone's camera or screen did not start. `message` speaks of the camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRefusal {
+    TooOld,
+    Offline,
+    Declined,
+    NobodyTapped,
+    Busy,
+    /// Only for the screen: the phone has no helper that could show it (SPEC-45).
+    NoHelper,
+    /// The phone lets this PC control it and still said no: Stop was tapped there, or it
+    /// cannot show its notification (SPEC-45).
+    ControlRefused,
+    Failed,
+}
+
+impl VideoRefusal {
+    /// What happened and what to do, for the user.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooOld => "Update the Companion on the phone to use its camera.",
+            Self::Offline => "The phone is not connected. Open AnyLeap Companion on the phone and check that it is on the same Wi-Fi as this PC.",
+            Self::Declined => "The camera was declined on the phone. Press Start Camera again and tap Start camera on the phone.",
+            Self::NobodyTapped => "Nobody tapped Start camera on the phone in time. Press Start Camera to ask again.",
+            Self::Busy => "Another computer or app is using the phone's camera. Stop it there, then press Start Camera.",
+            Self::NoHelper | Self::ControlRefused | Self::Failed => "The phone could not start the camera. Open AnyLeap Companion on the phone, then press Start Camera.",
+        }
+    }
+}
 
 /// Device id, name, protocol and Companion version of an admitted phone.
 type Admitted = (String, String, u32, Option<(u32, String)>);
@@ -138,6 +419,10 @@ struct Peer {
     send: Arc<tokio::sync::Mutex<quinn::SendStream>>,
     /// The transfer streams open on this connection, both directions together.
     slots: Slots,
+    /// `None` until told: a phone below 14, or one without the helper in its build.
+    control: Option<PhoneControl>,
+    /// Datagram routes (Phone Sound and RTT) of this connection.
+    dgrams: SoundDatagramHub,
 }
 
 pub struct LinkServer {
@@ -151,6 +436,8 @@ pub struct LinkServer {
     pending: Semaphore,
     /// Who takes the streams a phone opens; set by `PhoneLink`.
     streams: Mutex<StreamHook>,
+    /// Direct TLS 1.3 media listener for the phone helper (SPEC-52).
+    direct: DirectMediaServer,
 }
 
 impl LinkServer {
@@ -169,6 +456,7 @@ impl LinkServer {
             }
         })?;
         let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
+        let direct = DirectMediaServer::start(identity.as_ref())?;
         let server = Arc::new(Self {
             endpoint: endpoint.clone(),
             port,
@@ -179,6 +467,7 @@ impl LinkServer {
             events: broadcast::channel(32).0,
             pending: Semaphore::new(MAX_PENDING),
             streams: Mutex::default(),
+            direct,
         });
         let accepting = Arc::clone(&server);
         tokio::spawn(async move {
@@ -261,6 +550,440 @@ impl LinkServer {
         }
     }
 
+    /// Asks the phone for its camera and waits for the tap. Dropping the future while it
+    /// waits gives the request up, which the phone learns.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub async fn open_camera(
+        &self,
+        device_id: &str,
+        want: CameraWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.open_camera_within(device_id, want, retry, CAMERA_TAP_WAIT)
+            .await
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub(crate) async fn open_camera_within(
+        &self,
+        device_id: &str,
+        want: CameraWant,
+        retry: bool,
+        wait: Duration,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let head = FromPc::Camera { want, retry };
+        self.open_video(device_id, head, CAMERA_PROTO, wait, None)
+            .await
+    }
+
+    /// Asks the phone to show its screen and waits for the tap and Android's question.
+    /// Dropping the future while it waits gives the request up, which the phone learns.
+    pub async fn open_screen(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let head = FromPc::Screen { want, retry };
+        self.open_video(device_id, head, SCREEN_PROTO, SCREEN_TAP_WAIT, None)
+            .await
+    }
+
+    /// The screen through the phone helper (SPEC-45): no question of Android's. `NoHelper`
+    /// means the phone has none for this and takes `open_screen`. `sound` asks for the phone's
+    /// sound with it (SPEC-50); a phone that does not say it can sends none.
+    pub async fn open_mirror(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.open_mirror_with(device_id, want, retry, false, MirrorSettings::default())
+            .await
+    }
+
+    /// `open_mirror` with sound (SPEC-50) and the phone-side settings of the window (SPEC-45).
+    /// Sound is sent only to a phone whose `Control` names it; otherwise the mirror goes on
+    /// without.
+    pub(crate) async fn open_mirror_with(
+        &self,
+        device_id: &str,
+        want: ScreenWant,
+        retry: bool,
+        want_sound: bool,
+        settings: MirrorSettings,
+    ) -> Result<VideoStream, VideoRefusal> {
+        let sound = want_sound && self.control(device_id).is_some_and(|c| c.sound);
+        let (direct, direct_rx) = self.direct_target(device_id);
+        let head = FromPc::Mirror {
+            want,
+            codec: MirrorCodec::H264,
+            retry,
+            sound,
+            stay_awake: settings.stay_awake,
+            show_touches: settings.show_touches,
+            screen_off: settings.screen_off,
+            direct,
+        };
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT, direct_rx)
+            .await
+    }
+
+    /// The phone's sound alone or attached to a running helper mirror (SPEC-50). Nothing is
+    /// sent to a phone whose `Control` does not name `sound`.
+    pub(crate) async fn open_phone_sound(
+        &self,
+        device_id: &str,
+        mirror: bool,
+        retry: bool,
+    ) -> Result<PhoneSoundStream, PhoneSoundRefusal> {
+        match self.peer_proto(device_id) {
+            None => return Err(PhoneSoundRefusal::Offline),
+            Some(proto) if proto < MIRROR_PROTO => return Err(PhoneSoundRefusal::TooOld),
+            Some(_) => {}
+        }
+        if !self.control(device_id).is_some_and(|c| c.sound) {
+            return Err(PhoneSoundRefusal::TooOld);
+        }
+        let dgrams = self.dgrams(device_id).ok_or(PhoneSoundRefusal::Offline)?;
+        self.speaks(device_id, MIRROR_PROTO)
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let (direct, direct_rx) = self.direct_target(device_id);
+        let head = FromPc::PhoneSound {
+            mirror,
+            retry,
+            direct,
+        };
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| PhoneSoundRefusal::Offline)?;
+        let _ = send.finish();
+        let wait = if retry || mirror {
+            REQUEST_WAIT
+        } else {
+            SCREEN_TAP_WAIT
+        };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(PhoneSoundRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) | Some(TransferAnswer::Ok) => Ok(PhoneSoundStream {
+                send,
+                recv,
+                permit,
+                dgrams,
+                direct: direct_rx,
+            }),
+            Some(TransferAnswer::NotAllowed) => Err(PhoneSoundRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(PhoneSoundRefusal::Busy),
+            Some(TransferAnswer::Gone) => Err(PhoneSoundRefusal::NoHelper),
+            None if !self.is_live(device_id) => Err(PhoneSoundRefusal::Offline),
+            _ => Err(PhoneSoundRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone the phone's sound stopped.
+    pub(crate) async fn end_phone_sound(&self, device_id: &str) {
+        if self.control(device_id).is_some_and(|c| c.sound)
+            && self.speaks(device_id, MIRROR_PROTO).is_ok()
+        {
+            let end = self.request(device_id, FromPc::PhoneSoundEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    /// The phone's microphone on the PC (SPEC-51). Nothing is sent to a phone below protocol 15
+    /// or whose `Control` does not name `mic`.
+    pub(crate) async fn open_phone_mic(
+        &self,
+        device_id: &str,
+        retry: bool,
+    ) -> Result<PhoneMicStream, PhoneMicRefusal> {
+        match self.peer_proto(device_id) {
+            None => return Err(PhoneMicRefusal::Offline),
+            Some(proto) if proto < PHONE_MIC_PROTO => return Err(PhoneMicRefusal::TooOld),
+            Some(_) => {}
+        }
+        if !self.control(device_id).is_some_and(|c| c.mic) {
+            return Err(PhoneMicRefusal::TooOld);
+        }
+        if !self.is_live(device_id) {
+            return Err(PhoneMicRefusal::Offline);
+        }
+        let head = FromPc::PhoneMic { retry };
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| PhoneMicRefusal::Offline)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| PhoneMicRefusal::Offline)?;
+        let _ = send.finish();
+        let wait = if retry { REQUEST_WAIT } else { SCREEN_TAP_WAIT };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(PhoneMicRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(PhoneMicStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(PhoneMicRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(PhoneMicRefusal::Busy),
+            None if !self.is_live(device_id) => Err(PhoneMicRefusal::Offline),
+            _ => Err(PhoneMicRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone the microphone stopped.
+    pub(crate) async fn end_phone_mic(&self, device_id: &str) {
+        if self.control(device_id).is_some_and(|c| c.mic)
+            && self.speaks(device_id, PHONE_MIC_PROTO).is_ok()
+        {
+            let end = self.request(device_id, FromPc::PhoneMicEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    /// Flex through the phone helper (SPEC-45 §8). A phone that does not say it can do it is
+    /// sent nothing of it: an older Companion does not know the head.
+    pub(crate) async fn open_flex(
+        &self,
+        device_id: &str,
+        session: u32,
+        want: FlexWant,
+        retry: bool,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.speaks_flex(device_id)?;
+        let (direct, direct_rx) = self.direct_target(device_id);
+        let head = FromPc::Flex {
+            session,
+            want,
+            retry,
+            direct,
+        };
+        self.open_video(device_id, head, MIRROR_PROTO, SCREEN_TAP_WAIT, direct_rx)
+            .await
+    }
+
+    /// One command for the Flex of `session`: what the phone answered.
+    pub(crate) async fn flex_do(
+        &self,
+        device_id: &str,
+        session: u32,
+        act: FlexAct,
+    ) -> Result<TransferAnswer, String> {
+        self.speaks_flex(device_id)
+            .map_err(|_| "This phone cannot do that without debugging.".to_string())?;
+        let head = FromPc::FlexDo { session, act };
+        self.request(device_id, head)
+            .await
+            .map(|(answer, _, _)| answer)
+    }
+
+    /// A command of the taskbar or the load panel: the JSON the phone answered, or the word for
+    /// why there is none.
+    pub(crate) async fn flex_read(
+        &self,
+        device_id: &str,
+        session: u32,
+        act: FlexAct,
+    ) -> Result<Result<Vec<u8>, TransferAnswer>, String> {
+        self.speaks_flex(device_id)
+            .map_err(|_| "This phone cannot do that without debugging.".to_string())?;
+        let head = FromPc::FlexDo { session, act };
+        let (answer, mut recv, _permit) = self.request_within(device_id, head, FLEX_WAIT).await?;
+        if !matches!(answer, TransferAnswer::Bytes { .. }) {
+            return Ok(Err(answer));
+        }
+        match timeout(FLEX_WAIT, recv.read_to_end(MAX_FLEX_REPLY)).await {
+            Ok(Ok(bytes)) => Ok(Ok(bytes)),
+            _ => Err("The phone's answer could not be read.".to_string()),
+        }
+    }
+
+    /// The user closed the Flex window. Best effort, like `end_screen`.
+    pub(crate) async fn end_flex(&self, device_id: &str, session: u32) {
+        if self.speaks_flex(device_id).is_ok() {
+            let end = self.request(device_id, FromPc::FlexEnd { session });
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    fn speaks_flex(&self, device_id: &str) -> Result<(), VideoRefusal> {
+        self.speaks(device_id, MIRROR_PROTO)?;
+        match self.control(device_id) {
+            Some(control) if control.flex => Ok(()),
+            _ => Err(VideoRefusal::TooOld),
+        }
+    }
+
+    async fn open_video(
+        &self,
+        device_id: &str,
+        head: FromPc,
+        since: u32,
+        wait: Duration,
+        direct_rx: Option<oneshot::Receiver<AsyncTlsStream>>,
+    ) -> Result<VideoStream, VideoRefusal> {
+        self.speaks(device_id, since)?;
+        let lost = |_| VideoRefusal::Offline;
+        // Both halves stay as they are: the PC's carries the receipts.
+        let (permit, mut send, mut recv) = self.open_stream(device_id).await.map_err(lost)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| VideoRefusal::Offline)?;
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(VideoRefusal::NobodyTapped);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { mime, .. }) => {
+                let direct_mime = matches!(mime.as_str(), DIRECT_VIDEO_MIME | DIRECT_CONTROL_MIME);
+                if direct_mime && direct_rx.is_none() {
+                    return Err(VideoRefusal::Failed);
+                }
+                let control_mime = matches!(mime.as_str(), CONTROL_MIME | DIRECT_CONTROL_MIME);
+                Ok(VideoStream {
+                    send,
+                    recv,
+                    permit,
+                    lowered_fps: lowered_rate(&mime),
+                    control: matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. })
+                        && control_mime,
+                    direct: if direct_mime { direct_rx } else { None },
+                })
+            }
+            Some(TransferAnswer::NotAllowed) => Err(VideoRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(VideoRefusal::Busy),
+            Some(TransferAnswer::Gone)
+                if matches!(head, FromPc::Mirror { .. } | FromPc::Flex { .. }) =>
+            {
+                Err(VideoRefusal::NoHelper)
+            }
+            None if !self.is_live(device_id) => Err(VideoRefusal::Offline),
+            _ => Err(VideoRefusal::Failed),
+        }
+    }
+
+    /// The phone's cameras, for a phone whose Companion can stream one.
+    pub async fn camera_list(&self, device_id: &str) -> Result<Vec<CameraWire>, VideoRefusal> {
+        self.speaks(device_id, CAMERA_PROTO)?;
+        let (answer, mut recv, _permit) = self
+            .request(device_id, FromPc::Cameras {})
+            .await
+            .map_err(|_| VideoRefusal::Offline)?;
+        let TransferAnswer::Bytes { .. } = answer else {
+            return Err(VideoRefusal::Failed);
+        };
+        let bytes = timeout(REQUEST_WAIT, recv.read_to_end(MAX_CAMERA_LIST))
+            .await
+            .map_err(|_| VideoRefusal::Failed)?
+            .map_err(|_| VideoRefusal::Failed)?;
+        serde_json::from_slice(&bytes)
+            .map(cap_cameras)
+            .map_err(|_| VideoRefusal::Failed)
+    }
+
+    /// The user stopped the camera on this PC. Best effort: a phone that does not answer
+    /// ends its service by itself.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows pipeline streams
+    pub async fn end_camera(&self, device_id: &str) {
+        self.end_video(device_id, FromPc::CameraEnd {}, CAMERA_PROTO)
+            .await;
+    }
+
+    /// The user closed the screen's window. Best effort, like `end_camera`.
+    pub async fn end_screen(&self, device_id: &str) {
+        self.end_video(device_id, FromPc::ScreenEnd {}, SCREEN_PROTO)
+            .await;
+    }
+
+    async fn end_video(&self, device_id: &str, head: FromPc, since: u32) {
+        if self.speaks(device_id, since).is_ok() {
+            let end = self.request(device_id, head);
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    /// Asks the phone to play PC sound (SPEC-48). An older Companion (`proto < 13`) is never sent one.
+    pub async fn open_sound(
+        &self,
+        device_id: &str,
+        retry: bool,
+    ) -> Result<SoundStream, SoundRefusal> {
+        self.speaks_sound(device_id)?;
+        let head = FromPc::PcSound {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            frame_ms: AUDIO_FRAME_MS,
+            retry,
+        };
+        let (permit, mut send, mut recv) = self
+            .open_stream(device_id)
+            .await
+            .map_err(|_| SoundRefusal::Offline)?;
+        write_frame(&mut send, &head)
+            .await
+            .map_err(|_| SoundRefusal::Offline)?;
+        let wait = if retry { REQUEST_WAIT } else { SOUND_ASK_WAIT };
+        let Ok(answer) = timeout(wait, transfer::read_answer(&mut recv)).await else {
+            return Err(SoundRefusal::NobodyAnswered);
+        };
+        match answer {
+            Some(TransferAnswer::Bytes { .. }) => Ok(SoundStream { send, recv, permit }),
+            Some(TransferAnswer::NotAllowed) => Err(SoundRefusal::Declined),
+            Some(TransferAnswer::Busy) => Err(SoundRefusal::Busy),
+            None if !self.is_live(device_id) => Err(SoundRefusal::Offline),
+            _ => Err(SoundRefusal::Failed),
+        }
+    }
+
+    /// Best effort: tells the phone PC sound stopped.
+    pub async fn end_sound(&self, device_id: &str) {
+        if self.speaks_sound(device_id).is_ok() {
+            let end = self.request(device_id, FromPc::PcSoundEnd {});
+            let _ = timeout(VIDEO_END_WAIT, end).await;
+        }
+    }
+
+    fn speaks_sound(&self, device_id: &str) -> Result<(), SoundRefusal> {
+        match self.peer_proto(device_id) {
+            None => Err(SoundRefusal::Offline),
+            Some(proto) if proto < PC_SOUND_PROTO => Err(SoundRefusal::TooOld),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Datagram routes of a connected phone's session.
+    fn dgrams(&self, device_id: &str) -> Option<SoundDatagramHub> {
+        self.connected
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .map(|p| p.dgrams.clone())
+    }
+
+    /// What a connected phone last said of being controlled by this PC.
+    pub(crate) fn control(&self, device_id: &str) -> Option<PhoneControl> {
+        self.connected.lock().unwrap().get(device_id)?.control
+    }
+
+    pub(crate) fn speaks(&self, device_id: &str, since: u32) -> Result<(), VideoRefusal> {
+        match self.peer_proto(device_id) {
+            None => Err(VideoRefusal::Offline),
+            Some(proto) if proto < since => Err(VideoRefusal::TooOld),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn is_live(&self, device_id: &str) -> bool {
+        let connected = self.connected.lock().unwrap();
+        connected
+            .get(device_id)
+            .is_some_and(|p| p.conn.close_reason().is_none())
+    }
+
     pub fn local_port(&self) -> u16 {
         self.port
     }
@@ -299,6 +1022,28 @@ impl LinkServer {
         )
     }
 
+    fn peer_ip(&self, device_id: &str) -> Option<IpAddr> {
+        let connected = self.connected.lock().unwrap();
+        Some(connected.get(device_id)?.conn.remote_address().ip())
+    }
+
+    /// Registers a single-use direct media token for this phone's connected IP (SPEC-52).
+    fn direct_target(
+        &self,
+        device_id: &str,
+    ) -> (
+        Option<DirectTarget>,
+        Option<oneshot::Receiver<AsyncTlsStream>>,
+    ) {
+        let Some(ip) = self.peer_ip(device_id) else {
+            return (None, None);
+        };
+        match self.direct.register(ip) {
+            Some((target, rx)) => (Some(target), Some(rx)),
+            None => (None, None),
+        }
+    }
+
     /// Best effort: a phone that is gone gets nothing, and its handler notices that.
     pub async fn send(&self, device_id: &str, msg: &PhoneMsg) {
         let send = self
@@ -315,7 +1060,13 @@ impl LinkServer {
         }
     }
 
-    fn sample_rtt(self: Arc<Self>, conn: quinn::Connection, device_id: String, name: String) {
+    fn sample_rtt(
+        self: Arc<Self>,
+        conn: quinn::Connection,
+        dgrams: SoundDatagramHub,
+        device_id: String,
+        name: String,
+    ) {
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(RTT_INTERVAL);
             loop {
@@ -323,7 +1074,12 @@ impl LinkServer {
                     _ = conn.closed() => return,
                     _ = ticks.tick() => {}
                 }
-                let rtt_ms = conn.rtt().as_millis().min(u32::MAX.into()) as u32;
+                // A fresh Ping/Pong measurement recovers as soon as the route is clean, where
+                // QUIC's smoothed RTT decays only slowly from an old bufferbloated sample.
+                let rtt_ms = match dgrams.measure_rtt(RTT_PING_TIMEOUT).await {
+                    Some(ms) => ms,
+                    None => conn.rtt().as_millis().min(u32::MAX.into()) as u32,
+                };
                 let _ = self.events.send(ServerEvent::Rtt(LinkStatus {
                     device_id: device_id.clone(),
                     name: name.clone(),
@@ -337,6 +1093,7 @@ impl LinkServer {
     pub fn disconnect(&self, device_id: &str) {
         let mut connected = self.connected.lock().unwrap();
         if let Some(peer) = connected.remove(device_id) {
+            peer.dgrams.shutdown();
             peer.conn.close(0u32.into(), b"disconnected");
             self.emit(device_id, peer.name, false);
         }
@@ -357,6 +1114,7 @@ impl LinkServer {
         .await;
         let delivered = matches!(told, Ok(Ok(quinn::ConnectionError::ApplicationClosed(_))));
         peer.conn.close(0u32.into(), b"unpaired");
+        peer.dgrams.shutdown();
         // Emitted last: the listener stops an idle server, which would cut the delivery.
         self.emit(device_id, peer.name, false);
         delivered
@@ -367,7 +1125,22 @@ impl LinkServer {
     }
 
     pub fn stop(&self) {
+        // The direct media listener goes with the server: no token outlives it.
+        self.direct.stop();
+        // Drop every connection handle held by a peer and stop its datagram reader before
+        // closing, so the endpoint's UDP socket unbinds as soon as the last handle is gone.
+        let peers: Vec<Peer> = self
+            .connected
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for peer in &peers {
+            peer.dgrams.shutdown();
+        }
         self.endpoint.close(0u32.into(), b"shutdown");
+        drop(peers);
     }
 
     /// Resolves once every connection has drained after `stop`.
@@ -508,6 +1281,7 @@ impl LinkServer {
 
         let send = Arc::new(tokio::sync::Mutex::new(send));
         let slots = Slots::new();
+        let dgrams = SoundDatagramHub::new(conn.clone());
         let mut writer = send.lock().await;
         // Registered before `Welcome`, so a welcomed phone is always listed.
         {
@@ -519,6 +1293,8 @@ impl LinkServer {
                 app,
                 send: send.clone(),
                 slots: slots.clone(),
+                control: None,
+                dgrams: dgrams.clone(),
             };
             if let Some(older) = connected.insert(device_id.clone(), peer) {
                 older.conn.close(0u32.into(), b"replaced");
@@ -539,7 +1315,8 @@ impl LinkServer {
         let welcomed = write_frame(&mut *writer, &welcome).await.is_ok();
         drop(writer);
         if welcomed {
-            Arc::clone(&self).sample_rtt(conn.clone(), device_id.clone(), name);
+            dgrams.spawn_reader();
+            Arc::clone(&self).sample_rtt(conn.clone(), dgrams.clone(), device_id.clone(), name);
             let hook = self.streams.lock().unwrap().clone();
             accept_streams(hook, device_id.clone(), proto, conn.clone(), slots);
             while let Ok(Some(msg)) = read_frame_skip_unknown::<_, PhoneMsg>(&mut recv).await {
@@ -548,6 +1325,7 @@ impl LinkServer {
                         eprintln!("[phone-link] {device_id} unpaired itself");
                         self.store.remove(&device_id);
                         self.disconnect(&device_id);
+                        dgrams.shutdown();
                         return;
                     }
                     PhoneMsg::Overview { ov } => ServerEvent::Overview {
@@ -586,6 +1364,7 @@ impl LinkServer {
                         items,
                         up_to,
                         more,
+                        removed,
                     } => ServerEvent::MoneyBatch {
                         device_id: device_id.clone(),
                         batch: Box::new(cap_batch(MoneyBatch {
@@ -594,6 +1373,7 @@ impl LinkServer {
                             items,
                             up_to,
                             more,
+                            removed,
                         })),
                     },
                     PhoneMsg::DataRules(mut rules) => {
@@ -609,6 +1389,30 @@ impl LinkServer {
                         device_id: device_id.clone(),
                         mode,
                     },
+                    PhoneMsg::Control {
+                        allowed,
+                        helper,
+                        flex,
+                        sound,
+                        mic,
+                    } => {
+                        let mut connected = self.connected.lock().unwrap();
+                        if let Some(peer) = connected
+                            .get_mut(&device_id)
+                            .filter(|p| p.conn.stable_id() == conn.stable_id())
+                        {
+                            peer.control = Some(PhoneControl {
+                                allowed,
+                                helper,
+                                flex,
+                                sound,
+                                mic,
+                            });
+                        }
+                        ServerEvent::Control {
+                            device_id: device_id.clone(),
+                        }
+                    }
                     PhoneMsg::MoneyConfig(cfg) => ServerEvent::MoneyConfig {
                         device_id: device_id.clone(),
                         cfg: Box::new(cap_money_config(cfg)),
@@ -618,6 +1422,7 @@ impl LinkServer {
                 let _ = self.events.send(event);
             }
         }
+        dgrams.shutdown();
         // Closing a closed connection would hide that the phone closed it, which is how
         // `unpair` knows it was read.
         if conn.close_reason().is_none() {

@@ -1,6 +1,7 @@
 //! What a row from a PC must be for the phone's book to take it (SPEC-35). The PC picks what it
 //! offers with the same check the phone enforces. Every field is input from a peer.
 
+use super::manual::{check_manual, is_by_hand, new_row, ManualTx};
 use super::matching::check_manual_class;
 use super::parse::make_stable_record_id;
 use super::retention::retention_cutoff_ms;
@@ -18,7 +19,7 @@ use crate::notif::{MAX_KEY_BYTES, MAX_TITLE_CHARS};
 pub const MAX_IMPORT_MINOR: i64 = 100_000_000_000_000;
 const MAX_IMPORT_SCALE: u8 = 4;
 /// How far ahead of the phone's clock a row may be.
-const MAX_AHEAD_SECS: i64 = 86_400;
+pub(crate) const MAX_AHEAD_SECS: i64 = 86_400;
 
 /// The identity a dedupe id stands for: `serial::key::unix`, without a reuse number.
 pub fn identity_of(dedupe: &str) -> &str {
@@ -101,6 +102,9 @@ fn transaction(
         retention,
         now_unix,
     )?;
+    if is_by_hand(t) {
+        return by_hand(t, device, unix, retention, now_unix);
+    }
     let ok = amount(t.amount_minor)
         && t.statement_due_minor.is_none_or(amount)
         && t.statement_due_unix.is_none_or(|u| u >= 0)
@@ -122,8 +126,38 @@ fn transaction(
         linked_liability_source_id: None,
         linked_sub_account: None,
         similarity_hash: None,
+        // Only rows added by hand have one.
+        note: None,
         ..t.clone()
     })
+}
+
+/// A row added by hand keeps its id and note; what it says about itself is written anew.
+fn by_hand(
+    t: &StoredTransaction,
+    device: &str,
+    unix: i64,
+    retention: TransactionRetention,
+    now_unix: i64,
+) -> Option<StoredTransaction> {
+    let category = t.manual_category.as_ref().filter(|c| !c.is_empty());
+    let tx = ManualTx {
+        id: t.id.clone(),
+        direction: t.direction,
+        amount_minor: t.amount_minor,
+        currency: t.currency.clone(),
+        category: category.unwrap_or(&t.category).clone(),
+        note: t.note.clone(),
+        timestamp_ms: t.timestamp_ms,
+    };
+    let mut row = new_row(device, &tx, unix);
+    let class = t.manual_classification.unwrap_or(TxClassification::Normal);
+    let ok = t.scale == row.scale
+        && check_manual(&tx, retention, now_unix)
+        && check_manual_class(Some(class)).is_ok();
+    row.manual_classification = Some(class);
+    row.classification = class;
+    ok.then_some(row)
 }
 
 /// A hand-made link names a row of the PC, so it cannot come along; the event stays locked and

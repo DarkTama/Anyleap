@@ -1,3 +1,6 @@
+import java.net.URI
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
@@ -31,6 +34,53 @@ val signingEnv = listOf(
 ).map { System.getenv(it).orEmpty() }
 val canSign = signingEnv.all { it.isNotEmpty() }
 
+// The phone helper (SPEC-45) is not useful yet: in every local debug build, and in a release build
+// only when asked for. Without it nothing of the helper runs.
+val helperInRelease = System.getenv("ANYLEAP_HELPER") == "1"
+
+// The phone helper shows the screen with the mirror server, the same checked file the PC runs.
+// Its version and hash stand here only: the helper starts that one file and no other.
+val mirrorServerVersion = "5.0.1"
+val mirrorServerSha256 = "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536"
+
+/** Puts the server's file into the assets: the PC's copy, or the official release file. */
+abstract class MirrorServerAsset : DefaultTask() {
+    @get:Input
+    abstract val version: Property<String>
+
+    @get:Input
+    abstract val sha256: Property<String>
+
+    /** May name a file that is not there. */
+    @get:InputFiles
+    abstract val local: ConfigurableFileCollection
+
+    /** The licence's text, for the Licences page. */
+    @get:InputFile
+    abstract val license: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val file = local.singleFile
+        val bytes = if (file.exists()) {
+            file.readBytes()
+        } else {
+            val name = "v${version.get()}"
+            URI("https://github.com/Genymobile/scrcpy/releases/download/$name/scrcpy-server-$name")
+                .toURL().readBytes()
+        }
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        if (hash != sha256.get()) {
+            throw GradleException("the mirror server is not the pinned version ${version.get()}: SHA-256 $hash")
+        }
+        output.get().file("mirror-server.bin").asFile.writeBytes(bytes)
+        license.get().asFile.copyTo(output.get().file("apache-2.0.txt").asFile, overwrite = true)
+    }
+}
+
 android {
     namespace = "dev.anyleap.companion"
     compileSdk = 37
@@ -41,10 +91,15 @@ android {
         versionCode = desktopVersionCode
         versionName = desktopVersion
         ndk { abiFilters += "arm64-v8a" }
+        buildConfigField("String", "MIRROR_SERVER_VERSION", "\"$mirrorServerVersion\"")
+        buildConfigField("String", "MIRROR_SERVER_SHA256", "\"$mirrorServerSha256\"")
         // Only read when minification is turned on: keeps the class the desktop starts over adb.
         proguardFiles("proguard-rules.pro")
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     if (canSign) {
         signingConfigs.create("release") {
             storeFile = file(signingEnv[0])
@@ -54,7 +109,9 @@ android {
         }
     }
     buildTypes {
+        debug { buildConfigField("boolean", "HELPER", "true") }
         release {
+            buildConfigField("boolean", "HELPER", "$helperInRelease")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -87,7 +144,21 @@ val buildRustLib = tasks.register<Exec>("buildRustLib") {
 tasks.named("preBuild") { dependsOn(buildRustLib) }
 
 androidComponents {
-    onVariants { it.sources.java?.addStaticSourceDirectory("build/generated/uniffi") }
+    onVariants {
+        it.sources.java?.addStaticSourceDirectory("build/generated/uniffi")
+        // The helper's permission and service exist only where the helper does.
+        if (it.buildType == "debug" || helperInRelease) {
+            it.sources.manifests.addStaticManifestFile("src/helper/AndroidManifest.xml")
+            val server = tasks.register<MirrorServerAsset>("mirrorServer${it.name.replaceFirstChar(Char::uppercase)}") {
+                version.set(mirrorServerVersion)
+                sha256.set(mirrorServerSha256)
+                local.from(File(repoRoot, "src-tauri/binaries/scrcpy-server"))
+                license.set(File(repoRoot, "LICENSE"))
+            }
+            it.sources.assets?.addGeneratedSourceDirectory(server, MirrorServerAsset::output)
+            it.sources.assets?.addStaticSourceDirectory("src/helper/assets")
+        }
+    }
 }
 
 dependencies {

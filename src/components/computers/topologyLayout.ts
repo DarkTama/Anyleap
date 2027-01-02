@@ -137,6 +137,8 @@ export interface SharedEdgeSpan {
 
 export interface SeamCanvasRect {
   seam: Seam;
+  /** The main monitor's place, in the layout's unit. */
+  monitor: ScreenRect;
   orientation: "vertical" | "horizontal";
   canvas: CanvasRect;
 }
@@ -680,6 +682,7 @@ export function computeSeamCanvasRects(params: {
         seam.side === "left" ? mm.physical.x : mm.physical.x + mm.physical.width;
       results.push({
         seam,
+        monitor: mm.physical,
         orientation: "vertical",
         canvas: {
           left: originX + (boundaryX - minX) * scale - thickness / 2,
@@ -693,6 +696,7 @@ export function computeSeamCanvasRects(params: {
         seam.side === "top" ? mm.physical.y : mm.physical.y + mm.physical.height;
       results.push({
         seam,
+        monitor: mm.physical,
         orientation: "horizontal",
         canvas: {
           left: originX + (seam.start - minX) * scale,
@@ -904,4 +908,253 @@ export function computeCanvasLayout(params: {
     seamRects,
     sharedEdgeSpans,
   };
+}
+
+/** `mm` when it can be the size of a screen of `px` pixels, turned if only that fits. */
+function plausibleSize([w, h]: [number, number], px: [number, number]): [number, number] | null {
+  if (![w, h].every((side) => side >= 100 && side <= 3000) || px[0] <= 0 || px[1] <= 0) {
+    return null;
+  }
+  // The shape in millimetres within 10 % of the shape in pixels.
+  const fits = ([a, b]: [number, number]) => Math.abs(a * px[1] - b * px[0]) * 10 <= b * px[0];
+  if (fits([w, h])) return [w, h];
+  return fits([h, w]) ? [h, w] : null;
+}
+
+/** A rectangle as position and size, `[x, y]` each. */
+interface Area {
+  at: number[];
+  len: number[];
+}
+
+const AXES = [0, 1];
+
+/** Length of the part both cover on `axis`; zero when they only meet there. */
+const sharedLength = (a: Area, b: Area, axis: number) =>
+  Math.min(a.at[axis] + a.len[axis], b.at[axis] + b.len[axis]) - Math.max(a.at[axis], b.at[axis]);
+
+/** Whether one begins on `axis` where the other ends. */
+const meets = (a: Area, b: Area, axis: number) =>
+  a.at[axis] + a.len[axis] === b.at[axis] || b.at[axis] + b.len[axis] === a.at[axis];
+
+const sharesEdge = (a: Area, b: Area) =>
+  AXES.some((axis) => meets(a, b, axis) && sharedLength(a, b, 1 - axis) > 0);
+
+const sharesCorner = (a: Area, b: Area) => AXES.every((axis) => meets(a, b, axis));
+
+/** One PC's monitors in tenths of a millimetre; null when that cannot be done. */
+function placeOnDesk(monitors: MonitorDisplay[]): MonitorDisplay[] | null {
+  const px: Area[] = monitors.map((m) => ({ at: [m.x, m.y], len: [m.width, m.height] }));
+  const sizes: number[][] = [];
+  for (const m of monitors) {
+    const mm = m.mm && plausibleSize(m.mm, [m.width, m.height]);
+    if (!mm) return null;
+    sizes.push([mm[0] * 10, mm[1] * 10]);
+  }
+  if (monitors.length === 0) return null;
+
+  const desk: Array<Area | undefined> = monitors.map(() => undefined);
+  const primary = Math.max(0, monitors.findIndex((m) => m.is_primary));
+  desk[primary] = { at: [0, 0], len: sizes[primary] };
+  const order = [primary];
+  /** The first unplaced monitor that `from` touches in that way. */
+  const touching = (from: number, how: (a: Area, b: Area) => boolean) =>
+    px.findIndex((area, i) => !desk[i] && how(px[from], area));
+  let head = 0;
+  while (order.length < px.length) {
+    // The next monitor and the one that places it.
+    let from: number;
+    let next: number;
+    if (head < order.length) {
+      from = order[head];
+      next = touching(from, sharesEdge);
+      if (next < 0) {
+        head += 1;
+        continue;
+      }
+    } else {
+      const corner = order.find((i) => touching(i, sharesCorner) >= 0);
+      if (corner === undefined) return null;
+      from = corner;
+      next = touching(from, sharesCorner);
+    }
+
+    const len = sizes[next];
+    const n = px[next];
+    const atCorner = !sharesEdge(px[from], n);
+    const at = AXES.map((axis) => {
+      // Against the edge of `other`, when the two meet on this axis.
+      const against = (other: number): number | undefined => {
+        const placed = desk[other]!;
+        const o = px[other];
+        if (o.at[axis] + o.len[axis] === n.at[axis]) return placed.at[axis] + placed.len[axis];
+        if (n.at[axis] + n.len[axis] === o.at[axis]) return placed.at[axis] - len[axis];
+        return undefined;
+      };
+      const neighbours = atCorner
+        ? [from]
+        : order.filter((other) => sharedLength(px[other], n, 1 - axis) > 0);
+      for (const other of neighbours) {
+        const edge = against(other);
+        if (edge !== undefined) return edge;
+      }
+      const f = px[from];
+      const placed = desk[from]!;
+      // Twice the middle of the shared edge, in pixels.
+      const mid2 = 2 * Math.max(f.at[axis], n.at[axis]) + sharedLength(f, n, axis);
+      const num =
+        (mid2 - 2 * f.at[axis]) * placed.len[axis] * n.len[axis] -
+        (mid2 - 2 * n.at[axis]) * len[axis] * f.len[axis];
+      const den = 2 * f.len[axis] * n.len[axis];
+      return placed.at[axis] + Math.floor((2 * num + den) / (2 * den));
+    });
+    desk[next] = { at, len };
+    order.push(next);
+  }
+
+  const placed = monitors.map((m, i) => {
+    const { at, len } = desk[i]!;
+    return { ...m, x: at[0], y: at[1], width: len[0], height: len[1] };
+  });
+  const overlap = placed.some((a, i) => placed.slice(i + 1).some((b) => rectsStrictlyOverlap(a, b)));
+  return overlap ? null : placed;
+}
+
+/**
+ * SPEC-40: the monitors of both PCs at their real size, in tenths of a millimetre, or
+ * untouched in pixels. The twin of `layout` in `kvm/desk.rs`, which states the rules and
+ * the rounding; the shared fixture holds both to the same numbers.
+ */
+export function deskLayout(
+  main: MonitorDisplay[],
+  linked: MonitorDisplay[]
+): { unit: "px" | "desk"; main: MonitorDisplay[]; linked: MonitorDisplay[] } {
+  const a = placeOnDesk(main);
+  const b = placeOnDesk(linked);
+  return a && b ? { unit: "desk", main: a, linked: b } : { unit: "px", main, linked };
+}
+
+/** The size of a monitor in millimetres, when it reports a believable one. */
+export function sizeOf(m: MonitorDisplay): [number, number] | null {
+  return m.mm ? plausibleSize(m.mm, [m.width, m.height]) : null;
+}
+
+/** Resolution in pixels, with the diagonal in inches (to the half) when the size is known. */
+export function screenLabel(m: MonitorDisplay): string {
+  const mm = sizeOf(m);
+  const inches = mm ? ` · ${Math.round(Math.hypot(...mm) / 12.7) / 2}"` : "";
+  return `${m.width}×${m.height}${inches}`;
+}
+
+/**
+ * The rectangles to draw and the origin that lies between them: an origin is only ever used
+ * with rectangles of its own unit. A desk origin without a desk layout is dropped.
+ */
+export function screensFor(
+  main: MonitorDisplay[],
+  linked: MonitorDisplay[],
+  origin: Point | null,
+  originUnit: "px" | "desk" = "px"
+): ReturnType<typeof deskLayout> & { origin: Point | null } {
+  if (origin && originUnit === "px") return { unit: "px", main, linked, origin };
+  const desk = deskLayout(main, linked);
+  return { ...desk, origin: desk.unit === "desk" ? origin : null };
+}
+
+/**
+ * What each seam lets through of its main monitor's edge, `[from, to]` along it: the twin of
+ * `open_edges` in `kvm/input_logic.rs`, in the layout's unit.
+ */
+function openRange(
+  monitors: ScreenRect[],
+  mon: ScreenRect,
+  seam: Seam,
+  seams: Seam[]
+): [number, number] | null {
+  const sideways = seam.side === "left" || seam.side === "right";
+  const along = (r: ScreenRect): [number, number] =>
+    sideways ? [r.y, r.y + r.height] : [r.x, r.x + r.width];
+  const [first, last] = along(mon);
+  const others = seams.filter(
+    (o) => o.main_monitor_id === seam.main_monitor_id && o.side === seam.side
+  );
+  const before = others.filter((o) => o.start < seam.start).map((o) => o.end);
+  const after = others.filter((o) => o.start > seam.start).map((o) => o.start);
+  const low = before.length ? Math.floor((Math.max(...before) + seam.start) / 2) : first;
+  const high = after.length ? Math.floor((seam.end + Math.min(...after)) / 2) : last;
+
+  const continues = (o: ScreenRect) =>
+    ({
+      left: o.x + o.width === mon.x,
+      right: o.x === mon.x + mon.width,
+      top: o.y + o.height === mon.y,
+      bottom: o.y === mon.y + mon.height,
+    })[seam.side];
+  const closed = monitors.filter(continues).map(along);
+  closed.sort((a, b) => a[0] - b[0]);
+  closed.push([high, high]);
+  // The free part that holds most of the seam.
+  let from = low;
+  let held = 0;
+  let open: [number, number] | null = null;
+  for (const [a, b] of closed) {
+    const to = Math.min(a, high);
+    const length = Math.min(to, seam.end) - Math.max(from, seam.start);
+    if (length > held) {
+      held = length;
+      open = [from, to];
+    }
+    from = Math.max(from, b);
+  }
+  return open;
+}
+
+/**
+ * Where the corner dead zone is drawn: at the ends of a seam, or, on a desk layout, at the
+ * ends of the open edge that are corners of the monitor.
+ */
+export function deadzoneMarks(params: {
+  layout: CanvasLayoutResult;
+  /** The main monitors in pixels, in the order of the layout's. */
+  pixels: MonitorDisplay[];
+  unit: "px" | "desk";
+  deadzonePx: number;
+}): CanvasRect[] {
+  const { layout, pixels, unit, deadzonePx } = params;
+  if (deadzonePx <= 0) return [];
+  const { scale, minX, minY, originX, originY } = layout.viewport;
+  const monitors = layout.localMonitors.map((m) => m.physical);
+
+  return layout.seamRects.flatMap((item) => {
+    const sideways = item.orientation === "vertical";
+    const index = monitors.indexOf(item.monitor);
+    const mon = item.monitor;
+    const [first, len, pixelLen] = sideways
+      ? [mon.y, mon.height, pixels[index].height]
+      : [mon.x, mon.width, pixels[index].width];
+    const open = unit === "desk" ? openRange(monitors, mon, item.seam, layout.seams) : null;
+    const [low, high] = open ?? [item.seam.start, item.seam.end];
+    // The dead zone is in the monitor's pixels; drawn at least 4 and at most 24 canvas px.
+    const drawn = Math.min(24, Math.max(4, Math.round((deadzonePx * len * scale) / pixelLen)));
+    const size = Math.min(drawn, ((high - low) * scale) / 2);
+
+    const at = (pos: number): CanvasRect =>
+      sideways
+        ? {
+            left: item.canvas.left,
+            top: originY + (pos - minY) * scale,
+            width: item.canvas.width,
+            height: size,
+          }
+        : {
+            left: originX + (pos - minX) * scale,
+            top: item.canvas.top,
+            width: size,
+            height: item.canvas.height,
+          };
+    const marks: CanvasRect[] = [];
+    if (!open || low === first) marks.push(at(low));
+    if (!open || high === first + len) marks.push(at(high - size / scale));
+    return marks;
+  });
 }

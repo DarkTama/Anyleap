@@ -9,7 +9,10 @@ import android.provider.Settings
 import dev.anyleap.companion.data.ADB_GRACE_MS
 import dev.anyleap.companion.data.DebugVerdict
 import dev.anyleap.companion.data.ForeignWatch
+import dev.anyleap.companion.data.OwnAdb
 import dev.anyleap.companion.data.noticeActive
+import dev.anyleap.companion.data.stateForPcs
+import dev.anyleap.companion.data.unveiled
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +23,6 @@ import uniffi.anyleap_proto.DebugStateWire
 import uniffi.anyleap_proto.LinkState
 
 private const val USB_SETTING = "adb_enabled"
-private const val WIFI_SETTING = "adb_wifi_enabled"
 
 /** What the app shows and tells the PCs about debugging on this phone. */
 data class DebugView(
@@ -44,7 +46,7 @@ class DebugMonitor(
     private val settings = MutableStateFlow(read())
     private val port = MutableStateFlow<Int?>(null)
     private val portFinder = DebugPortFinder(context) { port.value = it }
-    private val watch = ForeignWatch()
+    private val watch = ForeignWatch(OwnAdb.shared)
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
@@ -72,8 +74,15 @@ class DebugMonitor(
                 online to signals.presence.isNotEmpty()
             }.distinctUntilChanged() // signals also change with every latency sample
             var sent: DebugStateWire? = null
-            combine(settings, notice, port, links) { s, posted, port, online -> Reading(s, posted, port, online) }
-                .collectLatest { (enabled, posted, port, links) ->
+            val readings = combine(settings, notice, port, links) { s, posted, port, online -> Reading(s, posted, port, online) }
+            // Also when a visit of the Companion's own ends: what was held back is sent then.
+            combine(readings, OwnAdb.shared.veil, ::Pair)
+                .collectLatest { (reading, veiled) ->
+                    val (enabled, posted, port, links) = reading
+                    if (unveiled(veiled, enabled, ::read) == null) {
+                        if (!veiled) settings.value = read()
+                        return@collectLatest
+                    }
                     val (usb, wifi) = enabled
                     if (!wifi) portFinder.stop() else if (port == null) portFinder.start()
                     val active = noticeActive(posted, usb, wifi)
@@ -84,7 +93,7 @@ class DebugMonitor(
                         val state = DebugStateWire(
                             usb, wifi, active, port?.takeIf { wifi }?.toUShort(), verdict == DebugVerdict.Foreign,
                         )
-                        if (state != sent) link.sendDebugState(state.also { sent = it })
+                        stateForPcs(state, sent, veiled)?.let { link.sendDebugState(it.also { new -> sent = new }) }
                         // Nothing else may happen when the grace period runs out, so wake up for it.
                         val since = watch.unclaimedSinceMs
                         if (since == null || verdict == DebugVerdict.Foreign) break

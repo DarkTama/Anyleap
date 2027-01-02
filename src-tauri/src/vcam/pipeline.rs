@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,21 +13,60 @@ use anyleap_vcam_ipc::{
     SharedFrameState, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, VCAM_CLSID_STR, VCAM_DIR,
     VCAM_FRIENDLY_NAME,
 };
-use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
 use windows::Win32::Media::MediaFoundation::{
     IMFVirtualCamera, MFCreateVirtualCamera, MFShutdown, MFStartup,
     MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session,
     MFVirtualCameraType_SoftwareCameraSource, MFSTARTUP_FULL, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+    CO_MTA_USAGE_COOKIE,
+};
 
 use crate::commands::CameraSettings;
 
+use super::link_stream::{LinkCameraSession, LinkRead};
 use super::mf_decoder::MfH264Decoder;
+use super::preview::{encode_nv12_jpeg_bytes, Pace, Picture, Preview};
 use super::scrcpy_stream::{connect_error_is_fatal, ScrcpyCameraSession};
+use super::{
+    ends_itself, link_end_is_final, out_of_retries, retry_wait, tells_phone_on_stop,
+    want_from_settings, CameraSource, LinkEnd, Loss,
+};
+use crate::phone_link::server::VideoRefusal;
+
+/// Media Foundation and the process's multithreaded COM, held for one virtual camera and
+/// given back once, when dropped. Neither half belongs to a thread: a session starts on one
+/// and may end on another.
+pub(super) struct MediaRuntime(CO_MTA_USAGE_COOKIE);
+
+// The cookie is a process-wide count, given back from any thread.
+unsafe impl Send for MediaRuntime {}
+unsafe impl Sync for MediaRuntime {}
+
+impl MediaRuntime {
+    pub(super) fn start() -> Result<Self, String> {
+        unsafe {
+            let com = CoIncrementMTAUsage().map_err(|e| format!("COM failed: {e:?}"))?;
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                let _ = CoDecrementMTAUsage(com);
+                return Err(format!("MFStartup failed: {e:?}"));
+            }
+            Ok(Self(com))
+        }
+    }
+}
+
+impl Drop for MediaRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            let _ = CoDecrementMTAUsage(self.0);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VcamTransformState {
@@ -117,11 +156,86 @@ fn spawn_audio_only_sidecar(serial: &str) -> Option<Child> {
     cmd.spawn().ok()
 }
 
-type PreviewFrameSlot = Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>;
+/// The stream of one connection, whichever way it comes.
+enum Feed {
+    Adb(ScrcpyCameraSession),
+    Link(Box<LinkCameraSession>),
+}
+
+enum Next {
+    Packet {
+        is_config: bool,
+        pts_us: u64,
+        payload: Vec<u8>,
+    },
+    /// The stream is over, with what went wrong if something did.
+    Over(Option<String>, Option<LinkEnd>),
+    /// Stop or restart was asked for.
+    Cancelled,
+}
+
+enum Failed {
+    Adb(String),
+    Link(LinkEnd),
+}
+
+impl Feed {
+    /// The decoder's starting size. The stream's own headers correct it.
+    fn size(&self, settings: &CameraSettings) -> (u32, u32) {
+        match self {
+            Feed::Adb(s) => (s.header.width, s.header.height),
+            Feed::Link(_) => {
+                let want = want_from_settings(settings, false);
+                (want.width, want.height)
+            }
+        }
+    }
+
+    fn next(&mut self, cancelled: &dyn Fn() -> bool) -> Next {
+        match self {
+            Feed::Adb(session) => match session.read_packet() {
+                Ok(Some(p)) => Next::Packet {
+                    is_config: p.is_config,
+                    pts_us: p.pts_us,
+                    payload: p.payload,
+                },
+                Ok(None) => {
+                    let log = session.server_log();
+                    let error =
+                        (!log.is_empty()).then(|| format!("Phone camera stream ended: {log}"));
+                    Next::Over(error, None)
+                }
+                Err(e) => {
+                    let log = session.server_log();
+                    let error = if log.is_empty() {
+                        e
+                    } else {
+                        format!("{e} ({log})")
+                    };
+                    Next::Over(Some(error), None)
+                }
+            },
+            Feed::Link(session) => match session.read_packet(cancelled) {
+                LinkRead::Packet(p) => Next::Packet {
+                    is_config: p.config,
+                    pts_us: p.pts_us,
+                    payload: p.payload,
+                },
+                LinkRead::Ended(end) => Next::Over(None, Some(end)),
+                LinkRead::Cancelled => Next::Cancelled,
+            },
+        }
+    }
+}
+
+/// The newest picture, for the photo button. Taken out to be encoded, never encoded in place.
+type PreviewFrameSlot = Arc<Mutex<Option<Picture>>>;
 
 pub struct LiveVcamSession {
     pub session_id: String,
     pub serial: String,
+    /// Milliseconds since 1970.
+    pub started_at: i64,
     vcam: SendVirtualCamera,
     telemetry: TelemetryHost,
     stop_flag: Arc<AtomicBool>,
@@ -130,14 +244,22 @@ pub struct LiveVcamSession {
     transform: Arc<Mutex<VcamTransformState>>,
     last_error: Arc<Mutex<Option<String>>>,
     live_state: Arc<Mutex<String>>,
+    /// The frame rate of a phone that records slower than asked; 0: as asked.
+    lowered_fps: Arc<AtomicU32>,
     preview_nv12: PreviewFrameSlot,
     audio_child: Mutex<Option<Child>>,
     worker: Option<JoinHandle<()>>,
+    source: CameraSource,
+    /// Cleared when a new session on the same phone takes this one's place.
+    tell_phone: Arc<AtomicBool>,
+    /// Last, so that it outlives the camera.
+    _media: MediaRuntime,
 }
 
 impl LiveVcamSession {
     pub fn start(
         app: &AppHandle,
+        source: CameraSource,
         serial: &str,
         settings: &CameraSettings,
         session_id: String,
@@ -151,10 +273,9 @@ impl LiveVcamSession {
         let writer = SharedFrameWriter::create(out_w, out_h, out_fps)?;
         let telemetry = TelemetryHost::create()?;
 
+        // Declared before the camera: a failed start gives it back after the camera.
+        let media = MediaRuntime::start()?;
         let vcam = unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)
-                .map_err(|e| format!("MFStartup failed: {e:?}"))?;
             let friendly_w = to_wide_null(VCAM_FRIENDLY_NAME);
             let clsid_w = to_wide_null(VCAM_CLSID_STR);
             let cam = MFCreateVirtualCamera(
@@ -171,7 +292,8 @@ impl LiveVcamSession {
             cam
         };
 
-        let audio_child = if !settings.no_audio {
+        // The microphone has no road over the link.
+        let audio_child = if source == CameraSource::Adb && !settings.no_audio {
             spawn_audio_only_sidecar(serial)
         } else {
             None
@@ -192,10 +314,17 @@ impl LiveVcamSession {
         let last_error = Arc::new(Mutex::new(None));
         let live_state = Arc::new(Mutex::new("connecting".to_string()));
         let preview_nv12 = Arc::new(Mutex::new(None));
+        let lowered_fps = Arc::new(AtomicU32::new(0));
+        let fps_w = Arc::clone(&lowered_fps);
         let shared_settings = Arc::new(Mutex::new(settings.clone()));
+
+        let tell_phone = Arc::new(AtomicBool::new(true));
 
         let app_clone = app.clone();
         let serial_owned = serial.to_string();
+        let source_w = source.clone();
+        let tell_w = Arc::clone(&tell_phone);
+        let id_w = session_id.clone();
         let settings_w = Arc::clone(&shared_settings);
         let stop_w = Arc::clone(&stop_flag);
         let restart_w = Arc::clone(&restart_stream);
@@ -205,8 +334,11 @@ impl LiveVcamSession {
         let prev_w = Arc::clone(&preview_nv12);
 
         let worker = std::thread::spawn(move || {
-            run_pipeline_loop(
+            let app_end = app_clone.clone();
+            let stopped = Arc::clone(&stop_w);
+            let final_text = run_pipeline_loop(
                 app_clone,
+                source_w.clone(),
                 serial_owned,
                 settings_w,
                 writer,
@@ -217,13 +349,39 @@ impl LiveVcamSession {
                 transform_w,
                 err_w,
                 state_w,
+                fps_w,
                 prev_w,
             );
+            if let CameraSource::Link { device_id } = source_w {
+                match ends_itself(final_text, stopped.load(Ordering::Acquire)) {
+                    // Its own thread: ending the session joins this one.
+                    Some(text) => {
+                        std::thread::spawn(move || {
+                            app_end
+                                .state::<super::VcamState>()
+                                .finish(&app_end, &id_w, text);
+                        });
+                    }
+                    _ => {
+                        // A session that gave up stays until Stop, and the phone hears of
+                        // that Stop too.
+                        while !stopped.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if tell_w.load(Ordering::Acquire) {
+                            if let Some(server) = link_server(&app_end) {
+                                tauri::async_runtime::block_on(server.end_camera(&device_id));
+                            }
+                        }
+                    }
+                }
+            }
         });
 
         Ok(Self {
             session_id,
             serial: serial.to_string(),
+            started_at: crate::commands::now_ms(),
             vcam: SendVirtualCamera(vcam),
             telemetry,
             stop_flag,
@@ -232,10 +390,26 @@ impl LiveVcamSession {
             transform,
             last_error,
             live_state,
+            lowered_fps,
             preview_nv12,
             audio_child: Mutex::new(audio_child),
             worker: Some(worker),
+            source,
+            tell_phone,
+            _media: media,
         })
+    }
+
+    /// Before a stop that makes room for a new session.
+    pub fn replaced_by(&self, next: &CameraSource) {
+        if let CameraSource::Link { device_id } = &self.source {
+            let next = match next {
+                CameraSource::Link { device_id } => Some(device_id.as_str()),
+                CameraSource::Adb => None,
+            };
+            let tell = tells_phone_on_stop(device_id, next);
+            self.tell_phone.store(tell, Ordering::Release);
+        }
     }
 
     pub fn consumer_count(&self) -> u32 {
@@ -247,6 +421,10 @@ impl LiveVcamSession {
 
     pub fn is_paused(&self) -> bool {
         self.transform.lock().unwrap().paused
+    }
+
+    pub fn lowered_fps(&self) -> Option<u32> {
+        Some(self.lowered_fps.load(Ordering::Acquire)).filter(|&fps| fps > 0)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -308,11 +486,10 @@ impl LiveVcamSession {
     pub fn set_paused(&self, paused: bool) {
         let mut t = self.transform.lock().unwrap();
         t.paused = paused;
-        *self.live_state.lock().unwrap() = if paused {
-            "paused".to_string()
-        } else {
-            "streaming".to_string()
-        };
+        let mut state = self.live_state.lock().unwrap();
+        if matches!(state.as_str(), "streaming" | "paused") {
+            *state = if paused { "paused" } else { "streaming" }.to_string();
+        }
     }
 
     pub fn set_torch(&self, enabled: bool) {
@@ -339,37 +516,28 @@ impl LiveVcamSession {
     }
 
     pub fn snapshot_preview_jpeg_bytes(&self, quality: u8) -> Result<Vec<u8>, String> {
-        let guard = self.preview_nv12.lock().unwrap();
-        let (w, h, ref nv12) = *guard
-            .as_ref()
-            .ok_or_else(|| "No camera frame available yet".to_string())?;
+        let picture = self.preview_nv12.lock().unwrap().clone();
+        let picture = picture.ok_or_else(|| "No camera frame available yet".to_string())?;
+        let (w, h, ref nv12) = *picture;
         let step = if quality >= 90 || w < 960 { 1 } else { 3 };
         encode_nv12_jpeg_bytes(nv12, w, h, step, quality)
             .ok_or_else(|| "Failed to encode JPEG photo".to_string())
     }
 
-    pub fn snapshot_preview_jpeg_base64(&self) -> Option<String> {
-        let guard = self.preview_nv12.lock().unwrap();
-        let (w, h, ref nv12) = *guard.as_ref()?;
-        let step = if w >= 960 { 3 } else { 2 };
-        let jpeg = encode_nv12_jpeg_bytes(nv12, w, h, step, 72)?;
-        Some(base64_encode(&jpeg))
-    }
-
+    /// Once: `Drop` asks again after a caller that stopped it.
     pub fn stop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         self.stop_flag.store(true, Ordering::Release);
         if let Some(mut child) = self.audio_child.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        let _ = worker.join();
         unsafe {
             let _ = self.vcam.0.Stop();
             let _ = self.vcam.0.Shutdown();
-            let _ = MFShutdown();
-            CoUninitialize();
         }
     }
 }
@@ -383,6 +551,7 @@ impl Drop for LiveVcamSession {
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_loop(
     app: AppHandle,
+    source: CameraSource,
     serial: String,
     settings_lock: Arc<Mutex<CameraSettings>>,
     mut writer: SharedFrameWriter,
@@ -393,8 +562,9 @@ fn run_pipeline_loop(
     transform: Arc<Mutex<VcamTransformState>>,
     last_error: Arc<Mutex<Option<String>>>,
     live_state: Arc<Mutex<String>>,
+    lowered_fps: Arc<AtomicU32>,
     preview_nv12: PreviewFrameSlot,
-) {
+) -> Option<&'static str> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -404,40 +574,76 @@ fn run_pipeline_loop(
     let mut placeholder_idx = 0u64;
     let mut had_live_frame = false;
     let mut reconnect_attempts = 0u32;
-    let mut last_preview_at = Instant::now() - Duration::from_secs(1);
-    const BACKOFF_SECS: [u64; 4] = [2, 5, 10, 20];
+    let mut preview_pace = Pace::default();
+    // Since the loss that no stream has made good yet.
+    let mut loss = Loss::default();
+    let mut final_text = None;
+    // The phone still waits for this PC to come back: it has to hear the end.
+    let mut gave_up = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         restart_stream.store(false, Ordering::Release);
         let settings = settings_lock.lock().unwrap().clone();
         let torch = transform.lock().unwrap().torch;
         let mut stream_err: Option<String> = None;
+        let mut link_end = None;
+        let cancelled =
+            || stop_flag.load(Ordering::Acquire) || restart_stream.load(Ordering::Acquire);
 
-        match ScrcpyCameraSession::connect(&app, &serial, &settings, torch) {
-            Ok(mut session) => {
+        let connected = match &source {
+            CameraSource::Adb => ScrcpyCameraSession::connect(&app, &serial, &settings, torch)
+                .map(|s| Some(Feed::Adb(s)))
+                .map_err(Failed::Adb),
+            CameraSource::Link { device_id } => connect_link(
+                &app,
+                device_id,
+                &settings,
+                torch,
+                &cancelled,
+                !had_live_frame,
+                // Asking again for a stream that was lost, not at a start.
+                loss.marks_retry(had_live_frame),
+                &live_state,
+            )
+            .map(|s| s.map(|s| Feed::Link(Box::new(s))))
+            .map_err(Failed::Link),
+        };
+
+        match connected {
+            // Cancelled while waiting for the phone.
+            Ok(None) => continue,
+            Ok(Some(mut feed)) => {
                 reconnect_attempts = 0;
+                let lowered = match &feed {
+                    Feed::Link(session) => session.lowered_fps,
+                    Feed::Adb(_) => None,
+                };
+                lowered_fps.store(lowered.unwrap_or(0), Ordering::Release);
+                loss.made_good();
                 *last_error.lock().unwrap() = None;
+                if matches!(feed, Feed::Link(_)) {
+                    *live_state.lock().unwrap() = "connecting".to_string();
+                }
 
-                let mut decoder =
-                    match MfH264Decoder::new(session.header.width, session.header.height) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            *last_error.lock().unwrap() = Some(e.clone());
-                            *live_state.lock().unwrap() = "error".to_string();
-                            let _ = app.emit("vcam-error", e);
-                            break;
-                        }
-                    };
+                let (width, height) = feed.size(&settings);
+                let mut decoder = match MfH264Decoder::new(width, height) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        *last_error.lock().unwrap() = Some(e.clone());
+                        *live_state.lock().unwrap() = "error".to_string();
+                        let _ = app.emit("vcam-error", e);
+                        break;
+                    }
+                };
 
-                while !stop_flag.load(Ordering::Acquire) && !restart_stream.load(Ordering::Acquire)
-                {
-                    match session.read_packet() {
-                        Ok(Some(pkt)) => {
-                            let frames = match decoder.push_packet(
-                                pkt.is_config,
-                                &pkt.payload,
-                                pkt.pts_us,
-                            ) {
+                while !cancelled() {
+                    match feed.next(&cancelled) {
+                        Next::Packet {
+                            is_config,
+                            pts_us,
+                            payload,
+                        } => {
+                            let frames = match decoder.push_packet(is_config, &payload, pts_us) {
                                 Ok(frames) => frames,
                                 Err(e) => {
                                     stream_err = Some(e);
@@ -468,10 +674,10 @@ fn run_pipeline_loop(
                                         pan_y: t.pan_y,
                                     },
                                 );
-                                if last_preview_at.elapsed() >= Duration::from_millis(80) {
-                                    last_preview_at = Instant::now();
-                                    let mut p = preview_nv12.lock().unwrap();
-                                    *p = Some((out_w, out_h, out_buf.clone()));
+                                if preview_pace.take(Instant::now()) {
+                                    let picture = Arc::new((out_w, out_h, out_buf.clone()));
+                                    *preview_nv12.lock().unwrap() = Some(picture.clone());
+                                    app.state::<Preview>().offer(picture);
                                 }
                                 seq = seq.wrapping_add(1);
                                 let _ = writer.write_frame(
@@ -482,26 +688,16 @@ fn run_pipeline_loop(
                                 );
                             }
                         }
-                        Ok(None) => {
-                            let log = session.server_log();
-                            if !log.is_empty() {
-                                stream_err = Some(format!("Phone camera stream ended: {log}"));
-                            }
+                        Next::Over(error, end) => {
+                            stream_err = error;
+                            link_end = end;
                             break;
                         }
-                        Err(e) => {
-                            let log = session.server_log();
-                            stream_err = Some(if log.is_empty() {
-                                e
-                            } else {
-                                format!("{e} ({log})")
-                            });
-                            break;
-                        }
+                        Next::Cancelled => break,
                     }
                 }
             }
-            Err(e) => {
+            Err(Failed::Adb(e)) => {
                 // Never retry-spam Android on startup/config errors: surface error and stop cleanly.
                 if !had_live_frame || connect_error_is_fatal(&e) {
                     *last_error.lock().unwrap() = Some(e.clone());
@@ -510,13 +706,31 @@ fn run_pipeline_loop(
                     break;
                 }
             }
+            Err(Failed::Link(end)) => link_end = Some(end),
+        }
+
+        if let Some(end) = link_end {
+            if !cancelled() {
+                if let Some(text) = link_end_is_final(end, had_live_frame) {
+                    *last_error.lock().unwrap() = Some(text.to_string());
+                    *live_state.lock().unwrap() = "error".to_string();
+                    final_text = Some(text);
+                    break;
+                }
+            }
+        }
+
+        // Noted before a restart can skip the rest: the next request follows a loss then too.
+        if link_end.is_some() {
+            loss.lost();
         }
 
         if stop_flag.load(Ordering::Acquire) || restart_stream.load(Ordering::Acquire) {
             continue;
         }
 
-        if !had_live_frame {
+        // A link stream that got here was judged above and is retried.
+        if !had_live_frame && link_end.is_none() {
             let msg = stream_err.unwrap_or_else(|| {
                 "Camera stream ended before producing any video frames".to_string()
             });
@@ -526,16 +740,24 @@ fn run_pipeline_loop(
             break;
         }
 
-        let idx = reconnect_attempts as usize;
-        if idx >= BACKOFF_SECS.len() {
-            *last_error.lock().unwrap() =
-                Some("Phone camera disconnected and did not reconnect".to_string());
+        let busy = link_end == Some(LinkEnd::Refused(VideoRefusal::Busy));
+        let since_loss = loss.seconds();
+        let Some(secs) = retry_wait(reconnect_attempts as usize, since_loss, busy) else {
+            let out = out_of_retries(busy);
+            final_text = out.final_text;
+            gave_up = final_text.is_some();
+            *last_error.lock().unwrap() = Some(out.why.to_string());
             *live_state.lock().unwrap() = "error".to_string();
             break;
-        }
+        };
 
         reconnect_attempts += 1;
-        *live_state.lock().unwrap() = "reconnecting".to_string();
+        let state = if busy {
+            "phone_camera_busy"
+        } else {
+            "reconnecting"
+        };
+        *live_state.lock().unwrap() = state.to_string();
         emit_placeholder_for_secs(
             &mut writer,
             &mut out_buf,
@@ -544,13 +766,56 @@ fn run_pipeline_loop(
             &mut seq,
             &mut placeholder_idx,
             &stop_flag,
-            BACKOFF_SECS[idx],
+            secs,
         );
     }
 
+    app.state::<Preview>().forget();
     unsafe {
         CoUninitialize();
     }
+    if let (true, CameraSource::Link { device_id }) = (gave_up, &source) {
+        if let Some(server) = link_server(&app) {
+            tauri::async_runtime::block_on(server.end_camera(device_id));
+        }
+    }
+    final_text
+}
+
+fn link_server(app: &AppHandle) -> Option<Arc<crate::phone_link::server::LinkServer>> {
+    crate::phone_link::state(app).ok()?.server()
+}
+
+/// Asks the phone, looked up anew each time: pairing restarts the link's server.
+#[allow(clippy::too_many_arguments)] // The loop's flags for one ask; it has this one caller.
+fn connect_link(
+    app: &AppHandle,
+    device_id: &str,
+    settings: &CameraSettings,
+    torch: bool,
+    cancelled: &dyn Fn() -> bool,
+    first: bool,
+    retry: bool,
+    live_state: &Mutex<String>,
+) -> Result<Option<LinkCameraSession>, LinkEnd> {
+    let server = link_server(app).ok_or(LinkEnd::Refused(VideoRefusal::Offline))?;
+    let asked = Instant::now();
+    // A phone that still runs its service answers at once; a longer wait is a wait for
+    // the tap. At the first ask there is nothing else to show.
+    let waiting = || {
+        if first || asked.elapsed() >= Duration::from_secs(1) {
+            *live_state.lock().unwrap() = "waiting_for_phone".to_string();
+        }
+        cancelled()
+    };
+    LinkCameraSession::connect(
+        tauri::async_runtime::handle().inner(),
+        server,
+        device_id,
+        want_from_settings(settings, torch),
+        retry,
+        &waiting,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,72 +842,14 @@ fn emit_placeholder_for_secs(
     }
 }
 
-fn encode_nv12_jpeg_bytes(
-    nv12: &[u8],
-    width: u32,
-    height: u32,
-    step: usize,
-    quality: u8,
-) -> Option<Vec<u8>> {
-    if nv12.len() < nv12_frame_size(width, height) || width < 4 || height < 4 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::MediaRuntime;
+
+    #[test]
+    fn media_foundation_is_held_on_one_thread_and_given_back_on_another() {
+        let held = MediaRuntime::start().unwrap();
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        drop(MediaRuntime::start().unwrap());
     }
-    let w = width as usize;
-    let h = height as usize;
-    let step = step.max(1);
-    let pw = (w / step).max(2);
-    let ph = (h / step).max(2);
-    let y_len = w * h;
-    let mut rgb = Vec::with_capacity(pw * ph * 3);
-
-    for py in 0..ph {
-        let sy = (py * step).min(h - 1);
-        let y_row = sy * w;
-        let uv_row = y_len + (sy / 2) * w;
-        for px in 0..pw {
-            let sx = (px * step).min(w - 1);
-            let y = nv12[y_row + sx] as i32 - 16;
-            let uv_idx = uv_row + (sx & !1);
-            let u = nv12[uv_idx] as i32 - 128;
-            let v = nv12[uv_idx + 1] as i32 - 128;
-
-            let c = 298 * y;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-    }
-
-    let mut jpeg = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, quality);
-    enc.encode(&rgb, pw as u32, ph as u32, ColorType::Rgb8.into())
-        .ok()?;
-    Some(jpeg)
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }

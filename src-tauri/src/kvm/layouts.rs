@@ -1,20 +1,40 @@
 //! SPEC-37/38: the screen layout the user chose, per Linked PC and monitor arrangement.
 
-use super::input_logic::{is_valid_placement, preset_remote_origin, Edge};
+use super::desk::{convert, fits, layout, Placed, Unit};
+use super::input_logic::{preset_remote_origin, Edge};
 use super::monitors::MonitorDisplay;
 use super::prefs::{KvmPrefs, SavedLayout};
 use super::protocol::Point;
 
 const MAX_PER_PC: usize = 8;
 
-/// Geometry only: Windows may renumber display device names after a restart.
-pub fn signature(monitors: &[MonitorDisplay]) -> String {
+/// Geometry only: Windows may renumber display device names after a restart. A desk
+/// layout depends on the sizes too.
+pub fn signature(monitors: &[MonitorDisplay], unit: Unit) -> String {
     let mut parts: Vec<String> = monitors
         .iter()
-        .map(|m| format!("{},{},{}x{}", m.x, m.y, m.width, m.height))
+        .map(|m| {
+            let size = match (unit, m.mm) {
+                (Unit::Desk, Some([w, h])) => format!("@{w}x{h}"),
+                _ => String::new(),
+            };
+            format!("{},{},{}x{}{size}", m.x, m.y, m.width, m.height)
+        })
         .collect();
     parts.sort();
     parts.join("|")
+}
+
+/// Most recently used first; the units do not push each other out.
+fn store(list: &mut Vec<SavedLayout>, entry: SavedLayout) {
+    list.retain(|e| e.main != entry.main || e.peer != entry.peer);
+    list.insert(0, entry);
+    let mut kept = [0; 2];
+    list.retain(|e| {
+        let n = &mut kept[e.unit as usize];
+        *n += 1;
+        *n <= MAX_PER_PC
+    });
 }
 
 /// Stores the layout the user chose, if it is a valid one. Automatic changes never call this.
@@ -23,37 +43,47 @@ pub fn remember(
     peer_id: &str,
     main: &[MonitorDisplay],
     peer: &[MonitorDisplay],
-    origin: Point,
+    from: Placed,
     side: Edge,
 ) -> bool {
-    // Without monitors on either side there is no seam, so nothing is stored.
-    if !is_valid_placement(main, peer, origin) {
+    // Without monitors on either side there is no seam, so nothing is stored. Judged in the
+    // origin's own unit: converting would snap an invalid one into place.
+    if !fits(main, peer, from) {
         return false;
     }
+    let placed = convert(main, peer, from, side);
     let entry = SavedLayout {
-        main: signature(main),
-        peer: signature(peer),
-        x: origin.x,
-        y: origin.y,
+        main: signature(main, placed.unit),
+        peer: signature(peer, placed.unit),
+        x: placed.origin.x,
+        y: placed.origin.y,
         side,
+        unit: placed.unit,
     };
-    // Per PC, most recently used first.
-    let list = prefs.layouts.entry(peer_id.to_string()).or_default();
-    list.retain(|e| e.main != entry.main || e.peer != entry.peer);
-    list.insert(0, entry);
-    list.truncate(MAX_PER_PC);
+    store(prefs.layouts.entry(peer_id.to_string()).or_default(), entry);
     true
+}
+
+impl Chosen {
+    pub fn placed(&self) -> Placed {
+        Placed {
+            origin: self.origin,
+            unit: self.unit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chosen {
     pub origin: Point,
+    pub unit: Unit,
     pub side: Edge,
     /// The user's own layout, not the preset.
     pub saved: bool,
 }
 
-/// The saved layout for exactly these monitors if it is still valid, else the preset.
+/// The saved layout for exactly these monitors if it is still valid, else the preset. While
+/// the sizes are known and only a pixel entry fits, that one is converted and stored.
 pub fn choose(
     prefs: &mut KvmPrefs,
     peer_id: &str,
@@ -61,28 +91,53 @@ pub fn choose(
     peer: &[MonitorDisplay],
     preset_side: Edge,
 ) -> Chosen {
+    let desk = layout(main, peer);
+    let saved = |placed: Placed, side| Chosen {
+        origin: placed.origin,
+        unit: placed.unit,
+        side,
+        saved: true,
+    };
     if let Some(list) = prefs.layouts.get_mut(peer_id) {
-        let (main_sig, peer_sig) = (signature(main), signature(peer));
-        let hit = list
-            .iter()
-            .position(|e| e.main == main_sig && e.peer == peer_sig);
-        if let Some(i) = hit {
+        // The entry of `unit` for these monitors, if it still fits them. A key with sizes
+        // is a desk key even if an older build wrote the entry back without its unit.
+        let find = |list: &[SavedLayout], unit: Unit| {
+            let (main_sig, peer_sig) = (signature(main, unit), signature(peer, unit));
+            let i = list.iter().position(|e| {
+                e.main == main_sig && e.peer == peer_sig && (unit == Unit::Desk || e.unit == unit)
+            })?;
             let origin = Point {
                 x: list[i].x,
                 y: list[i].y,
             };
-            if is_valid_placement(main, peer, origin) {
-                list[..=i].rotate_right(1);
-                return Chosen {
-                    origin,
-                    side: list[0].side,
-                    saved: true,
+            let placed = Placed { origin, unit };
+            fits(main, peer, placed).then_some((i, placed))
+        };
+        if let Some((i, placed)) = find(list, desk.unit) {
+            list[..=i].rotate_right(1);
+            list[0].unit = placed.unit;
+            return saved(placed, list[0].side);
+        }
+        if desk.unit == Unit::Desk {
+            if let Some((i, pixels)) = find(list, Unit::Px) {
+                let side = list[i].side;
+                let placed = convert(main, peer, pixels, side);
+                let entry = SavedLayout {
+                    main: signature(main, placed.unit),
+                    peer: signature(peer, placed.unit),
+                    x: placed.origin.x,
+                    y: placed.origin.y,
+                    side,
+                    unit: placed.unit,
                 };
+                store(list, entry);
+                return saved(placed, side);
             }
         }
     }
     Chosen {
-        origin: preset_remote_origin(main, peer, preset_side),
+        origin: preset_remote_origin(&desk.main, &desk.linked, preset_side),
+        unit: desk.unit,
         side: preset_side,
         saved: false,
     }
@@ -102,6 +157,7 @@ mod tests {
             width,
             height,
             is_primary: x == 0 && y == 0,
+            mm: None,
         }
     }
 
@@ -120,14 +176,22 @@ mod tests {
             PC,
             &mon("A", 1920),
             &mon("A", 1920),
-            CHOSEN,
+            px(CHOSEN),
             Edge::Bottom
         ));
+    }
+
+    fn px(origin: Point) -> Placed {
+        Placed {
+            origin,
+            unit: Unit::Px,
+        }
     }
 
     fn chosen(origin: Point, side: Edge, saved: bool) -> Chosen {
         Chosen {
             origin,
+            unit: Unit::Px,
             side,
             saved,
         }
@@ -143,7 +207,10 @@ mod tests {
             rect("B", 1920, -500, 1080, 1920),
             rect("A", 0, 0, 1920, 1080),
         ];
-        assert_eq!(signature(&two), "0,0,1920x1080|1920,-500,1080x1920");
+        assert_eq!(
+            signature(&two, Unit::Px),
+            "0,0,1920x1080|1920,-500,1080x1920"
+        );
     }
 
     #[test]
@@ -220,10 +287,31 @@ mod tests {
         let mut prefs = KvmPrefs::default();
         let one = mon("A", 1920);
         for origin in [Point { x: 100, y: 0 }, Point { x: 9000, y: 9000 }] {
-            assert!(!remember(&mut prefs, PC, &one, &one, origin, Edge::Right));
+            assert!(!remember(
+                &mut prefs,
+                PC,
+                &one,
+                &one,
+                px(origin),
+                Edge::Right
+            ));
         }
-        assert!(!remember(&mut prefs, PC, &[], &one, PRESET, Edge::Right));
-        assert!(!remember(&mut prefs, PC, &one, &[], PRESET, Edge::Right));
+        assert!(!remember(
+            &mut prefs,
+            PC,
+            &[],
+            &one,
+            px(PRESET),
+            Edge::Right
+        ));
+        assert!(!remember(
+            &mut prefs,
+            PC,
+            &one,
+            &[],
+            px(PRESET),
+            Edge::Right
+        ));
         assert!(prefs.layouts.is_empty());
     }
 
@@ -237,7 +325,14 @@ mod tests {
                 x: 1920 + i * 100,
                 y: 0,
             };
-            assert!(remember(prefs, PC, &main(i), &peer, origin, Edge::Right));
+            assert!(remember(
+                prefs,
+                PC,
+                &main(i),
+                &peer,
+                px(origin),
+                Edge::Right
+            ));
         };
         for i in 0..8 {
             store(&mut prefs, i);
@@ -255,7 +350,14 @@ mod tests {
         let mut prefs = KvmPrefs::default();
         dragged(&mut prefs);
         let one = mon("A", 1920);
-        assert!(remember(&mut prefs, PC, &one, &one, PRESET, Edge::Right));
+        assert!(remember(
+            &mut prefs,
+            PC,
+            &one,
+            &one,
+            px(PRESET),
+            Edge::Right
+        ));
         assert_eq!(prefs.layouts[PC].len(), 1);
         assert_eq!(
             link(&mut prefs, PC, &one),
@@ -277,7 +379,7 @@ mod tests {
             "tall",
             &main,
             &linked,
-            origin,
+            px(origin),
             Edge::Left
         ));
         assert_eq!(
@@ -333,5 +435,185 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod desk_layout_tests {
+    use super::*;
+
+    const PC: &str = "peer";
+
+    fn screen(height: i32, mm: Option<[i32; 2]>) -> Vec<MonitorDisplay> {
+        vec![MonitorDisplay {
+            id: "A".into(),
+            device_name: "A".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height,
+            is_primary: true,
+            mm,
+        }]
+    }
+
+    fn monitor() -> Vec<MonitorDisplay> {
+        screen(1080, Some([530, 290]))
+    }
+
+    fn laptop() -> Vec<MonitorDisplay> {
+        screen(1200, Some([302, 188]))
+    }
+
+    fn entry(main: &str, peer: &str, x: i32, y: i32, unit: Unit) -> SavedLayout {
+        SavedLayout {
+            main: main.into(),
+            peer: peer.into(),
+            x,
+            y,
+            side: Edge::Left,
+            unit,
+        }
+    }
+
+    /// As 1.4.0 stored it, and the same place on the desk.
+    fn pixels() -> SavedLayout {
+        entry("0,0,1920x1080", "0,0,1920x1200", -1920, 540, Unit::Px)
+    }
+
+    fn desk() -> SavedLayout {
+        entry(
+            "0,0,1920x1080@530x290",
+            "0,0,1920x1200@302x188",
+            -3020,
+            1752,
+            Unit::Desk,
+        )
+    }
+
+    fn prefs(list: &[SavedLayout]) -> KvmPrefs {
+        let mut prefs = KvmPrefs::default();
+        prefs.layouts.insert(PC.into(), list.to_vec());
+        prefs
+    }
+
+    fn chosen(x: i32, y: i32, unit: Unit, side: Edge, saved: bool) -> Chosen {
+        Chosen {
+            origin: Point { x, y },
+            unit,
+            side,
+            saved,
+        }
+    }
+
+    fn pick(prefs: &mut KvmPrefs, main: &[MonitorDisplay], peer: &[MonitorDisplay]) -> Chosen {
+        choose(prefs, PC, main, peer, Edge::Right)
+    }
+
+    #[test]
+    fn a_pixel_entry_is_converted_once_and_stays() {
+        let mut p = prefs(&[pixels()]);
+        let want = chosen(-3020, 1752, Unit::Desk, Edge::Left, true);
+        assert_eq!(pick(&mut p, &monitor(), &laptop()), want);
+        assert_eq!(p.layouts[PC], [desk(), pixels()]);
+        assert_eq!(pick(&mut p, &monitor(), &laptop()), want);
+        assert_eq!(p.layouts[PC], [desk(), pixels()]);
+    }
+
+    #[test]
+    fn the_desk_entry_wins_over_the_pixel_entry_while_sizes_are_known() {
+        let mut moved = desk();
+        moved.y = 1000;
+        let mut p = prefs(&[pixels(), moved]);
+        assert_eq!(
+            pick(&mut p, &monitor(), &laptop()),
+            chosen(-3020, 1000, Unit::Desk, Edge::Left, true)
+        );
+    }
+
+    #[test]
+    fn a_size_that_goes_away_brings_the_pixel_entry_back() {
+        let unsized_laptop = screen(1200, None);
+        let mut p = prefs(&[desk(), pixels()]);
+        assert_eq!(
+            pick(&mut p, &monitor(), &unsized_laptop),
+            chosen(-1920, 540, Unit::Px, Edge::Left, true)
+        );
+        let mut only_desk = prefs(&[desk()]);
+        assert_eq!(
+            pick(&mut only_desk, &monitor(), &unsized_laptop),
+            chosen(1920, 0, Unit::Px, Edge::Right, false)
+        );
+    }
+
+    #[test]
+    fn without_an_entry_the_preset_lies_on_the_desk() {
+        let mut p = KvmPrefs::default();
+        assert_eq!(
+            pick(&mut p, &monitor(), &laptop()),
+            chosen(5300, 0, Unit::Desk, Edge::Right, false)
+        );
+        assert!(p.layouts.is_empty());
+    }
+
+    #[test]
+    fn the_key_says_the_unit_even_after_an_older_build_dropped_the_field() {
+        let mut stripped = desk();
+        stripped.unit = Unit::Px;
+        assert_eq!(
+            pick(&mut prefs(&[stripped]), &monitor(), &laptop()),
+            chosen(-3020, 1752, Unit::Desk, Edge::Left, true)
+        );
+        // A desk value under a pixel key is damaged.
+        let mut wrong = pixels();
+        wrong.unit = Unit::Desk;
+        assert!(
+            !pick(
+                &mut prefs(&[wrong]),
+                &screen(1080, None),
+                &screen(1200, None)
+            )
+            .saved
+        );
+    }
+
+    #[test]
+    fn a_pixel_origin_is_stored_as_a_desk_entry_while_sizes_are_known() {
+        let mut p = KvmPrefs::default();
+        let px = Placed {
+            origin: Point { x: -1920, y: 540 },
+            unit: Unit::Px,
+        };
+        assert!(remember(&mut p, PC, &monitor(), &laptop(), px, Edge::Left));
+        assert_eq!(p.layouts[PC], [desk()]);
+        // What does not fit in its own unit is not stored, though it could be snapped.
+        let gap = Placed {
+            origin: Point { x: -1930, y: 540 },
+            unit: Unit::Px,
+        };
+        assert!(!remember(
+            &mut p,
+            PC,
+            &monitor(),
+            &laptop(),
+            gap,
+            Edge::Left
+        ));
+    }
+
+    #[test]
+    fn desk_entries_do_not_push_the_pixel_entries_out() {
+        let mut p = prefs(&[pixels()]);
+        for height in 0..10 {
+            let main = screen(1080 + height * 40, Some([530, 290 + height * 10]));
+            let origin = Point { x: 5300, y: 0 };
+            let placed = Placed {
+                origin,
+                unit: Unit::Desk,
+            };
+            assert!(remember(&mut p, PC, &main, &laptop(), placed, Edge::Right));
+        }
+        assert_eq!(p.layouts[PC].len(), 9);
+        assert!(p.layouts[PC].contains(&pixels()));
     }
 }

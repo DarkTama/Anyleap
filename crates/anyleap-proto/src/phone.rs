@@ -8,11 +8,13 @@ use crate::settings::ForwardingAppWire;
 use crate::transfer::MediaMode;
 use serde::{Deserialize, Serialize};
 
-pub const PHONE_PROTO_VERSION: u32 = 9;
+pub const PHONE_PROTO_VERSION: u32 = 15;
 /// The first version that is told what the phone sends (`DataRules`).
 pub const DATA_RULES_PROTO: u32 = 8;
 /// The first version that takes a PC's older Money rows (`AddMoney`).
 pub const ADD_MONEY_PROTO: u32 = 9;
+/// The first version that takes rows added by hand (`MoneyOp::Put` and `Remove`).
+pub const MANUAL_MONEY_PROTO: u32 = 10;
 pub const PHONE_PROTO_MIN: u32 = 1;
 pub const PHONE_LINK_PORT: u16 = 4181;
 pub const QR_TOKEN_TTL_SECS: u64 = 120;
@@ -136,6 +138,9 @@ pub enum PhoneMsg {
         items: Vec<MoneyItem>,
         up_to: u64,
         more: bool,
+        /// v10: ids of deleted rows added by hand (`MoneyBatch::removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
     },
     /// Phone -> PC (v6): the phone's Money settings, after `Welcome` and after each change.
     MoneyConfig(MoneyConfigWire),
@@ -166,6 +171,25 @@ pub enum PhoneMsg {
     /// Phone -> PC (v8): what this PC is sent. After `Welcome` and after each change, before
     /// the data it allows.
     DataRules(DataRulesWire),
+    /// Phone -> PC (v14): whether this PC may control the phone, and whether the phone helper
+    /// runs (SPEC-45 §4.5). Only from a Companion that has the helper. It is for what the PC
+    /// shows; the phone decides again for every session and every input.
+    Control {
+        allowed: bool,
+        helper: bool,
+        /// This phone can do Flex through its helper (SPEC-45 §4.6). Absent: it cannot, and it
+        /// is sent nothing of that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flex: bool,
+        /// This phone can send its sound through the helper (SPEC-50). Absent: it cannot, and
+        /// it is sent nothing of that.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sound: bool,
+        /// This phone can send its microphone over the Companion (SPEC-51). Absent: it cannot,
+        /// and it is sent nothing of that. Never sent to a PC below protocol 15.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mic: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,6 +262,32 @@ pub enum ScreenWire {
     Locked,
 }
 
+/// Whether the phone can show apps on a second display, which Flex needs (SPEC-47 §4).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum FlexWire {
+    /// Seen working on this phone since its last system update.
+    Works,
+    /// The system says it can; not tried yet.
+    Supported,
+    Unsupported,
+}
+
+/// A value this version does not know reads as nothing instead of failing the whole Overview.
+fn known_flex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<FlexWire>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Known(FlexWire),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Lenient::deserialize(d)? {
+        Lenient::Known(flex) => Some(flex),
+        Lenient::Other(_) => None,
+    })
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct PhoneOverviewWire {
@@ -252,6 +302,12 @@ pub struct PhoneOverviewWire {
     pub cellular: Option<CellWire>,
     pub screen: Option<ScreenWire>,
     pub uptime_secs: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_flex"
+    )]
+    pub flex: Option<FlexWire>,
 }
 
 const URI_PREFIX: &str = "anyleap-phone://pair?";
@@ -351,6 +407,51 @@ mod tests {
             token: "0f".repeat(32),
             pc_name: "Desk PC & Co".into(),
         }
+    }
+
+    #[test]
+    fn flex_support_in_the_overview_is_optional_both_ways() {
+        let without: PhoneOverviewWire =
+            serde_json::from_str(r#"{"model":"X1","uptime_secs":5}"#).unwrap();
+        assert_eq!(without.flex, None);
+        assert!(!serde_json::to_string(&without).unwrap().contains("flex"));
+
+        let ov = PhoneOverviewWire {
+            flex: Some(FlexWire::Unsupported),
+            model: Some("X1".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&ov).unwrap();
+        assert!(json.contains(r#""flex":"unsupported""#));
+        assert_eq!(
+            serde_json::from_str::<PhoneOverviewWire>(&json).unwrap(),
+            ov
+        );
+
+        // An older peer's struct has no such field.
+        #[derive(Deserialize)]
+        struct OldOverview {
+            model: Option<String>,
+        }
+        let old: OldOverview = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.model.as_deref(), Some("X1"));
+    }
+
+    #[test]
+    fn a_flex_value_of_a_newer_companion_reads_as_nothing() {
+        for value in [r#""wireless""#, "7", r#"{"state":"works"}"#, "null"] {
+            let json = format!(r#"{{"model":"X1","flex":{value},"uptime_secs":5}}"#);
+            let ov: PhoneOverviewWire = serde_json::from_str(&json).unwrap();
+            assert_eq!(ov.flex, None, "{value}");
+            assert_eq!(ov.model.as_deref(), Some("X1"));
+            assert_eq!(ov.uptime_secs, Some(5));
+        }
+        // The phone sends it inside the tagged message, which is read by another path.
+        let json = r#"{"kind":"overview","ov":{"model":"X1","flex":"wireless","uptime_secs":5}}"#;
+        let PhoneMsg::Overview { ov } = serde_json::from_str(json).unwrap() else {
+            panic!("not an Overview");
+        };
+        assert_eq!((ov.flex, ov.uptime_secs), (None, Some(5)));
     }
 
     #[test]
@@ -622,6 +723,18 @@ mod tests {
                     items: vec![],
                     up_to: 9,
                     more: true,
+                    removed: vec![],
+                },
+            ),
+            (
+                "money_batch",
+                PhoneMsg::MoneyBatch {
+                    epoch: "e1".into(),
+                    from: 4,
+                    items: vec![],
+                    up_to: 9,
+                    more: false,
+                    removed: vec!["manual-1".into()],
                 },
             ),
             (
@@ -656,6 +769,32 @@ mod tests {
                 },
             ),
             (
+                "correct_money",
+                PhoneMsg::CorrectMoney {
+                    id: 11,
+                    op: MoneyOp::Put {
+                        tx: crate::money::manual::ManualTx {
+                            id: "manual-1".into(),
+                            direction: crate::money::types::TxDirection::Out,
+                            amount_minor: 5,
+                            currency: "IDR".into(),
+                            category: "Snacks".into(),
+                            note: Some(String::new()),
+                            timestamp_ms: 1,
+                        },
+                    },
+                },
+            ),
+            (
+                "correct_money",
+                PhoneMsg::CorrectMoney {
+                    id: 12,
+                    op: MoneyOp::Remove {
+                        tx: "manual-1".into(),
+                    },
+                },
+            ),
+            (
                 "add_money",
                 PhoneMsg::AddMoney {
                     id: 10,
@@ -663,6 +802,96 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn manual_money_is_protocol_10() {
+        assert_eq!(
+            (
+                PHONE_PROTO_VERSION,
+                crate::video::MIRROR_PROTO,
+                crate::audio::PC_SOUND_PROTO,
+                crate::audio::PHONE_MIC_PROTO,
+                MANUAL_MONEY_PROTO
+            ),
+            (15, 14, 13, 15, 10)
+        );
+    }
+
+    /// `flex`, `sound` and `mic` are optional both ways (SPEC-45 §4.6, SPEC-50, SPEC-51).
+    #[test]
+    fn control_reads_with_and_without_the_word_of_flex() {
+        let old = r#"{"kind":"control","allowed":true,"helper":true}"#;
+        let read: PhoneMsg = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            read,
+            PhoneMsg::Control {
+                allowed: true,
+                helper: true,
+                flex: false,
+                sound: false,
+                mic: false
+            }
+        );
+        // And so it is written when there is none: an older PC sees what it knows.
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Before {
+            Control { allowed: bool, helper: bool },
+        }
+        let new = serde_json::to_string(&PhoneMsg::Control {
+            allowed: true,
+            helper: false,
+            flex: true,
+            sound: true,
+            mic: true,
+        })
+        .unwrap();
+        let Before::Control { allowed, helper } = serde_json::from_str(&new).unwrap();
+        assert!(allowed && !helper);
+        // Sound and mic are optional both ways too (SPEC-50, SPEC-51).
+        let with_mic =
+            r#"{"kind":"control","allowed":false,"helper":true,"sound":true,"mic":true}"#;
+        assert_eq!(
+            serde_json::from_str::<PhoneMsg>(with_mic).unwrap(),
+            PhoneMsg::Control {
+                allowed: false,
+                helper: true,
+                flex: false,
+                sound: true,
+                mic: true
+            }
+        );
+        // A protocol 14 PC reads a control with mic and knows none of it.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum At14 {
+            Control {
+                allowed: bool,
+                helper: bool,
+                #[serde(default)]
+                flex: bool,
+                #[serde(default)]
+                sound: bool,
+            },
+        }
+        let At14::Control {
+            allowed,
+            helper,
+            flex,
+            sound,
+        } = serde_json::from_str(with_mic).unwrap();
+        assert!(!allowed && helper && !flex && sound);
+        let plain = serde_json::to_string(&PhoneMsg::Control {
+            allowed: false,
+            helper: true,
+            flex: false,
+            sound: false,
+            mic: false,
+        })
+        .unwrap();
+        assert_eq!(plain, r#"{"kind":"control","allowed":false,"helper":true}"#);
     }
 
     #[tokio::test]
@@ -677,6 +906,93 @@ mod tests {
                 .unwrap();
             assert_eq!(got, Some(msg));
         }
+    }
+
+    /// What 1.4.0 (protocol 9) makes of what is new in 10.
+    #[tokio::test]
+    async fn a_v9_peer_reads_a_batch_with_deleted_ids_and_skips_the_new_ops() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum V9Op {
+            Classify {},
+            Resolve {},
+            Nickname {},
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum V9Msg {
+            MoneyBatch {
+                epoch: String,
+                #[serde(default)]
+                from: u64,
+                items: Vec<MoneyItem>,
+                up_to: u64,
+                more: bool,
+            },
+            CorrectMoney {
+                id: u32,
+                op: V9Op,
+            },
+            Unpair {},
+        }
+        let mut buf = Vec::new();
+        for (_, msg) in money_kinds() {
+            let new = matches!(
+                &msg,
+                PhoneMsg::MoneyBatch { removed, .. } if !removed.is_empty()
+            ) || matches!(
+                &msg,
+                PhoneMsg::CorrectMoney {
+                    op: MoneyOp::Put { .. } | MoneyOp::Remove { .. },
+                    ..
+                }
+            );
+            if new {
+                write_frame(&mut buf, &msg).await.unwrap();
+            }
+        }
+        write_frame(&mut buf, &PhoneMsg::Unpair {}).await.unwrap();
+        let mut r = buf.as_slice();
+        let mut got = Vec::new();
+        while let Some(msg) = read_frame_skip_unknown::<_, V9Msg>(&mut r).await.unwrap() {
+            got.push(msg);
+        }
+        let batch = V9Msg::MoneyBatch {
+            epoch: "e1".into(),
+            from: 4,
+            items: vec![],
+            up_to: 9,
+            more: false,
+        };
+        assert_eq!(got, [batch, V9Msg::Unpair {}]);
+    }
+
+    #[test]
+    fn nothing_deleted_and_no_note_leave_no_trace_on_the_wire() {
+        let empty = PhoneMsg::MoneyBatch {
+            epoch: "e1".into(),
+            from: 0,
+            items: vec![],
+            up_to: 0,
+            more: false,
+            removed: vec![],
+        };
+        assert!(!serde_json::to_string(&empty).unwrap().contains("removed"));
+        let put = money_kinds()
+            .into_iter()
+            .find_map(|(_, msg)| match msg {
+                PhoneMsg::CorrectMoney {
+                    op: MoneyOp::Put { tx },
+                    ..
+                } => Some(tx),
+                _ => None,
+            })
+            .unwrap();
+        let unsent = crate::money::manual::ManualTx { note: None, ..put };
+        let json = serde_json::to_string(&unsent).unwrap();
+        assert!(!json.contains("note"), "{json}");
+        let back: crate::money::manual::ManualTx = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, unsent);
     }
 
     #[tokio::test]

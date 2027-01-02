@@ -1,21 +1,33 @@
+mod activity;
 mod autostart;
+mod battery_alert;
 mod commands;
 mod device_identity;
 mod embed;
+mod flex_adb;
+mod flex_control;
+mod flex_home;
+mod flex_load;
 mod flex_orientation;
 mod flex_watch;
 pub mod kvm;
 mod mirror_keep_alive;
+mod overlay;
 mod phone_files;
+mod phone_reconnect;
 mod proc_util;
 mod safe_file;
 pub mod secure_watch;
+mod session_windows;
 #[cfg(test)]
 mod test_dir;
 // --- SPEC-27a ---
 pub mod phone_hub;
 // --- end SPEC-27a ---
 pub mod phone_link;
+// --- SPEC-49 ---
+pub mod sar;
+// --- end SPEC-49 ---
 pub mod scroll_feel;
 mod state;
 pub mod transfer_paths;
@@ -107,18 +119,36 @@ pub fn run() {
         .manage(kvm::prefs::PrefsState::default())
         .manage(kvm::link_engine::Engine::default())
         .manage(vcam::VcamState::default())
+        .manage(vcam::preview::Preview::default())
         // --- SPEC-27a ---
         .manage(phone_hub::PhoneHubState::default())
         // --- end SPEC-27a ---
+        .manage(phone_link::sound::PcSounds::default())
+        .manage(phone_link::phone_sound::PhoneSounds::default())
+        .manage(phone_link::phone_mic::PhoneMics::default())
         .invoke_handler(guard_companion_serials(tauri::generate_handler![
+            activity::activity_add,
+            activity::activity_clear,
+            activity::session_label,
             commands::list_devices,
             commands::start_mirror,
             commands::stop_mirror,
             commands::list_sessions,
+            flex_home::flex_home_state,
+            flex_adb::flex_list_tasks,
+            flex_adb::flex_switch_task,
+            flex_adb::flex_close_task,
+            flex_adb::flex_go_home,
+            flex_adb::flex_all_apps,
+            flex_adb::flex_load_sample,
+            flex_orientation::set_flex_load_panel_open,
+            flex_orientation::set_flex_load_panel_size,
+            flex_orientation::set_flex_taskbar_height,
             commands::discover_wireless,
             commands::pair_device,
             commands::connect_device,
             commands::reconnect_wireless,
+            phone_reconnect::report_device_error,
             commands::disconnect_device,
             commands::send_keyevent,
             commands::open_notifications,
@@ -135,6 +165,8 @@ pub fn run() {
             commands::launch_app,
             commands::take_screenshot,
             commands::save_screenshot,
+            commands::save_frame_screenshot,
+            commands::save_frame_recording,
             commands::get_system_resolution,
             commands::push_clipboard_image,
             commands::get_battery_info,
@@ -155,6 +187,7 @@ pub fn run() {
             embed::embed_mirror,
             embed::resize_embedded_mirror,
             embed::set_mirror_overlay_hole,
+            embed::focus_embedded_mirror,
             kvm::commands::kvm_get_status,
             kvm::commands::kvm_start_server,
             kvm::commands::kvm_stop_server,
@@ -179,7 +212,9 @@ pub fn run() {
             kvm::commands::kvm_open_debug_log_folder,
             kvm::commands::kvm_delete_debug_logs,
             kvm::commands::open_app_data_folder,
-            kvm::commands::kvm_debug_note,
+            overlay::overlay_bar_state,
+            overlay::overlay_bar_dismiss_notice,
+            overlay::overlay_bar_dismiss_transfer,
             // --- SPEC-25c ---
             kvm::commands::kvm_open_url_on_linked,
             kvm::commands::kvm_open_file_on_linked,
@@ -193,6 +228,7 @@ pub fn run() {
             // --- end SPEC-25a ---
             // --- SPEC-27a ---
             phone_hub::feed::phone_get_overview,
+            phone_hub::flex_support::phone_flex_support,
             phone_hub::apps::phone_list_apps,
             phone_hub::apps::phone_open_app,
             phone_hub::apps::phone_get_pinned_apps,
@@ -236,7 +272,9 @@ pub fn run() {
             vcam::set_vcam_mirror,
             vcam::set_vcam_framing,
             vcam::set_vcam_paused,
-            vcam::get_vcam_preview_frame,
+            vcam::preview::vcam_preview_watch,
+            vcam::preview::vcam_preview_unwatch,
+            vcam::preview::vcam_preview_drawn,
             vcam::capture_vcam_photo,
             vcam::update_vcam_settings,
             // --- end SPEC-32 ---
@@ -248,6 +286,30 @@ pub fn run() {
             phone_link::phone_link_unpair,
             phone_link::phone_link_answer,
             phone_link::phone_link_watch,
+            phone_link::screen::screen_open,
+            phone_link::screen::screen_start,
+            phone_link::screen::screen_taken,
+            phone_link::screen::screen_diag_note,
+            phone_link::screen::screen_input,
+            phone_link::screen::screen_stop,
+            phone_link::screen::screen_active_windows,
+            phone_link::screen::screen_close_window,
+            phone_link::flex::flex_link_open,
+            phone_link::flex::flex_link_start,
+            phone_link::flex::flex_link_home,
+            phone_link::flex::flex_link_follow,
+            phone_link::flex::flex_link_turned,
+            phone_link::sound::pc_sound_start,
+            phone_link::sound::pc_sound_stop,
+            phone_link::sound::pc_sound_set_also_play_on_pc,
+            phone_link::sound::pc_sound_state,
+            phone_link::phone_sound::phone_sound_start,
+            phone_link::phone_sound::phone_sound_stop,
+            phone_link::phone_sound::phone_sound_state,
+            phone_link::phone_mic::phone_mic_start,
+            phone_link::phone_mic::phone_mic_stop,
+            phone_link::phone_mic::phone_mic_state,
+            phone_link::phone_mic::phone_mic_outputs,
             phone_link::transfers::phone_link_send_files,
             phone_link::transfers::phone_link_cancel_transfer,
             phone_link::transfers::phone_link_can_send_files,
@@ -260,6 +322,8 @@ pub fn run() {
             phone_link::install::phone_link_open_companion,
             phone_link::money::phone_link_money_status,
             phone_link::money::phone_link_money_add,
+            phone_link::money::phone_link_money_put,
+            phone_link::money::phone_link_money_remove,
             phone_link::money_sources::phone_link_money_sources,
             phone_link::money_sources::phone_link_set_money_sources,
             phone_link::money_sources::phone_link_copy_money_sources,
@@ -268,6 +332,9 @@ pub fn run() {
             phone_link::settings::phone_link_settings,
             phone_link::settings::phone_link_set_forwarding,
             // --- end SPEC-35 ---
+            // --- SPEC-49 ---
+            sar::get_sar_status,
+            // --- end SPEC-49 ---
             show_main_window,
             hide_main_window,
             autostart::autostart_state,
@@ -293,8 +360,23 @@ pub fn run() {
             // Wheel-to-swipe hook/worker/refresher threads (Windows no-ops elsewhere).
             wheel_swipe::init(app.handle());
             // --- SPEC-35 ---
+            let screens = phone_link::screen::Screens::default();
+            let screens_app = app.handle().clone();
+            screens.on_change(std::sync::Arc::new(move |active| {
+                let _ = tauri::Emitter::emit(
+                    &screens_app,
+                    phone_link::screen::HELPER_WINDOWS_EVENT,
+                    active,
+                );
+            }));
+            app.manage(screens);
             phone_link::init(app.handle());
             // --- end SPEC-35 ---
+            // SPEC-38: reconnect wireless phones and watch batteries, also with no window.
+            phone_reconnect::start(app.handle());
+            // SPEC-38: the cursor badge, the administrator notice and the transfer bar.
+            overlay::start(app.handle());
+            session_windows::start(app.handle());
             // Staged files live 24 h at most, also when no link is made this run.
             kvm::staging::cleanup_expired_staging(
                 &kvm::staging::default_staging_root(),
@@ -302,7 +384,9 @@ pub fn run() {
                 std::time::SystemTime::now(),
             );
             // A crash may have left a controller's pointer images; "Allow" may be off now.
-            kvm::cursor_scheme::restore_if_crash_marker(&kvm::staging::default_staging_root());
+            kvm::cursor_scheme::clear_leftovers_of_an_earlier_run(
+                &kvm::staging::default_staging_root(),
+            );
             // --- SPEC-25b ---
             kvm::audio::restore_mute_from_crash_marker();
             // --- /SPEC-25b ---
@@ -346,6 +430,7 @@ pub fn run() {
             let tick_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut monitors = kvm::monitors::get_local_monitors();
+                let sweeping = std::sync::Arc::default();
                 loop {
                     // The link settings are in use before the window has loaded. On the
                     // first start the window brings them over; after a read error this
@@ -354,9 +439,16 @@ pub fn run() {
                         kvm::prefs::apply_once(&tick_app).await;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    // A big drop takes a while to delete: not on the async runtime.
+                    kvm::staging::sweep_off_the_loop(
+                        &sweeping,
+                        kvm::staging::default_staging_root(),
+                        std::time::SystemTime::now(),
+                    );
                     let now = kvm::monitors::get_local_monitors();
                     if kvm::monitors::layout_changed(&mut monitors, now) {
                         let _ = tick_app.emit("kvm-monitors-changed", ());
+                        kvm::commands::tell_controller_monitors(&tick_app, &monitors);
                     }
                     // Not awaited: a dial must not hold the loop. Ticks do not overlap.
                     let app = tick_app.clone();
@@ -411,6 +503,8 @@ pub fn run() {
                         .state::<kvm::link_engine::Engine>()
                         .set_pairing_open(false);
                 }
+                phone_link::screen::window_destroyed(window.app_handle(), label);
+                flex_orientation::remove_window_chrome(label);
                 if label.starts_with("mirror-") {
                     let app = window.app_handle();
                     let removed_sessions = app
@@ -419,8 +513,12 @@ pub fn run() {
                             state
                                 .end_sessions_matching(
                                     |s| {
-                                        commands::mirror_label_for_serial(&s.serial) == label
-                                            && !state.is_restarting_serial(&s.serial)
+                                        session_windows::ends_with_window(
+                                            label,
+                                            &s.serial,
+                                            s.window,
+                                            state.is_restarting_serial(&s.serial),
+                                        )
                                     },
                                     state::FlexEndPath::WindowClose,
                                     false,
@@ -444,6 +542,8 @@ pub fn run() {
                             });
                         }
                     }
+                    // A start may have found this window still there and kept it.
+                    session_windows::changed(app);
                     return;
                 }
                 if label != "main" {
@@ -485,6 +585,14 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                // Before the link closes, so a phone that streams its camera hears of it.
+                vcam::on_app_exit(app_handle);
+                // Before the link closes, so a phone that shows its screen hears of it.
+                phone_link::screen::on_app_exit(app_handle);
+                // Before the link closes, so a phone playing PC sound hears of it and speakers restore.
+                phone_link::sound::on_app_exit(app_handle);
+                phone_link::phone_sound::on_app_exit(app_handle);
+                phone_link::phone_mic::on_app_exit(app_handle);
                 // Before the rest of the cleanup, so the phones hear it first.
                 phone_link::on_app_exit(app_handle);
                 // --- SPEC-27a ---
@@ -493,7 +601,6 @@ pub fn run() {
                 kvm::commands::on_app_exit(app_handle);
                 kvm::audio::on_app_exit();
                 kvm::debug_log::flush();
-                vcam::on_app_exit(app_handle);
             }
         });
 }

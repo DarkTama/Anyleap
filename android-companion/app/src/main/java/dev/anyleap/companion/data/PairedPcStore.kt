@@ -21,6 +21,8 @@ data class PairedPc(
     val usedWifiDebugging: Boolean = false,
     /** This PC may change settings on the phone. Off for a new pairing, whatever it was before. */
     val mayManage: Boolean = false,
+    /** This PC may play its sound on this phone (SPEC-48). Off at first. */
+    val mayPlaySound: Boolean = false,
     /** What this PC is sent. On for a PC from before the choice existed. */
     val sendNotifications: Boolean = true,
     val sendMoney: Boolean = true,
@@ -29,6 +31,12 @@ data class PairedPc(
     val chosen: Boolean = true,
     /** What a PC paired again was sent before: only what the question is pre-set to. */
     val earlier: Choices? = null,
+    /** This PC may see and control the screen through the phone helper without a question. */
+    val mayControl: Boolean = false,
+    /** This PC may receive this phone's sound alone through the helper (SPEC-50). Off at first. */
+    val mayHearSound: Boolean = false,
+    /** This PC may use this phone's microphone (SPEC-51). Off at first. */
+    val mayUseMic: Boolean = false,
 )
 
 /** The paired PCs in `pcs.json`. One instance per file; an unreadable file counts as no PCs. */
@@ -61,6 +69,10 @@ class PairedPcStore(private val file: File) {
                 .put("lastSeenMs", pc.lastSeenMs)
                 .put("usedWifiDebugging", pc.usedWifiDebugging)
                 .put("mayManage", pc.mayManage)
+                .put("mayPlaySound", pc.mayPlaySound)
+                .put("mayControl", pc.mayControl)
+                .put("mayHearSound", pc.mayHearSound)
+                .put("mayUseMic", pc.mayUseMic)
                 .put("sendNotifications", pc.sendNotifications)
                 .put("sendMoney", pc.sendMoney)
                 .put("sendPhotos", pc.sendPhotos)
@@ -91,6 +103,11 @@ class PairedPcStore(private val file: File) {
                     lastSeenMs = if (o.has("lastSeenMs")) o.getLong("lastSeenMs") else null,
                     usedWifiDebugging = o.optBoolean("usedWifiDebugging"),
                     mayManage = o.optBoolean("mayManage"),
+                    mayPlaySound = o.optBoolean("mayPlaySound", false),
+                    // Missing in a file from before: off.
+                    mayControl = o.optBoolean("mayControl"),
+                    mayHearSound = o.optBoolean("mayHearSound"),
+                    mayUseMic = o.optBoolean("mayUseMic", false),
                     // Missing in a file from before the choice existed: that PC is sent everything.
                     sendNotifications = o.optBoolean("sendNotifications", true),
                     sendMoney = o.optBoolean("sendMoney", true),
