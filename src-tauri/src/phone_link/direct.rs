@@ -549,6 +549,7 @@ mod tests {
     use rustls::{ClientConfig, ClientConnection, StreamOwned};
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Ipv6Addr, TcpStream as StdTcpStream};
+    use tokio::io::AsyncWriteExt;
 
     fn server() -> DirectMediaServer {
         let identity = LinkIdentity {

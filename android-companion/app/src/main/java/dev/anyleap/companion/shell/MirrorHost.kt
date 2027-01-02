@@ -266,11 +266,11 @@ class MirrorHost(
 
     /** Serves [app] until either side ends. Blocks. A new one ends the one before. */
     fun serve(app: Socket, want: MirrorWant) =
-        hold(Run(app, null, want.sound, want) { serverCommand(want, version, it) })
+        hold(Run(app, null, want.sound, want, { serverCommand(want, version, it) }))
 
     /** The same for a Flex. A mirror that runs beside it goes on. */
     fun serveFlex(app: Socket, ask: FlexAsk) =
-        hold(Run(app, ask, false, null) { flexServerCommand(ask.want, version, it) })
+        hold(Run(app, ask, false, null, { flexServerCommand(ask.want, version, it) }))
 
     /** Serves a mirror whose pictures go directly to the PC's TLS connection (SPEC-52). */
     fun serveDirect(app: Socket, want: MirrorWant, endpoint: DirectEndpoint) =
